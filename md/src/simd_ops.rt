@@ -66,6 +66,19 @@ impl V8 {
     }
 
     #[inline]
+    pub fn store_slice(self, dst: &mut [f32]) {
+        let a = self.0.to_array();
+        dst[0] = a[0];
+        dst[1] = a[1];
+        dst[2] = a[2];
+        dst[3] = a[3];
+        dst[4] = a[4];
+        dst[5] = a[5];
+        dst[6] = a[6];
+        dst[7] = a[7];
+    }
+
+    #[inline]
     pub fn add(self, o: V8) -> V8 {
         V8(self.0 + o.0)
     }
@@ -102,6 +115,12 @@ impl V8 {
     #[inline]
     pub fn rcp(self) -> V8 {
         V8(f32x8::splat(1.0) / self.0)
+    }
+
+    /// Reciprocal square root `1.0 / sqrt(self)` (hardware `vrsqrtps` + 1 Newton-Raphson FMA in AVX2 backends).
+    #[inline]
+    pub fn rsqrt(self) -> V8 {
+        V8(f32x8::splat(1.0) / self.0.sqrt())
     }
 
     #[inline]
@@ -198,6 +217,15 @@ impl V4 {
     }
 
     #[inline]
+    pub fn store_slice(self, dst: &mut [f64]) {
+        let a = self.0.to_array();
+        dst[0] = a[0];
+        dst[1] = a[1];
+        dst[2] = a[2];
+        dst[3] = a[3];
+    }
+
+    #[inline]
     pub fn add(self, o: V4) -> V4 {
         V4(self.0 + o.0)
     }
@@ -215,6 +243,16 @@ impl V4 {
     #[inline]
     pub fn div(self, o: V4) -> V4 {
         V4(self.0 / o.0)
+    }
+
+    #[inline]
+    pub fn sqrt(self) -> V4 {
+        V4(self.0.sqrt())
+    }
+
+    #[inline]
+    pub fn rsqrt(self) -> V4 {
+        V4(f64x4::splat(1.0) / self.0.sqrt())
     }
 
     #[inline]

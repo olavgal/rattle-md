@@ -15,20 +15,16 @@
 #![dialect(Rust)]
 
 use crate::params::SimParams;
+use crate::pme::{
+    ewald_fcorr_v4, ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
+    PmeParams,
+};
 use crate::simd_ops::{V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::vec3::{Vec3, ZERO};
 
 pub const DEFAULT_SKIN_OUTER: f64 = 1.15;
 pub const DEFAULT_SKIN_INNER: f64 = 0.25;
-
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct F32x8([f32; 8]);
-
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct F64x4([f64; 4]);
 
 #[derive(Clone, Copy)]
 pub struct ClusterStats {
@@ -88,8 +84,15 @@ pub struct ClusterSystemF32 {
     fx: Vec<F32x8>,
     fy: Vec<F32x8>,
     fz: Vec<F32x8>,
+    q: Vec<F32x8>,
     inv_m: Vec<F32x8>,
     orig_id: Vec<usize>,
+    has_coulomb: bool,
+    coul_ke: f32,
+    alpha2_div16: f32,
+    alpha3: f32,
+    pme_params: Option<PmeParams>,
+    pme_grid: Option<PmeGridF32>,
 
     j_min_x: Vec<f32>,
     j_max_x: Vec<f32>,
@@ -121,6 +124,7 @@ pub struct ClusterSystemF32 {
     tmp_vx: Vec<f32>,
     tmp_vy: Vec<f32>,
     tmp_vz: Vec<f32>,
+    tmp_q: Vec<f32>,
     tmp_id: Vec<usize>,
     col_start: Vec<usize>,
     col_fill: Vec<usize>,
@@ -167,12 +171,25 @@ impl ClusterSystemF32 {
 
         let pos = sys.positions();
         let vel = sys.velocities();
+        let chg = sys.charges();
+        let pme_params = sys.pme_params().copied();
+        let has_coulomb = pme_params.is_some();
+        let (coul_ke, alpha2_div16, alpha3, pme_grid) = match pme_params {
+            Some(pme) => (
+                pme.coulomb_const as f32,
+                (pme.alpha * pme.alpha / 16.0) as f32,
+                (pme.alpha * pme.alpha * pme.alpha) as f32,
+                Some(PmeGridF32::new(params.box_len, pme, chg)),
+            ),
+            None => (0.0, 0.0, 0.0, None),
+        };
         let mut tmp_px = Vec::with_capacity(n);
         let mut tmp_py = Vec::with_capacity(n);
         let mut tmp_pz = Vec::with_capacity(n);
         let mut tmp_vx = Vec::with_capacity(n);
         let mut tmp_vy = Vec::with_capacity(n);
         let mut tmp_vz = Vec::with_capacity(n);
+        let mut tmp_q = Vec::with_capacity(n);
         let mut tmp_id = Vec::with_capacity(n);
         for i in 0..n {
             tmp_px.push(pos[i].x as f32);
@@ -181,6 +198,7 @@ impl ClusterSystemF32 {
             tmp_vx.push(vel[i].x as f32);
             tmp_vy.push(vel[i].y as f32);
             tmp_vz.push(vel[i].z as f32);
+            tmp_q.push(chg[i] as f32);
             tmp_id.push(i);
         }
 
@@ -211,8 +229,15 @@ impl ClusterSystemF32 {
             fx: Vec::new(),
             fy: Vec::new(),
             fz: Vec::new(),
+            q: Vec::new(),
             inv_m: Vec::new(),
             orig_id: Vec::new(),
+            has_coulomb,
+            coul_ke,
+            alpha2_div16,
+            alpha3,
+            pme_params,
+            pme_grid,
             j_min_x: Vec::new(),
             j_max_x: Vec::new(),
             j_min_y: Vec::new(),
@@ -240,6 +265,7 @@ impl ClusterSystemF32 {
             tmp_vx,
             tmp_vy,
             tmp_vz,
+            tmp_q,
             tmp_id,
             col_start: Vec::new(),
             col_fill: Vec::new(),
@@ -265,8 +291,7 @@ impl ClusterSystemF32 {
             inner_tiles: 0,
         };
         sim.rebuild_outer_from_tmp();
-        sim.kernel_self_no_energy();
-        sim.kernel_fused_prune_and_force(true);
+        sim.eval_forces_no_energy(2);
         sim
     }
 
@@ -332,6 +357,7 @@ impl ClusterSystemF32 {
         self.tmp_vx.clear();
         self.tmp_vy.clear();
         self.tmp_vz.clear();
+        self.tmp_q.clear();
         self.tmp_id.clear();
 
         for jc in 0..self.n_jclusters {
@@ -367,6 +393,7 @@ impl ClusterSystemF32 {
                     self.tmp_vx.push(self.vx[jc].0[k]);
                     self.tmp_vy.push(self.vy[jc].0[k]);
                     self.tmp_vz.push(self.vz[jc].0[k]);
+                    self.tmp_q.push(self.q[jc].0[k]);
                     self.tmp_id.push(self.orig_id[jc * 8 + k]);
                 }
             }
@@ -418,7 +445,7 @@ impl ClusterSystemF32 {
 
         self.x.clear(); self.y.clear(); self.z.clear();
         self.vx.clear(); self.vy.clear(); self.vz.clear();
-        self.inv_m.clear(); self.orig_id.clear();
+        self.q.clear(); self.inv_m.clear(); self.orig_id.clear();
         self.j_min_x.clear(); self.j_max_x.clear();
         self.j_min_y.clear(); self.j_max_y.clear();
         self.j_min_z.clear(); self.j_max_z.clear();
@@ -451,6 +478,7 @@ impl ClusterSystemF32 {
                 let mut bvx = [0.0f32; 8];
                 let mut bvy = [0.0f32; 8];
                 let mut bvz = [0.0f32; 8];
+                let mut bq = [0.0f32; 8];
                 let mut bim = [0.0f32; 8];
                 let mut jminx = 1e30f32; let mut jmaxx = -1e30f32;
                 let mut jminy = 1e30f32; let mut jmaxy = -1e30f32;
@@ -471,6 +499,7 @@ impl ClusterSystemF32 {
                             bvx[k8] = self.tmp_vx[a];
                             bvy[k8] = self.tmp_vy[a];
                             bvz[k8] = self.tmp_vz[a];
+                            bq[k8] = self.tmp_q[a];
                             bim[k8] = inv_m;
                             self.orig_id.push(self.tmp_id[a]);
                             if x < iminx { iminx = x; } if x > imaxx { imaxx = x; }
@@ -492,6 +521,7 @@ impl ClusterSystemF32 {
                 }
                 self.x.push(F32x8(bx)); self.y.push(F32x8(by)); self.z.push(F32x8(bz));
                 self.vx.push(F32x8(bvx)); self.vy.push(F32x8(bvy)); self.vz.push(F32x8(bvz));
+                self.q.push(F32x8(bq));
                 self.inv_m.push(F32x8(bim));
                 self.j_min_x.push(jminx); self.j_max_x.push(jmaxx);
                 self.j_min_y.push(jminy); self.j_max_y.push(jmaxy);
@@ -526,6 +556,13 @@ impl ClusterSystemF32 {
 
         self.outer_slabs.clear();
         self.outer_j.clear();
+
+        let mut max_z_span = 0.0_f32;
+        for jc in 0..self.n_jclusters {
+            let span = self.j_max_z[jc] - self.j_min_z[jc];
+            if span > max_z_span { max_z_span = span; }
+        }
+        let multi_z_shift = 2.0 * (r_outer + max_z_span) >= l;
 
         let r_outer_sq_v = V8::splat(r_outer_sq);
         let zero_v = V8::zero();
@@ -639,51 +676,97 @@ impl ClusterSystemF32 {
                             let jminz = V8::from_slice(&self.j_min_z[jb..jb + 8]);
                             let jmaxz = V8::from_slice(&self.j_max_z[jb..jb + 8]);
 
-                            let mid_jz = half_v.mul(jminz.add(jmaxz));
-                            let dz_mid = mid_iz_v.sub(mid_jz);
-                            let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
-                                .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
-
                             let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
                             let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
-                            let dz = zero_v.max(
-                                iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
-                            );
-                            let d2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                            let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+                            let d2_xy = dy.fmadd(dy, dx.mul(dx));
 
-                            if hit_bits != 0 {
-                                let sz_arr = sz_v.to_array();
-                                while hit_bits != 0 {
-                                    let lane = hit_bits.trailing_zeros() as usize;
-                                    hit_bits &= hit_bits - 1;
-                                    let jc_j = jb + lane;
-                                    let sz = sz_arr[lane];
-                                    let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
-                                    let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
-                                    let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
-                                    let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
+                            if multi_z_shift {
+                                // Small box: a cluster pair can be within r_outer in multiple Z images.
+                                for sz_i in -1_isize..=1_isize {
+                                    let sz = (sz_i as f32) * l;
+                                    let sz_v = V8::splat(sz);
+                                    let dz = zero_v.max(
+                                        iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                                    );
+                                    let d2 = dz.fmadd(dz, d2_xy);
+                                    let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+                                    let s_idx = ((s_base as isize) + sz_i) as usize;
+                                    while hit_bits != 0 {
+                                        let lane = hit_bits.trailing_zeros() as usize;
+                                        hit_bits &= hit_bits - 1;
+                                        let jc_j = jb + lane;
+                                        let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
+                                        let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
+                                        let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
 
-                                    let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
-                                    let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
-                                    let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
-                                    if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
-                                        if (mask0 & (1 << s_idx)) == 0 {
-                                            self.buckets0[s_idx].clear();
-                                            mask0 |= 1 << s_idx;
-                                        }
-                                        self.buckets0[s_idx].push(jc_j as u32);
-                                    }
-                                    if has1 {
-                                        let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
-                                        let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
-                                        let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
-                                        if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
-                                            if (mask1 & (1 << s_idx)) == 0 {
-                                                self.buckets1[s_idx].clear();
-                                                mask1 |= 1 << s_idx;
+                                        let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
+                                        let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
+                                        let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
+                                        if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
+                                            if (mask0 & (1 << s_idx)) == 0 {
+                                                self.buckets0[s_idx].clear();
+                                                mask0 |= 1 << s_idx;
                                             }
-                                            self.buckets1[s_idx].push(jc_j as u32);
+                                            self.buckets0[s_idx].push(jc_j as u32);
+                                        }
+                                        if has1 {
+                                            let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
+                                            let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
+                                            let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
+                                            if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
+                                                if (mask1 & (1 << s_idx)) == 0 {
+                                                    self.buckets1[s_idx].clear();
+                                                    mask1 |= 1 << s_idx;
+                                                }
+                                                self.buckets1[s_idx].push(jc_j as u32);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mid_jz = half_v.mul(jminz.add(jmaxz));
+                                let dz_mid = mid_iz_v.sub(mid_jz);
+                                let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
+                                    .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
+                                let dz = zero_v.max(
+                                    iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                                );
+                                let d2 = dz.fmadd(dz, d2_xy);
+                                let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+
+                                if hit_bits != 0 {
+                                    let sz_arr = sz_v.to_array();
+                                    while hit_bits != 0 {
+                                        let lane = hit_bits.trailing_zeros() as usize;
+                                        hit_bits &= hit_bits - 1;
+                                        let jc_j = jb + lane;
+                                        let sz = sz_arr[lane];
+                                        let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
+                                        let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
+                                        let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
+                                        let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
+
+                                        let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
+                                        let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
+                                        let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
+                                        if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
+                                            if (mask0 & (1 << s_idx)) == 0 {
+                                                self.buckets0[s_idx].clear();
+                                                mask0 |= 1 << s_idx;
+                                            }
+                                            self.buckets0[s_idx].push(jc_j as u32);
+                                        }
+                                        if has1 {
+                                            let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
+                                            let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
+                                            let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
+                                            if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
+                                                if (mask1 & (1 << s_idx)) == 0 {
+                                                    self.buckets1[s_idx].clear();
+                                                    mask1 |= 1 << s_idx;
+                                                }
+                                                self.buckets1[s_idx].push(jc_j as u32);
+                                            }
                                         }
                                     }
                                 }
@@ -717,16 +800,22 @@ impl ClusterSystemF32 {
 
     /// 4-rotation SIMD self-cluster kernel (all 28 pairs of an 8-atom cluster in 4 vector passes,
     /// with zero horizontal reductions).
-    fn kernel_self_no_energy(&mut self) {
+    fn kernel_self_no_energy<const COUL: bool>(&mut self) {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
         let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let ke_v = V8::splat(self.coul_ke);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
 
         for jc in 0..self.n_jclusters {
             let x = V8::from_array(self.x[jc].0);
             let y = V8::from_array(self.y[jc].0);
             let z = V8::from_array(self.z[jc].0);
+            let q = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
+            let q_ke = if COUL { q.mul(ke_v) } else { zero_v };
             let mut fx = zero_v;
             let mut fy = zero_v;
             let mut fz = zero_v;
@@ -737,9 +826,21 @@ impl ClusterSystemF32 {
                     let dy = y.sub(y.rotate_left::<$k>());
                     let dz = z.sub(z.rotate_left::<$k>());
                     let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                    let inv_r2 = r2.lt(rc2_v).mask_zero(r2.rcp());
-                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                    let mask = r2.lt(rc2_v);
+                    let fs = if COUL {
+                        let inv_r = r2.rsqrt();
+                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                        let qij = q_ke.mul(q.rotate_left::<$k>());
+                        let v = r2.mul(a2_16_v).min(one_v);
+                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                        fs_lj.add(mask.mask_zero(qij.mul(fc)))
+                    } else {
+                        let inv_r2 = mask.mask_zero(r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                    };
                     let dfx = dx.mul(fs);
                     let dfy = dy.mul(fs);
                     let dfz = dz.mul(fs);
@@ -757,9 +858,21 @@ impl ClusterSystemF32 {
                 let dy = y.sub(y.rotate_left::<4>());
                 let dz = z.sub(z.rotate_left::<4>());
                 let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                let inv_r2 = r2.lt(rc2_v).mask_zero(r2.rcp());
-                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                let mask = r2.lt(rc2_v);
+                let fs = if COUL {
+                    let inv_r = r2.rsqrt();
+                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                    let qij = q_ke.mul(q.rotate_left::<4>());
+                    let v = r2.mul(a2_16_v).min(one_v);
+                    let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                    fs_lj.add(mask.mask_zero(qij.mul(fc)))
+                } else {
+                    let inv_r2 = mask.mask_zero(r2.rcp());
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                };
                 fx = dx.fmadd(fs, fx);
                 fy = dy.fmadd(fs, fy);
                 fz = dz.fmadd(fs, fz);
@@ -772,7 +885,7 @@ impl ClusterSystemF32 {
     }
 
     /// Fused prune-and-force pass over `outer_slabs`.
-    fn kernel_fused_prune_and_force(&mut self, compact_outer: bool) {
+    fn kernel_fused_prune_and_force<const COUL: bool>(&mut self, compact_outer: bool) {
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
@@ -792,6 +905,9 @@ impl ClusterSystemF32 {
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
         let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
 
         for s_idx in 0..self.outer_slabs.len() {
             let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
@@ -814,6 +930,10 @@ impl ClusterSystemF32 {
             let zi1 = self.z[jc_i].0[off + 1] + sz;
             let zi2 = self.z[jc_i].0[off + 2] + sz;
             let zi3 = self.z[jc_i].0[off + 3] + sz;
+            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
+            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
+            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
+            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
 
             let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
             let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
@@ -861,15 +981,27 @@ impl ClusterSystemF32 {
                 if min_r2.lt(r_in2_v).any() {
                     self.inner_j.push(jc_u);
                     if min_r2.lt(rc2_v).any() {
+                        let qj = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
                         let mut fxj = V8::from_array(self.fx[jc].0);
                         let mut fyj = V8::from_array(self.fy[jc].0);
                         let mut fzj = V8::from_array(self.fz[jc].0);
 
                         macro_rules! finish_lj {
-                            ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                let inv_r2 = $r2.lt(rc2_v).mask_zero($r2.rcp());
-                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                            ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                let mask = $r2.lt(rc2_v);
+                                let fs = if COUL {
+                                    let inv_r = $r2.rsqrt();
+                                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                    let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                                    let v = $r2.mul(a2_16_v).min(one_v);
+                                    let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                                    fs_lj.add(mask.mask_zero($qi.mul(qj).mul(fc)))
+                                } else {
+                                    let inv_r2 = mask.mask_zero($r2.rcp());
+                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                    inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                };
                                 $fxi = $dx.fmadd(fs, $fxi);
                                 $fyi = $dy.fmadd(fs, $fyi);
                                 $fzi = $dz.fmadd(fs, $fzi);
@@ -878,10 +1010,10 @@ impl ClusterSystemF32 {
                                 fzj = $dz.fnmadd(fs, fzj);
                             };
                         }
-                        finish_lj!(dx0, dy0, dz0, r2_0, fxi0, fyi0, fzi0);
-                        finish_lj!(dx1, dy1, dz1, r2_1, fxi1, fyi1, fzi1);
-                        finish_lj!(dx2, dy2, dz2, r2_2, fxi2, fyi2, fzi2);
-                        finish_lj!(dx3, dy3, dz3, r2_3, fxi3, fyi3, fzi3);
+                        finish_lj!(dx0, dy0, dz0, r2_0, qi0, fxi0, fyi0, fzi0);
+                        finish_lj!(dx1, dy1, dz1, r2_1, qi1, fxi1, fyi1, fzi1);
+                        finish_lj!(dx2, dy2, dz2, r2_2, qi2, fxi2, fyi2, fzi2);
+                        finish_lj!(dx3, dy3, dz3, r2_3, qi3, fxi3, fyi3, fzi3);
 
                         self.fx[jc] = F32x8(fxj.to_array());
                         self.fy[jc] = F32x8(fyj.to_array());
@@ -920,11 +1052,14 @@ impl ClusterSystemF32 {
     }
 
     /// Hot-path 4x8 SIMD force kernel over pruned `inner_slabs`.
-    fn kernel_inter_no_energy(&mut self) {
+    fn kernel_inter_no_energy<const COUL: bool>(&mut self) {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
         let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
 
         for s_idx in 0..self.inner_slabs.len() {
             let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
@@ -947,6 +1082,10 @@ impl ClusterSystemF32 {
             let zi1 = self.z[jc_i].0[off + 1] + sz;
             let zi2 = self.z[jc_i].0[off + 2] + sz;
             let zi3 = self.z[jc_i].0[off + 3] + sz;
+            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
+            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
+            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
+            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
 
             let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
             let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
@@ -958,19 +1097,31 @@ impl ClusterSystemF32 {
                 let xj = V8::from_array(self.x[jc].0);
                 let yj = V8::from_array(self.y[jc].0);
                 let zj = V8::from_array(self.z[jc].0);
+                let qj = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
                 let mut fxj = V8::from_array(self.fx[jc].0);
                 let mut fyj = V8::from_array(self.fy[jc].0);
                 let mut fzj = V8::from_array(self.fz[jc].0);
 
                 macro_rules! step_i {
-                    ($xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    ($xi:expr, $yi:expr, $zi:expr, $qi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                         let dx = V8::splat($xi).sub(xj);
                         let dy = V8::splat($yi).sub(yj);
                         let dz = V8::splat($zi).sub(zj);
                         let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                        let inv_r2 = r2.lt(rc2_v).mask_zero(r2.rcp());
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                        let mask = r2.lt(rc2_v);
+                        let fs = if COUL {
+                            let inv_r = r2.rsqrt();
+                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                            let v = r2.mul(a2_16_v).min(one_v);
+                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                            fs_lj.add(mask.mask_zero($qi.mul(qj).mul(fc)))
+                        } else {
+                            let inv_r2 = mask.mask_zero(r2.rcp());
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                        };
                         $fxi = dx.fmadd(fs, $fxi);
                         $fyi = dy.fmadd(fs, $fyi);
                         $fzi = dz.fmadd(fs, $fzi);
@@ -979,10 +1130,10 @@ impl ClusterSystemF32 {
                         fzj = dz.fnmadd(fs, fzj);
                     };
                 }
-                step_i!(xi0, yi0, zi0, fxi0, fyi0, fzi0);
-                step_i!(xi1, yi1, zi1, fxi1, fyi1, fzi1);
-                step_i!(xi2, yi2, zi2, fxi2, fyi2, fzi2);
-                step_i!(xi3, yi3, zi3, fxi3, fyi3, fzi3);
+                step_i!(xi0, yi0, zi0, qi0, fxi0, fyi0, fzi0);
+                step_i!(xi1, yi1, zi1, qi1, fxi1, fyi1, fzi1);
+                step_i!(xi2, yi2, zi2, qi2, fxi2, fyi2, fzi2);
+                step_i!(xi3, yi3, zi3, qi3, fxi3, fyi3, fzi3);
 
                 self.fx[jc] = F32x8(fxj.to_array());
                 self.fy[jc] = F32x8(fyj.to_array());
@@ -1000,6 +1151,33 @@ impl ClusterSystemF32 {
         }
     }
 
+    fn eval_forces_no_energy(&mut self, action: u8) {
+        if self.has_coulomb {
+            self.kernel_self_no_energy::<true>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<true>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<true>(false);
+            } else {
+                self.kernel_inter_no_energy::<true>();
+            }
+            if let Some(grid) = self.pme_grid.as_mut() {
+                let _ = grid.compute_clusters_f32(
+                    &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz, false,
+                );
+            }
+        } else {
+            self.kernel_self_no_energy::<false>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<false>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<false>(false);
+            } else {
+                self.kernel_inter_no_energy::<false>();
+            }
+        }
+    }
+
     /// Evaluates forces, potential energy, and virial (called only on observable/logging steps).
     pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
         for jc in 0..self.n_jclusters {
@@ -1010,11 +1188,13 @@ impl ClusterSystemF32 {
         let rc2 = self.rc2;
         let c6 = self.c6; let c12 = self.c12;
         let e6 = self.e6; let e12 = self.e12; let vshift = self.vshift;
+        let pme_opt = self.pme_params;
         let mut pe = 0.0_f64;
         let mut vir = 0.0_f64;
 
         for jc in 0..self.n_jclusters {
             let x = self.x[jc].0; let y = self.y[jc].0; let z = self.z[jc].0;
+            let q = self.q[jc].0;
             for a in 0..8 {
                 for b in (a + 1)..8 {
                     let dx = x[a] - x[b]; let dy = y[a] - y[b]; let dz = z[a] - z[b];
@@ -1028,6 +1208,14 @@ impl ClusterSystemF32 {
                         self.fx[jc].0[b] -= dx * fs; self.fy[jc].0[b] -= dy * fs; self.fz[jc].0[b] -= dz * fs;
                         pe += (inv_r6 * (e12 * inv_r6 - e6) - vshift) as f64;
                         vir += w as f64;
+                        if let Some(pme) = pme_opt.as_ref() {
+                            let dr = Vec3::new(dx as f64, dy as f64, dz as f64);
+                            let ce = ewald_real_pair(dr, (q[a] as f64) * (q[b] as f64), &self.params, pme);
+                            self.fx[jc].0[a] += ce.force.x as f32; self.fy[jc].0[a] += ce.force.y as f32; self.fz[jc].0[a] += ce.force.z as f32;
+                            self.fx[jc].0[b] -= ce.force.x as f32; self.fy[jc].0[b] -= ce.force.y as f32; self.fz[jc].0[b] -= ce.force.z as f32;
+                            pe += ce.energy;
+                            vir += ce.virial;
+                        }
                     }
                 }
             }
@@ -1046,6 +1234,7 @@ impl ClusterSystemF32 {
                     let xi = self.x[jc_i].0[off + a] + sx;
                     let yi = self.y[jc_i].0[off + a] + sy;
                     let zi = self.z[jc_i].0[off + a] + sz;
+                    let qi = self.q[jc_i].0[off + a] as f64;
                     for k in 0..8 {
                         let dx = xi - self.x[jc].0[k];
                         let dy = yi - self.y[jc].0[k];
@@ -1064,10 +1253,29 @@ impl ClusterSystemF32 {
                             self.fz[jc].0[k] -= dz * fs;
                             pe += (inv_r6 * (e12 * inv_r6 - e6) - vshift) as f64;
                             vir += w as f64;
+                            if let Some(pme) = pme_opt.as_ref() {
+                                let dr = Vec3::new(dx as f64, dy as f64, dz as f64);
+                                let ce = ewald_real_pair(dr, qi * (self.q[jc].0[k] as f64), &self.params, pme);
+                                self.fx[jc_i].0[off + a] += ce.force.x as f32;
+                                self.fy[jc_i].0[off + a] += ce.force.y as f32;
+                                self.fz[jc_i].0[off + a] += ce.force.z as f32;
+                                self.fx[jc].0[k] -= ce.force.x as f32;
+                                self.fy[jc].0[k] -= ce.force.y as f32;
+                                self.fz[jc].0[k] -= ce.force.z as f32;
+                                pe += ce.energy;
+                                vir += ce.virial;
+                            }
                         }
                     }
                 }
             }
+        }
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let (e_rec, w_rec) = grid.compute_clusters_f32(
+                &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz, true,
+            );
+            pe += e_rec;
+            vir += w_rec;
         }
         (pe, vir)
     }
@@ -1180,23 +1388,16 @@ impl ClusterSystemF32 {
             if step < steps {
                 if action == 2 {
                     self.rebuild_outer();
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(true);
-                } else if action == 1 {
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(false);
-                } else {
-                    self.kernel_self_no_energy();
-                    self.kernel_inter_no_energy();
                 }
+                self.eval_forces_no_energy(action);
             } else {
                 if action == 2 {
                     self.rebuild_outer();
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(true);
+                    self.kernel_self_no_energy::<false>();
+                    self.kernel_fused_prune_and_force::<false>(true);
                 } else if action == 1 {
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(false);
+                    self.kernel_self_no_energy::<false>();
+                    self.kernel_fused_prune_and_force::<false>(false);
                 }
                 let (pe, vir) = self.compute_forces_with_energy();
                 let hdt = 0.5 * dt;
@@ -1271,8 +1472,15 @@ pub struct ClusterSystemF64 {
     fx: Vec<F64x4>,
     fy: Vec<F64x4>,
     fz: Vec<F64x4>,
+    q: Vec<F64x4>,
     inv_m: Vec<F64x4>,
     orig_id: Vec<usize>,
+    has_coulomb: bool,
+    coul_ke: f64,
+    alpha2_div16: f64,
+    alpha3: f64,
+    pme_params: Option<PmeParams>,
+    pme_grid: Option<PmeGridF64>,
 
     min_x: Vec<f64>,
     max_x: Vec<f64>,
@@ -1298,6 +1506,7 @@ pub struct ClusterSystemF64 {
     tmp_vx: Vec<f64>,
     tmp_vy: Vec<f64>,
     tmp_vz: Vec<f64>,
+    tmp_q: Vec<f64>,
     tmp_id: Vec<usize>,
     col_start: Vec<usize>,
     col_fill: Vec<usize>,
@@ -1343,12 +1552,25 @@ impl ClusterSystemF64 {
 
         let pos = sys.positions();
         let vel = sys.velocities();
+        let chg = sys.charges();
+        let pme_params = sys.pme_params().copied();
+        let has_coulomb = pme_params.is_some();
+        let (coul_ke, alpha2_div16, alpha3, pme_grid) = match pme_params {
+            Some(pme) => (
+                pme.coulomb_const,
+                pme.alpha * pme.alpha / 16.0,
+                pme.alpha * pme.alpha * pme.alpha,
+                Some(PmeGridF64::new(params.box_len, pme, chg)),
+            ),
+            None => (0.0, 0.0, 0.0, None),
+        };
         let mut tmp_px = Vec::with_capacity(n);
         let mut tmp_py = Vec::with_capacity(n);
         let mut tmp_pz = Vec::with_capacity(n);
         let mut tmp_vx = Vec::with_capacity(n);
         let mut tmp_vy = Vec::with_capacity(n);
         let mut tmp_vz = Vec::with_capacity(n);
+        let mut tmp_q = Vec::with_capacity(n);
         let mut tmp_id = Vec::with_capacity(n);
         for i in 0..n {
             tmp_px.push(pos[i].x);
@@ -1357,6 +1579,7 @@ impl ClusterSystemF64 {
             tmp_vx.push(vel[i].x);
             tmp_vy.push(vel[i].y);
             tmp_vz.push(vel[i].z);
+            tmp_q.push(chg[i]);
             tmp_id.push(i);
         }
 
@@ -1377,7 +1600,8 @@ impl ClusterSystemF64 {
             ref_inner_x: Vec::new(), ref_inner_y: Vec::new(), ref_inner_z: Vec::new(),
             vx: Vec::new(), vy: Vec::new(), vz: Vec::new(),
             fx: Vec::new(), fy: Vec::new(), fz: Vec::new(),
-            inv_m: Vec::new(), orig_id: Vec::new(),
+            q: Vec::new(), inv_m: Vec::new(), orig_id: Vec::new(),
+            has_coulomb, coul_ke, alpha2_div16, alpha3, pme_params, pme_grid,
             min_x: Vec::new(), max_x: Vec::new(),
             min_y: Vec::new(), max_y: Vec::new(),
             min_z: Vec::new(), max_z: Vec::new(),
@@ -1385,7 +1609,7 @@ impl ClusterSystemF64 {
             outer_slabs_tmp: Vec::with_capacity(4096), outer_j_tmp: Vec::with_capacity(65536),
             inner_slabs: Vec::with_capacity(4096), inner_j: Vec::with_capacity(65536),
             shift_x, shift_y, shift_z,
-            tmp_px, tmp_py, tmp_pz, tmp_vx, tmp_vy, tmp_vz, tmp_id,
+            tmp_px, tmp_py, tmp_pz, tmp_vx, tmp_vy, tmp_vz, tmp_q, tmp_id,
             col_start: Vec::new(), col_fill: Vec::new(), col_atoms: Vec::new(),
             col_c_start: Vec::new(),
             buckets: [
@@ -1398,8 +1622,7 @@ impl ClusterSystemF64 {
             outer_rebuilds: 0, inner_prunes: 0, outer_tiles: 0, inner_tiles: 0,
         };
         sim.rebuild_outer_from_tmp();
-        sim.kernel_self_no_energy();
-        sim.kernel_fused_prune_and_force(true);
+        sim.eval_forces_no_energy(2);
         sim
     }
 
@@ -1457,7 +1680,7 @@ impl ClusterSystemF64 {
         let inv_l = 1.0 / l;
         self.tmp_px.clear(); self.tmp_py.clear(); self.tmp_pz.clear();
         self.tmp_vx.clear(); self.tmp_vy.clear(); self.tmp_vz.clear();
-        self.tmp_id.clear();
+        self.tmp_q.clear(); self.tmp_id.clear();
         for c in 0..self.n_clusters {
             for k in 0..4 {
                 if self.inv_m[c].0[k] != 0.0 {
@@ -1474,6 +1697,7 @@ impl ClusterSystemF64 {
                     self.tmp_vx.push(self.vx[c].0[k]);
                     self.tmp_vy.push(self.vy[c].0[k]);
                     self.tmp_vz.push(self.vz[c].0[k]);
+                    self.tmp_q.push(self.q[c].0[k]);
                     self.tmp_id.push(self.orig_id[c * 4 + k]);
                 }
             }
@@ -1520,7 +1744,7 @@ impl ClusterSystemF64 {
 
         self.x.clear(); self.y.clear(); self.z.clear();
         self.vx.clear(); self.vy.clear(); self.vz.clear();
-        self.inv_m.clear(); self.orig_id.clear();
+        self.q.clear(); self.inv_m.clear(); self.orig_id.clear();
         self.min_x.clear(); self.max_x.clear();
         self.min_y.clear(); self.max_y.clear();
         self.min_z.clear(); self.max_z.clear();
@@ -1543,7 +1767,7 @@ impl ClusterSystemF64 {
             for cl in 0..n_cl {
                 let mut bx = [0.0f64; 4]; let mut by = [0.0f64; 4]; let mut bz = [0.0f64; 4];
                 let mut bvx = [0.0f64; 4]; let mut bvy = [0.0f64; 4]; let mut bvz = [0.0f64; 4];
-                let mut bim = [0.0f64; 4];
+                let mut bq = [0.0f64; 4]; let mut bim = [0.0f64; 4];
                 let mut mn_x = 1e30; let mut mx_x = -1e30;
                 let mut mn_y = 1e30; let mut mx_y = -1e30;
                 let mut mn_z = 1e30; let mut mx_z = -1e30;
@@ -1554,6 +1778,7 @@ impl ClusterSystemF64 {
                         let x = self.tmp_px[a]; let y = self.tmp_py[a]; let z = self.tmp_pz[a];
                         bx[lane] = x; by[lane] = y; bz[lane] = z;
                         bvx[lane] = self.tmp_vx[a]; bvy[lane] = self.tmp_vy[a]; bvz[lane] = self.tmp_vz[a];
+                        bq[lane] = self.tmp_q[a];
                         bim[lane] = inv_m;
                         self.orig_id.push(self.tmp_id[a]);
                         if x < mn_x { mn_x = x; } if x > mx_x { mx_x = x; }
@@ -1568,6 +1793,7 @@ impl ClusterSystemF64 {
                 }
                 self.x.push(F64x4(bx)); self.y.push(F64x4(by)); self.z.push(F64x4(bz));
                 self.vx.push(F64x4(bvx)); self.vy.push(F64x4(bvy)); self.vz.push(F64x4(bvz));
+                self.q.push(F64x4(bq));
                 self.inv_m.push(F64x4(bim));
                 self.min_x.push(mn_x); self.max_x.push(mx_x);
                 self.min_y.push(mn_y); self.max_y.push(mx_y);
@@ -1600,6 +1826,13 @@ impl ClusterSystemF64 {
 
         self.outer_slabs.clear();
         self.outer_j.clear();
+
+        let mut max_z_span = 0.0_f64;
+        for c in 0..self.n_clusters {
+            let span = self.max_z[c] - self.min_z[c];
+            if span > max_z_span { max_z_span = span; }
+        }
+        let multi_z_shift = 2.0 * (r_outer + max_z_span) >= l;
 
         let r_outer_sq_v = V4::splat(r_outer_sq);
         let zero_v = V4::zero();
@@ -1679,32 +1912,55 @@ impl ClusterSystemF64 {
                             let jminz = V4::from_slice(&self.min_z[jb..jb + 4]);
                             let jmaxz = V4::from_slice(&self.max_z[jb..jb + 4]);
 
-                            let mid_jz = half_v.mul(jminz.add(jmaxz));
-                            let dz_mid = mid_iz_v.sub(mid_jz);
-                            let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
-                                .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
-
                             let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
                             let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
-                            let dz = zero_v.max(
-                                iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
-                            );
-                            let d2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                            let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+                            let d2_xy = dy.fmadd(dy, dx.mul(dx));
 
-                            if hit_bits != 0 {
-                                let sz_arr = sz_v.to_array();
-                                while hit_bits != 0 {
-                                    let lane = hit_bits.trailing_zeros() as usize;
-                                    hit_bits &= hit_bits - 1;
-                                    let cj = jb + lane;
-                                    let sz = sz_arr[lane];
-                                    let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
-                                    if (mask_b & (1 << s_idx)) == 0 {
-                                        self.buckets[s_idx].clear();
-                                        mask_b |= 1 << s_idx;
+                            if multi_z_shift {
+                                for sz_i in -1_isize..=1_isize {
+                                    let sz_v = V4::splat((sz_i as f64) * l);
+                                    let dz = zero_v.max(
+                                        iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                                    );
+                                    let d2 = dz.fmadd(dz, d2_xy);
+                                    let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+                                    let s_idx = ((s_base as isize) + sz_i) as usize;
+                                    while hit_bits != 0 {
+                                        let lane = hit_bits.trailing_zeros() as usize;
+                                        hit_bits &= hit_bits - 1;
+                                        let cj = jb + lane;
+                                        if (mask_b & (1 << s_idx)) == 0 {
+                                            self.buckets[s_idx].clear();
+                                            mask_b |= 1 << s_idx;
+                                        }
+                                        self.buckets[s_idx].push(cj as u32);
                                     }
-                                    self.buckets[s_idx].push(cj as u32);
+                                }
+                            } else {
+                                let mid_jz = half_v.mul(jminz.add(jmaxz));
+                                let dz_mid = mid_iz_v.sub(mid_jz);
+                                let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
+                                    .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
+                                let dz = zero_v.max(
+                                    iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                                );
+                                let d2 = dz.fmadd(dz, d2_xy);
+                                let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+
+                                if hit_bits != 0 {
+                                    let sz_arr = sz_v.to_array();
+                                    while hit_bits != 0 {
+                                        let lane = hit_bits.trailing_zeros() as usize;
+                                        hit_bits &= hit_bits - 1;
+                                        let cj = jb + lane;
+                                        let sz = sz_arr[lane];
+                                        let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
+                                        if (mask_b & (1 << s_idx)) == 0 {
+                                            self.buckets[s_idx].clear();
+                                            mask_b |= 1 << s_idx;
+                                        }
+                                        self.buckets[s_idx].push(cj as u32);
+                                    }
                                 }
                             }
                             jb += 4;
@@ -1726,9 +1982,11 @@ impl ClusterSystemF64 {
         self.outer_tiles = self.outer_j.len() as u64;
     }
 
-    fn kernel_self_no_energy(&mut self) {
+    fn kernel_self_no_energy<const COUL: bool>(&mut self) {
+        let pme_opt = self.pme_params;
         for c in 0..self.n_clusters {
             let x = self.x[c].0; let y = self.y[c].0; let z = self.z[c].0;
+            let q = self.q[c].0;
             let mut fx = [0.0f64; 4]; let mut fy = [0.0f64; 4]; let mut fz = [0.0f64; 4];
             for a in 0..4 {
                 for b in (a + 1)..4 {
@@ -1737,7 +1995,13 @@ impl ClusterSystemF64 {
                     if r2 < self.rc2 {
                         let inv_r2 = 1.0 / r2;
                         let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                        let fs = inv_r6 * (self.c12 * inv_r6 - self.c6) * inv_r2;
+                        let mut fs = inv_r6 * (self.c12 * inv_r6 - self.c6) * inv_r2;
+                        if COUL {
+                            if let Some(pme) = pme_opt.as_ref() {
+                                let ce = ewald_real_pair(Vec3::new(dx, dy, dz), q[a] * q[b], &self.params, pme);
+                                fs += ce.virial * inv_r2;
+                            }
+                        }
                         fx[a] += dx * fs; fy[a] += dy * fs; fz[a] += dz * fs;
                         fx[b] -= dx * fs; fy[b] -= dy * fs; fz[b] -= dz * fs;
                     }
@@ -1749,7 +2013,7 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn kernel_fused_prune_and_force(&mut self, compact_outer: bool) {
+    fn kernel_fused_prune_and_force<const COUL: bool>(&mut self, compact_outer: bool) {
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
@@ -1770,6 +2034,8 @@ impl ClusterSystemF64 {
         let c12_v = V4::splat(self.c12);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
+        let a2_16_v = V4::splat(self.alpha2_div16);
+        let a3_v = V4::splat(self.alpha3);
 
         for s_idx in 0..self.outer_slabs.len() {
             let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
@@ -1784,6 +2050,10 @@ impl ClusterSystemF64 {
             let yi2 = self.y[ci].0[2] + sy; let yi3 = self.y[ci].0[3] + sy;
             let zi0 = self.z[ci].0[0] + sz; let zi1 = self.z[ci].0[1] + sz;
             let zi2 = self.z[ci].0[2] + sz; let zi3 = self.z[ci].0[3] + sz;
+            let qi0 = if COUL { V4::splat(self.q[ci].0[0] * self.coul_ke) } else { zero_v };
+            let qi1 = if COUL { V4::splat(self.q[ci].0[1] * self.coul_ke) } else { zero_v };
+            let qi2 = if COUL { V4::splat(self.q[ci].0[2] * self.coul_ke) } else { zero_v };
+            let qi3 = if COUL { V4::splat(self.q[ci].0[3] * self.coul_ke) } else { zero_v };
 
             let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
             let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
@@ -1820,15 +2090,27 @@ impl ClusterSystemF64 {
                 if min_r2.lt(r_in2_v).any() {
                     self.inner_j.push(cj_u);
                     if min_r2.lt(rc2_v).any() {
+                        let qj = if COUL { V4::from_array(self.q[cj].0) } else { zero_v };
                         let mut fxj = V4::from_array(self.fx[cj].0);
                         let mut fyj = V4::from_array(self.fy[cj].0);
                         let mut fzj = V4::from_array(self.fz[cj].0);
 
                         macro_rules! finish_lj4 {
-                            ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                let inv_r2 = $r2.lt(rc2_v).mask_zero(one_v.div($r2));
-                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                            ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                let mask = $r2.lt(rc2_v);
+                                let fs = if COUL {
+                                    let inv_r = $r2.rsqrt();
+                                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                    let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                                    let v = $r2.mul(a2_16_v);
+                                    let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                    fs_lj.add(mask.mask_zero($qi.mul(qj).mul(fc)))
+                                } else {
+                                    let inv_r2 = mask.mask_zero(one_v.div($r2));
+                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                    inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                };
                                 $fxi = $dx.fmadd(fs, $fxi);
                                 $fyi = $dy.fmadd(fs, $fyi);
                                 $fzi = $dz.fmadd(fs, $fzi);
@@ -1837,10 +2119,10 @@ impl ClusterSystemF64 {
                                 fzj = $dz.fnmadd(fs, fzj);
                             };
                         }
-                        finish_lj4!(dx0, dy0, dz0, r2_0, fxi0, fyi0, fzi0);
-                        finish_lj4!(dx1, dy1, dz1, r2_1, fxi1, fyi1, fzi1);
-                        finish_lj4!(dx2, dy2, dz2, r2_2, fxi2, fyi2, fzi2);
-                        finish_lj4!(dx3, dy3, dz3, r2_3, fxi3, fyi3, fzi3);
+                        finish_lj4!(dx0, dy0, dz0, r2_0, qi0, fxi0, fyi0, fzi0);
+                        finish_lj4!(dx1, dy1, dz1, r2_1, qi1, fxi1, fyi1, fzi1);
+                        finish_lj4!(dx2, dy2, dz2, r2_2, qi2, fxi2, fyi2, fzi2);
+                        finish_lj4!(dx3, dy3, dz3, r2_3, qi3, fxi3, fyi3, fzi3);
 
                         self.fx[cj] = F64x4(fxj.to_array());
                         self.fy[cj] = F64x4(fyj.to_array());
@@ -1878,12 +2160,14 @@ impl ClusterSystemF64 {
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
-    fn kernel_inter_no_energy(&mut self) {
+    fn kernel_inter_no_energy<const COUL: bool>(&mut self) {
         let rc2_v = V4::splat(self.rc2);
         let c6_v = V4::splat(self.c6);
         let c12_v = V4::splat(self.c12);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
+        let a2_16_v = V4::splat(self.alpha2_div16);
+        let a3_v = V4::splat(self.alpha3);
 
         for s_idx in 0..self.inner_slabs.len() {
             let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
@@ -1898,6 +2182,10 @@ impl ClusterSystemF64 {
             let yi2 = self.y[ci].0[2] + sy; let yi3 = self.y[ci].0[3] + sy;
             let zi0 = self.z[ci].0[0] + sz; let zi1 = self.z[ci].0[1] + sz;
             let zi2 = self.z[ci].0[2] + sz; let zi3 = self.z[ci].0[3] + sz;
+            let qi0 = if COUL { V4::splat(self.q[ci].0[0] * self.coul_ke) } else { zero_v };
+            let qi1 = if COUL { V4::splat(self.q[ci].0[1] * self.coul_ke) } else { zero_v };
+            let qi2 = if COUL { V4::splat(self.q[ci].0[2] * self.coul_ke) } else { zero_v };
+            let qi3 = if COUL { V4::splat(self.q[ci].0[3] * self.coul_ke) } else { zero_v };
 
             let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
             let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
@@ -1909,19 +2197,31 @@ impl ClusterSystemF64 {
                 let xj = V4::from_array(self.x[cj].0);
                 let yj = V4::from_array(self.y[cj].0);
                 let zj = V4::from_array(self.z[cj].0);
+                let qj = if COUL { V4::from_array(self.q[cj].0) } else { zero_v };
                 let mut fxj = V4::from_array(self.fx[cj].0);
                 let mut fyj = V4::from_array(self.fy[cj].0);
                 let mut fzj = V4::from_array(self.fz[cj].0);
 
                 macro_rules! step_d {
-                    ($xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    ($xi:expr, $yi:expr, $zi:expr, $qi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                         let dx = V4::splat($xi).sub(xj);
                         let dy = V4::splat($yi).sub(yj);
                         let dz = V4::splat($zi).sub(zj);
                         let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                        let inv_r2 = r2.lt(rc2_v).mask_zero(one_v.div(r2));
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                        let mask = r2.lt(rc2_v);
+                        let fs = if COUL {
+                            let inv_r = r2.rsqrt();
+                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                            let v = r2.mul(a2_16_v);
+                            let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                            fs_lj.add(mask.mask_zero($qi.mul(qj).mul(fc)))
+                        } else {
+                            let inv_r2 = mask.mask_zero(one_v.div(r2));
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                        };
                         $fxi = dx.fmadd(fs, $fxi);
                         $fyi = dy.fmadd(fs, $fyi);
                         $fzi = dz.fmadd(fs, $fzi);
@@ -1930,10 +2230,10 @@ impl ClusterSystemF64 {
                         fzj = dz.fnmadd(fs, fzj);
                     };
                 }
-                step_d!(xi0, yi0, zi0, fxi0, fyi0, fzi0);
-                step_d!(xi1, yi1, zi1, fxi1, fyi1, fzi1);
-                step_d!(xi2, yi2, zi2, fxi2, fyi2, fzi2);
-                step_d!(xi3, yi3, zi3, fxi3, fyi3, fzi3);
+                step_d!(xi0, yi0, zi0, qi0, fxi0, fyi0, fzi0);
+                step_d!(xi1, yi1, zi1, qi1, fxi1, fyi1, fzi1);
+                step_d!(xi2, yi2, zi2, qi2, fxi2, fyi2, fzi2);
+                step_d!(xi3, yi3, zi3, qi3, fxi3, fyi3, fzi3);
 
                 self.fx[cj] = F64x4(fxj.to_array());
                 self.fy[cj] = F64x4(fyj.to_array());
@@ -1951,14 +2251,43 @@ impl ClusterSystemF64 {
         }
     }
 
+    fn eval_forces_no_energy(&mut self, action: u8) {
+        if self.has_coulomb {
+            self.kernel_self_no_energy::<true>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<true>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<true>(false);
+            } else {
+                self.kernel_inter_no_energy::<true>();
+            }
+            if let Some(grid) = self.pme_grid.as_mut() {
+                let _ = grid.compute_clusters_f64(
+                    &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz,
+                );
+            }
+        } else {
+            self.kernel_self_no_energy::<false>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<false>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<false>(false);
+            } else {
+                self.kernel_inter_no_energy::<false>();
+            }
+        }
+    }
+
     pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
         let mut pe = 0.0_f64;
         let mut vir = 0.0_f64;
+        let pme_opt = self.pme_params;
         for c in 0..self.n_clusters {
             self.fx[c] = F64x4([0.0; 4]);
             self.fy[c] = F64x4([0.0; 4]);
             self.fz[c] = F64x4([0.0; 4]);
             let x = self.x[c].0; let y = self.y[c].0; let z = self.z[c].0;
+            let q = self.q[c].0;
             for a in 0..4 {
                 for b in (a + 1)..4 {
                     let dx = x[a] - x[b]; let dy = y[a] - y[b]; let dz = z[a] - z[b];
@@ -1972,6 +2301,13 @@ impl ClusterSystemF64 {
                         self.fx[c].0[b] -= dx * fs; self.fy[c].0[b] -= dy * fs; self.fz[c].0[b] -= dz * fs;
                         pe += inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift;
                         vir += w;
+                        if let Some(pme) = pme_opt.as_ref() {
+                            let ce = ewald_real_pair(Vec3::new(dx, dy, dz), q[a] * q[b], &self.params, pme);
+                            self.fx[c].0[a] += ce.force.x; self.fy[c].0[a] += ce.force.y; self.fz[c].0[a] += ce.force.z;
+                            self.fx[c].0[b] -= ce.force.x; self.fy[c].0[b] -= ce.force.y; self.fz[c].0[b] -= ce.force.z;
+                            pe += ce.energy;
+                            vir += ce.virial;
+                        }
                     }
                 }
             }
@@ -1988,6 +2324,7 @@ impl ClusterSystemF64 {
                     let xi = self.x[ci].0[a] + sx;
                     let yi = self.y[ci].0[a] + sy;
                     let zi = self.z[ci].0[a] + sz;
+                    let qi = self.q[ci].0[a];
                     for b in 0..4 {
                         let dx = xi - self.x[cj].0[b];
                         let dy = yi - self.y[cj].0[b];
@@ -2002,10 +2339,24 @@ impl ClusterSystemF64 {
                             self.fx[cj].0[b] -= dx * fs; self.fy[cj].0[b] -= dy * fs; self.fz[cj].0[b] -= dz * fs;
                             pe += inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift;
                             vir += w;
+                            if let Some(pme) = pme_opt.as_ref() {
+                                let ce = ewald_real_pair(Vec3::new(dx, dy, dz), qi * self.q[cj].0[b], &self.params, pme);
+                                self.fx[ci].0[a] += ce.force.x; self.fy[ci].0[a] += ce.force.y; self.fz[ci].0[a] += ce.force.z;
+                                self.fx[cj].0[b] -= ce.force.x; self.fy[cj].0[b] -= ce.force.y; self.fz[cj].0[b] -= ce.force.z;
+                                pe += ce.energy;
+                                vir += ce.virial;
+                            }
                         }
                     }
                 }
             }
+        }
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let (e_rec, w_rec) = grid.compute_clusters_f64(
+                &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz,
+            );
+            pe += e_rec;
+            vir += w_rec;
         }
         (pe, vir)
     }
@@ -2116,23 +2467,16 @@ impl ClusterSystemF64 {
             if step < steps {
                 if action == 2 {
                     self.rebuild_outer();
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(true);
-                } else if action == 1 {
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(false);
-                } else {
-                    self.kernel_self_no_energy();
-                    self.kernel_inter_no_energy();
                 }
+                self.eval_forces_no_energy(action);
             } else {
                 if action == 2 {
                     self.rebuild_outer();
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(true);
+                    self.kernel_self_no_energy::<false>();
+                    self.kernel_fused_prune_and_force::<false>(true);
                 } else if action == 1 {
-                    self.kernel_self_no_energy();
-                    self.kernel_fused_prune_and_force(false);
+                    self.kernel_self_no_energy::<false>();
+                    self.kernel_fused_prune_and_force::<false>(false);
                 }
                 let (pe, vir) = self.compute_forces_with_energy();
                 let hdt = 0.5 * dt;
@@ -2226,5 +2570,56 @@ mod tests {
         let rel_drift = (m_end.total_energy - m0.total_energy).abs() / m0.total_energy.abs();
         assert!(rel_drift < 1.0e-3, "rel_drift = {rel_drift}");
         assert!(c32.total_momentum().norm() < 1.0e-3);
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_f64_and_f32_pme_match_all_pairs_and_conserve_energy() {
+        use crate::pme::DEFAULT_PME_RTOL;
+        use crate::system::alternating_charges;
+
+        let mut ref_sys = System::fcc_lattice(5, 0.7, 2.0, 0.004, 31).ok().unwrap();
+        let n = ref_sys.len();
+        let charges = alternating_charges(n, 1.0);
+        let pme = PmeParams::auto(ref_sys.params().box_len, ref_sys.params().cutoff, DEFAULT_PME_RTOL, 1.0);
+        ref_sys.set_charges_and_pme(charges, pme);
+        for _ in 0..20 {
+            let _ = ref_sys.step_velocity_verlet();
+        }
+        ref_sys.set_neighbor_list(None);
+        let (pe_ref, vir_ref) = ref_sys.compute_forces();
+
+        // 1. ClusterSystemF64 PME exact force/energy match + 60-step trajectory match
+        let mut c64 = ClusterSystemF64::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+        let m64_0 = c64.metrics();
+        assert!((m64_0.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs());
+        assert!((m64_0.virial - vir_ref).abs() < 1.0e-9 * vir_ref.abs().max(1.0));
+        let f64_out = c64.forces_by_original_id();
+        for i in 0..n {
+            let d = (f64_out[i] - ref_sys.forces()[i]).norm();
+            assert!(d < 1.0e-9, "cluster-f64 PME atom {i}: diff {d}");
+        }
+
+        // 2. ClusterSystemF32 PME force/energy match + 150-step NVE energy conservation
+        let mut c32 = ClusterSystemF32::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+        let m32_0 = c32.metrics();
+        assert!((m32_0.potential_energy - pe_ref).abs() < 2.0e-5 * pe_ref.abs());
+        let f32_out = c32.forces_by_original_id();
+        let mut sum_df2 = 0.0_f64;
+        let mut sum_f2 = 0.0_f64;
+        for i in 0..n {
+            sum_df2 += (f32_out[i] - ref_sys.forces()[i]).norm_sq();
+            sum_f2 += ref_sys.forces()[i].norm_sq();
+        }
+        let rms_rel = (sum_df2 / sum_f2).sqrt();
+        assert!(rms_rel < 5.0e-4, "cluster-f32 PME relative RMS force diff = {rms_rel}");
+
+        let m64_end = c64.run_nve(60);
+        let drift64 = (m64_end.total_energy - m64_0.total_energy).abs() / m64_0.total_energy.abs();
+        assert!(drift64 < 5.0e-4, "cluster-f64 PME drift = {drift64}");
+
+        let m32_end = c32.run_nve(150);
+        let drift32 = (m32_end.total_energy - m32_0.total_energy).abs() / m32_0.total_energy.abs();
+        assert!(drift32 < 1.0e-3, "cluster-f32 PME drift = {drift32}");
     }
 }

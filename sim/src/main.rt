@@ -7,8 +7,8 @@
 #![dialect(Rust)]
 
 use md::{
-    ClusterSystemF32, ClusterSystemF64, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, SimParams,
-    StepMetrics, System, Vec3,
+    alternating_charges, ClusterSystemF32, ClusterSystemF64, DEFAULT_PME_RTOL, DEFAULT_SKIN_INNER,
+    DEFAULT_SKIN_OUTER, PmeParams, SimParams, StepMetrics, System, Vec3,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -41,6 +41,11 @@ struct Config {
     skin_inner: f64,
     engine: EngineKind,
     seed: u64,
+    charge: f64,
+    coulomb_const: f64,
+    pme_alpha: Option<f64>,
+    pme_grid: Option<usize>,
+    pme_rtol: f64,
 }
 
 impl Config {
@@ -64,6 +69,11 @@ impl Config {
             skin_inner: DEFAULT_SKIN_INNER,
             engine: EngineKind::Nlist,
             seed: 42,
+            charge: 0.0,
+            coulomb_const: 1.0,
+            pme_alpha: None,
+            pme_grid: None,
+            pme_rtol: DEFAULT_PME_RTOL,
         }
     }
 }
@@ -89,6 +99,11 @@ fn usage() {
     eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25)");
     eprintln!("  --no-nlist        Alias for --engine all-pairs");
     eprintln!("  --seed S          Deterministic PRNG seed (default: 42)");
+    eprintln!("  --charge Q        Enable alternating +Q/-Q charges + PME (default: 0.0)");
+    eprintln!("  --coulomb-const K Coulomb prefactor k_e (default: 1.0)");
+    eprintln!("  --pme-alpha A     Override Ewald splitting parameter alpha");
+    eprintln!("  --pme-grid K      Override cubic PME grid size K (rounded to smooth even)");
+    eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -137,6 +152,11 @@ fn parse_args() -> Result<Config, String> {
                 };
             }
             "--seed" => cfg.seed = val.parse().map_err(|_| format!("invalid --seed: {val}"))?,
+            "--charge" => cfg.charge = val.parse().map_err(|_| format!("invalid --charge: {val}"))?,
+            "--coulomb-const" => cfg.coulomb_const = val.parse().map_err(|_| format!("invalid --coulomb-const: {val}"))?,
+            "--pme-alpha" => cfg.pme_alpha = Some(val.parse().map_err(|_| format!("invalid --pme-alpha: {val}"))?),
+            "--pme-grid" => cfg.pme_grid = Some(val.parse().map_err(|_| format!("invalid --pme-grid: {val}"))?),
+            "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| format!("invalid --pme-rtol: {val}"))?,
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
@@ -174,22 +194,36 @@ fn dump_state_file(path: &str, system: &mut System) -> Result<(), String> {
     let pos = system.positions();
     let vel = system.velocities();
     let frc = system.forces();
+    let chg = system.charges();
+    let has_q = system.pme_params().is_some();
     let mut i = 0;
     while i < pos.len() {
-        writeln!(
-            file,
-            "{:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
-            pos[i].x, pos[i].y, pos[i].z,
-            vel[i].x, vel[i].y, vel[i].z,
-            frc[i].x, frc[i].y, frc[i].z,
-        )
-        .map_err(|e| format!("write atom {i}: {e}"))?;
+        if has_q {
+            writeln!(
+                file,
+                "{:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
+                pos[i].x, pos[i].y, pos[i].z,
+                vel[i].x, vel[i].y, vel[i].z,
+                frc[i].x, frc[i].y, frc[i].z,
+                chg[i],
+            )
+            .map_err(|e| format!("write atom {i}: {e}"))?;
+        } else {
+            writeln!(
+                file,
+                "{:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
+                pos[i].x, pos[i].y, pos[i].z,
+                vel[i].x, vel[i].y, vel[i].z,
+                frc[i].x, frc[i].y, frc[i].z,
+            )
+            .map_err(|e| format!("write atom {i}: {e}"))?;
+        }
         i += 1;
     }
     Ok(())
 }
 
-fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<System, String> {
+fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Option<Vec<f64>>), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
     let mut lines = text.lines();
     let header = lines.next().ok_or_else(|| "empty state file".to_string())?;
@@ -214,6 +248,8 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<System, Strin
 
     let mut positions = Vec::with_capacity(n);
     let mut velocities = Vec::with_capacity(n);
+    let mut charges = Vec::with_capacity(n);
+    let mut any_nonzero_q = false;
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -229,13 +265,25 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<System, Strin
         let vx: f64 = f[3].parse().map_err(|_| "bad vx".to_string())?;
         let vy: f64 = f[4].parse().map_err(|_| "bad vy".to_string())?;
         let vz: f64 = f[5].parse().map_err(|_| "bad vz".to_string())?;
+        let q: f64 = if f.len() >= 10 {
+            f[9].parse().map_err(|_| "bad q".to_string())?
+        } else {
+            0.0
+        };
+        if q != 0.0 {
+            any_nonzero_q = true;
+        }
         positions.push(Vec3::new(rx, ry, rz));
         velocities.push(Vec3::new(vx, vy, vz));
+        charges.push(q);
     }
     if positions.len() != n || velocities.len() != n {
         return Err(format!("expected {n} atoms, got {}", positions.len()));
     }
-    Ok(System::from_state(positions, velocities, params))
+    Ok((
+        System::from_state(positions, velocities, params),
+        if any_nonzero_q { Some(charges) } else { None },
+    ))
 }
 
 fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics) -> std::io::Result<()> {
@@ -274,7 +322,7 @@ fn main() {
         }
     };
 
-    let mut system = match &cfg.load_state {
+    let (mut system, loaded_charges) = match &cfg.load_state {
         Some(path) => match load_state_file(path, None) {
             Ok(s) => s,
             Err(err) => {
@@ -283,7 +331,7 @@ fn main() {
             }
         },
         None => match System::fcc_lattice(cfg.cells, cfg.density, cfg.temperature, cfg.dt, cfg.seed) {
-            Ok(s) => s,
+            Ok(s) => (s, None),
             Err(err) => {
                 eprintln!("invalid simulation parameters: {}", err.describe());
                 std::process::exit(1);
@@ -297,7 +345,28 @@ fn main() {
         _ => false,
     };
     system.set_neighbor_list(if use_all_pairs { None } else { Some(cfg.skin) });
-    let _ = system.compute_forces();
+
+    // Configure charges + PME if requested via --charge or loaded from state file.
+    let active_charges = if let Some(q_vec) = loaded_charges {
+        Some(q_vec)
+    } else if cfg.charge != 0.0 {
+        Some(alternating_charges(system.len(), cfg.charge))
+    } else {
+        None
+    };
+    if let Some(q_vec) = active_charges {
+        let p = *system.params();
+        let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
+        if let Some(a) = cfg.pme_alpha {
+            pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const);
+        }
+        if let Some(k) = cfg.pme_grid {
+            pme = PmeParams::new(pme.alpha, k, cfg.coulomb_const);
+        }
+        system.set_charges_and_pme(q_vec, pme);
+    } else {
+        let _ = system.compute_forces();
+    }
 
     let mut xyz_file = match &cfg.xyz_path {
         Some(path) => match File::create(path) {

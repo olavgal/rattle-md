@@ -72,6 +72,8 @@ impl V8 {
     #[inline(always)]
     pub fn from_slice(s: &[f32]) -> V8 { unsafe { V8(_mm256_loadu_ps(s.as_ptr())) } }
     #[inline(always)]
+    pub fn store_slice(self, dst: &mut [f32]) { unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), self.0); } }
+    #[inline(always)]
     pub fn add(self, o: V8) -> V8 { unsafe { V8(_mm256_add_ps(self.0, o.0)) } }
     #[inline(always)]
     pub fn sub(self, o: V8) -> V8 { unsafe { V8(_mm256_sub_ps(self.0, o.0)) } }
@@ -90,6 +92,17 @@ impl V8 {
             let r = _mm256_rcp_ps(self.0);
             let two = _mm256_set1_ps(2.0);
             V8(_mm256_mul_ps(r, _mm256_fnmadd_ps(self.0, r, two)))
+        }
+    }
+    /// Hardware vrsqrtps + 1 Newton-Raphson FMA (full 23-bit f32 precision).
+    #[inline(always)]
+    pub fn rsqrt(self) -> V8 {
+        unsafe {
+            let y = _mm256_rsqrt_ps(self.0);
+            let half = _mm256_set1_ps(0.5);
+            let three_half = _mm256_set1_ps(1.5);
+            let xy2 = _mm256_mul_ps(_mm256_mul_ps(half, self.0), _mm256_mul_ps(y, y));
+            V8(_mm256_mul_ps(y, _mm256_sub_ps(three_half, xy2)))
         }
     }
     #[inline(always)]
@@ -185,6 +198,8 @@ impl V4 {
     #[inline(always)]
     pub fn from_slice(s: &[f64]) -> V4 { unsafe { V4(_mm256_loadu_pd(s.as_ptr())) } }
     #[inline(always)]
+    pub fn store_slice(self, dst: &mut [f64]) { unsafe { _mm256_storeu_pd(dst.as_mut_ptr(), self.0); } }
+    #[inline(always)]
     pub fn add(self, o: V4) -> V4 { unsafe { V4(_mm256_add_pd(self.0, o.0)) } }
     #[inline(always)]
     pub fn sub(self, o: V4) -> V4 { unsafe { V4(_mm256_sub_pd(self.0, o.0)) } }
@@ -192,6 +207,10 @@ impl V4 {
     pub fn mul(self, o: V4) -> V4 { unsafe { V4(_mm256_mul_pd(self.0, o.0)) } }
     #[inline(always)]
     pub fn div(self, o: V4) -> V4 { unsafe { V4(_mm256_div_pd(self.0, o.0)) } }
+    #[inline(always)]
+    pub fn sqrt(self) -> V4 { unsafe { V4(_mm256_sqrt_pd(self.0)) } }
+    #[inline(always)]
+    pub fn rsqrt(self) -> V4 { unsafe { V4(_mm256_div_pd(_mm256_set1_pd(1.0), _mm256_sqrt_pd(self.0))) } }
     #[inline(always)]
     pub fn fmadd(self, b: V4, c: V4) -> V4 { unsafe { V4(_mm256_fmadd_pd(self.0, b.0, c.0)) } }
     #[inline(always)]
@@ -244,7 +263,7 @@ def build_with_simd():
         code = re.sub(r'requires(?:\s+[a-zA-Z0-9_]+)?\s*\{[^}]*\}\s*\n?', '', code)
         return code
 
-    for fn in ["lib.rt", "cluster.rt", "neighbor.rt", "vec3.rt", "params.rt", "potential.rt", "rng.rt", "system.rt"]:
+    for fn in ["lib.rt", "cluster.rt", "neighbor.rt", "pme.rt", "vec3.rt", "params.rt", "potential.rt", "rng.rt", "system.rt"]:
         with open(os.path.join(ce.RATTLE_MD_ROOT, "md", "src", fn)) as f:
             code = strip_rattle(f.read())
         with open(os.path.join(build_dir, "md", "src", fn.replace(".rt", ".rs")), "w") as f:

@@ -1,0 +1,2529 @@
+//! Smooth Particle Mesh Ewald (SPME) electrostatics with mixed-radix 3D R2C/C2R FFT.
+//!
+//! Provides:
+//! - Exact scalar `erfc_f64` (Cody rational approximation, ~1e-15 accuracy) and `ewald_real_pair`
+//!   for `all-pairs` and `nlist` reference engines.
+//! - Branchless SIMD rational Ewald force/energy corrections (`P5/Q5` in `V8`, `P8/Q8` in `V4`)
+//!   for the 4x8 `f32` and 4x4 `f64` NBNxM cluster kernels.
+//! - Zero-dependency mixed-radix (2, 3, 4, 5) Stockham 3D Real-to-Complex / Complex-to-Real FFT.
+//! - Order-4 Cardinal B-spline charge spreading and force gathering with periodic halo padding:
+//!   - `PmeGridF64`: double-precision solver for `System` and `ClusterSystemF64`.
+//!   - `PmeGridF32`: SIMD-accelerated single-precision solver operating directly on 8-wide cluster
+//!     arrays for `ClusterSystemF32`.
+
+#![dialect(Rust)]
+
+use crate::params::SimParams;
+use crate::potential::{PairEval, ZERO_PAIR};
+use crate::simd_ops::{V4, V8};
+use crate::vec3::Vec3;
+use core::f64::consts::PI;
+
+/// 32-byte aligned 8-lane `f32` cluster lane array shared between `cluster` and `pme`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct F32x8(pub [f32; 8]);
+
+/// 32-byte aligned 4-lane `f64` cluster lane array shared between `cluster` and `pme`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct F64x4(pub [f64; 4]);
+
+const MIN_R2: f64 = 1.0e-12;
+const INV_SQRT_PI: f64 = 0.56418958354775628695;
+const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390;
+
+/// Default real-space Ewald relative tolerance (`erfc(alpha * rc) = 1e-5`, matching GROMACS).
+pub const DEFAULT_PME_RTOL: f64 = 1.0e-5;
+
+/// Parameters for Smooth Particle Mesh Ewald (order-4 B-spline) electrostatics.
+#[derive(Clone, Copy)]
+pub struct PmeParams {
+    /// Ewald splitting parameter `alpha` (inverse length).
+    pub alpha: f64,
+    /// Cubic PME grid points per side `K` (must be even and 5-smooth: `2^a * 3^b * 5^c`, `K >= 8`).
+    pub grid_n: usize,
+    /// Coulomb prefactor `k_e` (`1.0` in reduced LJ units; `138.93545764438198` in GROMACS units).
+    pub coulomb_const: f64,
+}
+
+impl PmeParams {
+    /// Constructs explicit PME parameters, rounding `grid_n` up to an even 5-smooth integer >= 8.
+    pub fn new(alpha: f64, grid_n: usize, coulomb_const: f64) -> PmeParams {
+        let k = next_smooth_even(if grid_n < 8 { 8 } else { grid_n });
+        PmeParams {
+            alpha,
+            grid_n: k,
+            coulomb_const,
+        }
+    }
+
+    /// Chooses `alpha` from `erfc(alpha * cutoff) = rtol` and picks a smooth even grid size `K`
+    /// giving reciprocal spacing `alpha * (L / K) <= 0.62` (comparable to GROMACS/OpenMM PME).
+    pub fn auto(box_len: f64, cutoff: f64, rtol: f64, coulomb_const: f64) -> PmeParams {
+        let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
+        let alpha = solve_alpha_from_rtol(cutoff, tol);
+        // Target alpha * h ~ 0.56 for ~1e-5 PME force accuracy with order-4 B-splines
+        let raw_k = (alpha * box_len / 0.56).ceil() as usize;
+        let k = next_smooth_even(if raw_k < 8 { 8 } else { raw_k });
+        PmeParams {
+            alpha,
+            grid_n: k,
+            coulomb_const,
+        }
+    }
+}
+
+/// Returns the smallest even 5-smooth integer (`2^a * 3^b * 5^c`, `a >= 1`) `>= n`.
+pub fn next_smooth_even(n: usize) -> usize {
+    let mut k = if n < 4 { 4 } else { n };
+    if k % 2 != 0 {
+        k += 1;
+    }
+    loop {
+        let mut x = k;
+        while x % 2 == 0 {
+            x /= 2;
+        }
+        while x % 3 == 0 {
+            x /= 3;
+        }
+        while x % 5 == 0 {
+            x /= 5;
+        }
+        if x == 1 {
+            return k;
+        }
+        k += 2;
+    }
+}
+
+/// Solves `erfc(alpha * cutoff) = rtol` via bisection.
+fn solve_alpha_from_rtol(cutoff: f64, rtol: f64) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = 6.0_f64 / cutoff;
+    let mut iter = 0;
+    while iter < 80 {
+        let mid = 0.5 * (lo + hi);
+        if erfc_f64(mid * cutoff) > rtol {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        iter += 1;
+    }
+    0.5 * (lo + hi)
+}
+
+/// Complementary error function `erfc(x)` for `x >= 0` using Cody's rational Chebyshev
+/// approximation (full IEEE-754 `f64` accuracy, `< 1e-15` relative error).
+#[inline]
+pub fn erfc_f64(x_in: f64) -> f64 {
+    let x = if x_in < 0.0 { -x_in } else { x_in };
+    let res = if x <= 0.46875 {
+        let y = x * x;
+        let num = (((1.85777706184603153e-1 * y + 3.16112374387056560e00) * y
+            + 1.13864154151050156e02)
+            * y
+            + 3.77485237685302021e02)
+            * y
+            + 3.20937758913846947e03;
+        let den = (((1.0 * y + 2.36012909523441209e01) * y + 2.44024637934444173e02) * y
+            + 1.28261652607737228e03)
+            * y
+            + 2.84423683343917062e03;
+        let erf_x = x * (num / den);
+        1.0 - erf_x
+    } else if x <= 4.0 {
+        let num = (((((((2.15311535474403846e-8 * x + 5.64188496988670089e-1) * x
+            + 8.88314979438837594e00)
+            * x
+            + 6.61191906371416295e01)
+            * x
+            + 2.98635138197400131e02)
+            * x
+            + 8.81952221241769090e02)
+            * x
+            + 1.71204761263407058e03)
+            * x
+            + 2.05107837782607147e03)
+            * x
+            + 1.23033935479799725e03;
+        let den = (((((((1.0 * x + 1.57449261107098347e01) * x + 1.17693950891312499e02) * x
+            + 5.37181101862009858e02)
+            * x
+            + 1.62138957456669019e03)
+            * x
+            + 3.29079923573345963e03)
+            * x
+            + 4.36261909014324716e03)
+            * x
+            + 3.43936767414372164e03)
+            * x
+            + 1.23033935480374942e03;
+        let z = (x * 16.0).trunc() / 16.0;
+        let del = (x - z) * (x + z);
+        (-z * z).exp() * (-del).exp() * (num / den)
+    } else if x < 26.543 {
+        let y = 1.0 / (x * x);
+        let num = ((((1.63153871373020978e-2 * y + 3.05326634961232344e-1) * y
+            + 3.60344899949804439e-1)
+            * y
+            + 1.25781726111229246e-1)
+            * y
+            + 1.60837851487422766e-2)
+            * y
+            + 6.58749161529837803e-4;
+        let den = ((((1.0 * y + 2.56852019228982242e00) * y + 1.87295284992346047e00) * y
+            + 5.27905102951428412e-1)
+            * y
+            + 6.05183413124413191e-2)
+            * y
+            + 2.33520497626869185e-3;
+        let z = (x * 16.0).trunc() / 16.0;
+        let del = (x - z) * (x + z);
+        (-z * z).exp() * (-del).exp() * (INV_SQRT_PI - y * (num / den)) / x
+    } else {
+        0.0
+    };
+    if x_in < 0.0 { 2.0 - res } else { res }
+}
+
+/// Evaluates the exact real-space Ewald Coulomb interaction for minimum-image `dr = r_i - r_j`:
+///
+/// - `V_real(r) = k_e * q_i * q_j * erfc(alpha * r) / r` for `r < r_c`, else `0`
+/// - `F_i = k_e * q_i * q_j * (erfc(alpha * r) / r + (2*alpha/sqrt(pi)) * exp(-alpha^2 * r^2)) * dr / r^2`
+/// - `W_ij = dr · F_i`
+#[inline]
+pub fn ewald_real_pair(dr: Vec3, qi_qj: f64, params: &SimParams, pme: &PmeParams) -> PairEval {
+    if qi_qj == 0.0 {
+        return ZERO_PAIR;
+    }
+    let r2_raw = dr.norm_sq();
+    if r2_raw >= params.cutoff_sq {
+        return ZERO_PAIR;
+    }
+    let r2 = if r2_raw < MIN_R2 { MIN_R2 } else { r2_raw };
+    let r = r2.sqrt();
+    let inv_r = 1.0 / r;
+    let inv_r2 = inv_r * inv_r;
+    let ar = pme.alpha * r;
+    let erfc_ar = erfc_f64(ar);
+    let q_ke = pme.coulomb_const * qi_qj;
+
+    let energy = q_ke * erfc_ar * inv_r;
+    let virial = q_ke * (erfc_ar * inv_r + TWO_OVER_SQRT_PI * pme.alpha * (-ar * ar).exp());
+    let force_scalar = virial * inv_r2;
+
+    PairEval {
+        force: dr * force_scalar,
+        energy,
+        virial,
+    }
+}
+
+/// Fast branchless `f32x8` rational approximation (`P5/Q5`) for the Ewald force correction
+/// `f_corr(u) = (erf(sqrt(u)) - (2/sqrt(pi))*sqrt(u)*exp(-u)) / u^(3/2)`, taking `v = u / 16`
+/// where `u = alpha^2 * r^2` (`v in [0, 1]` covers `alpha * r in [0, 4.0]`).
+/// Max force error `<= 5.2e-7` in `f32`, denominator strictly `>= 1.0` for all `v >= 0`.
+#[inline(always)]
+pub fn ewald_fcorr_v8(v: V8) -> V8 {
+    let num = V8::splat(-0.31777468_f32)
+        .fmadd(v, V8::splat(2.8874264_f32))
+        .fmadd(v, V8::splat(4.141027_f32))
+        .fmadd(v, V8::splat(4.1262064_f32))
+        .fmadd(v, V8::splat(0.24512704_f32))
+        .fmadd(v, V8::splat(0.7522574_f32));
+    let den = V8::splat(338.7157_f32)
+        .fmadd(v, V8::splat(231.62735_f32))
+        .fmadd(v, V8::splat(130.25385_f32))
+        .fmadd(v, V8::splat(45.869965_f32))
+        .fmadd(v, V8::splat(9.926963_f32))
+        .fmadd(v, V8::splat(1.0_f32));
+    num.mul(den.rcp())
+}
+
+/// Fast branchless `f32x8` rational approximation (`P5/Q5`) for the Ewald energy correction
+/// `e_corr(u) = erf(sqrt(u)) / sqrt(u)`, taking `v = alpha^2 * r^2 / 16` (`v in [0, 1]`).
+/// Max error `<= 2.8e-7` in `f32`, denominator strictly `>= 1.0`.
+#[inline(always)]
+pub fn ewald_ecorr_v8(v: V8) -> V8 {
+    let num = V8::splat(2.070915_f32)
+        .fmadd(v, V8::splat(18.87232_f32))
+        .fmadd(v, V8::splat(16.389282_f32))
+        .fmadd(v, V8::splat(13.685803_f32))
+        .fmadd(v, V8::splat(3.1391468_f32))
+        .fmadd(v, V8::splat(1.128379_f32));
+    let den = V8::splat(39.299145_f32)
+        .fmadd(v, V8::splat(79.675476_f32))
+        .fmadd(v, V8::splat(63.24114_f32))
+        .fmadd(v, V8::splat(29.812336_f32))
+        .fmadd(v, V8::splat(8.115295_f32))
+        .fmadd(v, V8::splat(1.0_f32));
+    num.mul(den.rcp())
+}
+
+/// Fast branchless `f64x4` rational approximation (`P8/Q8`) for `f_corr(u)` taking `v = min(u/16, 1)`.
+/// Max error `<= 3.8e-11` across `alpha * r in [0, 4.0]`.
+#[inline(always)]
+pub fn ewald_fcorr_v4(v_in: V4) -> V4 {
+    let v = v_in.min(V4::splat(1.0));
+    let num = V4::splat(0.07110206018640525)
+        .fmadd(v, V4::splat(-0.9705357423339753))
+        .fmadd(v, V4::splat(-0.8618271953697373))
+        .fmadd(v, V4::splat(-2.774378128964638))
+        .fmadd(v, V4::splat(5.706773341693272))
+        .fmadd(v, V4::splat(-3.1089103184280407))
+        .fmadd(v, V4::splat(5.22813301933725))
+        .fmadd(v, V4::splat(-0.8946979817124074))
+        .fmadd(v, V4::splat(0.7522527787123418));
+    let den = V4::splat(-120.7879442179522)
+        .fmadd(v, V4::splat(-52.8337386786603))
+        .fmadd(v, V4::splat(30.523763420629255))
+        .fmadd(v, V4::splat(107.92034851135928))
+        .fmadd(v, V4::splat(117.14267474946375))
+        .fmadd(v, V4::splat(77.25575521263055))
+        .fmadd(v, V4::splat(32.83496158562845))
+        .fmadd(v, V4::splat(8.410642165903027))
+        .fmadd(v, V4::splat(1.0));
+    num.div(den)
+}
+
+/// Fast branchless `f64x4` rational approximation (`P8/Q8`) for `e_corr(u)` taking `v = min(u/16, 1)`.
+/// Max error `<= 3.5e-12` across `alpha * r in [0, 4.0]`.
+#[inline(always)]
+pub fn ewald_ecorr_v4(v_in: V4) -> V4 {
+    let v = v_in.min(V4::splat(1.0));
+    let num = V4::splat(-0.743747730357328)
+        .fmadd(v, V4::splat(-10.085718234009626))
+        .fmadd(v, V4::splat(-5.903594324827039))
+        .fmadd(v, V4::splat(-6.711664548769464))
+        .fmadd(v, V4::splat(16.111120720114318))
+        .fmadd(v, V4::splat(6.845378847822266))
+        .fmadd(v, V4::splat(12.016179601738118))
+        .fmadd(v, V4::splat(2.1629266339934063))
+        .fmadd(v, V4::splat(1.1283791670622718));
+    let den = V4::splat(-17.64923742734776)
+        .fmadd(v, V4::splat(-42.64741741961725))
+        .fmadd(v, V4::splat(-23.831472438629746))
+        .fmadd(v, V4::splat(18.97510817761316))
+        .fmadd(v, V4::splat(47.9884940869834))
+        .fmadd(v, V4::splat(44.47471492955928))
+        .fmadd(v, V4::splat(23.716674392922997))
+        .fmadd(v, V4::splat(7.250177143667628))
+        .fmadd(v, V4::splat(1.0));
+    num.div(den)
+}
+
+// =================================================================================================
+// Mixed-Radix Stockham 1D FFT (radices 4, 2, 3, 5) — f64 & f32 (scalar + 8-wide SIMD batched)
+// =================================================================================================
+
+fn factorize_5smooth(mut n: usize) -> Vec<usize> {
+    let mut radices = Vec::new();
+    while n % 4 == 0 {
+        radices.push(4);
+        n /= 4;
+    }
+    while n % 2 == 0 {
+        radices.push(2);
+        n /= 2;
+    }
+    while n % 3 == 0 {
+        radices.push(3);
+        n /= 3;
+    }
+    while n % 5 == 0 {
+        radices.push(5);
+        n /= 5;
+    }
+    debug_assert_eq!(n, 1, "FFT length must be 5-smooth");
+    radices
+}
+
+struct StageF64 {
+    radix: usize,
+    m: usize,
+    q: usize,
+    /// Precomputed twiddles for `p = 1..radix`, `k = 0..m`: index `(p - 1) * m + k`.
+    /// Stored for forward (`sin_sign = -1`); backward simply negates `tw_im`.
+    tw_re: Vec<f64>,
+    tw_im: Vec<f64>,
+}
+
+struct FftPlanF64 {
+    n: usize,
+    stages: Vec<StageF64>,
+}
+
+impl FftPlanF64 {
+    fn new(n: usize) -> FftPlanF64 {
+        let radices = factorize_5smooth(n);
+        let mut stages = Vec::with_capacity(radices.len());
+        let mut m = 1usize;
+        for &r in &radices {
+            let q = n / (r * m);
+            let mut tw_re = vec![0.0_f64; (r - 1) * m];
+            let mut tw_im = vec![0.0_f64; (r - 1) * m];
+            let base = -2.0 * PI / ((r * m) as f64);
+            for p in 1..r {
+                for k in 0..m {
+                    let ang = base * ((p * k) as f64);
+                    tw_re[(p - 1) * m + k] = ang.cos();
+                    tw_im[(p - 1) * m + k] = ang.sin();
+                }
+            }
+            stages.push(StageF64 { radix: r, m, q, tw_re, tw_im });
+            m *= r;
+        }
+        FftPlanF64 { n, stages }
+    }
+
+    /// Executes 1D complex DFT in-place on `(re, im)` using scratch `(wre, wim)` of length `n`.
+    /// `dir = -1.0` for forward, `dir = +1.0` for backward (unnormalized).
+    #[inline]
+    fn exec(&self, re: &mut [f64], im: &mut [f64], wre: &mut [f64], wim: &mut [f64], dir: f64) {
+        if self.n <= 1 {
+            return;
+        }
+        let s = -dir; // stored twiddles are for forward (-1); multiply tw_im by s (= +1 fwd, -1 bwd)
+        let mut in_main = true;
+        for st in &self.stages {
+            if in_main {
+                Self::stage(st, re, im, wre, wim, s, dir);
+            } else {
+                Self::stage(st, wre, wim, re, im, s, dir);
+            }
+            in_main = !in_main;
+        }
+        if !in_main {
+            re[..self.n].copy_from_slice(&wre[..self.n]);
+            im[..self.n].copy_from_slice(&wim[..self.n]);
+        }
+    }
+
+    #[inline]
+    fn stage(
+        st: &StageF64,
+        sr: &[f64],
+        si: &[f64],
+        dr: &mut [f64],
+        di: &mut [f64],
+        s: f64,
+        dir: f64,
+    ) {
+        let m = st.m;
+        let q = st.q;
+        let qm = q * m;
+        match st.radix {
+            2 => {
+                let rm = 2 * m;
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let b1r = sr[ib1 + k];
+                        let b1i = si[ib1 + k];
+                        let wr = st.tw_re[k];
+                        let wi = s * st.tw_im[k];
+                        let a1r = b1r * wr - b1i * wi;
+                        let a1i = b1r * wi + b1i * wr;
+                        dr[ob0 + k] = a0r + a1r;
+                        di[ob0 + k] = a0i + a1i;
+                        dr[ob1 + k] = a0r - a1r;
+                        di[ob1 + k] = a0i - a1i;
+                    }
+                }
+            }
+            4 => {
+                let rm = 4 * m;
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ib3 = ib2 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    let ob2 = ob1 + m;
+                    let ob3 = ob2 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let w1r = st.tw_re[k];
+                        let w1i = s * st.tw_im[k];
+                        let w2r = st.tw_re[m + k];
+                        let w2i = s * st.tw_im[m + k];
+                        let w3r = st.tw_re[2 * m + k];
+                        let w3i = s * st.tw_im[2 * m + k];
+                        let b1r = sr[ib1 + k];
+                        let b1i = si[ib1 + k];
+                        let b2r = sr[ib2 + k];
+                        let b2i = si[ib2 + k];
+                        let b3r = sr[ib3 + k];
+                        let b3i = si[ib3 + k];
+                        let a1r = b1r * w1r - b1i * w1i;
+                        let a1i = b1r * w1i + b1i * w1r;
+                        let a2r = b2r * w2r - b2i * w2i;
+                        let a2i = b2r * w2i + b2i * w2r;
+                        let a3r = b3r * w3r - b3i * w3i;
+                        let a3i = b3r * w3i + b3i * w3r;
+
+                        let t0r = a0r + a2r;
+                        let t0i = a0i + a2i;
+                        let t1r = a0r - a2r;
+                        let t1i = a0i - a2i;
+                        let t2r = a1r + a3r;
+                        let t2i = a1i + a3i;
+                        // dir * i * (a1 - a3) = (-dir*(a1i-a3i), +dir*(a1r-a3r))
+                        let t3r = -dir * (a1i - a3i);
+                        let t3i = dir * (a1r - a3r);
+
+                        dr[ob0 + k] = t0r + t2r;
+                        di[ob0 + k] = t0i + t2i;
+                        dr[ob1 + k] = t1r + t3r;
+                        di[ob1 + k] = t1i + t3i;
+                        dr[ob2 + k] = t0r - t2r;
+                        di[ob2 + k] = t0i - t2i;
+                        dr[ob3 + k] = t1r - t3r;
+                        di[ob3 + k] = t1i - t3i;
+                    }
+                }
+            }
+            3 => {
+                let rm = 3 * m;
+                let c3 = -0.5_f64;
+                let s3 = dir * 0.86602540378443864676_f64; // dir * sin(2*pi/3)
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    let ob2 = ob1 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let w1r = st.tw_re[k];
+                        let w1i = s * st.tw_im[k];
+                        let w2r = st.tw_re[m + k];
+                        let w2i = s * st.tw_im[m + k];
+                        let b1r = sr[ib1 + k];
+                        let b1i = si[ib1 + k];
+                        let b2r = sr[ib2 + k];
+                        let b2i = si[ib2 + k];
+                        let a1r = b1r * w1r - b1i * w1i;
+                        let a1i = b1r * w1i + b1i * w1r;
+                        let a2r = b2r * w2r - b2i * w2i;
+                        let a2i = b2r * w2i + b2i * w2r;
+
+                        let sum_r = a1r + a2r;
+                        let sum_i = a1i + a2i;
+                        let dif_r = a1r - a2r;
+                        let dif_i = a1i - a2i;
+                        let mid_r = a0r + c3 * sum_r;
+                        let mid_i = a0i + c3 * sum_i;
+                        let rot_r = -s3 * dif_i;
+                        let rot_i = s3 * dif_r;
+
+                        dr[ob0 + k] = a0r + sum_r;
+                        di[ob0 + k] = a0i + sum_i;
+                        dr[ob1 + k] = mid_r + rot_r;
+                        di[ob1 + k] = mid_i + rot_i;
+                        dr[ob2 + k] = mid_r - rot_r;
+                        di[ob2 + k] = mid_i - rot_i;
+                    }
+                }
+            }
+            5 => {
+                let rm = 5 * m;
+                let c51 = 0.30901699437494742410_f64; // cos(2*pi/5)
+                let s51 = dir * 0.95105651629515357212_f64; // dir * sin(2*pi/5)
+                let c52 = -0.80901699437494742410_f64; // cos(4*pi/5)
+                let s52 = dir * 0.58778525229247312917_f64; // dir * sin(4*pi/5)
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ib3 = ib2 + qm;
+                    let ib4 = ib3 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    let ob2 = ob1 + m;
+                    let ob3 = ob2 + m;
+                    let ob4 = ob3 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let w1r = st.tw_re[k];
+                        let w1i = s * st.tw_im[k];
+                        let w2r = st.tw_re[m + k];
+                        let w2i = s * st.tw_im[m + k];
+                        let w3r = st.tw_re[2 * m + k];
+                        let w3i = s * st.tw_im[2 * m + k];
+                        let w4r = st.tw_re[3 * m + k];
+                        let w4i = s * st.tw_im[3 * m + k];
+                        let a1r = sr[ib1 + k] * w1r - si[ib1 + k] * w1i;
+                        let a1i = sr[ib1 + k] * w1i + si[ib1 + k] * w1r;
+                        let a2r = sr[ib2 + k] * w2r - si[ib2 + k] * w2i;
+                        let a2i = sr[ib2 + k] * w2i + si[ib2 + k] * w2r;
+                        let a3r = sr[ib3 + k] * w3r - si[ib3 + k] * w3i;
+                        let a3i = sr[ib3 + k] * w3i + si[ib3 + k] * w3r;
+                        let a4r = sr[ib4 + k] * w4r - si[ib4 + k] * w4i;
+                        let a4i = sr[ib4 + k] * w4i + si[ib4 + k] * w4r;
+
+                        let s14r = a1r + a4r;
+                        let s14i = a1i + a4i;
+                        let d14r = a1r - a4r;
+                        let d14i = a1i - a4i;
+                        let s23r = a2r + a3r;
+                        let s23i = a2i + a3i;
+                        let d23r = a2r - a3r;
+                        let d23i = a2i - a3i;
+
+                        dr[ob0 + k] = a0r + s14r + s23r;
+                        di[ob0 + k] = a0i + s14i + s23i;
+
+                        let m1r = a0r + c51 * s14r + c52 * s23r;
+                        let m1i = a0i + c51 * s14i + c52 * s23i;
+                        let r1r = -(s51 * d14i + s52 * d23i);
+                        let r1i = s51 * d14r + s52 * d23r;
+                        dr[ob1 + k] = m1r + r1r;
+                        di[ob1 + k] = m1i + r1i;
+                        dr[ob4 + k] = m1r - r1r;
+                        di[ob4 + k] = m1i - r1i;
+
+                        let m2r = a0r + c52 * s14r + c51 * s23r;
+                        let m2i = a0i + c52 * s14i + c51 * s23i;
+                        let r2r = -(s52 * d14i - s51 * d23i);
+                        let r2i = s52 * d14r - s51 * d23r;
+                        dr[ob2 + k] = m2r + r2r;
+                        di[ob2 + k] = m2i + r2i;
+                        dr[ob3 + k] = m2r - r2r;
+                        di[ob3 + k] = m2i - r2i;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+struct StageF32 {
+    radix: usize,
+    m: usize,
+    q: usize,
+    tw_re: Vec<f32>,
+    tw_im: Vec<f32>,
+}
+
+struct FftPlanF32 {
+    n: usize,
+    stages: Vec<StageF32>,
+}
+
+impl FftPlanF32 {
+    fn new(n: usize) -> FftPlanF32 {
+        let radices = factorize_5smooth(n);
+        let mut stages = Vec::with_capacity(radices.len());
+        let mut m = 1usize;
+        for &r in &radices {
+            let q = n / (r * m);
+            let mut tw_re = vec![0.0_f32; (r - 1) * m];
+            let mut tw_im = vec![0.0_f32; (r - 1) * m];
+            let base = -2.0 * PI / ((r * m) as f64);
+            for p in 1..r {
+                for k in 0..m {
+                    let ang = base * ((p * k) as f64);
+                    tw_re[(p - 1) * m + k] = ang.cos() as f32;
+                    tw_im[(p - 1) * m + k] = ang.sin() as f32;
+                }
+            }
+            stages.push(StageF32 { radix: r, m, q, tw_re, tw_im });
+            m *= r;
+        }
+        FftPlanF32 { n, stages }
+    }
+
+    /// Executes 8 simultaneous 1D complex FFTs of length `n` stored as SoA `V8` lanes:
+    /// `re[idx * 8 .. (idx + 1) * 8]` holds 8 independent transforms at element `idx`.
+    /// `dir = -1.0` forward, `dir = +1.0` backward (unnormalized).
+    #[inline]
+    fn exec_v8(&self, re: &mut [V8], im: &mut [V8], wre: &mut [V8], wim: &mut [V8], dir: f32) {
+        if self.n <= 1 {
+            return;
+        }
+        let s = -dir;
+        let mut in_main = true;
+        for st in &self.stages {
+            if in_main {
+                Self::stage_v8(st, re, im, wre, wim, s, dir);
+            } else {
+                Self::stage_v8(st, wre, wim, re, im, s, dir);
+            }
+            in_main = !in_main;
+        }
+        if !in_main {
+            re[..self.n].copy_from_slice(&wre[..self.n]);
+            im[..self.n].copy_from_slice(&wim[..self.n]);
+        }
+    }
+
+    #[inline]
+    fn stage_v8(
+        st: &StageF32,
+        sr: &[V8],
+        si: &[V8],
+        dr: &mut [V8],
+        di: &mut [V8],
+        s: f32,
+        dir: f32,
+    ) {
+        let m = st.m;
+        let q = st.q;
+        let qm = q * m;
+        match st.radix {
+            2 => {
+                let rm = 2 * m;
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let b1r = sr[ib1 + k];
+                        let b1i = si[ib1 + k];
+                        let wr = V8::splat(st.tw_re[k]);
+                        let wi = V8::splat(s * st.tw_im[k]);
+                        let a1r = b1r.fmsub(wr, b1i.mul(wi));
+                        let a1i = b1r.fmadd(wi, b1i.mul(wr));
+                        dr[ob0 + k] = a0r.add(a1r);
+                        di[ob0 + k] = a0i.add(a1i);
+                        dr[ob1 + k] = a0r.sub(a1r);
+                        di[ob1 + k] = a0i.sub(a1i);
+                    }
+                }
+            }
+            4 => {
+                let rm = 4 * m;
+                let dir_v = V8::splat(dir);
+                let ndir_v = V8::splat(-dir);
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ib3 = ib2 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    let ob2 = ob1 + m;
+                    let ob3 = ob2 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let w1r = V8::splat(st.tw_re[k]);
+                        let w1i = V8::splat(s * st.tw_im[k]);
+                        let w2r = V8::splat(st.tw_re[m + k]);
+                        let w2i = V8::splat(s * st.tw_im[m + k]);
+                        let w3r = V8::splat(st.tw_re[2 * m + k]);
+                        let w3i = V8::splat(s * st.tw_im[2 * m + k]);
+                        let b1r = sr[ib1 + k];
+                        let b1i = si[ib1 + k];
+                        let b2r = sr[ib2 + k];
+                        let b2i = si[ib2 + k];
+                        let b3r = sr[ib3 + k];
+                        let b3i = si[ib3 + k];
+                        let a1r = b1r.fmsub(w1r, b1i.mul(w1i));
+                        let a1i = b1r.fmadd(w1i, b1i.mul(w1r));
+                        let a2r = b2r.fmsub(w2r, b2i.mul(w2i));
+                        let a2i = b2r.fmadd(w2i, b2i.mul(w2r));
+                        let a3r = b3r.fmsub(w3r, b3i.mul(w3i));
+                        let a3i = b3r.fmadd(w3i, b3i.mul(w3r));
+
+                        let t0r = a0r.add(a2r);
+                        let t0i = a0i.add(a2i);
+                        let t1r = a0r.sub(a2r);
+                        let t1i = a0i.sub(a2i);
+                        let t2r = a1r.add(a3r);
+                        let t2i = a1i.add(a3i);
+                        let t3r = ndir_v.mul(a1i.sub(a3i));
+                        let t3i = dir_v.mul(a1r.sub(a3r));
+
+                        dr[ob0 + k] = t0r.add(t2r);
+                        di[ob0 + k] = t0i.add(t2i);
+                        dr[ob1 + k] = t1r.add(t3r);
+                        di[ob1 + k] = t1i.add(t3i);
+                        dr[ob2 + k] = t0r.sub(t2r);
+                        di[ob2 + k] = t0i.sub(t2i);
+                        dr[ob3 + k] = t1r.sub(t3r);
+                        di[ob3 + k] = t1i.sub(t3i);
+                    }
+                }
+            }
+            3 => {
+                let rm = 3 * m;
+                let c3 = V8::splat(-0.5_f32);
+                let s3 = V8::splat(dir * 0.8660254_f32);
+                let ns3 = V8::splat(-dir * 0.8660254_f32);
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    let ob2 = ob1 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let w1r = V8::splat(st.tw_re[k]);
+                        let w1i = V8::splat(s * st.tw_im[k]);
+                        let w2r = V8::splat(st.tw_re[m + k]);
+                        let w2i = V8::splat(s * st.tw_im[m + k]);
+                        let b1r = sr[ib1 + k];
+                        let b1i = si[ib1 + k];
+                        let b2r = sr[ib2 + k];
+                        let b2i = si[ib2 + k];
+                        let a1r = b1r.fmsub(w1r, b1i.mul(w1i));
+                        let a1i = b1r.fmadd(w1i, b1i.mul(w1r));
+                        let a2r = b2r.fmsub(w2r, b2i.mul(w2i));
+                        let a2i = b2r.fmadd(w2i, b2i.mul(w2r));
+
+                        let sum_r = a1r.add(a2r);
+                        let sum_i = a1i.add(a2i);
+                        let dif_r = a1r.sub(a2r);
+                        let dif_i = a1i.sub(a2i);
+                        let mid_r = c3.fmadd(sum_r, a0r);
+                        let mid_i = c3.fmadd(sum_i, a0i);
+                        let rot_r = ns3.mul(dif_i);
+                        let rot_i = s3.mul(dif_r);
+
+                        dr[ob0 + k] = a0r.add(sum_r);
+                        di[ob0 + k] = a0i.add(sum_i);
+                        dr[ob1 + k] = mid_r.add(rot_r);
+                        di[ob1 + k] = mid_i.add(rot_i);
+                        dr[ob2 + k] = mid_r.sub(rot_r);
+                        di[ob2 + k] = mid_i.sub(rot_i);
+                    }
+                }
+            }
+            5 => {
+                let rm = 5 * m;
+                let c51 = V8::splat(0.309017_f32);
+                let s51 = V8::splat(dir * 0.95105654_f32);
+                let c52 = V8::splat(-0.809017_f32);
+                let s52 = V8::splat(dir * 0.58778524_f32);
+                let zero = V8::zero();
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ib3 = ib2 + qm;
+                    let ib4 = ib3 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    let ob2 = ob1 + m;
+                    let ob3 = ob2 + m;
+                    let ob4 = ob3 + m;
+                    for k in 0..m {
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let w1r = V8::splat(st.tw_re[k]);
+                        let w1i = V8::splat(s * st.tw_im[k]);
+                        let w2r = V8::splat(st.tw_re[m + k]);
+                        let w2i = V8::splat(s * st.tw_im[m + k]);
+                        let w3r = V8::splat(st.tw_re[2 * m + k]);
+                        let w3i = V8::splat(s * st.tw_im[2 * m + k]);
+                        let w4r = V8::splat(st.tw_re[3 * m + k]);
+                        let w4i = V8::splat(s * st.tw_im[3 * m + k]);
+                        let a1r = sr[ib1 + k].fmsub(w1r, si[ib1 + k].mul(w1i));
+                        let a1i = sr[ib1 + k].fmadd(w1i, si[ib1 + k].mul(w1r));
+                        let a2r = sr[ib2 + k].fmsub(w2r, si[ib2 + k].mul(w2i));
+                        let a2i = sr[ib2 + k].fmadd(w2i, si[ib2 + k].mul(w2r));
+                        let a3r = sr[ib3 + k].fmsub(w3r, si[ib3 + k].mul(w3i));
+                        let a3i = sr[ib3 + k].fmadd(w3i, si[ib3 + k].mul(w3r));
+                        let a4r = sr[ib4 + k].fmsub(w4r, si[ib4 + k].mul(w4i));
+                        let a4i = sr[ib4 + k].fmadd(w4i, si[ib4 + k].mul(w4r));
+
+                        let s14r = a1r.add(a4r);
+                        let s14i = a1i.add(a4i);
+                        let d14r = a1r.sub(a4r);
+                        let d14i = a1i.sub(a4i);
+                        let s23r = a2r.add(a3r);
+                        let s23i = a2i.add(a3i);
+                        let d23r = a2r.sub(a3r);
+                        let d23i = a2i.sub(a3i);
+
+                        dr[ob0 + k] = a0r.add(s14r).add(s23r);
+                        di[ob0 + k] = a0i.add(s14i).add(s23i);
+
+                        let m1r = c52.fmadd(s23r, c51.fmadd(s14r, a0r));
+                        let m1i = c52.fmadd(s23i, c51.fmadd(s14i, a0i));
+                        let r1r = zero.sub(s52.fmadd(d23i, s51.mul(d14i)));
+                        let r1i = s52.fmadd(d23r, s51.mul(d14r));
+                        dr[ob1 + k] = m1r.add(r1r);
+                        di[ob1 + k] = m1i.add(r1i);
+                        dr[ob4 + k] = m1r.sub(r1r);
+                        di[ob4 + k] = m1i.sub(r1i);
+
+                        let m2r = c51.fmadd(s23r, c52.fmadd(s14r, a0r));
+                        let m2i = c51.fmadd(s23i, c52.fmadd(s14i, a0i));
+                        let r2r = zero.sub(s52.fmsub(d14i, s51.mul(d23i)));
+                        let r2i = s52.fmsub(d14r, s51.mul(d23r));
+                        dr[ob2 + k] = m2r.add(r2r);
+                        di[ob2 + k] = m2i.add(r2i);
+                        dr[ob3 + k] = m2r.sub(r2r);
+                        di[ob3 + k] = m2i.sub(r2i);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Order-4 Cardinal B-spline weights `w[0..4]` and derivatives `dw[0..4]` for `f in [0, 1)`.
+#[inline(always)]
+fn bspline4_f64(f: f64) -> ([f64; 4], [f64; 4]) {
+    let om = 1.0 - f;
+    let f2 = f * f;
+    let om2 = om * om;
+    let w = [
+        (1.0 / 6.0) * om2 * om,
+        (1.0 / 6.0) * (3.0 * f2 * f - 6.0 * f2 + 4.0),
+        (1.0 / 6.0) * (-3.0 * f2 * f + 3.0 * f2 + 3.0 * f + 1.0),
+        (1.0 / 6.0) * f2 * f,
+    ];
+    let dw = [
+        -0.5 * om2,
+        1.5 * f2 - 2.0 * f,
+        -1.5 * f2 + f + 0.5,
+        0.5 * f2,
+    ];
+    (w, dw)
+}
+
+#[inline(always)]
+fn bspline4_f32(f: f32) -> ([f32; 4], [f32; 4]) {
+    let om = 1.0_f32 - f;
+    let f2 = f * f;
+    let om2 = om * om;
+    let inv6 = 1.0_f32 / 6.0_f32;
+    let w = [
+        inv6 * om2 * om,
+        inv6 * ((3.0_f32 * f - 6.0_f32) * f2 + 4.0_f32),
+        inv6 * (((-3.0_f32 * f + 3.0_f32) * f + 3.0_f32) * f + 1.0_f32),
+        inv6 * f2 * f,
+    ];
+    let dw = [
+        -0.5_f32 * om2,
+        1.5_f32 * f2 - 2.0_f32 * f,
+        -1.5_f32 * f2 + f + 0.5_f32,
+        0.5_f32 * f2,
+    ];
+    (w, dw)
+}
+
+/// Computes `|b(j)|^2` for order-4 Cardinal B-splines on a grid of size `k`.
+fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
+    let mut b2 = vec![0.0_f64; k];
+    for j in 0..k {
+        let theta = 2.0 * PI * (j as f64) / (k as f64);
+        let denom = (2.0 / 3.0) + (1.0 / 3.0) * theta.cos();
+        b2[j] = 1.0 / (denom * denom);
+    }
+    b2
+}
+
+// =================================================================================================
+// Double-Precision 3D SPME Solver (used by System all-pairs/nlist and ClusterSystemF64)
+// =================================================================================================
+
+pub struct PmeGridF64 {
+    pub pme: PmeParams,
+    box_len: f64,
+    k: usize,
+    kh: usize, // k/2 + 1
+    // Periodic halo-padded real grid: (k + 3) * (k + 3) * (k + 4)
+    stride_y: usize,
+    stride_x: usize,
+    real_grid: Vec<f64>,
+    // Half-complex reciprocal grid: k * k * kh
+    freq_re: Vec<f64>,
+    freq_im: Vec<f64>,
+    // Precomputed influence function G(m) and virial factor (1 - k^2/(2*alpha^2))
+    g_table: Vec<f64>,
+    vir_factor: Vec<f64>,
+    // R2C/C2R twiddles along Z (length k/2 + 1)
+    r2c_cos: Vec<f64>,
+    r2c_sin: Vec<f64>,
+    // 1D FFT plans: half-length M = k/2 for Z R2C/C2R, full-length k for X/Y
+    plan_half: FftPlanF64,
+    plan_full: FftPlanF64,
+    // Reusable scratch buffers
+    buf_re: Vec<f64>,
+    buf_im: Vec<f64>,
+    wrk_re: Vec<f64>,
+    wrk_im: Vec<f64>,
+    // Cached per-atom B-spline weights & indices during a step
+    atom_idx: Vec<[usize; 3]>,
+    atom_wx: Vec<[f64; 4]>,
+    atom_wy: Vec<[f64; 4]>,
+    atom_wz: Vec<[f64; 4]>,
+    atom_dwx: Vec<[f64; 4]>,
+    atom_dwy: Vec<[f64; 4]>,
+    atom_dwz: Vec<[f64; 4]>,
+    // Precomputed self + background constants (updated when charges change)
+    e_self: f64,
+    e_bg: f64,
+}
+
+impl PmeGridF64 {
+    pub fn new(box_len: f64, pme: PmeParams, charges: &[f64]) -> PmeGridF64 {
+        let k = pme.grid_n;
+        let m = k / 2;
+        let kh = m + 1;
+        let stride_y = k + 4;
+        let stride_x = (k + 3) * stride_y;
+        let real_grid = vec![0.0_f64; (k + 3) * stride_x];
+        let freq_len = k * k * kh;
+        let freq_re = vec![0.0_f64; freq_len];
+        let freq_im = vec![0.0_f64; freq_len];
+
+        let b2 = bspline4_moduli_sq(k);
+        let mut g_table = vec![0.0_f64; freq_len];
+        let mut vir_factor = vec![0.0_f64; freq_len];
+        let vol = box_len * box_len * box_len;
+        let two_pi_over_l = 2.0 * PI / box_len;
+        let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
+        let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
+        let pre = 4.0 * PI * pme.coulomb_const / vol;
+
+        for ix in 0..k {
+            let mx = if ix <= m { ix as f64 } else { (ix as isize - k as isize) as f64 };
+            let kx = two_pi_over_l * mx;
+            let bx2 = b2[ix];
+            for iy in 0..k {
+                let my = if iy <= m { iy as f64 } else { (iy as isize - k as isize) as f64 };
+                let ky = two_pi_over_l * my;
+                let bxy2 = bx2 * b2[iy];
+                let row = (ix * k + iy) * kh;
+                for iz in 0..kh {
+                    let mz = iz as f64;
+                    let kz = two_pi_over_l * mz;
+                    let k2 = kx * kx + ky * ky + kz * kz;
+                    if k2 > 0.0 {
+                        g_table[row + iz] = pre * ((-k2 * inv_4a2).exp() / k2) * bxy2 * b2[iz];
+                        vir_factor[row + iz] = 1.0 - k2 * inv_2a2;
+                    }
+                }
+            }
+        }
+
+        let mut r2c_cos = vec![0.0_f64; kh];
+        let mut r2c_sin = vec![0.0_f64; kh];
+        for j in 0..kh {
+            let ang = PI * (j as f64) / (m as f64);
+            r2c_cos[j] = ang.cos();
+            r2c_sin[j] = ang.sin();
+        }
+
+        let mut grid = PmeGridF64 {
+            pme,
+            box_len,
+            k,
+            kh,
+            stride_y,
+            stride_x,
+            real_grid,
+            freq_re,
+            freq_im,
+            g_table,
+            vir_factor,
+            r2c_cos,
+            r2c_sin,
+            plan_half: FftPlanF64::new(m),
+            plan_full: FftPlanF64::new(k),
+            buf_re: vec![0.0_f64; k],
+            buf_im: vec![0.0_f64; k],
+            wrk_re: vec![0.0_f64; k],
+            wrk_im: vec![0.0_f64; k],
+            atom_idx: Vec::new(),
+            atom_wx: Vec::new(),
+            atom_wy: Vec::new(),
+            atom_wz: Vec::new(),
+            atom_dwx: Vec::new(),
+            atom_dwy: Vec::new(),
+            atom_dwz: Vec::new(),
+            e_self: 0.0,
+            e_bg: 0.0,
+        };
+        grid.update_charge_constants(charges);
+        grid
+    }
+
+    pub fn update_charge_constants(&mut self, charges: &[f64]) {
+        let mut sum_q = 0.0_f64;
+        let mut sum_q2 = 0.0_f64;
+        for &q in charges {
+            sum_q += q;
+            sum_q2 += q * q;
+        }
+        let vol = self.box_len * self.box_len * self.box_len;
+        self.e_self = -self.pme.coulomb_const * (self.pme.alpha * INV_SQRT_PI) * sum_q2;
+        self.e_bg =
+            -self.pme.coulomb_const * (PI / (2.0 * self.pme.alpha * self.pme.alpha * vol)) * sum_q * sum_q;
+    }
+
+    /// Runs the full 3D R2C FFT -> k-space convolution -> C2R IFFT on `self.real_grid` (after
+    /// charge spreading and halo folding). Returns `(e_recip + e_self + e_bg, w_recip + e_bg)`.
+    fn solve_grid(&mut self) -> (f64, f64) {
+        let k = self.k;
+        let m = k / 2;
+        let kh = self.kh;
+
+        // 1. Fold periodic halo [k..k+3] back into [0..3] along Z, Y, X
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+        for ix in 0..(k + 3) {
+            let bx = ix * sx;
+            for iy in 0..(k + 3) {
+                let b = bx + iy * sy;
+                self.real_grid[b] += self.real_grid[b + k];
+                self.real_grid[b + 1] += self.real_grid[b + k + 1];
+                self.real_grid[b + 2] += self.real_grid[b + k + 2];
+            }
+        }
+        for ix in 0..(k + 3) {
+            let bx = ix * sx;
+            for dy in 0..3 {
+                let dst = bx + dy * sy;
+                let src = bx + (k + dy) * sy;
+                for iz in 0..k {
+                    self.real_grid[dst + iz] += self.real_grid[src + iz];
+                }
+            }
+        }
+        for dx in 0..3 {
+            let dst_x = dx * sx;
+            let src_x = (k + dx) * sx;
+            for iy in 0..k {
+                let dst = dst_x + iy * sy;
+                let src = src_x + iy * sy;
+                for iz in 0..k {
+                    self.real_grid[dst + iz] += self.real_grid[src + iz];
+                }
+            }
+        }
+
+        // 2. Forward Z-axis R2C FFT: real_grid[ix, iy, 0..k] -> freq[ix, iy, 0..kh]
+        for ix in 0..k {
+            let bx = ix * sx;
+            for iy in 0..k {
+                let src = bx + iy * sy;
+                for n in 0..m {
+                    self.buf_re[n] = self.real_grid[src + 2 * n];
+                    self.buf_im[n] = self.real_grid[src + 2 * n + 1];
+                }
+                self.plan_half.exec(
+                    &mut self.buf_re[..m],
+                    &mut self.buf_im[..m],
+                    &mut self.wrk_re[..m],
+                    &mut self.wrk_im[..m],
+                    -1.0,
+                );
+                let out = (ix * k + iy) * kh;
+                let z0r = self.buf_re[0];
+                let z0i = self.buf_im[0];
+                self.freq_re[out] = z0r + z0i;
+                self.freq_im[out] = 0.0;
+                self.freq_re[out + m] = z0r - z0i;
+                self.freq_im[out + m] = 0.0;
+                let half_m = m / 2;
+                for j in 1..=half_m {
+                    let jp = m - j;
+                    let ar = self.buf_re[j];
+                    let ai = self.buf_im[j];
+                    let br = self.buf_re[jp];
+                    let bi = -self.buf_im[jp];
+                    let er = 0.5 * (ar + br);
+                    let ei = 0.5 * (ai + bi);
+                    let or = 0.5 * (ai - bi);
+                    let oi = -0.5 * (ar - br);
+                    let wr = self.r2c_cos[j];
+                    let wi = -self.r2c_sin[j];
+                    let wor = wr * or - wi * oi;
+                    let woi = wr * oi + wi * or;
+                    self.freq_re[out + j] = er + wor;
+                    self.freq_im[out + j] = ei + woi;
+                    self.freq_re[out + jp] = er - wor;
+                    self.freq_im[out + jp] = -(ei - woi);
+                }
+            }
+        }
+
+        // 3. Forward Y-axis complex FFT
+        for ix in 0..k {
+            let bx = ix * k * kh;
+            for iz in 0..kh {
+                for iy in 0..k {
+                    let idx = bx + iy * kh + iz;
+                    self.buf_re[iy] = self.freq_re[idx];
+                    self.buf_im[iy] = self.freq_im[idx];
+                }
+                self.plan_full.exec(
+                    &mut self.buf_re,
+                    &mut self.buf_im,
+                    &mut self.wrk_re,
+                    &mut self.wrk_im,
+                    -1.0,
+                );
+                for iy in 0..k {
+                    let idx = bx + iy * kh + iz;
+                    self.freq_re[idx] = self.buf_re[iy];
+                    self.freq_im[idx] = self.buf_im[iy];
+                }
+            }
+        }
+
+        // 4. Forward X-axis complex FFT
+        let plane = k * kh;
+        for iy in 0..k {
+            for iz in 0..kh {
+                let off = iy * kh + iz;
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.buf_re[ix] = self.freq_re[idx];
+                    self.buf_im[ix] = self.freq_im[idx];
+                }
+                self.plan_full.exec(
+                    &mut self.buf_re,
+                    &mut self.buf_im,
+                    &mut self.wrk_re,
+                    &mut self.wrk_im,
+                    -1.0,
+                );
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.freq_re[idx] = self.buf_re[ix];
+                    self.freq_im[idx] = self.buf_im[ix];
+                }
+            }
+        }
+
+        // 5. k-space influence multiplication + reciprocal energy & virial
+        let mut e_recip = 0.0_f64;
+        let mut w_recip = 0.0_f64;
+        for ix in 0..k {
+            for iy in 0..k {
+                let row = (ix * k + iy) * kh;
+                for iz in 0..kh {
+                    let idx = row + iz;
+                    let g = self.g_table[idx];
+                    let re = self.freq_re[idx];
+                    let im = self.freq_im[idx];
+                    let mult = if iz == 0 || iz == m { 0.5 } else { 1.0 };
+                    let term = mult * g * (re * re + im * im);
+                    e_recip += term;
+                    w_recip += term * self.vir_factor[idx];
+                    self.freq_re[idx] = re * g;
+                    self.freq_im[idx] = im * g;
+                }
+            }
+        }
+
+        // 6. Backward X-axis complex FFT
+        for iy in 0..k {
+            for iz in 0..kh {
+                let off = iy * kh + iz;
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.buf_re[ix] = self.freq_re[idx];
+                    self.buf_im[ix] = self.freq_im[idx];
+                }
+                self.plan_full.exec(
+                    &mut self.buf_re,
+                    &mut self.buf_im,
+                    &mut self.wrk_re,
+                    &mut self.wrk_im,
+                    1.0,
+                );
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.freq_re[idx] = self.buf_re[ix];
+                    self.freq_im[idx] = self.buf_im[ix];
+                }
+            }
+        }
+
+        // 7. Backward Y-axis complex FFT
+        for ix in 0..k {
+            let bx = ix * k * kh;
+            for iz in 0..kh {
+                for iy in 0..k {
+                    let idx = bx + iy * kh + iz;
+                    self.buf_re[iy] = self.freq_re[idx];
+                    self.buf_im[iy] = self.freq_im[idx];
+                }
+                self.plan_full.exec(
+                    &mut self.buf_re,
+                    &mut self.buf_im,
+                    &mut self.wrk_re,
+                    &mut self.wrk_im,
+                    1.0,
+                );
+                for iy in 0..k {
+                    let idx = bx + iy * kh + iz;
+                    self.freq_re[idx] = self.buf_re[iy];
+                    self.freq_im[idx] = self.buf_im[iy];
+                }
+            }
+        }
+
+        // 8. Backward Z-axis C2R FFT: freq[ix, iy, 0..kh] -> real_grid[ix, iy, 0..k]
+        for ix in 0..k {
+            let bx = ix * sx;
+            for iy in 0..k {
+                let inp = (ix * k + iy) * kh;
+                let x0 = self.freq_re[inp];
+                let xm = self.freq_re[inp + m];
+                self.buf_re[0] = x0 + xm;
+                self.buf_im[0] = x0 - xm;
+                let half_m = m / 2;
+                for j in 1..=half_m {
+                    let jp = m - j;
+                    let pr = self.freq_re[inp + j];
+                    let pi = self.freq_im[inp + j];
+                    let qr = self.freq_re[inp + jp];
+                    let qi = -self.freq_im[inp + jp];
+                    let er = pr + qr;
+                    let ei = pi + qi;
+                    let dr = pr - qr;
+                    let di = pi - qi;
+                    let wr = self.r2c_cos[j];
+                    let wi = self.r2c_sin[j]; // W* = cos + i*sin
+                    let or = dr * wr - di * wi;
+                    let oi = dr * wi + di * wr;
+                    // Z'[j] = E + i*O = (er - oi, ei + or)
+                    // Z'[m-j] = (E - i*O)* = (er + oi, -(ei - or))
+                    self.buf_re[j] = er - oi;
+                    self.buf_im[j] = ei + or;
+                    self.buf_re[jp] = er + oi;
+                    self.buf_im[jp] = -(ei - or);
+                }
+                self.plan_half.exec(
+                    &mut self.buf_re[..m],
+                    &mut self.buf_im[..m],
+                    &mut self.wrk_re[..m],
+                    &mut self.wrk_im[..m],
+                    1.0,
+                );
+                let dst = bx + iy * sy;
+                for n in 0..m {
+                    self.real_grid[dst + 2 * n] = self.buf_re[n];
+                    self.real_grid[dst + 2 * n + 1] = self.buf_im[n];
+                }
+                // Copy periodic Z halo [0..3] -> [k..k+3]
+                self.real_grid[dst + k] = self.real_grid[dst];
+                self.real_grid[dst + k + 1] = self.real_grid[dst + 1];
+                self.real_grid[dst + k + 2] = self.real_grid[dst + 2];
+            }
+            // Copy periodic Y halo [0..3] -> [k..k+3]
+            for dy in 0..3 {
+                let src = bx + dy * sy;
+                let dst = bx + (k + dy) * sy;
+                for iz in 0..(k + 3) {
+                    self.real_grid[dst + iz] = self.real_grid[src + iz];
+                }
+            }
+        }
+        // Copy periodic X halo [0..3] -> [k..k+3]
+        for dx in 0..3 {
+            let src_x = dx * sx;
+            let dst_x = (k + dx) * sx;
+            for iy in 0..(k + 3) {
+                let src = src_x + iy * sy;
+                let dst = dst_x + iy * sy;
+                for iz in 0..(k + 3) {
+                    self.real_grid[dst + iz] = self.real_grid[src + iz];
+                }
+            }
+        }
+
+        (e_recip + self.e_self + self.e_bg, w_recip + self.e_bg)
+    }
+
+    /// Computes reciprocal-space PME forces (added into `forces`), energy, and virial for `Vec3` arrays.
+    pub fn compute_vec3(
+        &mut self,
+        positions: &[Vec3],
+        charges: &[f64],
+        forces: &mut [Vec3],
+    ) -> (f64, f64) {
+        let n = positions.len();
+        let k = self.k;
+        let kf = k as f64;
+        let inv_l = 1.0 / self.box_len;
+        let scale = kf * inv_l;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+
+        self.real_grid.fill(0.0);
+        self.atom_idx.clear();
+        self.atom_wx.clear();
+        self.atom_wy.clear();
+        self.atom_wz.clear();
+        self.atom_dwx.clear();
+        self.atom_dwy.clear();
+        self.atom_dwz.clear();
+
+        // Spread charges onto halo-padded grid
+        for i in 0..n {
+            let q = charges[i];
+            let p = positions[i];
+            let sx_p = p.x * inv_l;
+            let sy_p = p.y * inv_l;
+            let sz_p = p.z * inv_l;
+            let ux = (sx_p - sx_p.floor()) * kf;
+            let uy = (sy_p - sy_p.floor()) * kf;
+            let uz = (sz_p - sz_p.floor()) * kf;
+            let mut ix = ux.floor() as usize;
+            let mut iy = uy.floor() as usize;
+            let mut iz = uz.floor() as usize;
+            if ix >= k { ix = 0; }
+            if iy >= k { iy = 0; }
+            if iz >= k { iz = 0; }
+            let fx = ux - (ix as f64);
+            let fy = uy - (iy as f64);
+            let fz = uz - (iz as f64);
+            let (wx, dwx) = bspline4_f64(fx);
+            let (wy, dwy) = bspline4_f64(fy);
+            let (wz, dwz) = bspline4_f64(fz);
+
+            self.atom_idx.push([ix, iy, iz]);
+            self.atom_wx.push(wx);
+            self.atom_wy.push(wy);
+            self.atom_wz.push(wz);
+            self.atom_dwx.push(dwx);
+            self.atom_dwy.push(dwy);
+            self.atom_dwz.push(dwz);
+
+            if q == 0.0 {
+                continue;
+            }
+            for a in 0..4 {
+                let qx = q * wx[a];
+                let bx = (ix + a) * sx;
+                for b in 0..4 {
+                    let qxy = qx * wy[b];
+                    let base = bx + (iy + b) * sy + iz;
+                    self.real_grid[base] += qxy * wz[0];
+                    self.real_grid[base + 1] += qxy * wz[1];
+                    self.real_grid[base + 2] += qxy * wz[2];
+                    self.real_grid[base + 3] += qxy * wz[3];
+                }
+            }
+        }
+
+        let (energy, virial) = self.solve_grid();
+
+        // Gather forces from halo-padded potential grid
+        for i in 0..n {
+            let q = charges[i];
+            if q == 0.0 {
+                continue;
+            }
+            let [ix, iy, iz] = self.atom_idx[i];
+            let wx = self.atom_wx[i];
+            let wy = self.atom_wy[i];
+            let wz = self.atom_wz[i];
+            let dwx = self.atom_dwx[i];
+            let dwy = self.atom_dwy[i];
+            let dwz = self.atom_dwz[i];
+            let mut fx_acc = 0.0_f64;
+            let mut fy_acc = 0.0_f64;
+            let mut fz_acc = 0.0_f64;
+            for a in 0..4 {
+                let bx = (ix + a) * sx;
+                let wxa = wx[a];
+                let dwxa = dwx[a];
+                for b in 0..4 {
+                    let base = bx + (iy + b) * sy + iz;
+                    let p0 = self.real_grid[base];
+                    let p1 = self.real_grid[base + 1];
+                    let p2 = self.real_grid[base + 2];
+                    let p3 = self.real_grid[base + 3];
+                    let sz = p0 * wz[0] + p1 * wz[1] + p2 * wz[2] + p3 * wz[3];
+                    let dsz = p0 * dwz[0] + p1 * dwz[1] + p2 * dwz[2] + p3 * dwz[3];
+                    fx_acc += dwxa * wy[b] * sz;
+                    fy_acc += wxa * dwy[b] * sz;
+                    fz_acc += wxa * wy[b] * dsz;
+                }
+            }
+            let fac = -q * scale;
+            forces[i].x += fac * fx_acc;
+            forces[i].y += fac * fy_acc;
+            forces[i].z += fac * fz_acc;
+        }
+
+        (energy, virial)
+    }
+
+    /// Computes reciprocal-space PME directly on 4-wide `f64` cluster arrays (`ClusterSystemF64`).
+    pub fn compute_clusters_f64(
+        &mut self,
+        x: &[F64x4],
+        y: &[F64x4],
+        z: &[F64x4],
+        q_arr: &[F64x4],
+        fx: &mut [F64x4],
+        fy: &mut [F64x4],
+        fz: &mut [F64x4],
+    ) -> (f64, f64) {
+        let nc = x.len();
+        let k = self.k;
+        let kf = k as f64;
+        let inv_l = 1.0 / self.box_len;
+        let scale = kf * inv_l;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+
+        self.real_grid.fill(0.0);
+        self.atom_idx.clear();
+        self.atom_wx.clear();
+        self.atom_wy.clear();
+        self.atom_wz.clear();
+        self.atom_dwx.clear();
+        self.atom_dwy.clear();
+        self.atom_dwz.clear();
+
+        for c in 0..nc {
+            for lane in 0..4 {
+                let q = q_arr[c].0[lane];
+                if q == 0.0 {
+                    continue;
+                }
+                let sx_p = x[c].0[lane] * inv_l;
+                let sy_p = y[c].0[lane] * inv_l;
+                let sz_p = z[c].0[lane] * inv_l;
+                let ux = (sx_p - sx_p.floor()) * kf;
+                let uy = (sy_p - sy_p.floor()) * kf;
+                let uz = (sz_p - sz_p.floor()) * kf;
+                let mut ix = ux.floor() as usize;
+                let mut iy = uy.floor() as usize;
+                let mut iz = uz.floor() as usize;
+                if ix >= k { ix = 0; }
+                if iy >= k { iy = 0; }
+                if iz >= k { iz = 0; }
+                let (wx, dwx) = bspline4_f64(ux - (ix as f64));
+                let (wy, dwy) = bspline4_f64(uy - (iy as f64));
+                let (wz, dwz) = bspline4_f64(uz - (iz as f64));
+
+                self.atom_idx.push([ix, iy, iz]);
+                self.atom_wx.push(wx);
+                self.atom_wy.push(wy);
+                self.atom_wz.push(wz);
+                self.atom_dwx.push(dwx);
+                self.atom_dwy.push(dwy);
+                self.atom_dwz.push(dwz);
+
+                let vz = V4::from_array(wz);
+                for a in 0..4 {
+                    let qx = q * wx[a];
+                    let bx = (ix + a) * sx;
+                    for b in 0..4 {
+                        let qxy = V4::splat(qx * wy[b]);
+                        let base = bx + (iy + b) * sy + iz;
+                        let cur = V4::from_slice(&self.real_grid[base..base + 4]);
+                        qxy.fmadd(vz, cur).store_slice(&mut self.real_grid[base..base + 4]);
+                    }
+                }
+            }
+        }
+
+        let (energy, virial) = self.solve_grid();
+
+        let mut cursor = 0usize;
+        for c in 0..nc {
+            for lane in 0..4 {
+                let q = q_arr[c].0[lane];
+                if q == 0.0 {
+                    continue;
+                }
+                let [ix, iy, iz] = self.atom_idx[cursor];
+                let wx = self.atom_wx[cursor];
+                let wy = self.atom_wy[cursor];
+                let wz = V4::from_array(self.atom_wz[cursor]);
+                let dwx = self.atom_dwx[cursor];
+                let dwy = self.atom_dwy[cursor];
+                let dwz = V4::from_array(self.atom_dwz[cursor]);
+                cursor += 1;
+
+                let mut fx_v = V4::zero();
+                let mut fy_v = V4::zero();
+                let mut fz_v = V4::zero();
+                for a in 0..4 {
+                    let bx = (ix + a) * sx;
+                    let wxa = wx[a];
+                    let dwxa = dwx[a];
+                    for b in 0..4 {
+                        let base = bx + (iy + b) * sy + iz;
+                        let p = V4::from_slice(&self.real_grid[base..base + 4]);
+                        fx_v = V4::splat(dwxa * wy[b]).fmadd(p.mul(wz), fx_v);
+                        fy_v = V4::splat(wxa * dwy[b]).fmadd(p.mul(wz), fy_v);
+                        fz_v = V4::splat(wxa * wy[b]).fmadd(p.mul(dwz), fz_v);
+                    }
+                }
+                let fac = -q * scale;
+                fx[c].0[lane] += fac * fx_v.reduce_sum();
+                fy[c].0[lane] += fac * fy_v.reduce_sum();
+                fz[c].0[lane] += fac * fz_v.reduce_sum();
+            }
+        }
+
+        (energy, virial)
+    }
+}
+
+// =================================================================================================
+// Single-Precision + AVX2 SIMD 3D SPME Solver (used by ClusterSystemF32)
+// =================================================================================================
+
+pub struct PmeGridF32 {
+    pub pme: PmeParams,
+    box_len: f64,
+    k: usize,
+    kh: usize,
+    kh_pad: usize, // multiple of 8 >= kh for unit-stride V8 batched FFTs along Y and X
+    n_z_blocks: usize,
+    stride_y: usize,
+    stride_x: usize,
+    real_grid: Vec<f32>,
+    // Reciprocal half-grid stored as [ix * k + iy][zb * 8 + lane]
+    freq_re: Vec<f32>,
+    freq_im: Vec<f32>,
+    g_table: Vec<f32>,
+    vir_factor: Vec<f32>,
+    r2c_cos: Vec<f32>,
+    r2c_sin: Vec<f32>,
+    plan_half: FftPlanF32,
+    plan_full: FftPlanF32,
+    // Reusable V8 scratch buffers for 8-wide batched 1D FFTs
+    v_re: Vec<V8>,
+    v_im: Vec<V8>,
+    v_wre: Vec<V8>,
+    v_wim: Vec<V8>,
+    // Cached per-charged-atom spline data
+    atom_idx: Vec<[usize; 3]>,
+    atom_wx: Vec<[f32; 4]>,
+    atom_wy: Vec<[f32; 4]>,
+    atom_wz: Vec<[f32; 4]>,
+    atom_dwx: Vec<[f32; 4]>,
+    atom_dwy: Vec<[f32; 4]>,
+    atom_dwz: Vec<[f32; 4]>,
+    e_self: f64,
+    e_bg: f64,
+}
+
+impl PmeGridF32 {
+    pub fn new(box_len: f64, pme: PmeParams, charges: &[f64]) -> PmeGridF32 {
+        let k = pme.grid_n;
+        let m = k / 2;
+        let kh = m + 1;
+        let n_z_blocks = (kh + 7) / 8;
+        let kh_pad = n_z_blocks * 8;
+        let stride_y = k + 4;
+        let stride_x = (k + 3) * stride_y;
+        let real_grid = vec![0.0_f32; (k + 3) * stride_x];
+        let freq_len = k * k * kh_pad;
+        let freq_re = vec![0.0_f32; freq_len];
+        let freq_im = vec![0.0_f32; freq_len];
+
+        let b2 = bspline4_moduli_sq(k);
+        let mut g_table = vec![0.0_f32; freq_len];
+        let mut vir_factor = vec![0.0_f32; freq_len];
+        let vol = box_len * box_len * box_len;
+        let two_pi_over_l = 2.0 * PI / box_len;
+        let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
+        let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
+        let pre = 4.0 * PI * pme.coulomb_const / vol;
+
+        for ix in 0..k {
+            let mx = if ix <= m { ix as f64 } else { (ix as isize - k as isize) as f64 };
+            let kx = two_pi_over_l * mx;
+            let bx2 = b2[ix];
+            for iy in 0..k {
+                let my = if iy <= m { iy as f64 } else { (iy as isize - k as isize) as f64 };
+                let ky = two_pi_over_l * my;
+                let bxy2 = bx2 * b2[iy];
+                let row = (ix * k + iy) * kh_pad;
+                for iz in 0..kh {
+                    let mz = iz as f64;
+                    let kz = two_pi_over_l * mz;
+                    let k2 = kx * kx + ky * ky + kz * kz;
+                    if k2 > 0.0 {
+                        g_table[row + iz] = (pre * ((-k2 * inv_4a2).exp() / k2) * bxy2 * b2[iz]) as f32;
+                        vir_factor[row + iz] = (1.0 - k2 * inv_2a2) as f32;
+                    }
+                }
+            }
+        }
+
+        let mut r2c_cos = vec![0.0_f32; kh];
+        let mut r2c_sin = vec![0.0_f32; kh];
+        for j in 0..kh {
+            let ang = PI * (j as f64) / (m as f64);
+            r2c_cos[j] = ang.cos() as f32;
+            r2c_sin[j] = ang.sin() as f32;
+        }
+
+        let mut sum_q = 0.0_f64;
+        let mut sum_q2 = 0.0_f64;
+        for &q in charges {
+            sum_q += q;
+            sum_q2 += q * q;
+        }
+        let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
+        let e_bg = -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
+
+        PmeGridF32 {
+            pme,
+            box_len,
+            k,
+            kh,
+            kh_pad,
+            n_z_blocks,
+            stride_y,
+            stride_x,
+            real_grid,
+            freq_re,
+            freq_im,
+            g_table,
+            vir_factor,
+            r2c_cos,
+            r2c_sin,
+            plan_half: FftPlanF32::new(m),
+            plan_full: FftPlanF32::new(k),
+            v_re: vec![V8::zero(); k],
+            v_im: vec![V8::zero(); k],
+            v_wre: vec![V8::zero(); k],
+            v_wim: vec![V8::zero(); k],
+            atom_idx: Vec::with_capacity(charges.len()),
+            atom_wx: Vec::with_capacity(charges.len()),
+            atom_wy: Vec::with_capacity(charges.len()),
+            atom_wz: Vec::with_capacity(charges.len()),
+            atom_dwx: Vec::with_capacity(charges.len()),
+            atom_dwy: Vec::with_capacity(charges.len()),
+            atom_dwz: Vec::with_capacity(charges.len()),
+            e_self,
+            e_bg,
+        }
+    }
+
+    /// Runs the SIMD-accelerated 3D R2C FFT -> k-space convolution -> C2R IFFT on `self.real_grid`.
+    /// Processes 8 Z-rows simultaneously in `V8` for Z R2C/C2R, and 8 Z-frequencies simultaneously
+    /// in `V8` for Y and X complex FFTs.
+    fn solve_grid(&mut self, compute_energy: bool) -> (f64, f64) {
+        let k = self.k;
+        let m = k / 2;
+        let kh = self.kh;
+        let khp = self.kh_pad;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+
+        // 1. Fold periodic halo [k..k+3] back into [0..3]
+        for ix in 0..(k + 3) {
+            let bx = ix * sx;
+            for iy in 0..(k + 3) {
+                let b = bx + iy * sy;
+                self.real_grid[b] += self.real_grid[b + k];
+                self.real_grid[b + 1] += self.real_grid[b + k + 1];
+                self.real_grid[b + 2] += self.real_grid[b + k + 2];
+            }
+        }
+        for ix in 0..(k + 3) {
+            let bx = ix * sx;
+            for dy in 0..3 {
+                let dst = bx + dy * sy;
+                let src = bx + (k + dy) * sy;
+                for iz in 0..k {
+                    self.real_grid[dst + iz] += self.real_grid[src + iz];
+                }
+            }
+        }
+        for dx in 0..3 {
+            let dst_x = dx * sx;
+            let src_x = (k + dx) * sx;
+            for iy in 0..k {
+                let dst = dst_x + iy * sy;
+                let src = src_x + iy * sy;
+                for iz in 0..k {
+                    self.real_grid[dst + iz] += self.real_grid[src + iz];
+                }
+            }
+        }
+
+        // 2. Forward Z-axis R2C FFT — batched 8 rows (ix, iy) at a time in V8!
+        let total_rows = k * k;
+        let half_v = V8::splat(0.5_f32);
+        let zero_v = V8::zero();
+        let mut r0 = 0usize;
+        while r0 < total_rows {
+            let batch = if r0 + 8 <= total_rows { 8 } else { total_rows - r0 };
+            let mut srcs = [0usize; 8];
+            let mut outs = [0usize; 8];
+            for b in 0..batch {
+                let row_id = r0 + b;
+                let ix = row_id / k;
+                let iy = row_id - ix * k;
+                srcs[b] = ix * sx + iy * sy;
+                outs[b] = row_id * khp;
+            }
+            for b in batch..8 {
+                srcs[b] = srcs[0];
+                outs[b] = outs[0];
+            }
+
+            // Pack 8 rows of length 2*m real -> m V8 complex values
+            for n in 0..m {
+                let o = 2 * n;
+                self.v_re[n] = V8::from_array([
+                    self.real_grid[srcs[0] + o],
+                    self.real_grid[srcs[1] + o],
+                    self.real_grid[srcs[2] + o],
+                    self.real_grid[srcs[3] + o],
+                    self.real_grid[srcs[4] + o],
+                    self.real_grid[srcs[5] + o],
+                    self.real_grid[srcs[6] + o],
+                    self.real_grid[srcs[7] + o],
+                ]);
+                self.v_im[n] = V8::from_array([
+                    self.real_grid[srcs[0] + o + 1],
+                    self.real_grid[srcs[1] + o + 1],
+                    self.real_grid[srcs[2] + o + 1],
+                    self.real_grid[srcs[3] + o + 1],
+                    self.real_grid[srcs[4] + o + 1],
+                    self.real_grid[srcs[5] + o + 1],
+                    self.real_grid[srcs[6] + o + 1],
+                    self.real_grid[srcs[7] + o + 1],
+                ]);
+            }
+
+            self.plan_half.exec_v8(
+                &mut self.v_re[..m],
+                &mut self.v_im[..m],
+                &mut self.v_wre[..m],
+                &mut self.v_wim[..m],
+                -1.0_f32,
+            );
+
+            // Unpack R2C for 8 rows in V8
+            let z0r = self.v_re[0];
+            let z0i = self.v_im[0];
+            let x0 = z0r.add(z0i).to_array();
+            let xm = z0r.sub(z0i).to_array();
+            for b in 0..batch {
+                self.freq_re[outs[b]] = x0[b];
+                self.freq_im[outs[b]] = 0.0;
+                self.freq_re[outs[b] + m] = xm[b];
+                self.freq_im[outs[b] + m] = 0.0;
+            }
+            let half_m = m / 2;
+            for j in 1..=half_m {
+                let jp = m - j;
+                let ar = self.v_re[j];
+                let ai = self.v_im[j];
+                let br = self.v_re[jp];
+                let bi = zero_v.sub(self.v_im[jp]);
+                let er = half_v.mul(ar.add(br));
+                let ei = half_v.mul(ai.add(bi));
+                let or = half_v.mul(ai.sub(bi));
+                let oi = zero_v.sub(half_v.mul(ar.sub(br)));
+                let wr = V8::splat(self.r2c_cos[j]);
+                let wi = V8::splat(-self.r2c_sin[j]);
+                let wor = wr.fmsub(or, wi.mul(oi));
+                let woi = wr.fmadd(oi, wi.mul(or));
+                let xjr = er.add(wor).to_array();
+                let xji = ei.add(woi).to_array();
+                let xjpr = er.sub(wor).to_array();
+                let xjpi = woi.sub(ei).to_array();
+                for b in 0..batch {
+                    self.freq_re[outs[b] + j] = xjr[b];
+                    self.freq_im[outs[b] + j] = xji[b];
+                    self.freq_re[outs[b] + jp] = xjpr[b];
+                    self.freq_im[outs[b] + jp] = xjpi[b];
+                }
+            }
+            r0 += 8;
+        }
+
+        // 3. Forward Y-axis complex FFT — 8 contiguous Z-frequencies at a time in V8!
+        let plane = k * khp;
+        for ix in 0..k {
+            let bx = ix * plane;
+            for zb in 0..self.n_z_blocks {
+                let zoff = zb * 8;
+                for iy in 0..k {
+                    let idx = bx + iy * khp + zoff;
+                    self.v_re[iy] = V8::from_slice(&self.freq_re[idx..idx + 8]);
+                    self.v_im[iy] = V8::from_slice(&self.freq_im[idx..idx + 8]);
+                }
+                self.plan_full.exec_v8(
+                    &mut self.v_re,
+                    &mut self.v_im,
+                    &mut self.v_wre,
+                    &mut self.v_wim,
+                    -1.0_f32,
+                );
+                for iy in 0..k {
+                    let idx = bx + iy * khp + zoff;
+                    self.v_re[iy].store_slice(&mut self.freq_re[idx..idx + 8]);
+                    self.v_im[iy].store_slice(&mut self.freq_im[idx..idx + 8]);
+                }
+            }
+        }
+
+        // 4. Forward X-axis complex FFT — 8 contiguous Z-frequencies at a time in V8!
+        for iy in 0..k {
+            for zb in 0..self.n_z_blocks {
+                let off = iy * khp + zb * 8;
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.v_re[ix] = V8::from_slice(&self.freq_re[idx..idx + 8]);
+                    self.v_im[ix] = V8::from_slice(&self.freq_im[idx..idx + 8]);
+                }
+                self.plan_full.exec_v8(
+                    &mut self.v_re,
+                    &mut self.v_im,
+                    &mut self.v_wre,
+                    &mut self.v_wim,
+                    -1.0_f32,
+                );
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.v_re[ix].store_slice(&mut self.freq_re[idx..idx + 8]);
+                    self.v_im[ix].store_slice(&mut self.freq_im[idx..idx + 8]);
+                }
+            }
+        }
+
+        // 5. k-space influence multiplication (+ energy/virial when requested)
+        let mut e_recip = 0.0_f64;
+        let mut w_recip = 0.0_f64;
+        if compute_energy {
+            for ix in 0..k {
+                for iy in 0..k {
+                    let row = (ix * k + iy) * khp;
+                    for iz in 0..kh {
+                        let idx = row + iz;
+                        let g = self.g_table[idx] as f64;
+                        let re = self.freq_re[idx] as f64;
+                        let im = self.freq_im[idx] as f64;
+                        let mult = if iz == 0 || iz == m { 0.5 } else { 1.0 };
+                        let term = mult * g * (re * re + im * im);
+                        e_recip += term;
+                        w_recip += term * (self.vir_factor[idx] as f64);
+                        self.freq_re[idx] = (re * g) as f32;
+                        self.freq_im[idx] = (im * g) as f32;
+                    }
+                }
+            }
+        } else {
+            let n_total = self.freq_re.len();
+            let mut idx = 0;
+            while idx < n_total {
+                let g = V8::from_slice(&self.g_table[idx..idx + 8]);
+                let re = V8::from_slice(&self.freq_re[idx..idx + 8]).mul(g);
+                let im = V8::from_slice(&self.freq_im[idx..idx + 8]).mul(g);
+                re.store_slice(&mut self.freq_re[idx..idx + 8]);
+                im.store_slice(&mut self.freq_im[idx..idx + 8]);
+                idx += 8;
+            }
+        }
+
+        // 6. Backward X-axis complex FFT — 8 Z-frequencies at a time in V8!
+        for iy in 0..k {
+            for zb in 0..self.n_z_blocks {
+                let off = iy * khp + zb * 8;
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.v_re[ix] = V8::from_slice(&self.freq_re[idx..idx + 8]);
+                    self.v_im[ix] = V8::from_slice(&self.freq_im[idx..idx + 8]);
+                }
+                self.plan_full.exec_v8(
+                    &mut self.v_re,
+                    &mut self.v_im,
+                    &mut self.v_wre,
+                    &mut self.v_wim,
+                    1.0_f32,
+                );
+                for ix in 0..k {
+                    let idx = ix * plane + off;
+                    self.v_re[ix].store_slice(&mut self.freq_re[idx..idx + 8]);
+                    self.v_im[ix].store_slice(&mut self.freq_im[idx..idx + 8]);
+                }
+            }
+        }
+
+        // 7. Backward Y-axis complex FFT — 8 Z-frequencies at a time in V8!
+        for ix in 0..k {
+            let bx = ix * plane;
+            for zb in 0..self.n_z_blocks {
+                let zoff = zb * 8;
+                for iy in 0..k {
+                    let idx = bx + iy * khp + zoff;
+                    self.v_re[iy] = V8::from_slice(&self.freq_re[idx..idx + 8]);
+                    self.v_im[iy] = V8::from_slice(&self.freq_im[idx..idx + 8]);
+                }
+                self.plan_full.exec_v8(
+                    &mut self.v_re,
+                    &mut self.v_im,
+                    &mut self.v_wre,
+                    &mut self.v_wim,
+                    1.0_f32,
+                );
+                for iy in 0..k {
+                    let idx = bx + iy * khp + zoff;
+                    self.v_re[iy].store_slice(&mut self.freq_re[idx..idx + 8]);
+                    self.v_im[iy].store_slice(&mut self.freq_im[idx..idx + 8]);
+                }
+            }
+        }
+
+        // 8. Backward Z-axis C2R FFT — batched 8 rows at a time in V8!
+        let mut r0 = 0usize;
+        while r0 < total_rows {
+            let batch = if r0 + 8 <= total_rows { 8 } else { total_rows - r0 };
+            let mut dsts = [0usize; 8];
+            let mut inps = [0usize; 8];
+            for b in 0..batch {
+                let row_id = r0 + b;
+                let ix = row_id / k;
+                let iy = row_id - ix * k;
+                dsts[b] = ix * sx + iy * sy;
+                inps[b] = row_id * khp;
+            }
+            for b in batch..8 {
+                dsts[b] = dsts[0];
+                inps[b] = inps[0];
+            }
+
+            let x0 = V8::from_array([
+                self.freq_re[inps[0]], self.freq_re[inps[1]], self.freq_re[inps[2]], self.freq_re[inps[3]],
+                self.freq_re[inps[4]], self.freq_re[inps[5]], self.freq_re[inps[6]], self.freq_re[inps[7]],
+            ]);
+            let xm = V8::from_array([
+                self.freq_re[inps[0] + m], self.freq_re[inps[1] + m], self.freq_re[inps[2] + m], self.freq_re[inps[3] + m],
+                self.freq_re[inps[4] + m], self.freq_re[inps[5] + m], self.freq_re[inps[6] + m], self.freq_re[inps[7] + m],
+            ]);
+            self.v_re[0] = x0.add(xm);
+            self.v_im[0] = x0.sub(xm);
+
+            let half_m = m / 2;
+            for j in 1..=half_m {
+                let jp = m - j;
+                let pr = V8::from_array([
+                    self.freq_re[inps[0] + j], self.freq_re[inps[1] + j], self.freq_re[inps[2] + j], self.freq_re[inps[3] + j],
+                    self.freq_re[inps[4] + j], self.freq_re[inps[5] + j], self.freq_re[inps[6] + j], self.freq_re[inps[7] + j],
+                ]);
+                let pi = V8::from_array([
+                    self.freq_im[inps[0] + j], self.freq_im[inps[1] + j], self.freq_im[inps[2] + j], self.freq_im[inps[3] + j],
+                    self.freq_im[inps[4] + j], self.freq_im[inps[5] + j], self.freq_im[inps[6] + j], self.freq_im[inps[7] + j],
+                ]);
+                let qr = V8::from_array([
+                    self.freq_re[inps[0] + jp], self.freq_re[inps[1] + jp], self.freq_re[inps[2] + jp], self.freq_re[inps[3] + jp],
+                    self.freq_re[inps[4] + jp], self.freq_re[inps[5] + jp], self.freq_re[inps[6] + jp], self.freq_re[inps[7] + jp],
+                ]);
+                let qi = zero_v.sub(V8::from_array([
+                    self.freq_im[inps[0] + jp], self.freq_im[inps[1] + jp], self.freq_im[inps[2] + jp], self.freq_im[inps[3] + jp],
+                    self.freq_im[inps[4] + jp], self.freq_im[inps[5] + jp], self.freq_im[inps[6] + jp], self.freq_im[inps[7] + jp],
+                ]));
+                let er = pr.add(qr);
+                let ei = pi.add(qi);
+                let dr = pr.sub(qr);
+                let di = pi.sub(qi);
+                let wr = V8::splat(self.r2c_cos[j]);
+                let wi = V8::splat(self.r2c_sin[j]);
+                let or = dr.fmsub(wr, di.mul(wi));
+                let oi = dr.fmadd(wi, di.mul(wr));
+                self.v_re[j] = er.sub(oi);
+                self.v_im[j] = ei.add(or);
+                self.v_re[jp] = er.add(oi);
+                self.v_im[jp] = or.sub(ei);
+            }
+
+            self.plan_half.exec_v8(
+                &mut self.v_re[..m],
+                &mut self.v_im[..m],
+                &mut self.v_wre[..m],
+                &mut self.v_wim[..m],
+                1.0_f32,
+            );
+
+            for n in 0..m {
+                let re_a = self.v_re[n].to_array();
+                let im_a = self.v_im[n].to_array();
+                let o = 2 * n;
+                for b in 0..batch {
+                    self.real_grid[dsts[b] + o] = re_a[b];
+                    self.real_grid[dsts[b] + o + 1] = im_a[b];
+                }
+            }
+            for b in 0..batch {
+                let d = dsts[b];
+                self.real_grid[d + k] = self.real_grid[d];
+                self.real_grid[d + k + 1] = self.real_grid[d + 1];
+                self.real_grid[d + k + 2] = self.real_grid[d + 2];
+            }
+            r0 += 8;
+        }
+
+        // Copy periodic Y and X halos [0..3] -> [k..k+3]
+        for ix in 0..k {
+            let bx = ix * sx;
+            for dy in 0..3 {
+                let src = bx + dy * sy;
+                let dst = bx + (k + dy) * sy;
+                for iz in 0..(k + 3) {
+                    self.real_grid[dst + iz] = self.real_grid[src + iz];
+                }
+            }
+        }
+        for dx in 0..3 {
+            let src_x = dx * sx;
+            let dst_x = (k + dx) * sx;
+            for iy in 0..(k + 3) {
+                let src = src_x + iy * sy;
+                let dst = dst_x + iy * sy;
+                for iz in 0..(k + 3) {
+                    self.real_grid[dst + iz] = self.real_grid[src + iz];
+                }
+            }
+        }
+
+        if compute_energy {
+            (e_recip + self.e_self + self.e_bg, w_recip + self.e_bg)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Computes reciprocal-space PME directly on 8-wide `f32` cluster arrays (`ClusterSystemF32`),
+    /// adding reciprocal forces directly into `(fx, fy, fz)`.
+    pub fn compute_clusters_f32(
+        &mut self,
+        x: &[F32x8],
+        y: &[F32x8],
+        z: &[F32x8],
+        q_arr: &[F32x8],
+        fx: &mut [F32x8],
+        fy: &mut [F32x8],
+        fz: &mut [F32x8],
+        compute_energy: bool,
+    ) -> (f64, f64) {
+        let nc = x.len();
+        let k = self.k;
+        let kf = k as f32;
+        let inv_l = (1.0 / self.box_len) as f32;
+        let scale = kf * inv_l;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+
+        self.real_grid.fill(0.0_f32);
+        self.atom_idx.clear();
+        self.atom_wx.clear();
+        self.atom_wy.clear();
+        self.atom_wz.clear();
+        self.atom_dwx.clear();
+        self.atom_dwy.clear();
+        self.atom_dwz.clear();
+
+        // Charge spread (spatially sorted clusters give strong L1 cache reuse!)
+        for c in 0..nc {
+            for lane in 0..8 {
+                let q = q_arr[c].0[lane];
+                if q == 0.0_f32 {
+                    continue;
+                }
+                let sx_p = x[c].0[lane] * inv_l;
+                let sy_p = y[c].0[lane] * inv_l;
+                let sz_p = z[c].0[lane] * inv_l;
+                let ux = (sx_p - sx_p.floor()) * kf;
+                let uy = (sy_p - sy_p.floor()) * kf;
+                let uz = (sz_p - sz_p.floor()) * kf;
+                let mut ix = ux.floor() as usize;
+                let mut iy = uy.floor() as usize;
+                let mut iz = uz.floor() as usize;
+                if ix >= k { ix = 0; }
+                if iy >= k { iy = 0; }
+                if iz >= k { iz = 0; }
+                let (wx, dwx) = bspline4_f32(ux - (ix as f32));
+                let (wy, dwy) = bspline4_f32(uy - (iy as f32));
+                let (wz, dwz) = bspline4_f32(uz - (iz as f32));
+
+                self.atom_idx.push([ix, iy, iz]);
+                self.atom_wx.push(wx);
+                self.atom_wy.push(wy);
+                self.atom_wz.push(wz);
+                self.atom_dwx.push(dwx);
+                self.atom_dwy.push(dwy);
+                self.atom_dwz.push(dwz);
+
+                let wz0 = wz[0];
+                let wz1 = wz[1];
+                let wz2 = wz[2];
+                let wz3 = wz[3];
+                for a in 0..4 {
+                    let qx = q * wx[a];
+                    let bx = (ix + a) * sx;
+                    for b in 0..4 {
+                        let qxy = qx * wy[b];
+                        let base = bx + (iy + b) * sy + iz;
+                        self.real_grid[base] += qxy * wz0;
+                        self.real_grid[base + 1] += qxy * wz1;
+                        self.real_grid[base + 2] += qxy * wz2;
+                        self.real_grid[base + 3] += qxy * wz3;
+                    }
+                }
+            }
+        }
+
+        let (energy, virial) = self.solve_grid(compute_energy);
+
+        // Force gather
+        let mut cursor = 0usize;
+        for c in 0..nc {
+            for lane in 0..8 {
+                let q = q_arr[c].0[lane];
+                if q == 0.0_f32 {
+                    continue;
+                }
+                let [ix, iy, iz] = self.atom_idx[cursor];
+                let wx = self.atom_wx[cursor];
+                let wy = self.atom_wy[cursor];
+                let wz = self.atom_wz[cursor];
+                let dwx = self.atom_dwx[cursor];
+                let dwy = self.atom_dwy[cursor];
+                let dwz = self.atom_dwz[cursor];
+                cursor += 1;
+
+                let mut fx_acc = 0.0_f32;
+                let mut fy_acc = 0.0_f32;
+                let mut fz_acc = 0.0_f32;
+                for a in 0..4 {
+                    let bx = (ix + a) * sx;
+                    let wxa = wx[a];
+                    let dwxa = dwx[a];
+                    for b in 0..4 {
+                        let base = bx + (iy + b) * sy + iz;
+                        let p0 = self.real_grid[base];
+                        let p1 = self.real_grid[base + 1];
+                        let p2 = self.real_grid[base + 2];
+                        let p3 = self.real_grid[base + 3];
+                        let sz = p0 * wz[0] + p1 * wz[1] + p2 * wz[2] + p3 * wz[3];
+                        let dsz = p0 * dwz[0] + p1 * dwz[1] + p2 * dwz[2] + p3 * dwz[3];
+                        fx_acc += dwxa * wy[b] * sz;
+                        fy_acc += wxa * dwy[b] * sz;
+                        fz_acc += wxa * wy[b] * dsz;
+                    }
+                }
+                let fac = -q * scale;
+                fx[c].0[lane] += fac * fx_acc;
+                fy[c].0[lane] += fac * fy_acc;
+                fz[c].0[lane] += fac * fz_acc;
+            }
+        }
+
+        (energy, virial)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+    use crate::vec3::ZERO;
+
+    #[test]
+    fn erfc_matches_reference_values() {
+        let cases = [
+            (0.0, 1.0),
+            (0.25, 0.7236736098317631),
+            (0.5, 0.4795001221869535),
+            (1.0, 0.15729920705028513),
+            (2.0, 0.004677734981047266),
+            (3.0, 2.209049699858544e-5),
+            (4.0, 1.541725790028002e-8),
+            (5.0, 1.5374597944280348e-12),
+        ];
+        for &(x, expected) in &cases {
+            let got = erfc_f64(x);
+            let rel = (got - expected).abs() / expected.max(1e-30);
+            assert!(rel < 1e-13, "erfc({x}): got={got}, expected={expected}, rel={rel}");
+        }
+    }
+
+    #[test]
+    fn mixed_radix_fft_matches_naive_dft() {
+        for &n in &[8usize, 12, 16, 18, 20, 24, 30, 32, 36, 40] {
+            let mut rng = Rng::new(100 + n as u64);
+            let mut re = vec![0.0_f64; n];
+            let mut im = vec![0.0_f64; n];
+            for i in 0..n {
+                re[i] = rng.next_unit_open_zero() - 0.5;
+                im[i] = rng.next_unit_open_zero() - 0.5;
+            }
+            // Naive forward DFT
+            let mut ref_re = vec![0.0_f64; n];
+            let mut ref_im = vec![0.0_f64; n];
+            for k in 0..n {
+                let mut sr = 0.0;
+                let mut si = 0.0;
+                for j in 0..n {
+                    let ang = -2.0 * PI * ((k * j) as f64) / (n as f64);
+                    let c = ang.cos();
+                    let s = ang.sin();
+                    sr += re[j] * c - im[j] * s;
+                    si += re[j] * s + im[j] * c;
+                }
+                ref_re[k] = sr;
+                ref_im[k] = si;
+            }
+
+            let plan = FftPlanF64::new(n);
+            let mut out_re = re.clone();
+            let mut out_im = im.clone();
+            let mut wre = vec![0.0_f64; n];
+            let mut wim = vec![0.0_f64; n];
+            plan.exec(&mut out_re, &mut out_im, &mut wre, &mut wim, -1.0);
+            for k in 0..n {
+                assert!((out_re[k] - ref_re[k]).abs() < 1e-12, "n={n} k={k} re mismatch");
+                assert!((out_im[k] - ref_im[k]).abs() < 1e-12, "n={n} k={k} im mismatch");
+            }
+            // Round-trip backward DFT
+            plan.exec(&mut out_re, &mut out_im, &mut wre, &mut wim, 1.0);
+            for j in 0..n {
+                assert!((out_re[j] / (n as f64) - re[j]).abs() < 1e-12, "n={n} roundtrip re");
+                assert!((out_im[j] / (n as f64) - im[j]).abs() < 1e-12, "n={n} roundtrip im");
+            }
+        }
+    }
+
+    /// Reference exact Direct Ewald sum (real + reciprocal + self) for validating PME.
+    fn direct_ewald(
+        positions: &[Vec3],
+        charges: &[f64],
+        box_len: f64,
+        cutoff: f64,
+        alpha: f64,
+        kmax: isize,
+        ke: f64,
+    ) -> (f64, f64, Vec<Vec3>) {
+        let n = positions.len();
+        let params = SimParams::new(0.005, box_len, cutoff, 1.0, 1.0, 1.0).ok().unwrap();
+        let pme = PmeParams::new(alpha, 16, ke);
+        let mut forces = vec![ZERO; n];
+        let mut e_real = 0.0;
+        let mut w_real = 0.0;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dr = (positions[i] - positions[j]).min_image(box_len);
+                let ev = ewald_real_pair(dr, charges[i] * charges[j], &params, &pme);
+                e_real += ev.energy;
+                w_real += ev.virial;
+                forces[i] = forces[i] + ev.force;
+                forces[j] = forces[j] - ev.force;
+            }
+        }
+        let vol = box_len * box_len * box_len;
+        let two_pi_l = 2.0 * PI / box_len;
+        let inv_4a2 = 1.0 / (4.0 * alpha * alpha);
+        let inv_2a2 = 1.0 / (2.0 * alpha * alpha);
+        let pre = 2.0 * PI * ke / vol;
+        let mut e_recip = 0.0;
+        let mut w_recip = 0.0;
+        for mx in -kmax..=kmax {
+            for my in -kmax..=kmax {
+                for mz in -kmax..=kmax {
+                    if mx == 0 && my == 0 && mz == 0 {
+                        continue;
+                    }
+                    let kx = two_pi_l * (mx as f64);
+                    let ky = two_pi_l * (my as f64);
+                    let kz = two_pi_l * (mz as f64);
+                    let k2 = kx * kx + ky * ky + kz * kz;
+                    let fac = pre * ((-k2 * inv_4a2).exp() / k2);
+                    let mut sum_c = 0.0;
+                    let mut sum_s = 0.0;
+                    for i in 0..n {
+                        let kr = kx * positions[i].x + ky * positions[i].y + kz * positions[i].z;
+                        sum_c += charges[i] * kr.cos();
+                        sum_s += charges[i] * kr.sin();
+                    }
+                    let s2 = sum_c * sum_c + sum_s * sum_s;
+                    let term = fac * s2;
+                    e_recip += term;
+                    w_recip += term * (1.0 - k2 * inv_2a2);
+                    let f_pre = 2.0 * fac;
+                    for i in 0..n {
+                        let kr = kx * positions[i].x + ky * positions[i].y + kz * positions[i].z;
+                        let coeff = f_pre * charges[i] * (kr.sin() * sum_c - kr.cos() * sum_s);
+                        forces[i].x += coeff * kx;
+                        forces[i].y += coeff * ky;
+                        forces[i].z += coeff * kz;
+                    }
+                }
+            }
+        }
+        let mut sum_q2 = 0.0;
+        for &q in charges {
+            sum_q2 += q * q;
+        }
+        let e_self = -ke * (alpha * INV_SQRT_PI) * sum_q2;
+        (e_real + e_recip + e_self, w_real + w_recip, forces)
+    }
+
+    #[test]
+    fn pme_matches_direct_ewald_and_virial_theorem_and_finite_diff() {
+        let box_len = 8.0_f64;
+        let n = 32usize;
+        let mut rng = Rng::new(777);
+        let mut positions = Vec::with_capacity(n);
+        let mut charges = Vec::with_capacity(n);
+        for i in 0..n {
+            positions.push(Vec3::new(
+                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len,
+            ));
+            charges.push(if i % 2 == 0 { 1.0 } else { -1.0 });
+        }
+
+        let cutoff = 3.5;
+        let alpha = 0.9;
+        let ke = 1.0;
+        let pme = PmeParams::new(alpha, 64, ke);
+        let params = SimParams::new(0.005, box_len, cutoff, 1.0, 1.0, 1.0).ok().unwrap();
+
+        let (e_ref, w_ref, f_ref) = direct_ewald(&positions, &charges, box_len, cutoff, alpha, 10, ke);
+
+        let mut grid = PmeGridF64::new(box_len, pme, &charges);
+        let mut f_pme = vec![ZERO; n];
+        let mut e_real = 0.0;
+        let mut w_real = 0.0;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dr = (positions[i] - positions[j]).min_image(box_len);
+                let ev = ewald_real_pair(dr, charges[i] * charges[j], &params, &pme);
+                e_real += ev.energy;
+                w_real += ev.virial;
+                f_pme[i] = f_pme[i] + ev.force;
+                f_pme[j] = f_pme[j] - ev.force;
+            }
+        }
+        let (e_rec, w_rec) = grid.compute_vec3(&positions, &charges, &mut f_pme);
+        let e_pme = e_real + e_rec;
+        let w_pme = w_real + w_rec;
+
+        // 1. PME vs Direct Ewald energy & virial
+        let e_rel = (e_pme - e_ref).abs() / e_ref.abs();
+        let w_rel = (w_pme - w_ref).abs() / w_ref.abs();
+        assert!(e_rel < 2e-5, "PME vs Direct Ewald energy rel err = {e_rel} ({e_pme} vs {e_ref})");
+        assert!(w_rel < 1e-4, "PME vs Direct Ewald virial rel err = {w_rel} ({w_pme} vs {w_ref})");
+
+        // 2. Virial theorem for neutral 1/r system: W_elec == E_elec!
+        let vir_thm = (w_pme - e_pme).abs() / e_pme.abs();
+        assert!(vir_thm < 1e-4, "Virial theorem W==E violated: W={w_pme}, E={e_pme}");
+
+        // 3. PME vs Direct Ewald forces
+        let mut max_df = 0.0_f64;
+        for i in 0..n {
+            let d = (f_pme[i] - f_ref[i]).norm_sq().sqrt();
+            if d > max_df { max_df = d; }
+        }
+        assert!(max_df < 2e-4, "PME vs Direct Ewald max force err = {max_df}");
+
+        // 4. Analytical reciprocal force vs central finite-difference of E_recip!
+        let eps = 1e-6;
+        let mut f_rec_only = vec![ZERO; n];
+        let _ = grid.compute_vec3(&positions, &charges, &mut f_rec_only);
+        for axis in 0..3 {
+            let mut pos_p = positions.clone();
+            let mut pos_m = positions.clone();
+            match axis {
+                0 => { pos_p[0].x += eps; pos_m[0].x -= eps; }
+                1 => { pos_p[0].y += eps; pos_m[0].y -= eps; }
+                _ => { pos_p[0].z += eps; pos_m[0].z -= eps; }
+            }
+            let mut dummy = vec![ZERO; n];
+            let (ep, _) = grid.compute_vec3(&pos_p, &charges, &mut dummy);
+            let (em, _) = grid.compute_vec3(&pos_m, &charges, &mut dummy);
+            let f_fd = -(ep - em) / (2.0 * eps);
+            let f_an = match axis {
+                0 => f_rec_only[0].x,
+                1 => f_rec_only[0].y,
+                _ => f_rec_only[0].z,
+            };
+            assert!(
+                (f_an - f_fd).abs() < 1e-7,
+                "Reciprocal force FD mismatch axis={axis}: an={f_an}, fd={f_fd}"
+            );
+        }
+    }
+
+    #[test]
+    fn pme_f32_matches_pme_f64_across_smooth_grid_sizes() {
+        let box_len = 10.0_f64;
+        let n = 64usize;
+        let mut rng = Rng::new(999);
+        let mut pos = Vec::with_capacity(n);
+        let mut chg = Vec::with_capacity(n);
+        for i in 0..n {
+            pos.push(Vec3::new(
+                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len,
+            ));
+            chg.push(if i % 2 == 0 { 1.0 } else { -1.0 });
+        }
+        // Pack into 8-atom clusters
+        let nc = n / 8;
+        let mut x = vec![F32x8([0.0_f32; 8]); nc];
+        let mut y = vec![F32x8([0.0_f32; 8]); nc];
+        let mut z = vec![F32x8([0.0_f32; 8]); nc];
+        let mut q = vec![F32x8([0.0_f32; 8]); nc];
+        for i in 0..n {
+            x[i / 8].0[i % 8] = pos[i].x as f32;
+            y[i / 8].0[i % 8] = pos[i].y as f32;
+            z[i / 8].0[i % 8] = pos[i].z as f32;
+            q[i / 8].0[i % 8] = chg[i] as f32;
+        }
+        for &grid_n in &[16usize, 20, 24, 30, 36] {
+            let pme = PmeParams::new(0.8, grid_n, 1.0);
+            let mut g64 = PmeGridF64::new(box_len, pme, &chg);
+            let mut f64_out = vec![ZERO; n];
+            let (e64, w64) = g64.compute_vec3(&pos, &chg, &mut f64_out);
+
+            let mut g32 = PmeGridF32::new(box_len, pme, &chg);
+            let mut fx32 = vec![F32x8([0.0_f32; 8]); nc];
+            let mut fy32 = vec![F32x8([0.0_f32; 8]); nc];
+            let mut fz32 = vec![F32x8([0.0_f32; 8]); nc];
+            let (e32, w32) = g32.compute_clusters_f32(&x, &y, &z, &q, &mut fx32, &mut fy32, &mut fz32, true);
+
+            assert!((e32 - e64).abs() / e64.abs().max(1.0) < 1e-5, "grid_n={grid_n} e32={e32} e64={e64}");
+            assert!((w32 - w64).abs() / w64.abs().max(1.0) < 1e-5, "grid_n={grid_n} w32={w32} w64={w64}");
+            let mut max_df = 0.0_f64;
+            for i in 0..n {
+                let dx = fx32[i / 8].0[i % 8] as f64 - f64_out[i].x;
+                let dy = fy32[i / 8].0[i % 8] as f64 - f64_out[i].y;
+                let dz = fz32[i / 8].0[i % 8] as f64 - f64_out[i].z;
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                if d > max_df { max_df = d; }
+            }
+            assert!(max_df < 1e-4, "grid_n={grid_n} max_df={max_df}");
+        }
+    }
+}

@@ -4,9 +4,21 @@
 
 use crate::neighbor::{NeighborList, DEFAULT_SKIN};
 use crate::params::{ParamsError, SimParams};
+use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams};
 use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::vec3::{Vec3, ZERO};
+
+/// Generates a neutral alternating `+q_mag / -q_mag` charge vector of length `n`.
+pub fn alternating_charges(n: usize, q_mag: f64) -> Vec<f64> {
+    let mut q = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        q.push(if i % 2 == 0 { q_mag } else { -q_mag });
+        i += 1;
+    }
+    q
+}
 
 /// Instantaneous thermodynamic observables computed after an integration step
 /// (in reduced Lennard-Jones units with `k_B = 1`).
@@ -28,6 +40,7 @@ pub struct System {
     positions: Vec<Vec3>,
     velocities: Vec<Vec3>,
     forces: Vec<Vec3>,
+    charges: Vec<f64>,
     /// Each atom's share of the potential energy and of the virial, from the last neighbor-list
     /// force evaluation. Summing these in atom order gives totals that don't depend on how the
     /// atoms were split between threads.
@@ -36,8 +49,12 @@ pub struct System {
     params: SimParams,
     /// `None` evaluates all `O(N^2)` pairs, which is kept as a reference.
     nlist: Option<NeighborList>,
+    /// Optional PME electrostatics parameters and reciprocal-space solver.
+    pme: Option<PmeParams>,
+    pme_grid: Option<PmeGridF64>,
     ghost same_vel_len: { length velocities ≡ length positions },
     ghost same_force_len: { length forces ≡ length positions },
+    ghost same_charge_len: { length charges ≡ length positions },
     ghost same_energy_len: { length atom_energy ≡ length positions },
     ghost same_virial_len: { length atom_virial ≡ length positions },
 }
@@ -84,6 +101,27 @@ impl System {
         &self.params
     }
 
+    #[inline]
+    pub fn charges(&self) -> &[f64] {
+        &self.charges
+    }
+
+    #[inline]
+    pub fn pme_params(&self) -> Option<&PmeParams> {
+        self.pme.as_ref()
+    }
+
+    /// Assigns per-atom charges and enables Smooth PME electrostatics, re-evaluating initial forces.
+    pub fn set_charges_and_pme(&mut self, charges: Vec<f64>, pme: PmeParams)
+        requires { length charges ≡ length self.old.positions }
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        self.pme_grid = Some(PmeGridF64::new(self.params.box_len, pme, &charges));
+        self.charges = charges;
+        self.pme = Some(pme);
+        let _ = self.compute_forces();
+    }
+
     /// The neighbor list, or `None` if forces are computed over all pairs.
     #[inline]
     pub fn neighbor_list(&self) -> Option<&NeighborList> {
@@ -116,11 +154,13 @@ impl System {
     {
         let n = positions.len();
         let mut forces = Vec::with_capacity(n);
+        let mut charges = Vec::with_capacity(n);
         let mut atom_energy = Vec::with_capacity(n);
         let mut atom_virial = Vec::with_capacity(n);
         let mut i = 0;
         'init_f: while i < n {
             forces.push(ZERO);
+            charges.push(0.0);
             atom_energy.push(0.0);
             atom_virial.push(0.0);
             i += 1;
@@ -129,10 +169,13 @@ impl System {
             positions,
             velocities,
             forces,
+            charges,
             atom_energy,
             atom_virial,
             params,
             nlist: Some(NeighborList::new(DEFAULT_SKIN)),
+            pme: None,
+            pme_grid: None,
         };
         let _ = system.compute_forces();
         system
@@ -331,15 +374,29 @@ impl System {
         // One call over all atoms. A parallel version splits `forces`, `atom_energy` and
         // `atom_virial` into disjoint chunks and passes each to its own thread with its `first`.
         if let Some(nl) = self.nlist.as_ref() {
-            forces_for_atoms(
-                &self.positions,
-                nl,
-                &self.params,
-                0,
-                &mut self.forces,
-                &mut self.atom_energy,
-                &mut self.atom_virial,
-            );
+            if let Some(pme) = self.pme.as_ref() {
+                forces_for_atoms_charged(
+                    &self.positions,
+                    &self.charges,
+                    nl,
+                    &self.params,
+                    pme,
+                    0,
+                    &mut self.forces,
+                    &mut self.atom_energy,
+                    &mut self.atom_virial,
+                );
+            } else {
+                forces_for_atoms(
+                    &self.positions,
+                    nl,
+                    &self.params,
+                    0,
+                    &mut self.forces,
+                    &mut self.atom_energy,
+                    &mut self.atom_virial,
+                );
+            }
         }
 
         // Summing per-atom values in atom order gives the same totals for any split of the atoms.
@@ -350,6 +407,11 @@ impl System {
             total_potential += self.atom_energy[i];
             total_virial += self.atom_virial[i];
             i += 1;
+        }
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let (e_rec, w_rec) = grid.compute_vec3(&self.positions, &self.charges, &mut self.forces);
+            total_potential += e_rec;
+            total_virial += w_rec;
         }
         (total_potential, total_virial)
     }
@@ -377,9 +439,11 @@ impl System {
         let mut total_potential = 0.0;
         let mut total_virial = 0.0;
 
+        let pme_opt = self.pme;
         let mut i = 0;
         'pair_outer: while i < n {
             let ri = self.positions[i];
+            let qi = self.charges[i];
             let mut fi = self.forces[i];
             let mut j = i + 1;
             'pair_inner: while j < n {
@@ -389,10 +453,23 @@ impl System {
                 self.forces[j] -= eval.force;
                 total_potential += eval.energy;
                 total_virial += eval.virial;
+                if let Some(pme) = pme_opt.as_ref() {
+                    let ce = ewald_real_pair(dr, qi * self.charges[j], &params, pme);
+                    fi += ce.force;
+                    self.forces[j] -= ce.force;
+                    total_potential += ce.energy;
+                    total_virial += ce.virial;
+                }
                 j += 1;
             }
             self.forces[i] = fi;
             i += 1;
+        }
+
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let (e_rec, w_rec) = grid.compute_vec3(&self.positions, &self.charges, &mut self.forces);
+            total_potential += e_rec;
+            total_virial += w_rec;
         }
 
         (total_potential, total_virial)
@@ -516,6 +593,56 @@ pub fn forces_for_atoms(
                 fi += eval.force;
                 ei += eval.energy;
                 wi += eval.virial;
+            }
+        }
+        forces[k] = fi;
+        energy[k] = 0.5 * ei;
+        virial[k] = 0.5 * wi;
+    }
+}
+
+/// Real-space Lennard-Jones + Ewald Coulomb counterpart of [`forces_for_atoms`].
+pub fn forces_for_atoms_charged(
+    positions: &[Vec3],
+    charges: &[f64],
+    nlist: &NeighborList,
+    params: &SimParams,
+    pme: &PmeParams,
+    first: usize,
+    forces: &mut [Vec3],
+    energy: &mut [f64],
+    virial: &mut [f64],
+) {
+    let n = positions.len();
+    let box_len = params.box_len;
+    let mut count = forces.len();
+    if energy.len() < count {
+        count = energy.len();
+    }
+    if virial.len() < count {
+        count = virial.len();
+    }
+    for k in 0..count {
+        let i = first + k;
+        if i >= n {
+            break;
+        }
+        let ri = positions[i];
+        let qi = charges[i];
+        let mut fi = ZERO;
+        let mut ei = 0.0;
+        let mut wi = 0.0;
+        for &j in nlist.neighbors_of(i) {
+            if j < n {
+                let dr = (ri - positions[j]).min_image(box_len);
+                let eval = lj_pair(dr, params);
+                fi += eval.force;
+                ei += eval.energy;
+                wi += eval.virial;
+                let ce = ewald_real_pair(dr, qi * charges[j], params, pme);
+                fi += ce.force;
+                ei += ce.energy;
+                wi += ce.virial;
             }
         }
         forces[k] = fi;

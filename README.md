@@ -24,6 +24,33 @@ Select the force engine via `--engine <name>`:
 
 Portable SIMD operations (`V8`, `M8`, `V4`, `M4`) live behind [`md/src/simd_ops.rt`](md/src/simd_ops.rt) using Rattle's `core::simd` (`f32x8`, `f64x4`), keeping [`md/src/cluster.rt`](md/src/cluster.rt) free of `unsafe` and architecture-specific intrinsics.
 
+## Electrostatics (Smooth PME)
+
+Per-atom charges with Smooth Particle Mesh Ewald are available in every engine ([`md/src/pme.rt`](md/src/pme.rt)):
+
+- **Real space**: exact `erfc` (Cody rational approximation) for `all-pairs`/`nlist`; branchless SIMD rational fits of the Ewald force correction (`P5/Q5` in `f32`, `P8/Q8` in `f64`) inside the cluster kernels.
+- **Reciprocal space**: order-4 B-spline spreading/gathering with a halo-padded grid, and a dependency-free mixed-radix (2, 3, 4, 5) 3D R2C/C2R FFT (8-wide batched in `f32`).
+- `alpha` is chosen from `erfc(alpha * rc) = rtol` (default `1e-5`); the grid size is picked automatically as an even 5-smooth number.
+- Tests check `erfc` against reference values, the FFT against a naive DFT, PME against a direct Ewald sum and finite differences, and the cluster engines against the all-pairs reference.
+
+```sh
+# 4,000-ion +/-1 molten salt with PME, f32 cluster engine
+md_sim --cells 10 --density 0.7 --temp 2.0 --charge 1.0 --engine cluster-f32
+# Options: --coulomb-const K  --pme-alpha A  --pme-grid K  --pme-rtol TOL
+```
+
+Single P-core benchmark ([`benchmarks/bench_coulomb_4000.py`](benchmarks/bench_coulomb_4000.py); N=4000, q=±1, ρ\*=0.7, T\*=2.0, rc=2.5, PME 40³, 1,000 NVE steps):
+
+| Engine | Time (ms) | vs GROMACS | `\|dE/E0\|` |
+|---|---:|---:|---:|
+| GROMACS 2026.3 (4x8 + PME) | 711.0 | 1.00x | `7.9e-03` |
+| Rattle `cluster-f32`\* | 915.6 | 0.78x | `1.2e-04` |
+| Rattle `cluster-f64`\* | 2450.7 | 0.29x | `1.7e-04` |
+| OpenMM 8.6 CPU (PME) | 2504.7 | 0.28x | `6.2e-04` |
+| LAMMPS 2025 (PPPM) | 4349.5 | 0.16x | `1.2e-04` |
+
+Initial potential energy agrees with GROMACS to 3e-6 relative. LAMMPS uses PPPM (different discretization error); OpenMM uses unshifted LJ.
+
 ## Single-Core Benchmark (4,000 Supercritical LJ Atoms)
 
 Pinned to a single P-core (`taskset -c 0`, median of 3 runs) on Intel Core Ultra 7 258V (Lunar Lake, AVX2+FMA) for $N = 4000$, $\rho^* = 0.7$, $T^* = 2.0$, $r_c = 2.5$, $\Delta t^* = 0.005$, 1,000 NVE steps via [`benchmarks/bench_supercritical_4000.py`](benchmarks/bench_supercritical_4000.py):
@@ -48,7 +75,7 @@ Pinned to a single P-core (`taskset -c 0`, median of 3 runs) on Intel Core Ultra
 ## Rattle Verification Design
 
 > [!WARNING]
-> No Rattle compiler is bootstrapped here, so none of the contracts, ghost invariants, or `Invariants.antt` entries have been checked by AnTT. They follow `anthropics/rattle`'s conventions but may not prove as written. `neighbor.rt`, `simd_ops.rt`, and `cluster.rt` do not have formal contracts yet.
+> No Rattle compiler is bootstrapped here, so none of the contracts, ghost invariants, or `Invariants.antt` entries have been checked by AnTT. They follow `anthropics/rattle`'s conventions but may not prove as written. `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, and `pme.rt` do not have formal contracts yet.
 
 Following the architecture of Rattle's verified ray tracer (`examples/ray_tracer/plain`):
 
