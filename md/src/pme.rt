@@ -2338,6 +2338,540 @@ impl PmeGridF32 {
 
         (energy, virial)
     }
+
+    #[inline]
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    #[inline]
+    pub fn grid_len(&self) -> usize {
+        self.real_grid.len()
+    }
+
+    #[inline]
+    pub fn plane_len(&self) -> usize {
+        self.k * self.kh_pad
+    }
+
+    #[inline]
+    pub fn slab_real_len(&self) -> usize {
+        self.stride_x
+    }
+
+    pub fn new_worker_scratch(&self) -> PmeWorkerScratchF32 {
+        let k = self.k;
+        let vlen = k + 4;
+        PmeWorkerScratchF32 {
+            real_grid: vec![0.0_f32; self.real_grid.len()],
+            real_slab: vec![0.0_f32; self.stride_x],
+            slab_re: vec![0.0_f32; k * self.kh_pad],
+            slab_im: vec![0.0_f32; k * self.kh_pad],
+            v_re: vec![V8::zero(); vlen],
+            v_im: vec![V8::zero(); vlen],
+            v_wre: vec![V8::zero(); vlen],
+            v_wim: vec![V8::zero(); vlen],
+            z_tmp_re: vec![V8::zero(); self.kh_pad],
+            z_tmp_im: vec![V8::zero(); self.kh_pad],
+        }
+    }
+
+    /// Zeroes only the X-slabs previously written to in a thread-local `real_grid`.
+    #[inline]
+    pub fn clear_touched_slabs(&self, grid: &mut [f32], touched: &mut [bool]) {
+        let sx = self.stride_x;
+        let slab_len = (self.k + 3) * self.stride_y;
+        for ix in 0..touched.len() {
+            if touched[ix] {
+                let start = ix * sx;
+                grid[start..start + slab_len].fill(0.0_f32);
+                touched[ix] = false;
+            }
+        }
+    }
+
+    /// Spreads charges of a single 8-atom `f32` cluster into a thread-local `real_grid`
+    /// and marks the touched X-slabs in `touched[0..k+3]` for sparse clearing & reduction.
+    #[inline]
+    pub fn spread_cluster_into(
+        &self,
+        x: &F32x8,
+        y: &F32x8,
+        z: &F32x8,
+        q_arr: &F32x8,
+        grid: &mut [f32],
+        touched: &mut [bool],
+    ) {
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+        let inv_l = (1.0 / self.box_len) as f32;
+        let kf = self.k as f32;
+        let kmax = kf - 1.0;
+        let (base, w, _) = self.cluster_splines(x, y, z);
+        for lane in 0..8 {
+            let q = q_arr.0[lane];
+            if q == 0.0_f32 {
+                continue;
+            }
+            let s = x.0[lane] * inv_l;
+            let ix0 = ((s - s.floor()) * kf).floor().min(kmax) as usize;
+            touched[ix0] = true;
+            touched[ix0 + 1] = true;
+            touched[ix0 + 2] = true;
+            touched[ix0 + 3] = true;
+            let wz = F4::from_array([w[2][0][lane], w[2][1][lane], w[2][2][lane], w[2][3][lane]]);
+            let b0 = base[lane];
+            for a in 0..4 {
+                let qwz = F4::splat(q * w[0][a][lane]).mul(wz);
+                let ba = b0 + a * sx;
+                for b in 0..4 {
+                    let row = ba + b * sy;
+                    let cur = F4::from_slice(&grid[row..row + 4]);
+                    F4::splat(w[1][b][lane]).fmadd(qwz, cur).store_slice(&mut grid[row..row + 4]);
+                }
+            }
+        }
+    }
+
+    /// Parallel PME Pass 1 for a single `ix` slab: sparsely sums only thread-local spread grids
+    /// that touched `ix` (or halo `k + ix`), runs Z-R2C + Y-fwd FFT in L1, and writes `out_re/im`.
+    pub fn pass1_ix_from_grids(
+        &self,
+        ix: usize,
+        grids: &[&[f32]],
+        touched: &[&[bool]],
+        scr: &mut PmeWorkerScratchF32,
+        out_re: &mut [f32],
+        out_im: &mut [f32],
+    ) {
+        let k = self.k;
+        let m = k / 2;
+        let half_m = m / 2;
+        let kh = self.kh;
+        let khp = self.kh_pad;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+        let slab_len = (k + 3) * sy;
+        let base_ix = ix * sx;
+        let has_x_halo = ix < 3;
+        let halo_ix = (k + ix) * sx;
+
+        // Collect active slab slices for this ix (typically 1-2 threads instead of all nt!).
+        let mut active: [&[f32]; 64] = [&[]; 64];
+        let mut n_act = 0usize;
+        for t in 0..grids.len() {
+            if touched[t][ix] {
+                active[n_act] = &grids[t][base_ix..base_ix + slab_len];
+                n_act += 1;
+            }
+            if has_x_halo && touched[t][k + ix] {
+                active[n_act] = &grids[t][halo_ix..halo_ix + slab_len];
+                n_act += 1;
+            }
+        }
+
+        // 1. Reduce active slabs into L1-hot scr.real_slab
+        if n_act == 0 {
+            scr.real_slab[..slab_len].fill(0.0_f32);
+        } else if n_act == 1 {
+            scr.real_slab[..slab_len].copy_from_slice(active[0]);
+        } else {
+            let a0 = active[0];
+            let mut p = 0usize;
+            while p + 8 <= slab_len {
+                let mut acc = V8::from_slice(&a0[p..p + 8]);
+                for j in 1..n_act {
+                    acc = acc.add(V8::from_slice(&active[j][p..p + 8]));
+                }
+                acc.store_slice(&mut scr.real_slab[p..p + 8]);
+                p += 8;
+            }
+            while p < slab_len {
+                let mut acc = a0[p];
+                for j in 1..n_act {
+                    acc += active[j][p];
+                }
+                scr.real_slab[p] = acc;
+                p += 1;
+            }
+        }
+
+        // Fold Z halo and Y halo in L1-hot real_slab
+        for iy in 0..(k + 3) {
+            let row = iy * sy;
+            scr.real_slab[row] += scr.real_slab[row + k];
+            scr.real_slab[row + 1] += scr.real_slab[row + k + 1];
+            scr.real_slab[row + 2] += scr.real_slab[row + k + 2];
+        }
+        for dy in 0..3 {
+            let dst = dy * sy;
+            let src = (k + dy) * sy;
+            for iz in 0..k {
+                scr.real_slab[dst + iz] += scr.real_slab[src + iz];
+            }
+        }
+
+        // 2. Forward Z-axis R2C + Forward Y-axis FFT
+        let half_v = V8::splat(0.5_f32);
+        let zero_v = V8::zero();
+        let mut iy0 = 0usize;
+        while iy0 < k {
+            let batch = if iy0 + 8 <= k { 8 } else { k - iy0 };
+            let mut srcs = [0usize; 8];
+            for b in 0..batch {
+                srcs[b] = (iy0 + b) * sy;
+            }
+            for b in batch..8 {
+                srcs[b] = srcs[0];
+            }
+            let mut c0 = 0usize;
+            while c0 < m {
+                let o = 2 * c0;
+                let tr = V8::transpose8([
+                    V8::from_slice(&scr.real_slab[srcs[0] + o..srcs[0] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[1] + o..srcs[1] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[2] + o..srcs[2] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[3] + o..srcs[3] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[4] + o..srcs[4] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[5] + o..srcs[5] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[6] + o..srcs[6] + o + 8]),
+                    V8::from_slice(&scr.real_slab[srcs[7] + o..srcs[7] + o + 8]),
+                ]);
+                scr.v_re[c0] = tr[0]; scr.v_im[c0] = tr[1];
+                scr.v_re[c0 + 1] = tr[2]; scr.v_im[c0 + 1] = tr[3];
+                scr.v_re[c0 + 2] = tr[4]; scr.v_im[c0 + 2] = tr[5];
+                scr.v_re[c0 + 3] = tr[6]; scr.v_im[c0 + 3] = tr[7];
+                c0 += 4;
+            }
+            self.plan_half.exec_v8::<true>(
+                &mut scr.v_re[..m], &mut scr.v_im[..m], &mut scr.v_wre[..m], &mut scr.v_wim[..m],
+            );
+            let z0r = scr.v_re[0]; let z0i = scr.v_im[0];
+            scr.z_tmp_re[0] = z0r.add(z0i); scr.z_tmp_im[0] = zero_v;
+            scr.z_tmp_re[m] = z0r.sub(z0i); scr.z_tmp_im[m] = zero_v;
+            for j in 1..=half_m {
+                let jp = m - j;
+                let ar = scr.v_re[j]; let ai = scr.v_im[j];
+                let br = scr.v_re[jp]; let bi = zero_v.sub(scr.v_im[jp]);
+                let er = half_v.mul(ar.add(br)); let ei = half_v.mul(ai.add(bi));
+                let or = half_v.mul(ai.sub(bi)); let oi = zero_v.sub(half_v.mul(ar.sub(br)));
+                let wr = V8::splat(self.r2c_cos[j]);
+                let wi = V8::splat(-self.r2c_sin[j]);
+                let wor = wr.fmsub(or, wi.mul(oi));
+                let woi = wr.fmadd(oi, wi.mul(or));
+                scr.z_tmp_re[j] = er.add(wor); scr.z_tmp_im[j] = ei.add(woi);
+                scr.z_tmp_re[jp] = er.sub(wor); scr.z_tmp_im[jp] = woi.sub(ei);
+            }
+            for j in kh..khp {
+                scr.z_tmp_re[j] = zero_v; scr.z_tmp_im[j] = zero_v;
+            }
+            for zb in 0..self.n_z_blocks {
+                let zo = zb * 8;
+                let tre = V8::transpose8([
+                    scr.z_tmp_re[zo], scr.z_tmp_re[zo + 1], scr.z_tmp_re[zo + 2], scr.z_tmp_re[zo + 3],
+                    scr.z_tmp_re[zo + 4], scr.z_tmp_re[zo + 5], scr.z_tmp_re[zo + 6], scr.z_tmp_re[zo + 7],
+                ]);
+                let tim = V8::transpose8([
+                    scr.z_tmp_im[zo], scr.z_tmp_im[zo + 1], scr.z_tmp_im[zo + 2], scr.z_tmp_im[zo + 3],
+                    scr.z_tmp_im[zo + 4], scr.z_tmp_im[zo + 5], scr.z_tmp_im[zo + 6], scr.z_tmp_im[zo + 7],
+                ]);
+                for b in 0..batch {
+                    let dst = (iy0 + b) * khp + zo;
+                    tre[b].store_slice(&mut scr.slab_re[dst..dst + 8]);
+                    tim[b].store_slice(&mut scr.slab_im[dst..dst + 8]);
+                }
+            }
+            iy0 += 8;
+        }
+
+        for zb in 0..self.n_z_blocks {
+            let zoff = zb * 8;
+            for iy in 0..k {
+                let sidx = iy * khp + zoff;
+                scr.v_re[iy] = V8::from_slice(&scr.slab_re[sidx..sidx + 8]);
+                scr.v_im[iy] = V8::from_slice(&scr.slab_im[sidx..sidx + 8]);
+            }
+            self.plan_full.exec_v8::<true>(
+                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            );
+            for iy in 0..k {
+                let didx = iy * khp + zoff;
+                scr.v_re[iy].store_slice(&mut out_re[didx..didx + 8]);
+                scr.v_im[iy].store_slice(&mut out_im[didx..didx + 8]);
+            }
+        }
+    }
+
+    /// Parallel PME Pass 2 for a single `iy` slice: Forward X-FFT + k-space multiply + Backward X-FFT.
+    pub fn pass2_iy_from_planes(
+        &self,
+        iy: usize,
+        planes_re: &[&[f32]],
+        planes_im: &[&[f32]],
+        scr: &mut PmeWorkerScratchF32,
+        out_re: &mut [f32],
+        out_im: &mut [f32],
+    ) {
+        let k = self.k;
+        let khp = self.kh_pad;
+        for zb in 0..self.n_z_blocks {
+            let zoff = zb * 8;
+            let row = iy * khp + zoff;
+            for ix in 0..k {
+                scr.v_re[ix] = V8::from_slice(&planes_re[ix][row..row + 8]);
+                scr.v_im[ix] = V8::from_slice(&planes_im[ix][row..row + 8]);
+            }
+            self.plan_full.exec_v8::<true>(
+                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            );
+            let g_base = (iy * self.n_z_blocks + zb) * k * 8;
+            for ix in 0..k {
+                let go = g_base + ix * 8;
+                let g = V8::from_slice(&self.g_table[go..go + 8]);
+                scr.v_re[ix] = scr.v_re[ix].mul(g);
+                scr.v_im[ix] = scr.v_im[ix].mul(g);
+            }
+            self.plan_full.exec_v8::<false>(
+                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            );
+            for ix in 0..k {
+                let didx = ix * khp + zoff;
+                scr.v_re[ix].store_slice(&mut out_re[didx..didx + 8]);
+                scr.v_im[ix].store_slice(&mut out_im[didx..didx + 8]);
+            }
+        }
+    }
+
+    /// Parallel PME Pass 3 for a single `ix` slab: Backward Y-FFT + Backward Z-C2R + Z/Y halos.
+    pub fn pass3_ix_from_planes(
+        &self,
+        ix: usize,
+        planes2_re: &[&[f32]],
+        planes2_im: &[&[f32]],
+        scr: &mut PmeWorkerScratchF32,
+        out_real_slab: &mut [f32],
+    ) {
+        let k = self.k;
+        let m = k / 2;
+        let half_m = m / 2;
+        let khp = self.kh_pad;
+        let sy = self.stride_y;
+        let zero_v = V8::zero();
+
+        for zb in 0..self.n_z_blocks {
+            let zoff = zb * 8;
+            let row = ix * khp + zoff;
+            for iy in 0..k {
+                scr.v_re[iy] = V8::from_slice(&planes2_re[iy][row..row + 8]);
+                scr.v_im[iy] = V8::from_slice(&planes2_im[iy][row..row + 8]);
+            }
+            self.plan_full.exec_v8::<false>(
+                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            );
+            for iy in 0..k {
+                let didx = iy * khp + zoff;
+                scr.v_re[iy].store_slice(&mut scr.slab_re[didx..didx + 8]);
+                scr.v_im[iy].store_slice(&mut scr.slab_im[didx..didx + 8]);
+            }
+        }
+
+        let mut iy0 = 0usize;
+        while iy0 < k {
+            let batch = if iy0 + 8 <= k { 8 } else { k - iy0 };
+            let mut dsts = [0usize; 8];
+            let mut inps = [0usize; 8];
+            for b in 0..batch {
+                dsts[b] = (iy0 + b) * sy;
+                inps[b] = (iy0 + b) * khp;
+            }
+            for b in batch..8 {
+                dsts[b] = dsts[0];
+                inps[b] = inps[0];
+            }
+            for zb in 0..self.n_z_blocks {
+                let zo = zb * 8;
+                let tre = V8::transpose8([
+                    V8::from_slice(&scr.slab_re[inps[0] + zo..inps[0] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[1] + zo..inps[1] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[2] + zo..inps[2] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[3] + zo..inps[3] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[4] + zo..inps[4] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[5] + zo..inps[5] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[6] + zo..inps[6] + zo + 8]),
+                    V8::from_slice(&scr.slab_re[inps[7] + zo..inps[7] + zo + 8]),
+                ]);
+                let tim = V8::transpose8([
+                    V8::from_slice(&scr.slab_im[inps[0] + zo..inps[0] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[1] + zo..inps[1] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[2] + zo..inps[2] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[3] + zo..inps[3] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[4] + zo..inps[4] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[5] + zo..inps[5] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[6] + zo..inps[6] + zo + 8]),
+                    V8::from_slice(&scr.slab_im[inps[7] + zo..inps[7] + zo + 8]),
+                ]);
+                for lane in 0..8 {
+                    scr.z_tmp_re[zo + lane] = tre[lane];
+                    scr.z_tmp_im[zo + lane] = tim[lane];
+                }
+            }
+            let x0 = scr.z_tmp_re[0]; let xm = scr.z_tmp_re[m];
+            scr.v_re[0] = x0.add(xm); scr.v_im[0] = x0.sub(xm);
+            for j in 1..=half_m {
+                let jp = m - j;
+                let pr = scr.z_tmp_re[j]; let pi = scr.z_tmp_im[j];
+                let qr = scr.z_tmp_re[jp]; let qi = zero_v.sub(scr.z_tmp_im[jp]);
+                let er = pr.add(qr); let ei = pi.add(qi);
+                let dr = pr.sub(qr); let di = pi.sub(qi);
+                let wr = V8::splat(self.r2c_cos[j]); let wi = V8::splat(self.r2c_sin[j]);
+                let or = dr.fmsub(wr, di.mul(wi));
+                let oi = dr.fmadd(wi, di.mul(wr));
+                scr.v_re[j] = er.sub(oi); scr.v_im[j] = ei.add(or);
+                scr.v_re[jp] = er.add(oi); scr.v_im[jp] = or.sub(ei);
+            }
+            self.plan_half.exec_v8::<false>(
+                &mut scr.v_re[..m], &mut scr.v_im[..m], &mut scr.v_wre[..m], &mut scr.v_wim[..m],
+            );
+            for p in m..(m + 4) {
+                scr.v_re[p] = zero_v; scr.v_im[p] = zero_v;
+            }
+            let mut c0 = 0usize;
+            while c0 < m {
+                let o = 2 * c0;
+                let tr = V8::transpose8([
+                    scr.v_re[c0], scr.v_im[c0],
+                    scr.v_re[c0 + 1], scr.v_im[c0 + 1],
+                    scr.v_re[c0 + 2], scr.v_im[c0 + 2],
+                    scr.v_re[c0 + 3], scr.v_im[c0 + 3],
+                ]);
+                for b in 0..batch {
+                    tr[b].store_slice(&mut out_real_slab[dsts[b] + o..dsts[b] + o + 8]);
+                }
+                c0 += 4;
+            }
+            for b in 0..batch {
+                let d = dsts[b];
+                out_real_slab[d + k] = out_real_slab[d];
+                out_real_slab[d + k + 1] = out_real_slab[d + 1];
+                out_real_slab[d + k + 2] = out_real_slab[d + 2];
+            }
+            iy0 += 8;
+        }
+        for dy in 0..3 {
+            let src = dy * sy;
+            let dst = (k + dy) * sy;
+            for iz in 0..(k + 3) {
+                out_real_slab[dst + iz] = out_real_slab[src + iz];
+            }
+        }
+    }
+
+    /// Gathers PME reciprocal force for one 8-atom cluster directly from `K` `ix`-slabs.
+    #[inline]
+    pub fn gather_cluster_from_slabs(
+        &self,
+        x: &F32x8,
+        y: &F32x8,
+        z: &F32x8,
+        q_arr: &F32x8,
+        real_slabs: &[&[f32]],
+        fx: &mut F32x8,
+        fy: &mut F32x8,
+        fz: &mut F32x8,
+    ) {
+        let k = self.k;
+        let kf = k as f32;
+        let inv_l_v = V8::splat((1.0 / self.box_len) as f32);
+        let kf_v = V8::splat(kf);
+        let kmax_v = V8::splat(kf - 1.0);
+        let one = V8::splat(1.0_f32);
+        let inv6 = V8::splat(1.0_f32 / 6.0_f32);
+        let c3 = V8::splat(3.0_f32);
+        let c4 = V8::splat(4.0_f32);
+        let c6 = V8::splat(6.0_f32);
+        let half = V8::splat(0.5_f32);
+        let c15 = V8::splat(1.5_f32);
+        let c2 = V8::splat(2.0_f32);
+
+        let mut w = [[[0.0_f32; 8]; 4]; 3];
+        let mut dw = [[[0.0_f32; 8]; 4]; 3];
+        let mut idx = [[0.0_f32; 8]; 3];
+        let coords = [V8::from_array(x.0), V8::from_array(y.0), V8::from_array(z.0)];
+        for d in 0..3 {
+            let s = coords[d].mul(inv_l_v);
+            let u = s.sub(s.floor()).mul(kf_v);
+            let i_f = u.floor().min(kmax_v);
+            let f = u.sub(i_f);
+            let om = one.sub(f);
+            let f2 = f.mul(f);
+            let om2 = om.mul(om);
+            w[d][0] = inv6.mul(om2).mul(om).to_array();
+            w[d][1] = inv6.mul(c3.fmsub(f, c6).fmadd(f2, c4)).to_array();
+            w[d][2] = inv6.mul(c3.sub(c3.mul(f)).fmadd(f, c3).fmadd(f, one)).to_array();
+            w[d][3] = inv6.mul(f2).mul(f).to_array();
+            dw[d][0] = V8::zero().sub(half.mul(om2)).to_array();
+            dw[d][1] = c15.fmsub(f2, c2.mul(f)).to_array();
+            dw[d][2] = c15.fnmadd(f2, f.add(half)).to_array();
+            dw[d][3] = half.mul(f2).to_array();
+            idx[d] = i_f.to_array();
+        }
+
+        let scale = (k as f32) * ((1.0 / self.box_len) as f32);
+        let sy = self.stride_y;
+        for lane in 0..8 {
+            let q = q_arr.0[lane];
+            if q == 0.0_f32 {
+                continue;
+            }
+            let ix0 = idx[0][lane] as usize;
+            let yz0 = (idx[1][lane] as usize) * sy + (idx[2][lane] as usize);
+            let wz = F4::from_array([w[2][0][lane], w[2][1][lane], w[2][2][lane], w[2][3][lane]]);
+            let dwz = F4::from_array([dw[2][0][lane], dw[2][1][lane], dw[2][2][lane], dw[2][3][lane]]);
+            let wy = [
+                F4::splat(w[1][0][lane]), F4::splat(w[1][1][lane]),
+                F4::splat(w[1][2][lane]), F4::splat(w[1][3][lane]),
+            ];
+            let dwy = [
+                F4::splat(dw[1][0][lane]), F4::splat(dw[1][1][lane]),
+                F4::splat(dw[1][2][lane]), F4::splat(dw[1][3][lane]),
+            ];
+            let mut fxv = F4::zero();
+            let mut fyv = F4::zero();
+            let mut fzv = F4::zero();
+            for a in 0..4 {
+                let ix_a = if ix0 + a < k { ix0 + a } else { ix0 + a - k };
+                let slab = real_slabs[ix_a];
+                let p0 = F4::from_slice(&slab[yz0..yz0 + 4]);
+                let p1 = F4::from_slice(&slab[yz0 + sy..yz0 + sy + 4]);
+                let p2 = F4::from_slice(&slab[yz0 + 2 * sy..yz0 + 2 * sy + 4]);
+                let p3 = F4::from_slice(&slab[yz0 + 3 * sy..yz0 + 3 * sy + 4]);
+                let s_a = wy[3].fmadd(p3, wy[2].fmadd(p2, wy[1].fmadd(p1, wy[0].mul(p0))));
+                let d_a = dwy[3].fmadd(p3, dwy[2].fmadd(p2, dwy[1].fmadd(p1, dwy[0].mul(p0))));
+                let wxa = F4::splat(w[0][a][lane]);
+                fxv = F4::splat(dw[0][a][lane]).fmadd(s_a, fxv);
+                fyv = wxa.fmadd(d_a, fyv);
+                fzv = wxa.fmadd(s_a, fzv);
+            }
+            let fac = -q * scale;
+            fx.0[lane] += fac * fxv.mul(wz).reduce_sum();
+            fy.0[lane] += fac * fyv.mul(wz).reduce_sum();
+            fz.0[lane] += fac * fzv.mul(dwz).reduce_sum();
+        }
+    }
+}
+
+/// Per-thread scratch buffers for lock-free multi-core `PmeGridF32` evaluation.
+pub struct PmeWorkerScratchF32 {
+    pub real_grid: Vec<f32>,
+    pub real_slab: Vec<f32>,
+    pub slab_re: Vec<f32>,
+    pub slab_im: Vec<f32>,
+    pub v_re: Vec<V8>,
+    pub v_im: Vec<V8>,
+    pub v_wre: Vec<V8>,
+    pub v_wim: Vec<V8>,
+    pub z_tmp_re: Vec<V8>,
+    pub z_tmp_im: Vec<V8>,
 }
 
 #[cfg(test)]

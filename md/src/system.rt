@@ -302,7 +302,7 @@ impl System {
                 → length s.positions ≡ 4 * cells_per_side * cells_per_side * cells_per_side
         }
     {
-        if cells_per_side == 0 || cells_per_side > 16 {
+        if cells_per_side == 0 || cells_per_side > 32 {
             return Err(ParamsError::InvalidCells);
         }
         if !(density.is_finite() && density > 0.0) {

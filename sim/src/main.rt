@@ -59,6 +59,7 @@ struct Config {
     pme_alpha: Option<f64>,
     pme_grid: Option<usize>,
     pme_rtol: f64,
+    threads: usize,
 }
 
 impl Config {
@@ -99,6 +100,7 @@ impl Config {
             pme_alpha: None,
             pme_grid: None,
             pme_rtol: DEFAULT_PME_RTOL,
+            threads: 1,
         }
     }
 }
@@ -110,7 +112,7 @@ fn usage() {
     eprintln!("                    flexible:     spcfw | spce-flex | tip3p-flex");
     eprintln!("  --molecules-side N Water cubic lattice side (default: 8 -> 512 waters / 1536 atoms)");
     eprintln!("  --cutoff RC       Nonbonded cutoff (default: 0.9 nm for water, 2.5 for reduced LJ)");
-    eprintln!("  --cells N         FCC cells per side for LJ, N in 1..=16 (default: 3 -> 108 atoms)");
+    eprintln!("  --cells N         FCC cells per side for LJ, N in 1..=32 (default: 3 -> 108 atoms)");
     eprintln!("  --density RHO     Reduced rho* (default: 0.8) or water g/cm^3 (default: 0.997)");
     eprintln!("  --temp T          Target temperature T* (default: 1.0) or K (default: 300.0)");
     eprintln!("  --dt DT           Timestep dt* (0.005) or ps (0.002 rigid / 0.0005 flex water)");
@@ -134,6 +136,7 @@ fn usage() {
     eprintln!("  --pme-alpha A     Override Ewald splitting parameter alpha");
     eprintln!("  --pme-grid K      Override cubic PME grid size K (rounded to smooth even)");
     eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
+    eprintln!("  --threads N       Worker threads for cluster engines (default: 1, 0 = auto)");
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -224,6 +227,7 @@ fn parse_args() -> Result<Config, String> {
             "--pme-alpha" => cfg.pme_alpha = Some(val.parse().map_err(|_| format!("invalid --pme-alpha: {val}"))?),
             "--pme-grid" => cfg.pme_grid = Some(val.parse().map_err(|_| format!("invalid --pme-grid: {val}"))?),
             "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| format!("invalid --pme-rtol: {val}"))?,
+            "--threads" => cfg.threads = val.parse().map_err(|_| format!("invalid --threads: {val}"))?,
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
@@ -239,6 +243,11 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
         if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
         if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
+    }
+    if cfg.threads == 0 {
+        cfg.threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
     }
     if cfg.print_every == 0 {
         cfg.print_every = 1;
@@ -595,7 +604,7 @@ fn main() {
             let mut max_abs_de = 0.0_f64;
             while done < cfg.prod_steps {
                 let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-                m_last = cl.run_nve(chunk);
+                m_last = cl.run_nve_parallel(chunk, cfg.threads);
                 done += chunk;
                 let de = (m_last.total_energy - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
@@ -618,8 +627,8 @@ fn main() {
                     elapsed_s,
                 );
                 println!(
-                    "# ClusterF32 4x8: outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
-                    st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
+                    "# ClusterF32 4x8: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
+                    cfg.threads, st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
                     st.n_clusters, st.skin_outer, st.skin_inner,
                 );
             }
@@ -636,7 +645,7 @@ fn main() {
             let mut max_abs_de = 0.0_f64;
             while done < cfg.prod_steps {
                 let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-                m_last = cl.run_nve(chunk);
+                m_last = cl.run_nve_parallel(chunk, cfg.threads);
                 done += chunk;
                 let de = (m_last.total_energy - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
@@ -659,8 +668,8 @@ fn main() {
                     elapsed_s,
                 );
                 println!(
-                    "# ClusterF64 4x4: outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
-                    st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
+                    "# ClusterF64 4x4: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
+                    cfg.threads, st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
                     st.n_clusters, st.skin_outer, st.skin_inner,
                 );
             }

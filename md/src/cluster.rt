@@ -17,7 +17,7 @@
 use crate::params::SimParams;
 use crate::pme::{
     ewald_fcorr_v4, ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
-    PmeParams,
+    PmeParams, PmeWorkerScratchF32,
 };
 use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
@@ -26,6 +26,69 @@ use crate::topology::{
     settle_velocities_one, SettleParams, Topology,
 };
 use crate::vec3::{Vec3, ZERO};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
+
+/// Low-latency (~0.4 us) zero-`unsafe` sense-reversing spin-barrier for multi-core MD steps.
+struct SpinBarrier {
+    n: usize,
+    count: AtomicUsize,
+    epoch: AtomicUsize,
+}
+
+impl SpinBarrier {
+    fn new(n: usize) -> SpinBarrier {
+        SpinBarrier {
+            n,
+            count: AtomicUsize::new(0),
+            epoch: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        let ep = self.epoch.load(Ordering::Acquire);
+        if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.count.store(0, Ordering::Release);
+            self.epoch.fetch_add(1, Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.epoch.load(Ordering::Acquire) == ep {
+                if spins < 4000 {
+                    core::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+struct WorkerBufF32 {
+    fx: Vec<F32x8>,
+    fy: Vec<F32x8>,
+    fz: Vec<F32x8>,
+    inner_slabs: Vec<(u32, u8, u32, u32)>,
+    inner_j: Vec<u32>,
+    outer_slabs_tmp: Vec<(u32, u8, u32, u32)>,
+    outer_j_tmp: Vec<u32>,
+    reb_excl_tiles: Vec<(u32, u8, u32, u32)>,
+    b0: Vec<Vec<u32>>,
+    b1: Vec<Vec<u32>>,
+    settle_pos_out: Vec<(usize, [f32; 6])>,
+    settle_vel_out: Vec<(usize, [f32; 3])>,
+}
+
+struct WorkerBufF64 {
+    fx: Vec<F64x4>,
+    fy: Vec<F64x4>,
+    fz: Vec<F64x4>,
+    inner_slabs: Vec<(u32, u8, u32, u32)>,
+    inner_j: Vec<u32>,
+    outer_slabs_tmp: Vec<(u32, u8, u32, u32)>,
+    outer_j_tmp: Vec<u32>,
+}
 
 pub const DEFAULT_SKIN_OUTER: f64 = 1.15;
 pub const DEFAULT_SKIN_INNER: f64 = 0.25;
@@ -422,15 +485,13 @@ impl ClusterSystemF32 {
         out
     }
 
-    fn rebuild_outer(&mut self) {
+    /// Unpacks wrapped atoms into `tmp_*`, sorts columns, builds 8-wide clusters/AABBs/`self_mask`,
+    /// and returns `(ncx, ncy, d_col, multi_z_shift)` ready for parallel column-pair AABB scanning.
+    fn rebuild_clusters_only(&mut self) -> (usize, usize, isize, bool) {
         let l = self.params.box_len as f32;
         let inv_l = 1.0_f32 / l;
-        self.tmp_px.clear();
-        self.tmp_py.clear();
-        self.tmp_pz.clear();
-        self.tmp_vx.clear();
-        self.tmp_vy.clear();
-        self.tmp_vz.clear();
+        self.tmp_px.clear(); self.tmp_py.clear(); self.tmp_pz.clear();
+        self.tmp_vx.clear(); self.tmp_vy.clear(); self.tmp_vz.clear();
         self.tmp_q.clear();
         self.tmp_mass.clear();
         self.tmp_atype.clear();
@@ -476,10 +537,20 @@ impl ClusterSystemF32 {
                 }
             }
         }
-        self.rebuild_outer_from_tmp();
+        self.rebuild_clusters_from_tmp()
+    }
+
+    fn rebuild_outer(&mut self) {
+        let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_only();
+        self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
     }
 
     fn rebuild_outer_from_tmp(&mut self) {
+        let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_from_tmp();
+        self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
+    }
+
+    fn rebuild_clusters_from_tmp(&mut self) -> (usize, usize, isize, bool) {
         let l = self.params.box_len as f32;
         let n = self.tmp_px.len();
 
@@ -714,10 +785,8 @@ impl ClusterSystemF32 {
         self.fy.resize(self.n_jclusters, F32x8([0.0; 8]));
         self.fz.resize(self.n_jclusters, F32x8([0.0; 8]));
 
-        // 8-wide SIMD column-AABB outer list builder.
+        // Compute column-search parameters for outer list building.
         let r_outer = (self.params.cutoff + self.skin_outer) as f32;
-        let r_outer_sq = r_outer * r_outer;
-        let half_l = 0.5 * l;
         let col_w = l / (ncx as f32);
         let mut d_col = (r_outer / col_w).ceil() as isize;
         let max_d = (ncx as isize) - 1;
@@ -732,6 +801,20 @@ impl ClusterSystemF32 {
             if span > max_z_span { max_z_span = span; }
         }
         let multi_z_shift = 2.0 * (r_outer + max_z_span) >= l;
+        (ncx, ncy, d_col, multi_z_shift)
+    }
+
+    fn rebuild_outer_pairs_serial(&mut self, ncx: usize, ncy: usize, d_col: isize, multi_z_shift: bool) {
+        let l = self.params.box_len as f32;
+        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
+        let r_outer_sq = r_outer * r_outer;
+        let half_l = 0.5 * l;
+        let col_w = l / (ncx as f32);
+        let water_lj = self.water_lj;
+        let has_excl = match self.topology.as_ref() {
+            Some(t) => t.has_exclusions(),
+            None => false,
+        };
 
         let r_outer_sq_v = V8::splat(r_outer_sq);
         let zero_v = V8::zero();
@@ -956,7 +1039,7 @@ impl ClusterSystemF32 {
                                         let dx = (i0x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i0x1).max(0.0);
                                         let dy = (i0y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i0y1).max(0.0);
                                         let dz = (i0z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i0z1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz >= 0.25_f32 {
+                                        if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
                                             self.outer_j.push(jc_j_u);
                                             continue;
                                         }
@@ -1008,7 +1091,7 @@ impl ClusterSystemF32 {
                                         let dx = (i1x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i1x1).max(0.0);
                                         let dy = (i1y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i1y1).max(0.0);
                                         let dz = (i1z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i1z1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz >= 0.25_f32 {
+                                        if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
                                             self.outer_j.push(jc_j_u);
                                             continue;
                                         }
@@ -2686,6 +2769,1987 @@ impl ClusterSystemF32 {
         }
         self.metrics()
     }
+
+    // -------------------------------------------------------------------------
+    // Multi-Core Parallel Execution (`std::thread::scope` + SpinBarrier, zero unsafe)
+    // -------------------------------------------------------------------------
+
+    fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool>(
+        &self,
+        jc_start: usize,
+        jc_end: usize,
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        let rc2_v = V8::splat(self.rc2);
+        let c6_v = V8::splat(self.c6);
+        let c12_v = V8::splat(self.c12);
+        let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let ke_v = V8::splat(self.coul_ke);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
+        let use_smask = !self.self_mask.is_empty();
+
+        for jc in jc_start..jc_end {
+            let x = V8::from_array(self.x[jc].0);
+            let y = V8::from_array(self.y[jc].0);
+            let z = V8::from_array(self.z[jc].0);
+            let q = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
+            let q_ke = if COUL { q.mul(ke_v) } else { zero_v };
+            let c6j = if WATER_LJ { V8::from_array(self.c6_j[jc].0) } else { c6_v };
+            let c12j = if WATER_LJ { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+            let lj_is_o = if WATER_LJ { c6j.gt(zero_v) } else { rc2_v.gt(zero_v) };
+            let sm = if use_smask { self.self_mask[jc] } else { [0xFFu8; 4] };
+            let mut fx = V8::from_array(out_fx[jc].0);
+            let mut fy = V8::from_array(out_fy[jc].0);
+            let mut fz = V8::from_array(out_fz[jc].0);
+
+            macro_rules! self_rot_p {
+                ($k:literal, $mi:expr) => {
+                    let dx = x.sub(x.rotate_left::<$k>());
+                    let dy = y.sub(y.rotate_left::<$k>());
+                    let dz = z.sub(z.rotate_left::<$k>());
+                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                    let mask = if use_smask {
+                        r2.lt(rc2_v).and(M8::from_u8(sm[$mi]))
+                    } else {
+                        r2.lt(rc2_v)
+                    };
+                    let fs = if COUL {
+                        let inv_r = r2.rsqrt();
+                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        let fs_lj = if WATER_LJ {
+                            let oo_mask = lj_is_o.and(c6j.rotate_left::<$k>().gt(zero_v));
+                            oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
+                        } else {
+                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                        };
+                        let qij = q_ke.mul(q.rotate_left::<$k>());
+                        let v = r2.mul(a2_16_v).min(one_v);
+                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                        fs_lj.add(mask.mask_zero(qij.mul(fc)))
+                    } else {
+                        let inv_r2 = mask.mask_zero(r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    };
+                    let dfx = dx.mul(fs);
+                    let dfy = dy.mul(fs);
+                    let dfz = dz.mul(fs);
+                    fx = fx.add(dfx.sub(dfx.rotate_right::<$k>()));
+                    fy = fy.add(dfy.sub(dfy.rotate_right::<$k>()));
+                    fz = fz.add(dfz.sub(dfz.rotate_right::<$k>()));
+                };
+            }
+            self_rot_p!(1, 0);
+            self_rot_p!(2, 1);
+            self_rot_p!(3, 2);
+            {
+                let dx = x.sub(x.rotate_left::<4>());
+                let dy = y.sub(y.rotate_left::<4>());
+                let dz = z.sub(z.rotate_left::<4>());
+                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                let mask = if use_smask {
+                    r2.lt(rc2_v).and(M8::from_u8(sm[3]))
+                } else {
+                    r2.lt(rc2_v)
+                };
+                let fs = if COUL {
+                    let inv_r = r2.rsqrt();
+                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    let fs_lj = if WATER_LJ {
+                        let oo_mask = lj_is_o.and(c6j.rotate_left::<4>().gt(zero_v));
+                        oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
+                    } else {
+                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                    };
+                    let qij = q_ke.mul(q.rotate_left::<4>());
+                    let v = r2.mul(a2_16_v).min(one_v);
+                    let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                    fs_lj.add(mask.mask_zero(qij.mul(fc)))
+                } else {
+                    let inv_r2 = mask.mask_zero(r2.rcp());
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                };
+                fx = dx.fmadd(fs, fx);
+                fy = dy.fmadd(fs, fy);
+                fz = dz.fmadd(fs, fz);
+            }
+            out_fx[jc] = F32x8(fx.to_array());
+            out_fy[jc] = F32x8(fy.to_array());
+            out_fz[jc] = F32x8(fz.to_array());
+        }
+    }
+
+    fn kernel_inter_range_into<const COUL: bool, const WATER_LJ: bool>(
+        &self,
+        s_start: usize,
+        s_end: usize,
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        let rc2_v = V8::splat(self.rc2);
+        let c6_v = V8::splat(self.c6);
+        let c12_v = V8::splat(self.c12);
+        let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
+
+        for s_idx in s_start..s_end {
+            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
+            let ci = ci_u as usize;
+            let jc_i = ci >> 1;
+            let off = (ci & 1) << 2;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xi0 = self.x[jc_i].0[off + 0] + sx;
+            let xi1 = self.x[jc_i].0[off + 1] + sx;
+            let xi2 = self.x[jc_i].0[off + 2] + sx;
+            let xi3 = self.x[jc_i].0[off + 3] + sx;
+            let yi0 = self.y[jc_i].0[off + 0] + sy;
+            let yi1 = self.y[jc_i].0[off + 1] + sy;
+            let yi2 = self.y[jc_i].0[off + 2] + sy;
+            let yi3 = self.y[jc_i].0[off + 3] + sy;
+            let zi0 = self.z[jc_i].0[off + 0] + sz;
+            let zi1 = self.z[jc_i].0[off + 1] + sz;
+            let zi2 = self.z[jc_i].0[off + 2] + sz;
+            let zi3 = self.z[jc_i].0[off + 3] + sz;
+            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
+            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
+            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
+            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
+
+            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+            macro_rules! run_mt_slab {
+                ($n_lj:expr) => {
+                    for p in (js as usize)..(je as usize) {
+                        let jc = self.inner_j[p] as usize;
+                        let xj = V8::from_array(self.x[jc].0);
+                        let yj = V8::from_array(self.y[jc].0);
+                        let zj = V8::from_array(self.z[jc].0);
+
+                        if COUL {
+                            let dx0 = V8::splat(xi0).sub(xj);
+                            let dy0 = V8::splat(yi0).sub(yj);
+                            let dz0 = V8::splat(zi0).sub(zj);
+                            let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
+                            let dx1 = V8::splat(xi1).sub(xj);
+                            let dy1 = V8::splat(yi1).sub(yj);
+                            let dz1 = V8::splat(zi1).sub(zj);
+                            let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
+                            let dx2 = V8::splat(xi2).sub(xj);
+                            let dy2 = V8::splat(yi2).sub(yj);
+                            let dz2 = V8::splat(zi2).sub(zj);
+                            let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
+                            let dx3 = V8::splat(xi3).sub(xj);
+                            let dy3 = V8::splat(yi3).sub(yj);
+                            let dz3 = V8::splat(zi3).sub(zj);
+                            let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
+                            if !r2_0.min(r2_1).min(r2_2.min(r2_3)).lt(rc2_v).any() {
+                                continue;
+                            }
+                            let qj = V8::from_array(self.q[jc].0);
+                            let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
+                            let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+                            let mut fxj = V8::from_array(out_fx[jc].0);
+                            let mut fyj = V8::from_array(out_fy[jc].0);
+                            let mut fzj = V8::from_array(out_fz[jc].0);
+
+                            macro_rules! fin_c {
+                                ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                    let mask = $r2.lt(rc2_v);
+                                    let inv_r = $r2.rsqrt();
+                                    let v = $r2.mul(a2_16_v).min(one_v);
+                                    let fs = if !WATER_LJ || $do_lj {
+                                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                                        let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
+                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                                    } else {
+                                        let inv_r2 = inv_r.mul(inv_r);
+                                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                                        mask.mask_zero($qi.mul(qj).mul(fc))
+                                    };
+                                    $fxi = $dx.fmadd(fs, $fxi);
+                                    $fyi = $dy.fmadd(fs, $fyi);
+                                    $fzi = $dz.fmadd(fs, $fzi);
+                                    fxj = $dx.fnmadd(fs, fxj);
+                                    fyj = $dy.fnmadd(fs, fyj);
+                                    fzj = $dz.fnmadd(fs, fzj);
+                                };
+                            }
+                            fin_c!(dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
+                            fin_c!(dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
+                            fin_c!(dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
+                            fin_c!(dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
+                            out_fx[jc] = F32x8(fxj.to_array());
+                            out_fy[jc] = F32x8(fyj.to_array());
+                            out_fz[jc] = F32x8(fzj.to_array());
+                        } else {
+                            let mut fxj = V8::from_array(out_fx[jc].0);
+                            let mut fyj = V8::from_array(out_fy[jc].0);
+                            let mut fzj = V8::from_array(out_fz[jc].0);
+                            macro_rules! fin_lj {
+                                ($xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                    let dx = V8::splat($xi).sub(xj);
+                                    let dy = V8::splat($yi).sub(yj);
+                                    let dz = V8::splat($zi).sub(zj);
+                                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                                    let mask = r2.lt(rc2_v);
+                                    let inv_r2 = mask.mask_zero(r2.rcp());
+                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                    let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                                    $fxi = dx.fmadd(fs, $fxi);
+                                    $fyi = dy.fmadd(fs, $fyi);
+                                    $fzi = dz.fmadd(fs, $fzi);
+                                    fxj = dx.fnmadd(fs, fxj);
+                                    fyj = dy.fnmadd(fs, fyj);
+                                    fzj = dz.fnmadd(fs, fzj);
+                                };
+                            }
+                            fin_lj!(xi0, yi0, zi0, fxi0, fyi0, fzi0);
+                            fin_lj!(xi1, yi1, zi1, fxi1, fyi1, fzi1);
+                            fin_lj!(xi2, yi2, zi2, fxi2, fyi2, fzi2);
+                            fin_lj!(xi3, yi3, zi3, fxi3, fyi3, fzi3);
+                            out_fx[jc] = F32x8(fxj.to_array());
+                            out_fy[jc] = F32x8(fyj.to_array());
+                            out_fz[jc] = F32x8(fzj.to_array());
+                        }
+                    }
+                };
+            }
+
+            if WATER_LJ {
+                match self.i_n_lj[ci] {
+                    0 => { run_mt_slab!(0); }
+                    1 => { run_mt_slab!(1); }
+                    2 => { run_mt_slab!(2); }
+                    3 => { run_mt_slab!(3); }
+                    _ => { run_mt_slab!(4); }
+                }
+            } else {
+                run_mt_slab!(4);
+            }
+
+            let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
+            let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
+            let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
+            for a in 0..4 {
+                out_fx[jc_i].0[off + a] += sx4[a];
+                out_fy[jc_i].0[off + a] += sy4[a];
+                out_fz[jc_i].0[off + a] += sz4[a];
+            }
+        }
+    }
+
+    fn kernel_prune_range_into<const COUL: bool, const WATER_LJ: bool>(
+        &self,
+        s_start: usize,
+        s_end: usize,
+        compact_outer: bool,
+        w: &mut WorkerBufF32,
+    ) {
+        let r_inner = (self.params.cutoff + self.skin_inner) as f32;
+        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
+        let rc2_v = V8::splat(self.rc2);
+        let r_in2_v = V8::splat(r_inner * r_inner);
+        let r_out2_v = V8::splat(r_outer * r_outer);
+        let c6_v = V8::splat(self.c6);
+        let c12_v = V8::splat(self.c12);
+        let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
+
+        for s_idx in s_start..s_end {
+            let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
+            let ci = ci_u as usize;
+            let jc_i = ci >> 1;
+            let off = (ci & 1) << 2;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xi0 = self.x[jc_i].0[off + 0] + sx;
+            let xi1 = self.x[jc_i].0[off + 1] + sx;
+            let xi2 = self.x[jc_i].0[off + 2] + sx;
+            let xi3 = self.x[jc_i].0[off + 3] + sx;
+            let yi0 = self.y[jc_i].0[off + 0] + sy;
+            let yi1 = self.y[jc_i].0[off + 1] + sy;
+            let yi2 = self.y[jc_i].0[off + 2] + sy;
+            let yi3 = self.y[jc_i].0[off + 3] + sy;
+            let zi0 = self.z[jc_i].0[off + 0] + sz;
+            let zi1 = self.z[jc_i].0[off + 1] + sz;
+            let zi2 = self.z[jc_i].0[off + 2] + sz;
+            let zi3 = self.z[jc_i].0[off + 3] + sz;
+            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
+            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
+            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
+            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
+
+            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+            let in_start = w.inner_j.len() as u32;
+            let out_start = w.outer_j_tmp.len() as u32;
+
+            macro_rules! run_mt_prune {
+                ($n_lj:expr) => {
+                    for p in (js as usize)..(je as usize) {
+                        let jc_u = self.outer_j[p];
+                        let jc = jc_u as usize;
+                        let xj = V8::from_array(self.x[jc].0);
+                        let yj = V8::from_array(self.y[jc].0);
+                        let zj = V8::from_array(self.z[jc].0);
+
+                        let dx0 = V8::splat(xi0).sub(xj);
+                        let dy0 = V8::splat(yi0).sub(yj);
+                        let dz0 = V8::splat(zi0).sub(zj);
+                        let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
+                        let dx1 = V8::splat(xi1).sub(xj);
+                        let dy1 = V8::splat(yi1).sub(yj);
+                        let dz1 = V8::splat(zi1).sub(zj);
+                        let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
+                        let dx2 = V8::splat(xi2).sub(xj);
+                        let dy2 = V8::splat(yi2).sub(yj);
+                        let dz2 = V8::splat(zi2).sub(zj);
+                        let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
+                        let dx3 = V8::splat(xi3).sub(xj);
+                        let dy3 = V8::splat(yi3).sub(yj);
+                        let dz3 = V8::splat(zi3).sub(zj);
+                        let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
+
+                        let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
+                        if compact_outer {
+                            if min_r2.lt(r_out2_v).any() {
+                                w.outer_j_tmp.push(jc_u);
+                            } else {
+                                continue;
+                            }
+                        }
+                        if min_r2.lt(r_in2_v).any() {
+                            w.inner_j.push(jc_u);
+                            if min_r2.lt(rc2_v).any() {
+                                let qj = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
+                                let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
+                                let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+                                let mut fxj = V8::from_array(w.fx[jc].0);
+                                let mut fyj = V8::from_array(w.fy[jc].0);
+                                let mut fzj = V8::from_array(w.fz[jc].0);
+
+                                macro_rules! fin_p {
+                                    ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                        let mask = $r2.lt(rc2_v);
+                                        let fs = if COUL {
+                                            let inv_r = $r2.rsqrt();
+                                            let v = $r2.mul(a2_16_v).min(one_v);
+                                            if !WATER_LJ || $do_lj {
+                                                let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                                let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                                                let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
+                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                                            } else {
+                                                let inv_r2 = inv_r.mul(inv_r);
+                                                let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                                                mask.mask_zero($qi.mul(qj).mul(fc))
+                                            }
+                                        } else {
+                                            let inv_r2 = mask.mask_zero($r2.rcp());
+                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                        };
+                                        $fxi = $dx.fmadd(fs, $fxi);
+                                        $fyi = $dy.fmadd(fs, $fyi);
+                                        $fzi = $dz.fmadd(fs, $fzi);
+                                        fxj = $dx.fnmadd(fs, fxj);
+                                        fyj = $dy.fnmadd(fs, fyj);
+                                        fzj = $dz.fnmadd(fs, fzj);
+                                    };
+                                }
+                                fin_p!(dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
+                                fin_p!(dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
+                                fin_p!(dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
+                                fin_p!(dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
+                                w.fx[jc] = F32x8(fxj.to_array());
+                                w.fy[jc] = F32x8(fyj.to_array());
+                                w.fz[jc] = F32x8(fzj.to_array());
+                            }
+                        }
+                    }
+                };
+            }
+
+            if WATER_LJ {
+                match self.i_n_lj[ci] {
+                    0 => { run_mt_prune!(0); }
+                    1 => { run_mt_prune!(1); }
+                    2 => { run_mt_prune!(2); }
+                    3 => { run_mt_prune!(3); }
+                    _ => { run_mt_prune!(4); }
+                }
+            } else {
+                run_mt_prune!(4);
+            }
+
+            let in_end = w.inner_j.len() as u32;
+            if in_end > in_start {
+                w.inner_slabs.push((ci_u, sh_u, in_start, in_end));
+                let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
+                let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
+                let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
+                for a in 0..4 {
+                    w.fx[jc_i].0[off + a] += sx4[a];
+                    w.fy[jc_i].0[off + a] += sy4[a];
+                    w.fz[jc_i].0[off + a] += sz4[a];
+                }
+            }
+            if compact_outer {
+                let out_end = w.outer_j_tmp.len() as u32;
+                if out_end > out_start {
+                    w.outer_slabs_tmp.push((ci_u, sh_u, out_start, out_end));
+                }
+            }
+        }
+    }
+
+    fn kernel_excl_tiles_range_into(
+        &self,
+        t_start: usize,
+        t_end: usize,
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        let rc2_v = V8::splat(self.rc2);
+        let zero_v = V8::zero();
+        let one_v = V8::splat(1.0_f32);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let a3_v = V8::splat(self.alpha3);
+        let lj_tid = self.lj_type_id;
+        let water_lj = self.water_lj;
+        let has_coul = self.has_coulomb;
+
+        for idx in t_start..t_end {
+            let (ci_u, sh_u, jc_u, m32) = self.excl_tiles[idx];
+            let ci = ci_u as usize;
+            let jc_i = ci >> 1;
+            let off = (ci & 1) << 2;
+            let jc = jc_u as usize;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xj = V8::from_array(self.x[jc].0);
+            let yj = V8::from_array(self.y[jc].0);
+            let zj = V8::from_array(self.z[jc].0);
+            let qj = if has_coul { V8::from_array(self.q[jc].0) } else { zero_v };
+            let c6j = V8::from_array(self.c6_j[jc].0);
+            let c12j = V8::from_array(self.c12_j[jc].0);
+            let mut fxj = V8::from_array(out_fx[jc].0);
+            let mut fyj = V8::from_array(out_fy[jc].0);
+            let mut fzj = V8::from_array(out_fz[jc].0);
+
+            for a in 0..4usize {
+                let row_bits = ((m32 >> (a * 8)) & 0xFF) as u8;
+                if row_bits == 0 {
+                    continue;
+                }
+                let dx = V8::splat(self.x[jc_i].0[off + a] + sx).sub(xj);
+                let dy = V8::splat(self.y[jc_i].0[off + a] + sy).sub(yj);
+                let dz = V8::splat(self.z[jc_i].0[off + a] + sz).sub(zj);
+                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                let mask = r2.lt(rc2_v).and(M8::from_u8(row_bits));
+                if !mask.any() {
+                    continue;
+                }
+                let has_lj_i = !water_lj || self.atype[jc_i][off + a] == lj_tid;
+                let fs = if has_coul {
+                    let inv_r = r2.rsqrt();
+                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                    let v = r2.mul(a2_16_v).min(one_v);
+                    let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                    let qi = V8::splat(self.q[jc_i].0[off + a] * self.coul_ke);
+                    let fs_coul = mask.mask_zero(qi.mul(qj).mul(fc));
+                    if has_lj_i {
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                    } else {
+                        fs_coul
+                    }
+                } else {
+                    let inv_r2 = mask.mask_zero(r2.rcp());
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                };
+                out_fx[jc_i].0[off + a] += dx.mul(fs).reduce_sum();
+                out_fy[jc_i].0[off + a] += dy.mul(fs).reduce_sum();
+                out_fz[jc_i].0[off + a] += dz.mul(fs).reduce_sum();
+                fxj = dx.fnmadd(fs, fxj);
+                fyj = dy.fnmadd(fs, fyj);
+                fzj = dz.fnmadd(fs, fzj);
+            }
+            out_fx[jc] = F32x8(fxj.to_array());
+            out_fy[jc] = F32x8(fyj.to_array());
+            out_fz[jc] = F32x8(fzj.to_array());
+        }
+    }
+
+    fn eval_bonded_exclusions_slice_into(
+        &self,
+        tid: usize,
+        nt: usize,
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        let box_len = self.params.box_len;
+        let l_v = V8::splat(box_len as f32);
+        let inv_l_v = V8::splat((1.0 / box_len) as f32);
+        let neg_ke_a3_v = V8::splat(-self.coul_ke * self.alpha3);
+        let a2_16_v = V8::splat(self.alpha2_div16);
+        let one_v = V8::splat(1.0_f32);
+        let half_v = V8::splat(0.5_f32);
+
+        if let Some(topo) = self.topology.as_ref() {
+            let nb = topo.bonds.len();
+            let bs = nb * tid / nt;
+            let be = nb * (tid + 1) / nt;
+            for b in &topo.bonds[bs..be] {
+                let si = self.atom_slot[b.i];
+                let sj = self.atom_slot[b.j];
+                let (ci, li) = (si >> 3, si & 7);
+                let (cj, lj) = (sj >> 3, sj & 7);
+                let dr = Vec3::new(
+                    (self.x[ci].0[li] - self.x[cj].0[lj]) as f64,
+                    (self.y[ci].0[li] - self.y[cj].0[lj]) as f64,
+                    (self.z[ci].0[li] - self.z[cj].0[lj]) as f64,
+                )
+                .min_image(box_len);
+                let ev = eval_bond(dr, b.r0, b.kb);
+                out_fx[ci].0[li] += ev.force.x as f32; out_fy[ci].0[li] += ev.force.y as f32; out_fz[ci].0[li] += ev.force.z as f32;
+                out_fx[cj].0[lj] -= ev.force.x as f32; out_fy[cj].0[lj] -= ev.force.y as f32; out_fz[cj].0[lj] -= ev.force.z as f32;
+            }
+            let na = topo.angles.len();
+            let a_s = na * tid / nt;
+            let a_e = na * (tid + 1) / nt;
+            for a in &topo.angles[a_s..a_e] {
+                let si = self.atom_slot[a.i];
+                let sj = self.atom_slot[a.j];
+                let sk = self.atom_slot[a.k];
+                let (ci, li) = (si >> 3, si & 7);
+                let (cj, lj) = (sj >> 3, sj & 7);
+                let (ck, lk) = (sk >> 3, sk & 7);
+                let u = Vec3::new(
+                    (self.x[ci].0[li] - self.x[cj].0[lj]) as f64,
+                    (self.y[ci].0[li] - self.y[cj].0[lj]) as f64,
+                    (self.z[ci].0[li] - self.z[cj].0[lj]) as f64,
+                )
+                .min_image(box_len);
+                let v = Vec3::new(
+                    (self.x[ck].0[lk] - self.x[cj].0[lj]) as f64,
+                    (self.y[ck].0[lk] - self.y[cj].0[lj]) as f64,
+                    (self.z[ck].0[lk] - self.z[cj].0[lj]) as f64,
+                )
+                .min_image(box_len);
+                let (fi, fj, fk, _) = eval_angle(u, v, a.theta0, a.ktheta);
+                out_fx[ci].0[li] += fi.x as f32; out_fy[ci].0[li] += fi.y as f32; out_fz[ci].0[li] += fi.z as f32;
+                out_fx[cj].0[lj] += fj.x as f32; out_fy[cj].0[lj] += fj.y as f32; out_fz[cj].0[lj] += fj.z as f32;
+                out_fx[ck].0[lk] += fk.x as f32; out_fy[ck].0[lk] += fk.y as f32; out_fz[ck].0[lk] += fk.z as f32;
+            }
+            if self.has_coulomb && !topo.exclusions.is_empty() {
+                let nex = topo.exclusions.len();
+                let ex_s = nex * tid / nt;
+                let ex_e = nex * (tid + 1) / nt;
+                let mut k = ex_s;
+                while k < ex_e {
+                    let batch = if k + 8 <= ex_e { 8 } else { ex_e - k };
+                    let mut dxa = [0.0f32; 8]; let mut dya = [0.0f32; 8]; let mut dza = [0.0f32; 8];
+                    let mut qija = [0.0f32; 8];
+                    let mut s_i = [0usize; 8]; let mut s_j = [0usize; 8];
+                    for b in 0..batch {
+                        let (i, j) = topo.exclusions[k + b];
+                        let si = self.atom_slot[i]; let sj = self.atom_slot[j];
+                        s_i[b] = si; s_j[b] = sj;
+                        let (ci, li) = (si >> 3, si & 7); let (cj, lj) = (sj >> 3, sj & 7);
+                        dxa[b] = self.x[ci].0[li] - self.x[cj].0[lj];
+                        dya[b] = self.y[ci].0[li] - self.y[cj].0[lj];
+                        dza[b] = self.z[ci].0[li] - self.z[cj].0[lj];
+                        qija[b] = self.q[ci].0[li] * self.q[cj].0[lj];
+                    }
+                    let dx0 = V8::from_array(dxa); let dy0 = V8::from_array(dya); let dz0 = V8::from_array(dza);
+                    let dx = dx0.sub(l_v.mul(dx0.mul(inv_l_v).add(half_v).floor()));
+                    let dy = dy0.sub(l_v.mul(dy0.mul(inv_l_v).add(half_v).floor()));
+                    let dz = dz0.sub(l_v.mul(dz0.mul(inv_l_v).add(half_v).floor()));
+                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                    let v = r2.mul(a2_16_v).min(one_v);
+                    let fs = neg_ke_a3_v.mul(V8::from_array(qija)).mul(ewald_fcorr_v8(v));
+                    let fxa = dx.mul(fs).to_array(); let fya = dy.mul(fs).to_array(); let fza = dz.mul(fs).to_array();
+                    for b in 0..batch {
+                        let (ci, li) = (s_i[b] >> 3, s_i[b] & 7);
+                        let (cj, lj) = (s_j[b] >> 3, s_j[b] & 7);
+                        out_fx[ci].0[li] += fxa[b]; out_fy[ci].0[li] += fya[b]; out_fz[ci].0[li] += fza[b];
+                        out_fx[cj].0[lj] -= fxa[b]; out_fy[cj].0[lj] -= fya[b]; out_fz[cj].0[lj] -= fza[b];
+                    }
+                    k += 8;
+                }
+            }
+        }
+    }
+
+    /// Pure `&self` parallel column-AABB outer list + exclusion-tile builder over `col_start..col_end`.
+    fn rebuild_outer_cols_range_into(
+        &self,
+        col_start: usize,
+        col_end: usize,
+        ncx: usize,
+        ncy: usize,
+        d_col: isize,
+        multi_z_shift: bool,
+        w: &mut WorkerBufF32,
+    ) {
+        let l = self.params.box_len as f32;
+        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
+        let r_outer_sq = r_outer * r_outer;
+        let half_l = 0.5 * l;
+        let col_w = l / (ncx as f32);
+        let water_lj = self.water_lj;
+        let has_excl = match self.topology.as_ref() {
+            Some(t) => t.has_exclusions(),
+            None => false,
+        };
+
+        let r_outer_sq_v = V8::splat(r_outer_sq);
+        let zero_v = V8::zero();
+        let l_v = V8::splat(l);
+        let neg_l_v = V8::splat(-l);
+        let half_l_v = V8::splat(half_l);
+        let neg_half_l_v = V8::splat(-half_l);
+        let half_v = V8::splat(0.5);
+
+        for col_i in col_start..col_end {
+            let cx = col_i / ncy;
+            let cy = col_i % ncy;
+            let jc_i_start = self.col_jc_start[col_i];
+            let jc_i_end = self.col_jc_start[col_i + 1];
+            if jc_i_start >= jc_i_end { continue; }
+
+            let mut nbr_cols: [(usize, f32, f32, isize, isize); 121] = [(0, 0.0, 0.0, 0, 0); 121];
+            let mut n_nbr = 0;
+            let mut dx_c = -d_col;
+            while dx_c <= d_col {
+                let adx = if dx_c < 0 { -dx_c } else { dx_c };
+                let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f32) * col_w;
+                if min_dx >= r_outer {
+                    dx_c += 1;
+                    continue;
+                }
+                let mut nx = (cx as isize) + dx_c;
+                let mut sx_i: isize = 0;
+                if nx < 0 { nx += ncx as isize; sx_i = 1; }
+                else if nx >= ncx as isize { nx -= ncx as isize; sx_i = -1; }
+                let nx_u = nx as usize;
+                if nx_u < cx {
+                    dx_c += 1;
+                    continue;
+                }
+                let mut dy_c = -d_col;
+                while dy_c <= d_col {
+                    let ady = if dy_c < 0 { -dy_c } else { dy_c };
+                    let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f32) * col_w;
+                    if min_dx * min_dx + min_dy * min_dy >= r_outer_sq {
+                        dy_c += 1;
+                        continue;
+                    }
+                    let mut ny = (cy as isize) + dy_c;
+                    let mut sy_i: isize = 0;
+                    if ny < 0 { ny += ncy as isize; sy_i = 1; }
+                    else if ny >= ncy as isize { ny -= ncy as isize; sy_i = -1; }
+                    let ny_u = ny as usize;
+                    if nx_u == cx && ny_u < cy {
+                        dy_c += 1;
+                        continue;
+                    }
+                    nbr_cols[n_nbr] = (nx_u * ncy + ny_u, (sx_i as f32) * l, (sy_i as f32) * l, sx_i, sy_i);
+                    n_nbr += 1;
+                    dy_c += 1;
+                }
+                dx_c += 1;
+            }
+
+            for jc_i in jc_i_start..jc_i_end {
+                let iminx_j = self.j_min_x[jc_i]; let imaxx_j = self.j_max_x[jc_i];
+                let iminy_j = self.j_min_y[jc_i]; let imaxy_j = self.j_max_y[jc_i];
+                let iminz_j = self.j_min_z[jc_i]; let imaxz_j = self.j_max_z[jc_i];
+                let mid_iz_v = V8::splat(0.5 * (iminz_j + imaxz_j));
+                let iminz_v = V8::splat(iminz_j);
+                let imaxz_v = V8::splat(imaxz_j);
+
+                let ci0 = jc_i * 2;
+                let ci1 = ci0 + 1;
+                let i0_minx = self.i_min_x[ci0]; let i0_maxx = self.i_max_x[ci0];
+                let i0_miny = self.i_min_y[ci0]; let i0_maxy = self.i_max_y[ci0];
+                let i0_minz = self.i_min_z[ci0]; let i0_maxz = self.i_max_z[ci0];
+                let i1_minx = self.i_min_x[ci1]; let i1_maxx = self.i_max_x[ci1];
+                let i1_miny = self.i_min_y[ci1]; let i1_maxy = self.i_max_y[ci1];
+                let i1_minz = self.i_min_z[ci1]; let i1_maxz = self.i_max_z[ci1];
+                let has1 = i1_minx <= i1_maxx;
+
+                let mut mask0: u32 = 0;
+                let mut mask1: u32 = 0;
+
+                for nb in 0..n_nbr {
+                    let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
+                    let j_start = if col_j == col_i { jc_i + 1 } else { self.col_jc_start[col_j] };
+                    let j_end = self.col_jc_start[col_j + 1];
+                    if j_start >= j_end { continue; }
+                    let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
+                    let iminx_s = V8::splat(iminx_j + sx);
+                    let imaxx_s = V8::splat(imaxx_j + sx);
+                    let iminy_s = V8::splat(iminy_j + sy);
+                    let imaxy_s = V8::splat(imaxy_j + sy);
+
+                    let mut jb = j_start;
+                    while jb < j_end {
+                        let rem = j_end - jb;
+                        let valid_bits: u32 = if rem >= 8 { 0xFF } else { (1u32 << rem) - 1 };
+
+                        let jminx = V8::from_slice(&self.j_min_x[jb..jb + 8]);
+                        let jmaxx = V8::from_slice(&self.j_max_x[jb..jb + 8]);
+                        let jminy = V8::from_slice(&self.j_min_y[jb..jb + 8]);
+                        let jmaxy = V8::from_slice(&self.j_max_y[jb..jb + 8]);
+                        let jminz = V8::from_slice(&self.j_min_z[jb..jb + 8]);
+                        let jmaxz = V8::from_slice(&self.j_max_z[jb..jb + 8]);
+
+                        let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
+                        let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
+                        let d2_xy = dy.fmadd(dy, dx.mul(dx));
+
+                        if multi_z_shift {
+                            for sz_i in -1_isize..=1_isize {
+                                let sz = (sz_i as f32) * l;
+                                let sz_v = V8::splat(sz);
+                                let dz = zero_v.max(
+                                    iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                                );
+                                let d2 = dz.fmadd(dz, d2_xy);
+                                let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+                                let s_idx = ((s_base as isize) + sz_i) as usize;
+                                while hit_bits != 0 {
+                                    let lane = hit_bits.trailing_zeros() as usize;
+                                    hit_bits &= hit_bits - 1;
+                                    let jc_j = jb + lane;
+                                    let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
+                                    let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
+                                    let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
+
+                                    let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
+                                    let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
+                                    let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
+                                    if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
+                                        if (mask0 & (1 << s_idx)) == 0 {
+                                            w.b0[s_idx].clear();
+                                            mask0 |= 1 << s_idx;
+                                        }
+                                        w.b0[s_idx].push(jc_j as u32);
+                                    }
+                                    if has1 {
+                                        let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
+                                        let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
+                                        let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
+                                        if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
+                                            if (mask1 & (1 << s_idx)) == 0 {
+                                                w.b1[s_idx].clear();
+                                                mask1 |= 1 << s_idx;
+                                            }
+                                            w.b1[s_idx].push(jc_j as u32);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mid_jz = half_v.mul(jminz.add(jmaxz));
+                            let dz_mid = mid_iz_v.sub(mid_jz);
+                            let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
+                                .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
+                            let dz = zero_v.max(
+                                iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                            );
+                            let d2 = dz.fmadd(dz, d2_xy);
+                            let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+
+                            if hit_bits != 0 {
+                                let sz_arr = sz_v.to_array();
+                                while hit_bits != 0 {
+                                    let lane = hit_bits.trailing_zeros() as usize;
+                                    hit_bits &= hit_bits - 1;
+                                    let jc_j = jb + lane;
+                                    let sz = sz_arr[lane];
+                                    let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
+                                    let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
+                                    let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
+                                    let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
+
+                                    let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
+                                    let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
+                                    let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
+                                    if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
+                                        if (mask0 & (1 << s_idx)) == 0 {
+                                            w.b0[s_idx].clear();
+                                            mask0 |= 1 << s_idx;
+                                        }
+                                        w.b0[s_idx].push(jc_j as u32);
+                                    }
+                                    if has1 {
+                                        let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
+                                        let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
+                                        let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
+                                        if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
+                                            if (mask1 & (1 << s_idx)) == 0 {
+                                                w.b1[s_idx].clear();
+                                                mask1 |= 1 << s_idx;
+                                            }
+                                            w.b1[s_idx].push(jc_j as u32);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        jb += 8;
+                    }
+                }
+
+                let mut m0 = mask0;
+                while m0 != 0 {
+                    let su = m0.trailing_zeros() as usize;
+                    m0 &= m0 - 1;
+                    let start = w.outer_j_tmp.len() as u32;
+                    if has_excl {
+                        if let Some(topo) = self.topology.as_ref() {
+                            let i_base = jc_i * 8;
+                            let shx = self.shift_x[su]; let shy = self.shift_y[su]; let shz = self.shift_z[su];
+                            let i0x0 = i0_minx + shx; let i0x1 = i0_maxx + shx;
+                            let i0y0 = i0_miny + shy; let i0y1 = i0_maxy + shy;
+                            let i0z0 = i0_minz + shz; let i0z1 = i0_maxz + shz;
+                            for &jc_j_u in &w.b0[su] {
+                                let j_idx = jc_j_u as usize;
+                                if water_lj {
+                                    let dx = (i0x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i0x1).max(0.0);
+                                    let dy = (i0y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i0y1).max(0.0);
+                                    let dz = (i0z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i0z1).max(0.0);
+                                    if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
+                                        w.outer_j_tmp.push(jc_j_u);
+                                        continue;
+                                    }
+                                }
+                                let j_base = j_idx * 8;
+                                let mut m32 = 0xFFFF_FFFFu32;
+                                for a in 0..4usize {
+                                    let ia = self.orig_id[i_base + a];
+                                    if ia != usize::MAX {
+                                        for b in 0..8usize {
+                                            let ib = self.orig_id[j_base + b];
+                                            if ib != usize::MAX && topo.is_excluded(ia, ib) {
+                                                m32 &= !(1u32 << (a * 8 + b));
+                                            }
+                                        }
+                                    }
+                                }
+                                if m32 == 0xFFFF_FFFFu32 {
+                                    w.outer_j_tmp.push(jc_j_u);
+                                } else if m32 != 0 {
+                                    w.reb_excl_tiles.push((ci0 as u32, su as u8, jc_j_u, m32));
+                                }
+                            }
+                        }
+                    } else {
+                        w.outer_j_tmp.extend_from_slice(&w.b0[su]);
+                    }
+                    if (w.outer_j_tmp.len() as u32) > start {
+                        w.outer_slabs_tmp.push((ci0 as u32, su as u8, start, w.outer_j_tmp.len() as u32));
+                    }
+                }
+                let mut m1 = mask1;
+                while m1 != 0 {
+                    let su = m1.trailing_zeros() as usize;
+                    m1 &= m1 - 1;
+                    let start = w.outer_j_tmp.len() as u32;
+                    if has_excl {
+                        if let Some(topo) = self.topology.as_ref() {
+                            let i_base = jc_i * 8 + 4;
+                            let shx = self.shift_x[su]; let shy = self.shift_y[su]; let shz = self.shift_z[su];
+                            let i1x0 = i1_minx + shx; let i1x1 = i1_maxx + shx;
+                            let i1y0 = i1_miny + shy; let i1y1 = i1_maxy + shy;
+                            let i1z0 = i1_minz + shz; let i1z1 = i1_maxz + shz;
+                            for &jc_j_u in &w.b1[su] {
+                                let j_idx = jc_j_u as usize;
+                                if water_lj {
+                                    let dx = (i1x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i1x1).max(0.0);
+                                    let dy = (i1y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i1y1).max(0.0);
+                                    let dz = (i1z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i1z1).max(0.0);
+                                    if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
+                                        w.outer_j_tmp.push(jc_j_u);
+                                        continue;
+                                    }
+                                }
+                                let j_base = j_idx * 8;
+                                let mut m32 = 0xFFFF_FFFFu32;
+                                for a in 0..4usize {
+                                    let ia = self.orig_id[i_base + a];
+                                    if ia != usize::MAX {
+                                        for b in 0..8usize {
+                                            let ib = self.orig_id[j_base + b];
+                                            if ib != usize::MAX && topo.is_excluded(ia, ib) {
+                                                m32 &= !(1u32 << (a * 8 + b));
+                                            }
+                                        }
+                                    }
+                                }
+                                if m32 == 0xFFFF_FFFFu32 {
+                                    w.outer_j_tmp.push(jc_j_u);
+                                } else if m32 != 0 {
+                                    w.reb_excl_tiles.push((ci1 as u32, su as u8, jc_j_u, m32));
+                                }
+                            }
+                        }
+                    } else {
+                        w.outer_j_tmp.extend_from_slice(&w.b1[su]);
+                    }
+                    if (w.outer_j_tmp.len() as u32) > start {
+                        w.outer_slabs_tmp.push((ci1 as u32, su as u8, start, w.outer_j_tmp.len() as u32));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pure `&self` parallel 4-wide SIMD SETTLE position solver over molecules `m_start..m_end`.
+    fn settle_positions_range_into(
+        &self,
+        m_start: usize,
+        m_end: usize,
+        dt: f64,
+        out: &mut Vec<(usize, [f32; 6])>,
+    ) {
+        let box_len = self.params.box_len;
+        let inv_dt = 1.0 / dt;
+        let l_v = V4::splat(box_len);
+        let neg_l_v = V4::splat(-box_len);
+        let half_l_v = V4::splat(0.5 * box_len);
+        let neg_half_l_v = V4::splat(-0.5 * box_len);
+        let zero_v = V4::zero();
+        let one_v = V4::splat(1.0);
+        let neg_one_v = V4::splat(-1.0);
+        let eps_v = V4::splat(1.0e-30);
+        let eps_xp_v = V4::splat(1.0e-24);
+        let inv_dt_v = V4::splat(inv_dt);
+
+        #[inline(always)]
+        fn mi_v4(d: V4, l_v: V4, neg_l_v: V4, half_l_v: V4, neg_half_l_v: V4) -> V4 {
+            d.add(d.gt(half_l_v).mask_zero(neg_l_v))
+                .add(d.lt(neg_half_l_v).mask_zero(l_v))
+        }
+
+        if let Some(topo) = self.topology.as_ref() {
+            let mut idx = m_start;
+            while idx + 4 <= m_end {
+                let t0 = topo.settles[idx];
+                let t1 = topo.settles[idx + 1];
+                let t2 = topo.settles[idx + 2];
+                let t3 = topo.settles[idx + 3];
+                if t0.param_idx == t1.param_idx && t0.param_idx == t2.param_idx && t0.param_idx == t3.param_idx {
+                    let sp = &topo.settle_params[t0.param_idx];
+                    let ts = [t0, t1, t2, t3];
+                    let mut so = [0usize; 4]; let mut s1 = [0usize; 4]; let mut s2 = [0usize; 4];
+                    let mut ro0x = [0.0; 4]; let mut ro0y = [0.0; 4]; let mut ro0z = [0.0; 4];
+                    let mut r10x = [0.0; 4]; let mut r10y = [0.0; 4]; let mut r10z = [0.0; 4];
+                    let mut r20x = [0.0; 4]; let mut r20y = [0.0; 4]; let mut r20z = [0.0; 4];
+                    let mut ro1x = [0.0; 4]; let mut ro1y = [0.0; 4]; let mut ro1z = [0.0; 4];
+                    let mut r11x = [0.0; 4]; let mut r11y = [0.0; 4]; let mut r11z = [0.0; 4];
+                    let mut r21x = [0.0; 4]; let mut r21y = [0.0; 4]; let mut r21z = [0.0; 4];
+                    for b in 0..4 {
+                        so[b] = self.atom_slot[ts[b].o]; s1[b] = self.atom_slot[ts[b].h1]; s2[b] = self.atom_slot[ts[b].h2];
+                        let (co, lo) = (so[b] >> 3, so[b] & 7);
+                        let (c1, l1) = (s1[b] >> 3, s1[b] & 7);
+                        let (c2, l2) = (s2[b] >> 3, s2[b] & 7);
+                        ro0x[b] = self.old_x[co].0[lo] as f64; ro0y[b] = self.old_y[co].0[lo] as f64; ro0z[b] = self.old_z[co].0[lo] as f64;
+                        r10x[b] = self.old_x[c1].0[l1] as f64; r10y[b] = self.old_y[c1].0[l1] as f64; r10z[b] = self.old_z[c1].0[l1] as f64;
+                        r20x[b] = self.old_x[c2].0[l2] as f64; r20y[b] = self.old_y[c2].0[l2] as f64; r20z[b] = self.old_z[c2].0[l2] as f64;
+                        ro1x[b] = self.x[co].0[lo] as f64; ro1y[b] = self.y[co].0[lo] as f64; ro1z[b] = self.z[co].0[lo] as f64;
+                        r11x[b] = self.x[c1].0[l1] as f64; r11y[b] = self.y[c1].0[l1] as f64; r11z[b] = self.z[c1].0[l1] as f64;
+                        r21x[b] = self.x[c2].0[l2] as f64; r21y[b] = self.y[c2].0[l2] as f64; r21z[b] = self.z[c2].0[l2] as f64;
+                    }
+                    let v_ro0x = V4::from_array(ro0x); let v_ro0y = V4::from_array(ro0y); let v_ro0z = V4::from_array(ro0z);
+                    let v_r10x = V4::from_array(r10x); let v_r10y = V4::from_array(r10y); let v_r10z = V4::from_array(r10z);
+                    let v_r20x = V4::from_array(r20x); let v_r20y = V4::from_array(r20y); let v_r20z = V4::from_array(r20z);
+                    let v_ro1x = V4::from_array(ro1x); let v_ro1y = V4::from_array(ro1y); let v_ro1z = V4::from_array(ro1z);
+                    let v_r11x = V4::from_array(r11x); let v_r11y = V4::from_array(r11y); let v_r11z = V4::from_array(r11z);
+                    let v_r21x = V4::from_array(r21x); let v_r21y = V4::from_array(r21y); let v_r21z = V4::from_array(r21z);
+
+                    let d10x = mi_v4(v_r10x.sub(v_ro0x), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let d10y = mi_v4(v_r10y.sub(v_ro0y), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let d10z = mi_v4(v_r10z.sub(v_ro0z), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let d20x = mi_v4(v_r20x.sub(v_ro0x), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let d20y = mi_v4(v_r20y.sub(v_ro0y), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let d20z = mi_v4(v_r20z.sub(v_ro0z), l_v, neg_l_v, half_l_v, neg_half_l_v);
+
+                    let sh1x = v_r10x.sub(v_ro0x.add(d10x)); let sh1y = v_r10y.sub(v_ro0y.add(d10y)); let sh1z = v_r10z.sub(v_ro0z.add(d10z));
+                    let sh2x = v_r20x.sub(v_ro0x.add(d20x)); let sh2y = v_r20y.sub(v_ro0y.add(d20y)); let sh2z = v_r20z.sub(v_ro0z.add(d20z));
+                    let r11ux = v_r11x.sub(sh1x); let r11uy = v_r11y.sub(sh1y); let r11uz = v_r11z.sub(sh1z);
+                    let r21ux = v_r21x.sub(sh2x); let r21uy = v_r21y.sub(sh2y); let r21uz = v_r21z.sub(sh2z);
+
+                    let mo_v = V4::splat(sp.m_o); let mh_v = V4::splat(sp.m_h); let inv_mt_v = V4::splat(1.0 / sp.m_tot);
+                    let com1x = mo_v.fmadd(v_ro1x, mh_v.mul(r11ux.add(r21ux))).mul(inv_mt_v);
+                    let com1y = mo_v.fmadd(v_ro1y, mh_v.mul(r11uy.add(r21uy))).mul(inv_mt_v);
+                    let com1z = mo_v.fmadd(v_ro1z, mh_v.mul(r11uz.add(r21uz))).mul(inv_mt_v);
+
+                    let a1x = v_ro1x.sub(com1x); let a1y = v_ro1y.sub(com1y); let a1z = v_ro1z.sub(com1z);
+                    let b1x = r11ux.sub(com1x); let b1y = r11uy.sub(com1y); let b1z = r11uz.sub(com1z);
+                    let c1x = r21ux.sub(com1x); let c1y = r21uy.sub(com1y); let c1z = r21uz.sub(com1z);
+
+                    let zpx_r = d10y.fmsub(d20z, d10z.mul(d20y));
+                    let zpy_r = d10z.fmsub(d20x, d10x.mul(d20z));
+                    let zpz_r = d10x.fmsub(d20y, d10y.mul(d20x));
+                    let zp_inv = zpx_r.fmadd(zpx_r, zpy_r.fmadd(zpy_r, zpz_r.mul(zpz_r))).rsqrt();
+                    let zpx = zpx_r.mul(zp_inv); let zpy = zpy_r.mul(zp_inv); let zpz = zpz_r.mul(zp_inv);
+
+                    let xpx_r = a1y.fmsub(zpz, a1z.mul(zpy));
+                    let xpy_r = a1z.fmsub(zpx, a1x.mul(zpz));
+                    let xpz_r = a1x.fmsub(zpy, a1y.mul(zpx));
+                    let xp_n2 = xpx_r.fmadd(xpx_r, xpy_r.fmadd(xpy_r, xpz_r.mul(xpz_r)));
+
+                    if xp_n2.gt(eps_xp_v).to_bitmask() == 0xF {
+                        let xp_inv = xp_n2.rsqrt();
+                        let xpx = xpx_r.mul(xp_inv); let xpy = xpy_r.mul(xp_inv); let xpz = xpz_r.mul(xp_inv);
+                        let ypx = zpy.fmsub(xpz, zpz.mul(xpy));
+                        let ypy = zpz.fmsub(xpx, zpx.mul(xpz));
+                        let ypz = zpx.fmsub(xpy, zpy.mul(xpx));
+
+                        let xb0 = xpx.fmadd(d10x, xpy.fmadd(d10y, xpz.mul(d10z)));
+                        let yb0 = ypx.fmadd(d10x, ypy.fmadd(d10y, ypz.mul(d10z)));
+                        let xc0 = xpx.fmadd(d20x, xpy.fmadd(d20y, xpz.mul(d20z)));
+                        let yc0 = ypx.fmadd(d20x, ypy.fmadd(d20y, ypz.mul(d20z)));
+
+                        let za1 = zpx.fmadd(a1x, zpy.fmadd(a1y, zpz.mul(a1z)));
+                        let xb1 = xpx.fmadd(b1x, xpy.fmadd(b1y, xpz.mul(b1z)));
+                        let yb1 = ypx.fmadd(b1x, ypy.fmadd(b1y, ypz.mul(b1z)));
+                        let zb1 = zpx.fmadd(b1x, zpy.fmadd(b1y, zpz.mul(b1z)));
+                        let xc1 = xpx.fmadd(c1x, xpy.fmadd(c1y, xpz.mul(c1z)));
+                        let yc1 = ypx.fmadd(c1x, ypy.fmadd(c1y, ypz.mul(c1z)));
+                        let zc1 = zpx.fmadd(c1x, zpy.fmadd(c1y, zpz.mul(c1z)));
+
+                        let ra_v = V4::splat(sp.ra); let rb_v = V4::splat(sp.rb); let rc_v = V4::splat(sp.rc);
+                        let sin_phi = za1.mul(V4::splat(1.0 / sp.ra)).max(neg_one_v).min(one_v);
+                        let cos_phi = sin_phi.fnmadd(sin_phi, one_v).max(eps_v).sqrt();
+                        let sin_psi = zb1.sub(zc1).div(V4::splat(2.0 * sp.rc).mul(cos_phi)).max(neg_one_v).min(one_v);
+                        let cos_psi = sin_psi.fnmadd(sin_psi, one_v).max(zero_v).sqrt();
+
+                        let ya2 = ra_v.mul(cos_phi);
+                        let xb2 = zero_v.sub(rc_v.mul(cos_psi));
+                        let rb_cphi = rb_v.mul(cos_phi);
+                        let rc_spsi_sphi = rc_v.mul(sin_psi).mul(sin_phi);
+                        let yb2 = zero_v.sub(rb_cphi).sub(rc_spsi_sphi);
+                        let yc2 = rc_spsi_sphi.sub(rb_cphi);
+
+                        let al = xb2.fmadd(xb0.sub(xc0), yb0.fmadd(yb2, yc0.mul(yc2)));
+                        let be = xb2.fmadd(yc0.sub(yb0), xb0.fmadd(yb2, xc0.mul(yc2)));
+                        let ga = xb0.fmsub(yb1, yb0.mul(xb1)).add(xc0.fmsub(yc1, yc0.mul(xc1)));
+                        let a2b2 = al.fmadd(al, be.mul(be));
+                        let disc = ga.fnmadd(ga, a2b2).max(zero_v).sqrt();
+                        let inv_a2b2 = one_v.div(a2b2);
+                        let sin_th = al.fmsub(ga, be.mul(disc)).mul(inv_a2b2);
+                        let cos_th = be.fmadd(ga, al.mul(disc)).mul(inv_a2b2);
+
+                        let xa3 = zero_v.sub(ya2.mul(sin_th)); let ya3 = ya2.mul(cos_th);
+                        let xb3 = xb2.fmsub(cos_th, yb2.mul(sin_th)); let yb3 = xb2.fmadd(sin_th, yb2.mul(cos_th));
+                        let xc3 = zero_v.sub(xb2.mul(cos_th)).sub(yc2.mul(sin_th)); let yc3 = zero_v.sub(xb2.mul(sin_th)).add(yc2.mul(cos_th));
+
+                        let ronx = com1x.add(xpx.fmadd(xa3, ypx.fmadd(ya3, zpx.mul(za1))));
+                        let rony = com1y.add(xpy.fmadd(xa3, ypy.fmadd(ya3, zpy.mul(za1))));
+                        let ronz = com1z.add(xpz.fmadd(xa3, ypz.fmadd(ya3, zpz.mul(za1))));
+                        let r1nux = com1x.add(xpx.fmadd(xb3, ypx.fmadd(yb3, zpx.mul(zb1))));
+                        let r1nuy = com1y.add(xpy.fmadd(xb3, ypy.fmadd(yb3, zpy.mul(zb1))));
+                        let r1nuz = com1z.add(xpz.fmadd(xb3, ypz.fmadd(yb3, zpz.mul(zb1))));
+                        let r2nux = com1x.add(xpx.fmadd(xc3, ypx.fmadd(yc3, zpx.mul(zc1))));
+                        let r2nuy = com1y.add(xpy.fmadd(xc3, ypy.fmadd(yc3, zpy.mul(zc1))));
+                        let r2nuz = com1z.add(xpz.fmadd(xc3, ypz.fmadd(yc3, zpz.mul(zc1))));
+
+                        let dvox = ronx.sub(v_ro1x).mul(inv_dt_v).to_array();
+                        let dvoy = rony.sub(v_ro1y).mul(inv_dt_v).to_array();
+                        let dvoz = ronz.sub(v_ro1z).mul(inv_dt_v).to_array();
+                        let dv1x = r1nux.sub(r11ux).mul(inv_dt_v).to_array();
+                        let dv1y = r1nuy.sub(r11uy).mul(inv_dt_v).to_array();
+                        let dv1z = r1nuz.sub(r11uz).mul(inv_dt_v).to_array();
+                        let dv2x = r2nux.sub(r21ux).mul(inv_dt_v).to_array();
+                        let dv2y = r2nuy.sub(r21uy).mul(inv_dt_v).to_array();
+                        let dv2z = r2nuz.sub(r21uz).mul(inv_dt_v).to_array();
+
+                        let ox_o = ronx.to_array(); let oy_o = rony.to_array(); let oz_o = ronz.to_array();
+                        let h1x_o = r1nux.add(sh1x).to_array(); let h1y_o = r1nuy.add(sh1y).to_array(); let h1z_o = r1nuz.add(sh1z).to_array();
+                        let h2x_o = r2nux.add(sh2x).to_array(); let h2y_o = r2nuy.add(sh2y).to_array(); let h2z_o = r2nuz.add(sh2z).to_array();
+
+                        for b in 0..4 {
+                            out.push((so[b], [ox_o[b] as f32, oy_o[b] as f32, oz_o[b] as f32, dvox[b] as f32, dvoy[b] as f32, dvoz[b] as f32]));
+                            out.push((s1[b], [h1x_o[b] as f32, h1y_o[b] as f32, h1z_o[b] as f32, dv1x[b] as f32, dv1y[b] as f32, dv1z[b] as f32]));
+                            out.push((s2[b], [h2x_o[b] as f32, h2y_o[b] as f32, h2z_o[b] as f32, dv2x[b] as f32, dv2y[b] as f32, dv2z[b] as f32]));
+                        }
+                        idx += 4;
+                        continue;
+                    }
+                }
+                for b in 0..4 {
+                    let t = topo.settles[idx + b];
+                    let sp = &topo.settle_params[t.param_idx];
+                    let so = self.atom_slot[t.o]; let s1 = self.atom_slot[t.h1]; let s2 = self.atom_slot[t.h2];
+                    let (co, lo) = (so >> 3, so & 7); let (c1, l1) = (s1 >> 3, s1 & 7); let (c2, l2) = (s2 >> 3, s2 & 7);
+                    let ro0 = Vec3::new(self.old_x[co].0[lo] as f64, self.old_y[co].0[lo] as f64, self.old_z[co].0[lo] as f64);
+                    let r10 = Vec3::new(self.old_x[c1].0[l1] as f64, self.old_y[c1].0[l1] as f64, self.old_z[c1].0[l1] as f64);
+                    let r20 = Vec3::new(self.old_x[c2].0[l2] as f64, self.old_y[c2].0[l2] as f64, self.old_z[c2].0[l2] as f64);
+                    let ro1 = Vec3::new(self.x[co].0[lo] as f64, self.y[co].0[lo] as f64, self.z[co].0[lo] as f64);
+                    let r11 = Vec3::new(self.x[c1].0[l1] as f64, self.y[c1].0[l1] as f64, self.z[c1].0[l1] as f64);
+                    let r21 = Vec3::new(self.x[c2].0[l2] as f64, self.y[c2].0[l2] as f64, self.z[c2].0[l2] as f64);
+                    let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
+                    out.push((so, [ro_n.x as f32, ro_n.y as f32, ro_n.z as f32, ((ro_n.x - ro1.x) * inv_dt) as f32, ((ro_n.y - ro1.y) * inv_dt) as f32, ((ro_n.z - ro1.z) * inv_dt) as f32]));
+                    out.push((s1, [r1_n.x as f32, r1_n.y as f32, r1_n.z as f32, ((r1_n.x - r11.x) * inv_dt) as f32, ((r1_n.y - r11.y) * inv_dt) as f32, ((r1_n.z - r11.z) * inv_dt) as f32]));
+                    out.push((s2, [r2_n.x as f32, r2_n.y as f32, r2_n.z as f32, ((r2_n.x - r21.x) * inv_dt) as f32, ((r2_n.y - r21.y) * inv_dt) as f32, ((r2_n.z - r21.z) * inv_dt) as f32]));
+                }
+                idx += 4;
+            }
+            while idx < m_end {
+                let t = topo.settles[idx];
+                let sp = &topo.settle_params[t.param_idx];
+                let so = self.atom_slot[t.o]; let s1 = self.atom_slot[t.h1]; let s2 = self.atom_slot[t.h2];
+                let (co, lo) = (so >> 3, so & 7); let (c1, l1) = (s1 >> 3, s1 & 7); let (c2, l2) = (s2 >> 3, s2 & 7);
+                let ro0 = Vec3::new(self.old_x[co].0[lo] as f64, self.old_y[co].0[lo] as f64, self.old_z[co].0[lo] as f64);
+                let r10 = Vec3::new(self.old_x[c1].0[l1] as f64, self.old_y[c1].0[l1] as f64, self.old_z[c1].0[l1] as f64);
+                let r20 = Vec3::new(self.old_x[c2].0[l2] as f64, self.old_y[c2].0[l2] as f64, self.old_z[c2].0[l2] as f64);
+                let ro1 = Vec3::new(self.x[co].0[lo] as f64, self.y[co].0[lo] as f64, self.z[co].0[lo] as f64);
+                let r11 = Vec3::new(self.x[c1].0[l1] as f64, self.y[c1].0[l1] as f64, self.z[c1].0[l1] as f64);
+                let r21 = Vec3::new(self.x[c2].0[l2] as f64, self.y[c2].0[l2] as f64, self.z[c2].0[l2] as f64);
+                let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
+                out.push((so, [ro_n.x as f32, ro_n.y as f32, ro_n.z as f32, ((ro_n.x - ro1.x) * inv_dt) as f32, ((ro_n.y - ro1.y) * inv_dt) as f32, ((ro_n.z - ro1.z) * inv_dt) as f32]));
+                out.push((s1, [r1_n.x as f32, r1_n.y as f32, r1_n.z as f32, ((r1_n.x - r11.x) * inv_dt) as f32, ((r1_n.y - r11.y) * inv_dt) as f32, ((r1_n.z - r11.z) * inv_dt) as f32]));
+                out.push((s2, [r2_n.x as f32, r2_n.y as f32, r2_n.z as f32, ((r2_n.x - r21.x) * inv_dt) as f32, ((r2_n.y - r21.y) * inv_dt) as f32, ((r2_n.z - r21.z) * inv_dt) as f32]));
+                idx += 1;
+            }
+        }
+    }
+
+    /// Pure `&self` parallel 4-wide SIMD SETTLE velocity solver over molecules `m_start..m_end`.
+    fn settle_velocities_range_into(
+        &self,
+        m_start: usize,
+        m_end: usize,
+        out: &mut Vec<(usize, [f32; 3])>,
+    ) {
+        let box_len = self.params.box_len;
+        let l_v = V4::splat(box_len);
+        let neg_l_v = V4::splat(-box_len);
+        let half_l_v = V4::splat(0.5 * box_len);
+        let neg_half_l_v = V4::splat(-0.5 * box_len);
+
+        #[inline(always)]
+        fn mi_v4(d: V4, l_v: V4, neg_l_v: V4, half_l_v: V4, neg_half_l_v: V4) -> V4 {
+            d.add(d.gt(half_l_v).mask_zero(neg_l_v))
+                .add(d.lt(neg_half_l_v).mask_zero(l_v))
+        }
+
+        if let Some(topo) = self.topology.as_ref() {
+            let mut idx = m_start;
+            while idx + 4 <= m_end {
+                let t0 = topo.settles[idx];
+                let t1 = topo.settles[idx + 1];
+                let t2 = topo.settles[idx + 2];
+                let t3 = topo.settles[idx + 3];
+                if t0.param_idx == t1.param_idx && t0.param_idx == t2.param_idx && t0.param_idx == t3.param_idx {
+                    let sp = &topo.settle_params[t0.param_idx];
+                    let ts = [t0, t1, t2, t3];
+                    let mut so = [0usize; 4]; let mut s1 = [0usize; 4]; let mut s2 = [0usize; 4];
+                    let mut rox = [0.0; 4]; let mut roy = [0.0; 4]; let mut roz = [0.0; 4];
+                    let mut r1x = [0.0; 4]; let mut r1y = [0.0; 4]; let mut r1z = [0.0; 4];
+                    let mut r2x = [0.0; 4]; let mut r2y = [0.0; 4]; let mut r2z = [0.0; 4];
+                    let mut vox = [0.0; 4]; let mut voy = [0.0; 4]; let mut voz = [0.0; 4];
+                    let mut v1x = [0.0; 4]; let mut v1y = [0.0; 4]; let mut v1z = [0.0; 4];
+                    let mut v2x = [0.0; 4]; let mut v2y = [0.0; 4]; let mut v2z = [0.0; 4];
+                    for b in 0..4 {
+                        so[b] = self.atom_slot[ts[b].o]; s1[b] = self.atom_slot[ts[b].h1]; s2[b] = self.atom_slot[ts[b].h2];
+                        let (co, lo) = (so[b] >> 3, so[b] & 7);
+                        let (c1, l1) = (s1[b] >> 3, s1[b] & 7);
+                        let (c2, l2) = (s2[b] >> 3, s2[b] & 7);
+                        rox[b] = self.x[co].0[lo] as f64; roy[b] = self.y[co].0[lo] as f64; roz[b] = self.z[co].0[lo] as f64;
+                        r1x[b] = self.x[c1].0[l1] as f64; r1y[b] = self.y[c1].0[l1] as f64; r1z[b] = self.z[c1].0[l1] as f64;
+                        r2x[b] = self.x[c2].0[l2] as f64; r2y[b] = self.y[c2].0[l2] as f64; r2z[b] = self.z[c2].0[l2] as f64;
+                        vox[b] = self.vx[co].0[lo] as f64; voy[b] = self.vy[co].0[lo] as f64; voz[b] = self.vz[co].0[lo] as f64;
+                        v1x[b] = self.vx[c1].0[l1] as f64; v1y[b] = self.vy[c1].0[l1] as f64; v1z[b] = self.vz[c1].0[l1] as f64;
+                        v2x[b] = self.vx[c2].0[l2] as f64; v2y[b] = self.vy[c2].0[l2] as f64; v2z[b] = self.vz[c2].0[l2] as f64;
+                    }
+                    let v_rox = V4::from_array(rox); let v_roy = V4::from_array(roy); let v_roz = V4::from_array(roz);
+                    let e1rx = mi_v4(V4::from_array(r1x).sub(v_rox), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let e1ry = mi_v4(V4::from_array(r1y).sub(v_roy), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let e1rz = mi_v4(V4::from_array(r1z).sub(v_roz), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let e2rx = mi_v4(V4::from_array(r2x).sub(v_rox), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let e2ry = mi_v4(V4::from_array(r2y).sub(v_roy), l_v, neg_l_v, half_l_v, neg_half_l_v);
+                    let e2rz = mi_v4(V4::from_array(r2z).sub(v_roz), l_v, neg_l_v, half_l_v, neg_half_l_v);
+
+                    let inv_doh = V4::splat(1.0 / sp.d_oh);
+                    let inv_dhh = V4::splat(1.0 / sp.d_hh);
+                    let e1x = e1rx.mul(inv_doh); let e1y = e1ry.mul(inv_doh); let e1z = e1rz.mul(inv_doh);
+                    let e2x = e2rx.mul(inv_doh); let e2y = e2ry.mul(inv_doh); let e2z = e2rz.mul(inv_doh);
+                    let e3x = e2rx.sub(e1rx).mul(inv_dhh);
+                    let e3y = e2ry.sub(e1ry).mul(inv_dhh);
+                    let e3z = e2rz.sub(e1rz).mul(inv_dhh);
+
+                    let v_vox = V4::from_array(vox); let v_voy = V4::from_array(voy); let v_voz = V4::from_array(voz);
+                    let v_v1x = V4::from_array(v1x); let v_v1y = V4::from_array(v1y); let v_v1z = V4::from_array(v1z);
+                    let v_v2x = V4::from_array(v2x); let v_v2y = V4::from_array(v2y); let v_v2z = V4::from_array(v2z);
+
+                    let dv10x = v_v1x.sub(v_vox); let dv10y = v_v1y.sub(v_voy); let dv10z = v_v1z.sub(v_voz);
+                    let dv20x = v_v2x.sub(v_vox); let dv20y = v_v2y.sub(v_voy); let dv20z = v_v2z.sub(v_voz);
+                    let dv21x = v_v2x.sub(v_v1x); let dv21y = v_v2y.sub(v_v1y); let dv21z = v_v2z.sub(v_v1z);
+
+                    let g0 = e1x.fmadd(dv10x, e1y.fmadd(dv10y, e1z.mul(dv10z)));
+                    let g1 = e2x.fmadd(dv20x, e2y.fmadd(dv20y, e2z.mul(dv20z)));
+                    let g2 = e3x.fmadd(dv21x, e3y.fmadd(dv21y, e3z.mul(dv21z)));
+
+                    let mi = &sp.vel_m_inv;
+                    let ft0 = V4::splat(mi[0][0]).fmadd(g0, V4::splat(mi[0][1]).fmadd(g1, V4::splat(mi[0][2]).mul(g2)));
+                    let ft1 = V4::splat(mi[1][0]).fmadd(g0, V4::splat(mi[1][1]).fmadd(g1, V4::splat(mi[1][2]).mul(g2)));
+                    let ft2 = V4::splat(mi[2][0]).fmadd(g0, V4::splat(mi[2][1]).fmadd(g1, V4::splat(mi[2][2]).mul(g2)));
+
+                    let inv_mo = V4::splat(1.0 / sp.m_o);
+                    let inv_mh = V4::splat(1.0 / sp.m_h);
+                    let nvox = e1x.fmadd(ft0, e2x.mul(ft1)).fmadd(inv_mo, v_vox).to_array();
+                    let nvoy = e1y.fmadd(ft0, e2y.mul(ft1)).fmadd(inv_mo, v_voy).to_array();
+                    let nvoz = e1z.fmadd(ft0, e2z.mul(ft1)).fmadd(inv_mo, v_voz).to_array();
+                    let nv1x = e3x.fmsub(ft2, e1x.mul(ft0)).fmadd(inv_mh, v_v1x).to_array();
+                    let nv1y = e3y.fmsub(ft2, e1y.mul(ft0)).fmadd(inv_mh, v_v1y).to_array();
+                    let nv1z = e3z.fmsub(ft2, e1z.mul(ft0)).fmadd(inv_mh, v_v1z).to_array();
+                    let nv2x = e2x.fmadd(ft1, e3x.mul(ft2)).fnmadd(inv_mh, v_v2x).to_array();
+                    let nv2y = e2y.fmadd(ft1, e3y.mul(ft2)).fnmadd(inv_mh, v_v2y).to_array();
+                    let nv2z = e2z.fmadd(ft1, e3z.mul(ft2)).fnmadd(inv_mh, v_v2z).to_array();
+
+                    for b in 0..4 {
+                        out.push((so[b], [nvox[b] as f32, nvoy[b] as f32, nvoz[b] as f32]));
+                        out.push((s1[b], [nv1x[b] as f32, nv1y[b] as f32, nv1z[b] as f32]));
+                        out.push((s2[b], [nv2x[b] as f32, nv2y[b] as f32, nv2z[b] as f32]));
+                    }
+                    idx += 4;
+                    continue;
+                }
+                for b in 0..4 {
+                    let t = topo.settles[idx + b];
+                    let sp = &topo.settle_params[t.param_idx];
+                    let so = self.atom_slot[t.o]; let s1 = self.atom_slot[t.h1]; let s2 = self.atom_slot[t.h2];
+                    let (co, lo) = (so >> 3, so & 7); let (c1, l1) = (s1 >> 3, s1 & 7); let (c2, l2) = (s2 >> 3, s2 & 7);
+                    let ro = Vec3::new(self.x[co].0[lo] as f64, self.y[co].0[lo] as f64, self.z[co].0[lo] as f64);
+                    let r1 = Vec3::new(self.x[c1].0[l1] as f64, self.y[c1].0[l1] as f64, self.z[c1].0[l1] as f64);
+                    let r2 = Vec3::new(self.x[c2].0[l2] as f64, self.y[c2].0[l2] as f64, self.z[c2].0[l2] as f64);
+                    let vo = Vec3::new(self.vx[co].0[lo] as f64, self.vy[co].0[lo] as f64, self.vz[co].0[lo] as f64);
+                    let v1 = Vec3::new(self.vx[c1].0[l1] as f64, self.vy[c1].0[l1] as f64, self.vz[c1].0[l1] as f64);
+                    let v2 = Vec3::new(self.vx[c2].0[l2] as f64, self.vy[c2].0[l2] as f64, self.vz[c2].0[l2] as f64);
+                    let (vo, v1, v2, _) = settle_velocities_one(sp, ro, r1, r2, vo, v1, v2, box_len);
+                    out.push((so, [vo.x as f32, vo.y as f32, vo.z as f32]));
+                    out.push((s1, [v1.x as f32, v1.y as f32, v1.z as f32]));
+                    out.push((s2, [v2.x as f32, v2.y as f32, v2.z as f32]));
+                }
+                idx += 4;
+            }
+            while idx < m_end {
+                let t = topo.settles[idx];
+                let sp = &topo.settle_params[t.param_idx];
+                let so = self.atom_slot[t.o]; let s1 = self.atom_slot[t.h1]; let s2 = self.atom_slot[t.h2];
+                let (co, lo) = (so >> 3, so & 7); let (c1, l1) = (s1 >> 3, s1 & 7); let (c2, l2) = (s2 >> 3, s2 & 7);
+                let ro = Vec3::new(self.x[co].0[lo] as f64, self.y[co].0[lo] as f64, self.z[co].0[lo] as f64);
+                let r1 = Vec3::new(self.x[c1].0[l1] as f64, self.y[c1].0[l1] as f64, self.z[c1].0[l1] as f64);
+                let r2 = Vec3::new(self.x[c2].0[l2] as f64, self.y[c2].0[l2] as f64, self.z[c2].0[l2] as f64);
+                let vo = Vec3::new(self.vx[co].0[lo] as f64, self.vy[co].0[lo] as f64, self.vz[co].0[lo] as f64);
+                let v1 = Vec3::new(self.vx[c1].0[l1] as f64, self.vy[c1].0[l1] as f64, self.vz[c1].0[l1] as f64);
+                let v2 = Vec3::new(self.vx[c2].0[l2] as f64, self.vy[c2].0[l2] as f64, self.vz[c2].0[l2] as f64);
+                let (vo, v1, v2, _) = settle_velocities_one(sp, ro, r1, r2, vo, v1, v2, box_len);
+                out.push((so, [vo.x as f32, vo.y as f32, vo.z as f32]));
+                out.push((s1, [v1.x as f32, v1.y as f32, v1.z as f32]));
+                out.push((s2, [v2.x as f32, v2.y as f32, v2.z as f32]));
+                idx += 1;
+            }
+        }
+    }
+
+    /// Runs `steps` Velocity-Verlet NVE steps in parallel across `n_threads` CPU cores using
+    /// persistent scoped workers, dynamic work-stealing (optimal on hybrid P/E-core CPUs),
+    /// parallel outer rebuilds, parallel SETTLE, parallel force reduction, and sparse slab-parallel
+    /// 3D PME FFT (zero `unsafe`).
+    pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
+        if steps == 0 || n_threads <= 1 {
+            return self.run_nve(steps);
+        }
+        let nt = n_threads.min(64);
+        let dt_f64 = self.params.dt;
+        let dt = dt_f64 as f32;
+        let hdt = 0.5 * dt;
+        let has_coul = self.has_coulomb;
+        let water_lj = self.water_lj;
+        let n_settles = match self.topology.as_ref() {
+            Some(t) => t.settles.len(),
+            None => 0,
+        };
+        let has_settle = n_settles > 0;
+        let init_nc = self.n_jclusters;
+
+        let mut pme_k = 0usize;
+        let mut pme_grp = 1usize;
+        let mut pme_n_grp = 0usize;
+        let mut pme_grid_len = 0usize;
+        let mut pme_plane_len = 0usize;
+        let mut pme_slab_len = 0usize;
+        let mut fft_scratches: Vec<RwLock<PmeWorkerScratchF32>> = Vec::new();
+        let mut spread_grids: Vec<RwLock<(Vec<f32>, Vec<bool>)>> = Vec::new();
+        let mut pme_pass1: Vec<RwLock<(Vec<f32>, Vec<f32>)>> = Vec::new();
+        let mut pme_pass2: Vec<RwLock<(Vec<f32>, Vec<f32>)>> = Vec::new();
+        let mut pme_real: Vec<RwLock<Vec<f32>>> = Vec::new();
+
+        if let Some(pme) = self.pme_grid.as_ref() {
+            pme_k = pme.k();
+            pme_grp = if pme_k >= 40 { 4 } else { 2 };
+            pme_n_grp = (pme_k + pme_grp - 1) / pme_grp;
+            pme_grid_len = pme.grid_len();
+            pme_plane_len = pme.plane_len();
+            pme_slab_len = pme.slab_real_len();
+            for _ in 0..nt {
+                fft_scratches.push(RwLock::new(pme.new_worker_scratch()));
+                spread_grids.push(RwLock::new((vec![0.0_f32; pme_grid_len], vec![false; pme_k + 3])));
+            }
+            for g in 0..pme_n_grp {
+                let cnt = ((g + 1) * pme_grp).min(pme_k) - g * pme_grp;
+                pme_pass1.push(RwLock::new((vec![0.0_f32; cnt * pme_plane_len], vec![0.0_f32; cnt * pme_plane_len])));
+                pme_pass2.push(RwLock::new((vec![0.0_f32; cnt * pme_plane_len], vec![0.0_f32; cnt * pme_plane_len])));
+                pme_real.push(RwLock::new(vec![0.0_f32; cnt * pme_slab_len]));
+            }
+        }
+
+        let mut workers: Vec<RwLock<WorkerBufF32>> = Vec::with_capacity(nt);
+        let mut reduced_f: Vec<RwLock<(Vec<F32x8>, Vec<F32x8>, Vec<F32x8>)>> = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            workers.push(RwLock::new(WorkerBufF32 {
+                fx: vec![F32x8([0.0; 8]); init_nc],
+                fy: vec![F32x8([0.0; 8]); init_nc],
+                fz: vec![F32x8([0.0; 8]); init_nc],
+                inner_slabs: Vec::with_capacity(1024),
+                inner_j: Vec::with_capacity(16384),
+                outer_slabs_tmp: Vec::with_capacity(1024),
+                outer_j_tmp: Vec::with_capacity(16384),
+                reb_excl_tiles: Vec::with_capacity(512),
+                b0: vec![Vec::new(); 27],
+                b1: vec![Vec::new(); 27],
+                settle_pos_out: Vec::with_capacity((n_settles * 3) / nt + 64),
+                settle_vel_out: Vec::with_capacity((n_settles * 3) / nt + 64),
+            }));
+            reduced_f.push(RwLock::new((
+                Vec::with_capacity((init_nc / nt) + 8),
+                Vec::with_capacity((init_nc / nt) + 8),
+                Vec::with_capacity((init_nc / nt) + 8),
+            )));
+        }
+
+        let barrier = SpinBarrier::new(nt);
+        let sim_lock = RwLock::new(&mut *self);
+        let step_action = AtomicUsize::new(0);
+        let reb_ncx = AtomicUsize::new(0);
+        let reb_ncy = AtomicUsize::new(0);
+        let reb_dcol = AtomicUsize::new(0);
+        let reb_multi_z = AtomicUsize::new(0);
+        let next_col = AtomicUsize::new(0);
+        let next_settle_p = AtomicUsize::new(0);
+        let next_settle_v = AtomicUsize::new(0);
+        let next_self = AtomicUsize::new(0);
+        let next_slab = AtomicUsize::new(0);
+        let next_excl = AtomicUsize::new(0);
+        let next_spread = AtomicUsize::new(0);
+        let next_p1 = AtomicUsize::new(0);
+        let next_p2 = AtomicUsize::new(0);
+        let next_p3 = AtomicUsize::new(0);
+        let next_gather = AtomicUsize::new(0);
+        let final_metrics: RwLock<Option<StepMetrics>> = RwLock::new(None);
+
+        let run_worker = |tid: usize| {
+            let hdt_v = V8::splat(hdt);
+            let dt_v = V8::splat(dt);
+
+            for step in 1..=steps {
+                // Phase 0: Advance positions (kick+drift); parallel SETTLE positions if rigid water.
+                if has_settle && step < steps {
+                    if tid == 0 {
+                        let mut sim_guard = sim_lock.write().unwrap();
+                        let sim: &mut Self = &mut *sim_guard;
+                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
+                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
+                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
+                        for jc in 0..sim.n_jclusters {
+                            let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
+                            let vx = V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0));
+                            let vy = V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0));
+                            let vz = V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0));
+                            sim.vx[jc] = F32x8(vx.to_array());
+                            sim.vy[jc] = F32x8(vy.to_array());
+                            sim.vz[jc] = F32x8(vz.to_array());
+                            sim.x[jc] = F32x8(vx.fmadd(dt_v, V8::from_array(sim.x[jc].0)).to_array());
+                            sim.y[jc] = F32x8(vy.fmadd(dt_v, V8::from_array(sim.y[jc].0)).to_array());
+                            sim.z[jc] = F32x8(vz.fmadd(dt_v, V8::from_array(sim.z[jc].0)).to_array());
+                        }
+                        next_settle_p.store(0, Ordering::Relaxed);
+                    }
+                    barrier.wait();
+                    {
+                        let sim = sim_lock.read().unwrap();
+                        let mut w_guard = workers[tid].write().unwrap();
+                        let w: &mut WorkerBufF32 = &mut *w_guard;
+                        w.settle_pos_out.clear();
+                        loop {
+                            let s = next_settle_p.fetch_add(32, Ordering::Relaxed);
+                            if s >= n_settles { break; }
+                            let e = (s + 32).min(n_settles);
+                            sim.settle_positions_range_into(s, e, dt_f64, &mut w.settle_pos_out);
+                        }
+                    }
+                    barrier.wait();
+                    if tid == 0 {
+                        let mut sim_guard = sim_lock.write().unwrap();
+                        let sim: &mut Self = &mut *sim_guard;
+                        for wk in &workers {
+                            let w = wk.read().unwrap();
+                            for &(slot, v) in &w.settle_pos_out {
+                                let (c, l) = (slot >> 3, slot & 7);
+                                sim.x[c].0[l] = v[0]; sim.y[c].0[l] = v[1]; sim.z[c].0[l] = v[2];
+                                sim.vx[c].0[l] += v[3]; sim.vy[c].0[l] += v[4]; sim.vz[c].0[l] += v[5];
+                            }
+                        }
+                        let action = sim.check_displacement();
+                        if action == 2 {
+                            let (ncx, ncy, d_col, multi_z) = sim.rebuild_clusters_only();
+                            reb_ncx.store(ncx, Ordering::Relaxed);
+                            reb_ncy.store(ncy, Ordering::Relaxed);
+                            reb_dcol.store(d_col as usize, Ordering::Relaxed);
+                            reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
+                            next_col.store(0, Ordering::Relaxed);
+                        }
+                        next_self.store(0, Ordering::Relaxed);
+                        next_slab.store(0, Ordering::Relaxed);
+                        next_excl.store(0, Ordering::Relaxed);
+                        next_spread.store(0, Ordering::Relaxed);
+                        next_p1.store(0, Ordering::Relaxed);
+                        next_p2.store(0, Ordering::Relaxed);
+                        next_p3.store(0, Ordering::Relaxed);
+                        next_gather.store(0, Ordering::Relaxed);
+                        step_action.store(action as usize, Ordering::Release);
+                    }
+                } else if tid == 0 {
+                    let mut sim_guard = sim_lock.write().unwrap();
+                    let sim: &mut Self = &mut *sim_guard;
+                    let (action, w_constr) = if has_settle {
+                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
+                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
+                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
+                        for jc in 0..sim.n_jclusters {
+                            let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
+                            let vx = V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0));
+                            let vy = V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0));
+                            let vz = V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0));
+                            sim.vx[jc] = F32x8(vx.to_array());
+                            sim.vy[jc] = F32x8(vy.to_array());
+                            sim.vz[jc] = F32x8(vz.to_array());
+                            sim.x[jc] = F32x8(vx.fmadd(dt_v, V8::from_array(sim.x[jc].0)).to_array());
+                            sim.y[jc] = F32x8(vy.fmadd(dt_v, V8::from_array(sim.y[jc].0)).to_array());
+                            sim.z[jc] = F32x8(vz.fmadd(dt_v, V8::from_array(sim.z[jc].0)).to_array());
+                        }
+                        let wc = sim.apply_settle_positions(dt_f64, true);
+                        let act = sim.check_displacement();
+                        (act, wc)
+                    } else {
+                        let kick_dt = if step == 1 { hdt } else { dt };
+                        (sim.kick_drift(kick_dt, dt), 0.0)
+                    };
+
+                    if step == steps {
+                        if action == 2 {
+                            sim.rebuild_outer();
+                            sim.kernel_fused_prune_and_force::<false, false>(true);
+                        } else if action == 1 {
+                            sim.kernel_fused_prune_and_force::<false, false>(false);
+                        }
+                        let (pe, vir_raw) = sim.compute_forces_with_energy();
+                        let mut ke2 = 0.0_f64;
+                        if has_settle {
+                            for jc in 0..sim.n_jclusters {
+                                let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
+                                sim.vx[jc] = F32x8(V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0)).to_array());
+                                sim.vy[jc] = F32x8(V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0)).to_array());
+                                sim.vz[jc] = F32x8(V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0)).to_array());
+                            }
+                            let w_vel = sim.apply_settle_velocities(dt_f64, true);
+                            let ke = sim.kinetic_energy();
+                            *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw + w_constr + w_vel));
+                        } else {
+                            for jc in 0..sim.n_jclusters {
+                                for k in 0..8 {
+                                    let h = hdt * sim.inv_m[jc].0[k];
+                                    let vx = sim.vx[jc].0[k] + sim.fx[jc].0[k] * h;
+                                    let vy = sim.vy[jc].0[k] + sim.fy[jc].0[k] * h;
+                                    let vz = sim.vz[jc].0[k] + sim.fz[jc].0[k] * h;
+                                    sim.vx[jc].0[k] = vx; sim.vy[jc].0[k] = vy; sim.vz[jc].0[k] = vz;
+                                    let m = sim.mass[jc].0[k] as f64;
+                                    if m != 0.0 {
+                                        let vxd = vx as f64; let vyd = vy as f64; let vzd = vz as f64;
+                                        ke2 += m * (vxd * vxd + vyd * vyd + vzd * vzd);
+                                    }
+                                }
+                            }
+                            *final_metrics.write().unwrap() = Some(sim.build_metrics(0.5 * ke2, pe, vir_raw));
+                        }
+                        step_action.store(99, Ordering::Release);
+                    } else {
+                        if action == 2 {
+                            let (ncx, ncy, d_col, multi_z) = sim.rebuild_clusters_only();
+                            reb_ncx.store(ncx, Ordering::Relaxed);
+                            reb_ncy.store(ncy, Ordering::Relaxed);
+                            reb_dcol.store(d_col as usize, Ordering::Relaxed);
+                            reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
+                            next_col.store(0, Ordering::Relaxed);
+                        }
+                        next_self.store(0, Ordering::Relaxed);
+                        next_slab.store(0, Ordering::Relaxed);
+                        next_excl.store(0, Ordering::Relaxed);
+                        next_spread.store(0, Ordering::Relaxed);
+                        next_p1.store(0, Ordering::Relaxed);
+                        next_p2.store(0, Ordering::Relaxed);
+                        next_p3.store(0, Ordering::Relaxed);
+                        next_gather.store(0, Ordering::Relaxed);
+                        step_action.store(action as usize, Ordering::Release);
+                    }
+                }
+
+                barrier.wait();
+                let act = step_action.load(Ordering::Acquire);
+                if act == 99 {
+                    break;
+                }
+
+                // Parallel outer column-AABB search when action == 2 (only ~1 in 20 steps!)
+                if act == 2 {
+                    {
+                        let sim = sim_lock.read().unwrap();
+                        let ncx = reb_ncx.load(Ordering::Relaxed);
+                        let ncy = reb_ncy.load(Ordering::Relaxed);
+                        let d_col = reb_dcol.load(Ordering::Relaxed) as isize;
+                        let multi_z = reb_multi_z.load(Ordering::Relaxed) != 0;
+                        let ncols = ncx * ncy;
+                        let mut w_guard = workers[tid].write().unwrap();
+                        let w: &mut WorkerBufF32 = &mut *w_guard;
+                        w.outer_slabs_tmp.clear();
+                        w.outer_j_tmp.clear();
+                        w.reb_excl_tiles.clear();
+                        loop {
+                            let cs = next_col.fetch_add(4, Ordering::Relaxed);
+                            if cs >= ncols { break; }
+                            let ce = (cs + 4).min(ncols);
+                            sim.rebuild_outer_cols_range_into(cs, ce, ncx, ncy, d_col, multi_z, w);
+                        }
+                    }
+                    barrier.wait();
+                    if tid == 0 {
+                        let mut sim_guard = sim_lock.write().unwrap();
+                        let sim: &mut Self = &mut *sim_guard;
+                        sim.outer_slabs.clear();
+                        sim.outer_j.clear();
+                        sim.excl_tiles.clear();
+                        for wk in &workers {
+                            let w = wk.read().unwrap();
+                            let base = sim.outer_j.len() as u32;
+                            sim.outer_j.extend_from_slice(&w.outer_j_tmp);
+                            for &(ci_u, sh_u, js, je) in &w.outer_slabs_tmp {
+                                sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
+                            }
+                            sim.excl_tiles.extend_from_slice(&w.reb_excl_tiles);
+                        }
+                        sim.outer_rebuilds += 1;
+                        sim.outer_tiles = sim.outer_j.len() as u64;
+                    }
+                    barrier.wait();
+                }
+
+                // Phase 1: Parallel nonbonded (self + inter/prune + excl_tiles) + bonded + PME
+                {
+                    let sim = sim_lock.read().unwrap();
+                    let nc = sim.n_jclusters;
+                    {
+                        let mut w_guard = workers[tid].write().unwrap();
+                        let w: &mut WorkerBufF32 = &mut *w_guard;
+                        if w.fx.len() != nc {
+                            w.fx.resize(nc, F32x8([0.0; 8]));
+                            w.fy.resize(nc, F32x8([0.0; 8]));
+                            w.fz.resize(nc, F32x8([0.0; 8]));
+                        }
+                        w.fx.fill(F32x8([0.0; 8]));
+                        w.fy.fill(F32x8([0.0; 8]));
+                        w.fz.fill(F32x8([0.0; 8]));
+
+                        // (1a) Self clusters
+                        loop {
+                            let s = next_self.fetch_add(16, Ordering::Relaxed);
+                            if s >= nc { break; }
+                            let e = (s + 16).min(nc);
+                            if has_coul && water_lj {
+                                sim.kernel_self_range_into::<true, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            } else if has_coul {
+                                sim.kernel_self_range_into::<true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            } else {
+                                sim.kernel_self_range_into::<false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            }
+                        }
+
+                        // (1b) Inter-cluster slabs or fused prune-and-force
+                        if act == 0 {
+                            let n_slabs = sim.inner_slabs.len();
+                            loop {
+                                let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                                if s >= n_slabs { break; }
+                                let e = (s + 8).min(n_slabs);
+                                if has_coul && water_lj {
+                                    sim.kernel_inter_range_into::<true, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                } else if has_coul {
+                                    sim.kernel_inter_range_into::<true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                } else {
+                                    sim.kernel_inter_range_into::<false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                }
+                            }
+                        } else {
+                            let compact = act == 2;
+                            w.inner_slabs.clear();
+                            w.inner_j.clear();
+                            if compact {
+                                w.outer_slabs_tmp.clear();
+                                w.outer_j_tmp.clear();
+                            }
+                            let n_slabs = sim.outer_slabs.len();
+                            loop {
+                                let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                                if s >= n_slabs { break; }
+                                let e = (s + 8).min(n_slabs);
+                                if has_coul && water_lj {
+                                    sim.kernel_prune_range_into::<true, true>(s, e, compact, w);
+                                } else if has_coul {
+                                    sim.kernel_prune_range_into::<true, false>(s, e, compact, w);
+                                } else {
+                                    sim.kernel_prune_range_into::<false, false>(s, e, compact, w);
+                                }
+                            }
+                        }
+
+                        // (1c) Excluded tiles
+                        let n_et = sim.excl_tiles.len();
+                        if n_et > 0 {
+                            loop {
+                                let s = next_excl.fetch_add(32, Ordering::Relaxed);
+                                if s >= n_et { break; }
+                                let e = (s + 32).min(n_et);
+                                sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            }
+                        }
+
+                        // (1d) Bonded + PME exclusions
+                        sim.eval_bonded_exclusions_slice_into(tid, nt, &mut w.fx, &mut w.fy, &mut w.fz);
+                    }
+
+                    // (1e) Parallel Sparse X-Slab PME Charge Spread
+                    if has_coul {
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let sp_chunk = ((nc + 2 * nt - 1) / (2 * nt)).max(16);
+                        {
+                            let mut sg_guard = spread_grids[tid].write().unwrap();
+                            let (ref mut sg, ref mut touched) = *sg_guard;
+                            pme.clear_touched_slabs(sg, touched);
+                            loop {
+                                let s = next_spread.fetch_add(sp_chunk, Ordering::Relaxed);
+                                if s >= nc { break; }
+                                let e = (s + sp_chunk).min(nc);
+                                for jc in s..e {
+                                    pme.spread_cluster_into(
+                                        &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc], sg, touched,
+                                    );
+                                }
+                            }
+                        }
+
+                        barrier.wait();
+
+                        // Phase 2a: Parallel PME Pass 1 (grouped slabs, sparse grid sum)
+                        {
+                            let g_guards: Vec<_> = spread_grids.iter().map(|g| g.read().unwrap()).collect();
+                            let g_slices: Vec<&[f32]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
+                            let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
+                            let mut scr = fft_scratches[tid].write().unwrap();
+                            loop {
+                                let grp = next_p1.fetch_add(1, Ordering::Relaxed);
+                                if grp >= pme_n_grp { break; }
+                                let ix0 = grp * pme_grp;
+                                let ix1 = (ix0 + pme_grp).min(pme_k);
+                                let mut p1 = pme_pass1[grp].write().unwrap();
+                                let (ref mut re_all, ref mut im_all) = *p1;
+                                for ix in ix0..ix1 {
+                                    let off = (ix - ix0) * pme_plane_len;
+                                    pme.pass1_ix_from_grids(
+                                        ix, &g_slices, &t_slices, &mut scr,
+                                        &mut re_all[off..off + pme_plane_len],
+                                        &mut im_all[off..off + pme_plane_len],
+                                    );
+                                }
+                            }
+                        }
+
+                        barrier.wait();
+
+                        // Phase 2b: Parallel PME Pass 2 (grouped iy pencils)
+                        {
+                            let p1_guards: Vec<_> = pme_pass1.iter().map(|p| p.read().unwrap()).collect();
+                            let mut p1_re: Vec<&[f32]> = Vec::with_capacity(pme_k);
+                            let mut p1_im: Vec<&[f32]> = Vec::with_capacity(pme_k);
+                            for g in 0..pme_n_grp {
+                                let cnt = ((g + 1) * pme_grp).min(pme_k) - g * pme_grp;
+                                for c in 0..cnt {
+                                    let off = c * pme_plane_len;
+                                    p1_re.push(&p1_guards[g].0[off..off + pme_plane_len]);
+                                    p1_im.push(&p1_guards[g].1[off..off + pme_plane_len]);
+                                }
+                            }
+                            let mut scr = fft_scratches[tid].write().unwrap();
+                            loop {
+                                let grp = next_p2.fetch_add(1, Ordering::Relaxed);
+                                if grp >= pme_n_grp { break; }
+                                let iy0 = grp * pme_grp;
+                                let iy1 = (iy0 + pme_grp).min(pme_k);
+                                let mut p2 = pme_pass2[grp].write().unwrap();
+                                let (ref mut re_all, ref mut im_all) = *p2;
+                                for iy in iy0..iy1 {
+                                    let off = (iy - iy0) * pme_plane_len;
+                                    pme.pass2_iy_from_planes(
+                                        iy, &p1_re, &p1_im, &mut scr,
+                                        &mut re_all[off..off + pme_plane_len],
+                                        &mut im_all[off..off + pme_plane_len],
+                                    );
+                                }
+                            }
+                        }
+
+                        barrier.wait();
+
+                        // Phase 2c: Parallel PME Pass 3 (grouped ix slabs -> real potential slabs)
+                        {
+                            let p2_guards: Vec<_> = pme_pass2.iter().map(|p| p.read().unwrap()).collect();
+                            let mut p2_re: Vec<&[f32]> = Vec::with_capacity(pme_k);
+                            let mut p2_im: Vec<&[f32]> = Vec::with_capacity(pme_k);
+                            for g in 0..pme_n_grp {
+                                let cnt = ((g + 1) * pme_grp).min(pme_k) - g * pme_grp;
+                                for c in 0..cnt {
+                                    let off = c * pme_plane_len;
+                                    p2_re.push(&p2_guards[g].0[off..off + pme_plane_len]);
+                                    p2_im.push(&p2_guards[g].1[off..off + pme_plane_len]);
+                                }
+                            }
+                            let mut scr = fft_scratches[tid].write().unwrap();
+                            loop {
+                                let grp = next_p3.fetch_add(1, Ordering::Relaxed);
+                                if grp >= pme_n_grp { break; }
+                                let ix0 = grp * pme_grp;
+                                let ix1 = (ix0 + pme_grp).min(pme_k);
+                                let mut rs_all = pme_real[grp].write().unwrap();
+                                for ix in ix0..ix1 {
+                                    let off = (ix - ix0) * pme_slab_len;
+                                    pme.pass3_ix_from_planes(
+                                        ix, &p2_re, &p2_im, &mut scr,
+                                        &mut rs_all[off..off + pme_slab_len],
+                                    );
+                                }
+                            }
+                        }
+
+                        barrier.wait();
+
+                        // Phase 2d: Parallel PME Force Gather into workers[tid]
+                        {
+                            let r_guards: Vec<_> = pme_real.iter().map(|r| r.read().unwrap()).collect();
+                            let mut r_slices: Vec<&[f32]> = Vec::with_capacity(pme_k);
+                            for g in 0..pme_n_grp {
+                                let cnt = ((g + 1) * pme_grp).min(pme_k) - g * pme_grp;
+                                for c in 0..cnt {
+                                    let off = c * pme_slab_len;
+                                    r_slices.push(&r_guards[g][off..off + pme_slab_len]);
+                                }
+                            }
+                            let mut w_guard = workers[tid].write().unwrap();
+                            let w: &mut WorkerBufF32 = &mut *w_guard;
+                            loop {
+                                let s = next_gather.fetch_add(16, Ordering::Relaxed);
+                                if s >= nc { break; }
+                                let e = (s + 16).min(nc);
+                                for jc in s..e {
+                                    pme.gather_cluster_from_slabs(
+                                        &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc],
+                                        &r_slices, &mut w.fx[jc], &mut w.fy[jc], &mut w.fz[jc],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } // drops `sim` read lock on every thread!
+
+                barrier.wait();
+
+                // Phase 3a: Parallel force reduction across all nt threads into reduced_f[tid]
+                {
+                    let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
+                    let nc = w_reads[0].fx.len();
+                    let j_lo = (tid * nc) / nt;
+                    let j_hi = ((tid + 1) * nc) / nt;
+                    let len = j_hi - j_lo;
+                    let mut rf_guard = reduced_f[tid].write().unwrap();
+                    let (ref mut rfx, ref mut rfy, ref mut rfz) = *rf_guard;
+                    rfx.resize(len, F32x8([0.0; 8]));
+                    rfy.resize(len, F32x8([0.0; 8]));
+                    rfz.resize(len, F32x8([0.0; 8]));
+                    for i in 0..len {
+                        let jc = j_lo + i;
+                        let mut fx = V8::from_array(w_reads[0].fx[jc].0);
+                        let mut fy = V8::from_array(w_reads[0].fy[jc].0);
+                        let mut fz = V8::from_array(w_reads[0].fz[jc].0);
+                        for t in 1..nt {
+                            fx = fx.add(V8::from_array(w_reads[t].fx[jc].0));
+                            fy = fy.add(V8::from_array(w_reads[t].fy[jc].0));
+                            fz = fz.add(V8::from_array(w_reads[t].fz[jc].0));
+                        }
+                        rfx[i] = F32x8(fx.to_array());
+                        rfy[i] = F32x8(fy.to_array());
+                        rfz[i] = F32x8(fz.to_array());
+                    }
+                }
+
+                barrier.wait();
+
+                // Phase 3b: Thread 0 copies reduced forces + merges pruned slabs (+ kicks vel if SETTLE)
+                if tid == 0 {
+                    let mut sim_guard = sim_lock.write().unwrap();
+                    let sim: &mut Self = &mut *sim_guard;
+                    let nc = sim.n_jclusters;
+                    for t in 0..nt {
+                        let j_lo = (t * nc) / nt;
+                        let j_hi = ((t + 1) * nc) / nt;
+                        if j_hi > j_lo {
+                            let rf = reduced_f[t].read().unwrap();
+                            sim.fx[j_lo..j_hi].copy_from_slice(&rf.0[..j_hi - j_lo]);
+                            sim.fy[j_lo..j_hi].copy_from_slice(&rf.1[..j_hi - j_lo]);
+                            sim.fz[j_lo..j_hi].copy_from_slice(&rf.2[..j_hi - j_lo]);
+                        }
+                    }
+
+                    if act == 1 || act == 2 {
+                        let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
+                        sim.ref_inner_x.clear(); sim.ref_inner_x.extend_from_slice(&sim.x);
+                        sim.ref_inner_y.clear(); sim.ref_inner_y.extend_from_slice(&sim.y);
+                        sim.ref_inner_z.clear(); sim.ref_inner_z.extend_from_slice(&sim.z);
+                        sim.inner_slabs.clear();
+                        sim.inner_j.clear();
+                        for wk in &w_reads {
+                            let base = sim.inner_j.len() as u32;
+                            sim.inner_j.extend_from_slice(&wk.inner_j);
+                            for &(ci_u, sh_u, js, je) in &wk.inner_slabs {
+                                sim.inner_slabs.push((ci_u, sh_u, base + js, base + je));
+                            }
+                        }
+                        sim.inner_prunes += 1;
+                        sim.inner_tiles = sim.inner_j.len() as u64;
+                        if act == 2 {
+                            sim.outer_slabs.clear();
+                            sim.outer_j.clear();
+                            for wk in &w_reads {
+                                let base = sim.outer_j.len() as u32;
+                                sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
+                                for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
+                                    sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
+                                }
+                            }
+                            sim.outer_tiles = sim.outer_j.len() as u64;
+                        }
+                    }
+
+                    if has_settle {
+                        for jc in 0..nc {
+                            let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
+                            sim.vx[jc] = F32x8(V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0)).to_array());
+                            sim.vy[jc] = F32x8(V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0)).to_array());
+                            sim.vz[jc] = F32x8(V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0)).to_array());
+                        }
+                        next_settle_v.store(0, Ordering::Relaxed);
+                    }
+                }
+
+                // Parallel SETTLE velocity constraints
+                if has_settle {
+                    barrier.wait();
+                    {
+                        let sim = sim_lock.read().unwrap();
+                        let mut w_guard = workers[tid].write().unwrap();
+                        let w: &mut WorkerBufF32 = &mut *w_guard;
+                        w.settle_vel_out.clear();
+                        loop {
+                            let s = next_settle_v.fetch_add(32, Ordering::Relaxed);
+                            if s >= n_settles { break; }
+                            let e = (s + 32).min(n_settles);
+                            sim.settle_velocities_range_into(s, e, &mut w.settle_vel_out);
+                        }
+                    }
+                    barrier.wait();
+                    if tid == 0 {
+                        let mut sim_guard = sim_lock.write().unwrap();
+                        let sim: &mut Self = &mut *sim_guard;
+                        for wk in &workers {
+                            let w = wk.read().unwrap();
+                            for &(slot, v) in &w.settle_vel_out {
+                                let (c, l) = (slot >> 3, slot & 7);
+                                sim.vx[c].0[l] = v[0]; sim.vy[c].0[l] = v[1]; sim.vz[c].0[l] = v[2];
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        std::thread::scope(|scope| {
+            for tid in 1..nt {
+                let f = &run_worker;
+                scope.spawn(move || f(tid));
+            }
+            run_worker(0);
+        });
+
+        let res = *final_metrics.read().unwrap();
+        match res {
+            Some(m) => m,
+            None => self.metrics(),
+        }
+    }
 }
 
 // =========================================================================
@@ -4322,6 +6386,442 @@ impl ClusterSystemF64 {
         }
         self.metrics()
     }
+
+    /// Runs `steps` double-precision Velocity-Verlet NVE steps in parallel across `n_threads`
+    /// CPU cores (dynamic work-stealing over cluster slabs, zero `unsafe`).
+    pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
+        if steps == 0 || n_threads <= 1 {
+            return self.run_nve(steps);
+        }
+        let nt = n_threads.min(64);
+        let dt = self.params.dt;
+        let hdt = 0.5 * dt;
+        let has_coul = self.has_coulomb;
+        let water_lj = self.water_lj;
+        let has_settle = match self.topology.as_ref() {
+            Some(t) => t.has_settle(),
+            None => false,
+        };
+        let init_nc = self.n_clusters;
+
+        let mut workers: Vec<RwLock<WorkerBufF64>> = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            workers.push(RwLock::new(WorkerBufF64 {
+                fx: vec![F64x4([0.0; 4]); init_nc],
+                fy: vec![F64x4([0.0; 4]); init_nc],
+                fz: vec![F64x4([0.0; 4]); init_nc],
+                inner_slabs: Vec::with_capacity(1024),
+                inner_j: Vec::with_capacity(16384),
+                outer_slabs_tmp: Vec::with_capacity(1024),
+                outer_j_tmp: Vec::with_capacity(16384),
+            }));
+        }
+
+        let barrier = SpinBarrier::new(nt);
+        let sim_lock = RwLock::new(&mut *self);
+        let step_action = AtomicUsize::new(0);
+        let next_slab = AtomicUsize::new(0);
+        let final_metrics: RwLock<Option<StepMetrics>> = RwLock::new(None);
+
+        let run_worker = |tid: usize| {
+            let hdt_v = V4::splat(hdt);
+            let dt_v = V4::splat(dt);
+            for step in 1..=steps {
+                if tid == 0 {
+                    let mut sim_guard = sim_lock.write().unwrap();
+                    let sim: &mut Self = &mut *sim_guard;
+                    let (action, w_constr) = if has_settle {
+                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
+                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
+                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
+                        for c in 0..sim.n_clusters {
+                            let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
+                            let vx = V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0));
+                            let vy = V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0));
+                            let vz = V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0));
+                            sim.vx[c] = F64x4(vx.to_array());
+                            sim.vy[c] = F64x4(vy.to_array());
+                            sim.vz[c] = F64x4(vz.to_array());
+                            sim.x[c] = F64x4(vx.fmadd(dt_v, V4::from_array(sim.x[c].0)).to_array());
+                            sim.y[c] = F64x4(vy.fmadd(dt_v, V4::from_array(sim.y[c].0)).to_array());
+                            sim.z[c] = F64x4(vz.fmadd(dt_v, V4::from_array(sim.z[c].0)).to_array());
+                        }
+                        let wc = sim.apply_settle_positions(dt);
+                        let act = sim.check_displacement();
+                        (act, wc)
+                    } else {
+                        let kick_dt = if step == 1 { hdt } else { dt };
+                        (sim.kick_drift(kick_dt, dt), 0.0)
+                    };
+
+                    if step == steps {
+                        if action == 2 {
+                            sim.rebuild_outer();
+                            sim.kernel_fused_prune_and_force::<false, false>(true);
+                        } else if action == 1 {
+                            sim.kernel_fused_prune_and_force::<false, false>(false);
+                        }
+                        let (pe, vir_raw) = sim.compute_forces_with_energy();
+                        if has_settle {
+                            for c in 0..sim.n_clusters {
+                                let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
+                                sim.vx[c] = F64x4(V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0)).to_array());
+                                sim.vy[c] = F64x4(V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0)).to_array());
+                                sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
+                            }
+                            let w_vel = sim.apply_settle_velocities(dt);
+                            let ke = sim.kinetic_energy();
+                            *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw + w_constr + w_vel));
+                        } else {
+                            let mut ke2 = 0.0_f64;
+                            for c in 0..sim.n_clusters {
+                                for k in 0..4 {
+                                    let h = hdt * sim.inv_m[c].0[k];
+                                    let vx = sim.vx[c].0[k] + sim.fx[c].0[k] * h;
+                                    let vy = sim.vy[c].0[k] + sim.fy[c].0[k] * h;
+                                    let vz = sim.vz[c].0[k] + sim.fz[c].0[k] * h;
+                                    sim.vx[c].0[k] = vx; sim.vy[c].0[k] = vy; sim.vz[c].0[k] = vz;
+                                    let m = sim.mass[c].0[k];
+                                    if m != 0.0 {
+                                        ke2 += m * (vx * vx + vy * vy + vz * vz);
+                                    }
+                                }
+                            }
+                            *final_metrics.write().unwrap() = Some(sim.build_metrics(0.5 * ke2, pe, vir_raw));
+                        }
+                        step_action.store(99, Ordering::Release);
+                    } else {
+                        if action == 2 {
+                            sim.rebuild_outer();
+                        }
+                        next_slab.store(0, Ordering::Relaxed);
+                        step_action.store(action as usize, Ordering::Release);
+                    }
+                }
+
+                barrier.wait();
+                let act = step_action.load(Ordering::Acquire);
+                if act == 99 {
+                    break;
+                }
+
+                // Parallel inter-cluster force / prune across workers
+                {
+                    let sim = sim_lock.read().unwrap();
+                    let nc = sim.n_clusters;
+                    let mut w_guard = workers[tid].write().unwrap();
+                    let w: &mut WorkerBufF64 = &mut *w_guard;
+                    if w.fx.len() != nc {
+                        w.fx.resize(nc, F64x4([0.0; 4]));
+                        w.fy.resize(nc, F64x4([0.0; 4]));
+                        w.fz.resize(nc, F64x4([0.0; 4]));
+                    }
+                    w.fx.fill(F64x4([0.0; 4]));
+                    w.fy.fill(F64x4([0.0; 4]));
+                    w.fz.fill(F64x4([0.0; 4]));
+
+                    let rc2_v = V4::splat(sim.rc2);
+                    let c6_v = V4::splat(sim.c6);
+                    let c12_v = V4::splat(sim.c12);
+                    let one_v = V4::splat(1.0);
+                    let zero_v = V4::zero();
+                    let a2_16_v = V4::splat(sim.alpha2_div16);
+                    let a3_v = V4::splat(sim.alpha3);
+                    let lj_tid = sim.lj_type_id;
+
+                    if act == 0 {
+                        let n_slabs = sim.inner_slabs.len();
+                        loop {
+                            let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                            if s >= n_slabs { break; }
+                            let e = (s + 8).min(n_slabs);
+                            for s_idx in s..e {
+                                let (ci_u, sh_u, js, je) = sim.inner_slabs[s_idx];
+                                let ci = ci_u as usize;
+                                let sx = sim.shift_x[sh_u as usize];
+                                let sy = sim.shift_y[sh_u as usize];
+                                let sz = sim.shift_z[sh_u as usize];
+                                let xi0 = sim.x[ci].0[0] + sx; let xi1 = sim.x[ci].0[1] + sx;
+                                let xi2 = sim.x[ci].0[2] + sx; let xi3 = sim.x[ci].0[3] + sx;
+                                let yi0 = sim.y[ci].0[0] + sy; let yi1 = sim.y[ci].0[1] + sy;
+                                let yi2 = sim.y[ci].0[2] + sy; let yi3 = sim.y[ci].0[3] + sy;
+                                let zi0 = sim.z[ci].0[0] + sz; let zi1 = sim.z[ci].0[1] + sz;
+                                let zi2 = sim.z[ci].0[2] + sz; let zi3 = sim.z[ci].0[3] + sz;
+                                let qi0 = if has_coul { V4::splat(sim.q[ci].0[0] * sim.coul_ke) } else { zero_v };
+                                let qi1 = if has_coul { V4::splat(sim.q[ci].0[1] * sim.coul_ke) } else { zero_v };
+                                let qi2 = if has_coul { V4::splat(sim.q[ci].0[2] * sim.coul_ke) } else { zero_v };
+                                let qi3 = if has_coul { V4::splat(sim.q[ci].0[3] * sim.coul_ke) } else { zero_v };
+                                let lj0 = !water_lj || sim.atype[ci][0] == lj_tid;
+                                let lj1 = !water_lj || sim.atype[ci][1] == lj_tid;
+                                let lj2 = !water_lj || sim.atype[ci][2] == lj_tid;
+                                let lj3 = !water_lj || sim.atype[ci][3] == lj_tid;
+                                let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+                                let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+                                let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+                                let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+                                for p in (js as usize)..(je as usize) {
+                                    let cj = sim.inner_j[p] as usize;
+                                    let xj = V4::from_array(sim.x[cj].0);
+                                    let yj = V4::from_array(sim.y[cj].0);
+                                    let zj = V4::from_array(sim.z[cj].0);
+                                    let qj = if has_coul { V4::from_array(sim.q[cj].0) } else { zero_v };
+                                    let c6j = if water_lj { V4::from_array(sim.c6_j[cj].0) } else { c6_v };
+                                    let c12j = if water_lj { V4::from_array(sim.c12_j[cj].0) } else { c12_v };
+                                    let mut fxj = V4::from_array(w.fx[cj].0);
+                                    let mut fyj = V4::from_array(w.fy[cj].0);
+                                    let mut fzj = V4::from_array(w.fz[cj].0);
+
+                                    macro_rules! st4 {
+                                        ($xi:expr, $yi:expr, $zi:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                            let dx = V4::splat($xi).sub(xj);
+                                            let dy = V4::splat($yi).sub(yj);
+                                            let dz = V4::splat($zi).sub(zj);
+                                            let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                                            let mask = r2.lt(rc2_v);
+                                            let fs = if has_coul {
+                                                let inv_r = r2.rsqrt();
+                                                let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                                let v = r2.mul(a2_16_v).min(one_v);
+                                                let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                                let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
+                                                if $hlj {
+                                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                                                } else { fs_coul }
+                                            } else {
+                                                let inv_r2 = mask.mask_zero(one_v.div(r2));
+                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                            };
+                                            $fxi = dx.fmadd(fs, $fxi); $fyi = dy.fmadd(fs, $fyi); $fzi = dz.fmadd(fs, $fzi);
+                                            fxj = dx.fnmadd(fs, fxj); fyj = dy.fnmadd(fs, fyj); fzj = dz.fnmadd(fs, fzj);
+                                        };
+                                    }
+                                    st4!(xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
+                                    st4!(xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
+                                    st4!(xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
+                                    st4!(xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
+                                    w.fx[cj] = F64x4(fxj.to_array());
+                                    w.fy[cj] = F64x4(fyj.to_array());
+                                    w.fz[cj] = F64x4(fzj.to_array());
+                                }
+                                let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
+                                let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
+                                let sz4 = V4::reduce4(fzi0, fzi1, fzi2, fzi3);
+                                for a in 0..4 {
+                                    w.fx[ci].0[a] += sx4[a]; w.fy[ci].0[a] += sy4[a]; w.fz[ci].0[a] += sz4[a];
+                                }
+                            }
+                        }
+                    } else {
+                        let compact = act == 2;
+                        let r_inner = sim.params.cutoff + sim.skin_inner;
+                        let r_outer = sim.params.cutoff + sim.skin_outer;
+                        let r_in2_v = V4::splat(r_inner * r_inner);
+                        let r_out2_v = V4::splat(r_outer * r_outer);
+                        w.inner_slabs.clear(); w.inner_j.clear();
+                        if compact { w.outer_slabs_tmp.clear(); w.outer_j_tmp.clear(); }
+                        let n_slabs = sim.outer_slabs.len();
+                        loop {
+                            let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                            if s >= n_slabs { break; }
+                            let e = (s + 8).min(n_slabs);
+                            for s_idx in s..e {
+                                let (ci_u, sh_u, js, je) = sim.outer_slabs[s_idx];
+                                let ci = ci_u as usize;
+                                let sx = sim.shift_x[sh_u as usize];
+                                let sy = sim.shift_y[sh_u as usize];
+                                let sz = sim.shift_z[sh_u as usize];
+                                let xi0 = sim.x[ci].0[0] + sx; let xi1 = sim.x[ci].0[1] + sx;
+                                let xi2 = sim.x[ci].0[2] + sx; let xi3 = sim.x[ci].0[3] + sx;
+                                let yi0 = sim.y[ci].0[0] + sy; let yi1 = sim.y[ci].0[1] + sy;
+                                let yi2 = sim.y[ci].0[2] + sy; let yi3 = sim.y[ci].0[3] + sy;
+                                let zi0 = sim.z[ci].0[0] + sz; let zi1 = sim.z[ci].0[1] + sz;
+                                let zi2 = sim.z[ci].0[2] + sz; let zi3 = sim.z[ci].0[3] + sz;
+                                let qi0 = if has_coul { V4::splat(sim.q[ci].0[0] * sim.coul_ke) } else { zero_v };
+                                let qi1 = if has_coul { V4::splat(sim.q[ci].0[1] * sim.coul_ke) } else { zero_v };
+                                let qi2 = if has_coul { V4::splat(sim.q[ci].0[2] * sim.coul_ke) } else { zero_v };
+                                let qi3 = if has_coul { V4::splat(sim.q[ci].0[3] * sim.coul_ke) } else { zero_v };
+                                let lj0 = !water_lj || sim.atype[ci][0] == lj_tid;
+                                let lj1 = !water_lj || sim.atype[ci][1] == lj_tid;
+                                let lj2 = !water_lj || sim.atype[ci][2] == lj_tid;
+                                let lj3 = !water_lj || sim.atype[ci][3] == lj_tid;
+                                let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+                                let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+                                let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+                                let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+                                let in_start = w.inner_j.len() as u32;
+                                let out_start = w.outer_j_tmp.len() as u32;
+
+                                for p in (js as usize)..(je as usize) {
+                                    let cj_u = sim.outer_j[p];
+                                    let cj = cj_u as usize;
+                                    let xj = V4::from_array(sim.x[cj].0);
+                                    let yj = V4::from_array(sim.y[cj].0);
+                                    let zj = V4::from_array(sim.z[cj].0);
+                                    let dx0 = V4::splat(xi0).sub(xj); let dy0 = V4::splat(yi0).sub(yj); let dz0 = V4::splat(zi0).sub(zj);
+                                    let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
+                                    let dx1 = V4::splat(xi1).sub(xj); let dy1 = V4::splat(yi1).sub(yj); let dz1 = V4::splat(zi1).sub(zj);
+                                    let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
+                                    let dx2 = V4::splat(xi2).sub(xj); let dy2 = V4::splat(yi2).sub(yj); let dz2 = V4::splat(zi2).sub(zj);
+                                    let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
+                                    let dx3 = V4::splat(xi3).sub(xj); let dy3 = V4::splat(yi3).sub(yj); let dz3 = V4::splat(zi3).sub(zj);
+                                    let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
+                                    let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
+                                    if compact {
+                                        if min_r2.lt(r_out2_v).any() { w.outer_j_tmp.push(cj_u); } else { continue; }
+                                    }
+                                    if min_r2.lt(r_in2_v).any() {
+                                        w.inner_j.push(cj_u);
+                                        if min_r2.lt(rc2_v).any() {
+                                            let qj = if has_coul { V4::from_array(sim.q[cj].0) } else { zero_v };
+                                            let c6j = if water_lj { V4::from_array(sim.c6_j[cj].0) } else { c6_v };
+                                            let c12j = if water_lj { V4::from_array(sim.c12_j[cj].0) } else { c12_v };
+                                            let mut fxj = V4::from_array(w.fx[cj].0);
+                                            let mut fyj = V4::from_array(w.fy[cj].0);
+                                            let mut fzj = V4::from_array(w.fz[cj].0);
+                                            macro_rules! fp4 {
+                                                ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                                    let mask = $r2.lt(rc2_v);
+                                                    let fs = if has_coul {
+                                                        let inv_r = $r2.rsqrt();
+                                                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                                        let v = $r2.mul(a2_16_v).min(one_v);
+                                                        let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                                        let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
+                                                        if $hlj {
+                                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                                                        } else { fs_coul }
+                                                    } else {
+                                                        let inv_r2 = mask.mask_zero(one_v.div($r2));
+                                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                                    };
+                                                    $fxi = $dx.fmadd(fs, $fxi); $fyi = $dy.fmadd(fs, $fyi); $fzi = $dz.fmadd(fs, $fzi);
+                                                    fxj = $dx.fnmadd(fs, fxj); fyj = $dy.fnmadd(fs, fyj); fzj = $dz.fnmadd(fs, fzj);
+                                                };
+                                            }
+                                            fp4!(dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
+                                            fp4!(dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
+                                            fp4!(dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
+                                            fp4!(dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
+                                            w.fx[cj] = F64x4(fxj.to_array());
+                                            w.fy[cj] = F64x4(fyj.to_array());
+                                            w.fz[cj] = F64x4(fzj.to_array());
+                                        }
+                                    }
+                                }
+                                let in_end = w.inner_j.len() as u32;
+                                if in_end > in_start {
+                                    w.inner_slabs.push((ci_u, sh_u, in_start, in_end));
+                                    let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
+                                    let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
+                                    let sz4 = V4::reduce4(fzi0, fzi1, fzi2, fzi3);
+                                    for a in 0..4 {
+                                        w.fx[ci].0[a] += sx4[a]; w.fy[ci].0[a] += sy4[a]; w.fz[ci].0[a] += sz4[a];
+                                    }
+                                }
+                                if compact {
+                                    let out_end = w.outer_j_tmp.len() as u32;
+                                    if out_end > out_start {
+                                        w.outer_slabs_tmp.push((ci_u, sh_u, out_start, out_end));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                barrier.wait();
+
+                if tid == 0 {
+                    let mut sim_guard = sim_lock.write().unwrap();
+                    let sim: &mut Self = &mut *sim_guard;
+                    let nc = sim.n_clusters;
+                    if has_coul && water_lj {
+                        sim.kernel_self_no_energy::<true, true>();
+                    } else if has_coul {
+                        sim.kernel_self_no_energy::<true, false>();
+                    } else {
+                        sim.kernel_self_no_energy::<false, false>();
+                    }
+                    let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
+                    for c in 0..nc {
+                        let mut fx = V4::from_array(sim.fx[c].0);
+                        let mut fy = V4::from_array(sim.fy[c].0);
+                        let mut fz = V4::from_array(sim.fz[c].0);
+                        for t in 0..nt {
+                            fx = fx.add(V4::from_array(w_reads[t].fx[c].0));
+                            fy = fy.add(V4::from_array(w_reads[t].fy[c].0));
+                            fz = fz.add(V4::from_array(w_reads[t].fz[c].0));
+                        }
+                        sim.fx[c] = F64x4(fx.to_array());
+                        sim.fy[c] = F64x4(fy.to_array());
+                        sim.fz[c] = F64x4(fz.to_array());
+                    }
+                    if act == 1 || act == 2 {
+                        sim.ref_inner_x.clear(); sim.ref_inner_x.extend_from_slice(&sim.x);
+                        sim.ref_inner_y.clear(); sim.ref_inner_y.extend_from_slice(&sim.y);
+                        sim.ref_inner_z.clear(); sim.ref_inner_z.extend_from_slice(&sim.z);
+                        sim.inner_slabs.clear(); sim.inner_j.clear();
+                        for wk in &w_reads {
+                            let base = sim.inner_j.len() as u32;
+                            sim.inner_j.extend_from_slice(&wk.inner_j);
+                            for &(ci_u, sh_u, js, je) in &wk.inner_slabs {
+                                sim.inner_slabs.push((ci_u, sh_u, base + js, base + je));
+                            }
+                        }
+                        sim.inner_prunes += 1;
+                        sim.inner_tiles = sim.inner_j.len() as u64;
+                        if act == 2 {
+                            sim.outer_slabs.clear(); sim.outer_j.clear();
+                            for wk in &w_reads {
+                                let base = sim.outer_j.len() as u32;
+                                sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
+                                for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
+                                    sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
+                                }
+                            }
+                            sim.outer_tiles = sim.outer_j.len() as u64;
+                        }
+                    }
+                    drop(w_reads);
+                    sim.kernel_excl_tiles_no_energy();
+                    let _ = sim.eval_bonded_and_exclusions();
+                    if let Some(grid) = sim.pme_grid.as_mut() {
+                        let _ = grid.compute_clusters_f64(
+                            &sim.x, &sim.y, &sim.z, &sim.q, &mut sim.fx, &mut sim.fy, &mut sim.fz,
+                        );
+                    }
+                    if has_settle {
+                        for c in 0..nc {
+                            let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
+                            sim.vx[c] = F64x4(V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0)).to_array());
+                            sim.vy[c] = F64x4(V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0)).to_array());
+                            sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
+                        }
+                        let _ = sim.apply_settle_velocities(dt);
+                    }
+                }
+            }
+        };
+
+        std::thread::scope(|scope| {
+            for tid in 1..nt {
+                let f = &run_worker;
+                scope.spawn(move || f(tid));
+            }
+            run_worker(0);
+        });
+
+        let res = *final_metrics.read().unwrap();
+        match res {
+            Some(m) => m,
+            None => self.metrics(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4546,5 +7046,117 @@ mod tests {
         let m32_end = c32.run_nve(80);
         let drift32 = (m32_end.total_energy - m32_0.total_energy).abs() / m32_0.total_energy.abs();
         assert!(drift32 < 2.0e-3, "spcfw c32 NVE drift = {drift32}");
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_f32_and_f64_parallel_match_single_thread() {
+        use crate::alternating_charges;
+        use crate::pme::{PmeParams, DEFAULT_PME_RTOL};
+        use crate::topology::WaterModel;
+
+        // 1. Neutral supercritical LJ (500 atoms, 80 steps)
+        {
+            let mut sys = System::fcc_lattice(5, 0.7, 2.0, 0.005, 11).ok().unwrap();
+            for _ in 0..40 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(2.0, 0.5);
+            }
+            let mut c32_1 = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
+            let mut c32_4 = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
+            let m32_1 = c32_1.run_nve(80);
+            let m32_4 = c32_4.run_nve_parallel(80, 4);
+            let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
+            assert!(rel32 < 1.0e-5, "LJ f32 parallel vs single E rel diff = {rel32}");
+            assert!((m32_1.potential_energy - m32_4.potential_energy).abs() / m32_1.potential_energy.abs() < 1.0e-4);
+
+            let mut c64_1 = ClusterSystemF64::from_system(&sys, 1.15, 0.25);
+            let mut c64_4 = ClusterSystemF64::from_system(&sys, 1.15, 0.25);
+            let m64_1 = c64_1.run_nve(80);
+            let m64_4 = c64_4.run_nve_parallel(80, 4);
+            let rel64 = (m64_1.total_energy - m64_4.total_energy).abs() / m64_1.total_energy.abs();
+            assert!(rel64 < 1.0e-11, "LJ f64 parallel vs single E rel diff = {rel64}");
+        }
+
+        // 2. Charged LJ + Smooth PME (500 atoms, 50 steps)
+        {
+            let mut sys = System::fcc_lattice(5, 0.7, 2.0, 0.004, 17).ok().unwrap();
+            let q = alternating_charges(sys.len(), 0.7);
+            let pme = PmeParams::auto(sys.params().box_len, sys.params().cutoff, DEFAULT_PME_RTOL, 1.0);
+            sys.set_charges_and_pme(q, pme);
+            for _ in 0..30 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(2.0, 0.5);
+            }
+            let mut c32_1 = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
+            let mut c32_4 = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
+            let m32_1 = c32_1.run_nve(50);
+            let m32_4 = c32_4.run_nve_parallel(50, 4);
+            let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
+            assert!(rel32 < 2.0e-5, "PME f32 parallel vs single E rel diff = {rel32}");
+            assert!((m32_1.potential_energy - m32_4.potential_energy).abs() / m32_1.potential_energy.abs() < 2.0e-4);
+
+            let mut c64_1 = ClusterSystemF64::from_system(&sys, 1.15, 0.25);
+            let mut c64_4 = ClusterSystemF64::from_system(&sys, 1.15, 0.25);
+            let m64_1 = c64_1.run_nve(50);
+            let m64_4 = c64_4.run_nve_parallel(50, 4);
+            let rel64 = (m64_1.total_energy - m64_4.total_energy).abs() / m64_1.total_energy.abs();
+            assert!(rel64 < 1.0e-11, "PME f64 parallel vs single E rel diff = {rel64}");
+        }
+
+        // 3. Rigid SPC/E water (216 waters = 648 atoms, SETTLE + PME, 50 steps)
+        {
+            let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 29).ok().unwrap();
+            for _ in 0..40 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(300.0, 0.05);
+            }
+            let mut c32_1 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
+            let mut c32_4 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
+            let m32_1 = c32_1.run_nve(50);
+            let m32_4 = c32_4.run_nve_parallel(50, 4);
+            let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
+            assert!(rel32 < 2.0e-5, "SPCE f32 parallel vs single E rel diff = {rel32}");
+            assert!((m32_1.potential_energy - m32_4.potential_energy).abs() / m32_1.potential_energy.abs() < 2.0e-4);
+            assert!(
+                (m32_1.pressure - m32_4.pressure).abs() < 500.0,
+                "SPCE f32 parallel pressure {} vs single {}",
+                m32_4.pressure,
+                m32_1.pressure
+            );
+
+            let spec = WaterModel::Spce.spec();
+            let l = sys.params().box_len;
+            let p4 = c32_4.positions_by_original_id();
+            for m in 0..(sys.len() / 3) {
+                let (io, i1, i2) = (3 * m, 3 * m + 1, 3 * m + 2);
+                assert!(((p4[i1] - p4[io]).min_image(l).norm() - spec.r_oh).abs() < 5.0e-6);
+                assert!(((p4[i2] - p4[io]).min_image(l).norm() - spec.r_oh).abs() < 5.0e-6);
+                assert!(((p4[i2] - p4[i1]).min_image(l).norm() - spec.d_hh).abs() < 5.0e-6);
+            }
+
+            let mut c64_1 = ClusterSystemF64::from_system(&sys, 0.30, 0.08);
+            let mut c64_4 = ClusterSystemF64::from_system(&sys, 0.30, 0.08);
+            let m64_1 = c64_1.run_nve(50);
+            let m64_4 = c64_4.run_nve_parallel(50, 4);
+            let rel64 = (m64_1.total_energy - m64_4.total_energy).abs() / m64_1.total_energy.abs();
+            assert!(rel64 < 1.0e-11, "SPCE f64 parallel vs single E rel diff = {rel64}");
+        }
+
+        // 4. Flexible SPC/Fw water (216 waters = 648 atoms, bonds + angles + PME, 50 steps)
+        {
+            let mut sys = System::water_box(WaterModel::Spcfw, 6, 0.997, 300.0, 0.0005, 0.75, 43).ok().unwrap();
+            for _ in 0..60 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(300.0, 0.02);
+            }
+            let mut c32_1 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
+            let mut c32_4 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
+            let m32_1 = c32_1.run_nve(50);
+            let m32_4 = c32_4.run_nve_parallel(50, 4);
+            let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
+            assert!(rel32 < 2.0e-5, "SPCFW f32 parallel vs single E rel diff = {rel32}");
+            assert!((m32_1.potential_energy - m32_4.potential_energy).abs() / m32_1.potential_energy.abs() < 2.0e-4);
+        }
     }
 }
