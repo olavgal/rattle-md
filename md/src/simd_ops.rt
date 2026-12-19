@@ -1,0 +1,264 @@
+//! Portable SIMD vector wrappers over Rattle's `core::simd` (`f32x8` and `f64x4`).
+//!
+//! All cluster force kernels and AABB builders call only these operations, keeping `cluster.rt`
+//! free of target-specific intrinsics and `unsafe` blocks while mapping cleanly to 256-bit
+//! AVX2 + FMA instructions on x86-64.
+
+#![dialect(Rust)]
+
+use core::simd::num::{SimdFloat, StdFloat};
+use core::simd::prelude::*;
+
+/// 8-lane single-precision SIMD vector (`Simd<f32, 8>`).
+#[derive(Clone, Copy)]
+pub struct V8(f32x8);
+
+/// 8-lane mask for `V8`.
+#[derive(Clone, Copy)]
+pub struct M8(mask32x8);
+
+impl M8 {
+    #[inline]
+    pub fn any(self) -> bool {
+        self.0.any()
+    }
+
+    #[inline]
+    pub fn to_bitmask(self) -> u32 {
+        self.0.to_bitmask() as u32
+    }
+
+    #[inline]
+    pub fn select(self, t: V8, f: V8) -> V8 {
+        V8(self.0.select(t.0, f.0))
+    }
+
+    #[inline]
+    pub fn mask_zero(self, v: V8) -> V8 {
+        V8(self.0.select(v.0, f32x8::splat(0.0)))
+    }
+}
+
+impl V8 {
+    #[inline]
+    pub fn splat(x: f32) -> V8 {
+        V8(f32x8::splat(x))
+    }
+
+    #[inline]
+    pub fn zero() -> V8 {
+        V8(f32x8::splat(0.0))
+    }
+
+    #[inline]
+    pub fn from_array(a: [f32; 8]) -> V8 {
+        V8(f32x8::from_array(a))
+    }
+
+    #[inline]
+    pub fn to_array(self) -> [f32; 8] {
+        self.0.to_array()
+    }
+
+    #[inline]
+    pub fn from_slice(s: &[f32]) -> V8 {
+        V8(f32x8::from_array([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    }
+
+    #[inline]
+    pub fn add(self, o: V8) -> V8 {
+        V8(self.0 + o.0)
+    }
+
+    #[inline]
+    pub fn sub(self, o: V8) -> V8 {
+        V8(self.0 - o.0)
+    }
+
+    #[inline]
+    pub fn mul(self, o: V8) -> V8 {
+        V8(self.0 * o.0)
+    }
+
+    /// Fused multiply-add: `self * b + c`.
+    #[inline]
+    pub fn fmadd(self, b: V8, c: V8) -> V8 {
+        V8(self.0.mul_add(b.0, c.0))
+    }
+
+    /// Fused multiply-sub: `self * b - c`.
+    #[inline]
+    pub fn fmsub(self, b: V8, c: V8) -> V8 {
+        V8(self.0.mul_add(b.0, -c.0))
+    }
+
+    /// Fused negative multiply-add: `c - self * b`.
+    #[inline]
+    pub fn fnmadd(self, b: V8, c: V8) -> V8 {
+        V8((-self.0).mul_add(b.0, c.0))
+    }
+
+    /// Reciprocal `1.0 / self` (hardware `vrcpps` + 1 Newton-Raphson FMA in AVX2 backends).
+    #[inline]
+    pub fn rcp(self) -> V8 {
+        V8(f32x8::splat(1.0) / self.0)
+    }
+
+    #[inline]
+    pub fn min(self, o: V8) -> V8 {
+        V8(self.0.simd_min(o.0))
+    }
+
+    #[inline]
+    pub fn max(self, o: V8) -> V8 {
+        V8(self.0.simd_max(o.0))
+    }
+
+    #[inline]
+    pub fn lt(self, o: V8) -> M8 {
+        M8(self.0.simd_lt(o.0))
+    }
+
+    #[inline]
+    pub fn gt(self, o: V8) -> M8 {
+        M8(self.0.simd_gt(o.0))
+    }
+
+    #[inline]
+    pub fn rotate_left<const K: usize>(self) -> V8 {
+        V8(self.0.rotate_elements_left::<K>())
+    }
+
+    #[inline]
+    pub fn rotate_right<const K: usize>(self) -> V8 {
+        V8(self.0.rotate_elements_right::<K>())
+    }
+
+    #[inline]
+    pub fn reduce_sum(self) -> f32 {
+        self.0.reduce_sum()
+    }
+
+    /// Horizontal sums of 4 vectors `[sum(v0), sum(v1), sum(v2), sum(v3)]`.
+    #[inline]
+    pub fn reduce4(v0: V8, v1: V8, v2: V8, v3: V8) -> [f32; 4] {
+        [v0.reduce_sum(), v1.reduce_sum(), v2.reduce_sum(), v3.reduce_sum()]
+    }
+}
+
+/// 4-lane double-precision SIMD vector (`Simd<f64, 4>`).
+#[derive(Clone, Copy)]
+pub struct V4(f64x4);
+
+/// 4-lane mask for `V4`.
+#[derive(Clone, Copy)]
+pub struct M4(mask64x4);
+
+impl M4 {
+    #[inline]
+    pub fn any(self) -> bool {
+        self.0.any()
+    }
+
+    #[inline]
+    pub fn to_bitmask(self) -> u32 {
+        self.0.to_bitmask() as u32
+    }
+
+    #[inline]
+    pub fn mask_zero(self, v: V4) -> V4 {
+        V4(self.0.select(v.0, f64x4::splat(0.0)))
+    }
+}
+
+impl V4 {
+    #[inline]
+    pub fn splat(x: f64) -> V4 {
+        V4(f64x4::splat(x))
+    }
+
+    #[inline]
+    pub fn zero() -> V4 {
+        V4(f64x4::splat(0.0))
+    }
+
+    #[inline]
+    pub fn from_array(a: [f64; 4]) -> V4 {
+        V4(f64x4::from_array(a))
+    }
+
+    #[inline]
+    pub fn to_array(self) -> [f64; 4] {
+        self.0.to_array()
+    }
+
+    #[inline]
+    pub fn from_slice(s: &[f64]) -> V4 {
+        V4(f64x4::from_array([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
+    pub fn add(self, o: V4) -> V4 {
+        V4(self.0 + o.0)
+    }
+
+    #[inline]
+    pub fn sub(self, o: V4) -> V4 {
+        V4(self.0 - o.0)
+    }
+
+    #[inline]
+    pub fn mul(self, o: V4) -> V4 {
+        V4(self.0 * o.0)
+    }
+
+    #[inline]
+    pub fn div(self, o: V4) -> V4 {
+        V4(self.0 / o.0)
+    }
+
+    #[inline]
+    pub fn fmadd(self, b: V4, c: V4) -> V4 {
+        V4(self.0.mul_add(b.0, c.0))
+    }
+
+    #[inline]
+    pub fn fmsub(self, b: V4, c: V4) -> V4 {
+        V4(self.0.mul_add(b.0, -c.0))
+    }
+
+    #[inline]
+    pub fn fnmadd(self, b: V4, c: V4) -> V4 {
+        V4((-self.0).mul_add(b.0, c.0))
+    }
+
+    #[inline]
+    pub fn min(self, o: V4) -> V4 {
+        V4(self.0.simd_min(o.0))
+    }
+
+    #[inline]
+    pub fn max(self, o: V4) -> V4 {
+        V4(self.0.simd_max(o.0))
+    }
+
+    #[inline]
+    pub fn lt(self, o: V4) -> M4 {
+        M4(self.0.simd_lt(o.0))
+    }
+
+    #[inline]
+    pub fn gt(self, o: V4) -> M4 {
+        M4(self.0.simd_gt(o.0))
+    }
+
+    #[inline]
+    pub fn reduce_sum(self) -> f64 {
+        self.0.reduce_sum()
+    }
+
+    #[inline]
+    pub fn reduce4(v0: V4, v1: V4, v2: V4, v3: V4) -> [f64; 4] {
+        [v0.reduce_sum(), v1.reduce_sum(), v2.reduce_sum(), v3.reduce_sum()]
+    }
+}

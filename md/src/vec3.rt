@@ -1,0 +1,173 @@
+//! 3D Euclidean vectors with IEEE-754 operator contracts and periodic boundary helpers.
+
+#![dialect(Rust)]
+
+use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+
+ghost { from Rattle.md.specs.Operators use By, Difference, Dot, Each, Negation, Product, Quotient, Sum };
+
+#[derive(Clone, Copy)]
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub const ZERO: Vec3 = Vec3 {
+    x: 0.0,
+    y: 0.0,
+    z: 0.0,
+};
+
+impl Vec3 {
+    #[inline]
+    pub const fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3 { x, y, z }
+    }
+
+    #[inline]
+    pub fn dot(self, v: Vec3) -> f64
+        ensures { Dot self v result }
+    {
+        self.x * v.x + self.y * v.y + self.z * v.z
+    }
+
+    #[inline]
+    pub fn norm_sq(self) -> f64
+        ensures { Dot self self result }
+    {
+        self.dot(self)
+    }
+
+    #[inline]
+    pub fn norm(self) -> f64 {
+        self.norm_sq().sqrt()
+    }
+
+    /// Wraps coordinates into the primary cubic periodic box `[0, box_len)^3`.
+    #[inline]
+    pub fn wrap_box(self, box_len: f64) -> Vec3 {
+        Vec3 {
+            x: self.x - box_len * (self.x / box_len).floor(),
+            y: self.y - box_len * (self.y / box_len).floor(),
+            z: self.z - box_len * (self.z / box_len).floor(),
+        }
+    }
+
+    /// Applies the minimum-image convention to a displacement vector in a cubic box of side `box_len`,
+    /// mapping each component into `[-box_len / 2, box_len / 2]`.
+    #[inline]
+    pub fn min_image(self, box_len: f64) -> Vec3 {
+        Vec3 {
+            x: self.x - box_len * (self.x / box_len).round(),
+            y: self.y - box_len * (self.y / box_len).round(),
+            z: self.z - box_len * (self.z / box_len).round(),
+        }
+    }
+}
+
+impl Add for Vec3 {
+    type Output = Vec3;
+    ghost gives = { Each Sum };
+
+    #[inline]
+    fn add(self, v: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.x + v.x,
+            y: self.y + v.y,
+            z: self.z + v.z,
+        }
+    }
+}
+
+impl Sub for Vec3 {
+    type Output = Vec3;
+    ghost gives = { Each Difference };
+
+    #[inline]
+    fn sub(self, v: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.x - v.x,
+            y: self.y - v.y,
+            z: self.z - v.z,
+        }
+    }
+}
+
+impl Mul for Vec3 {
+    type Output = Vec3;
+    ghost gives = { Each Product };
+
+    #[inline]
+    fn mul(self, v: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.x * v.x,
+            y: self.y * v.y,
+            z: self.z * v.z,
+        }
+    }
+}
+
+impl Mul<f64> for Vec3 {
+    type Output = Vec3;
+    ghost gives = { By Product };
+
+    #[inline]
+    fn mul(self, k: f64) -> Vec3 {
+        Vec3 {
+            x: self.x * k,
+            y: self.y * k,
+            z: self.z * k,
+        }
+    }
+}
+
+impl Div<f64> for Vec3 {
+    type Output = Vec3;
+    ghost gives = { By Quotient };
+
+    #[inline]
+    fn div(self, k: f64) -> Vec3 {
+        Vec3 {
+            x: self.x / k,
+            y: self.y / k,
+            z: self.z / k,
+        }
+    }
+}
+
+impl Neg for Vec3 {
+    type Output = Vec3;
+    ghost gives = { λ u result. Negation u.x result.x × Negation u.y result.y × Negation u.z result.z };
+
+    #[inline]
+    fn neg(self) -> Vec3 {
+        Vec3 {
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+        }
+    }
+}
+
+impl AddAssign for Vec3 {
+    ghost gives = { Each Sum };
+
+    #[inline]
+    fn add_assign(&mut self, v: Vec3) {
+        self.x += v.x;
+        self.y += v.y;
+        self.z += v.z;
+    }
+}
+
+impl SubAssign for Vec3 {
+    ghost gives = { Each Difference };
+
+    #[inline]
+    fn sub_assign(&mut self, v: Vec3) {
+        self.x -= v.x;
+        self.y -= v.y;
+        self.z -= v.z;
+    }
+}

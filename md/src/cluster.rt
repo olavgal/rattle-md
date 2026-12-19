@@ -1,0 +1,2230 @@
+//! High-performance NBNxM two-level SIMD cluster engines (4x8 `f32` and 4x4 `f64`).
+//!
+//! Architecture (following GROMACS's NBNxM cluster pair list):
+//! - Atoms are spatially sorted into 2D X-Y columns and ordered by Z within each column, then
+//!   packed into contiguous SoA clusters (`F32x8` for 4x8 `f32`, `F64x4` for 4x4 `f64`).
+//! - Pair lists are grouped into `(i_cluster, shift_idx)` slabs over 27 periodic image shifts,
+//!   eliminating `min_image()` from the inner force kernel. Positions are only wrapped on outer
+//!   rebuilds, so shifts remain exact between rebuilds.
+//! - Two-level dynamic pruning:
+//!   1. Outer list (`r_outer = rc + skin_outer`) is built infrequently via SIMD column-AABB tests.
+//!   2. Inner list (`r_inner = rc + skin_inner`) is pruned directly from the outer list in a fused
+//!      prune-and-force pass whenever the two largest atomic displacements exceed `skin_inner`.
+//! - All SIMD math flows through `crate::simd_ops::{V8, V4}` with no `unsafe` code.
+
+#![dialect(Rust)]
+
+use crate::params::SimParams;
+use crate::simd_ops::{V4, V8};
+use crate::system::{StepMetrics, System};
+use crate::vec3::{Vec3, ZERO};
+
+pub const DEFAULT_SKIN_OUTER: f64 = 1.15;
+pub const DEFAULT_SKIN_INNER: f64 = 0.25;
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct F32x8([f32; 8]);
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct F64x4([f64; 4]);
+
+#[derive(Clone, Copy)]
+pub struct ClusterStats {
+    pub outer_rebuilds: u64,
+    pub inner_prunes: u64,
+    pub outer_tiles: u64,
+    pub inner_tiles: u64,
+    pub n_clusters: usize,
+    pub skin_outer: f64,
+    pub skin_inner: f64,
+}
+
+fn clamp_skins(rc: f64, box_len: f64, req_outer: f64, req_inner: f64) -> (f64, f64) {
+    let max_room = (0.49 * box_len - rc).max(0.0);
+    let so = if req_outer.is_finite() && req_outer > 0.0 {
+        req_outer.min(max_room)
+    } else {
+        0.0
+    };
+    let si = if req_inner.is_finite() && req_inner > 0.0 {
+        req_inner.min(0.5 * so)
+    } else {
+        0.0
+    };
+    (so, si)
+}
+
+// =========================================================================
+// ENGINE 1: NBN 4x8 (`f32` 8-wide SIMD, two-level fused prune-and-force)
+// =========================================================================
+
+pub struct ClusterSystemF32 {
+    n: usize,
+    params: SimParams,
+    rc2: f32,
+    c6: f32,
+    c12: f32,
+    e6: f32,
+    e12: f32,
+    vshift: f32,
+    skin_outer: f64,
+    skin_inner: f64,
+
+    n_jclusters: usize,
+    x: Vec<F32x8>,
+    y: Vec<F32x8>,
+    z: Vec<F32x8>,
+    ref_outer_x: Vec<F32x8>,
+    ref_outer_y: Vec<F32x8>,
+    ref_outer_z: Vec<F32x8>,
+    ref_inner_x: Vec<F32x8>,
+    ref_inner_y: Vec<F32x8>,
+    ref_inner_z: Vec<F32x8>,
+    vx: Vec<F32x8>,
+    vy: Vec<F32x8>,
+    vz: Vec<F32x8>,
+    fx: Vec<F32x8>,
+    fy: Vec<F32x8>,
+    fz: Vec<F32x8>,
+    inv_m: Vec<F32x8>,
+    orig_id: Vec<usize>,
+
+    j_min_x: Vec<f32>,
+    j_max_x: Vec<f32>,
+    j_min_y: Vec<f32>,
+    j_max_y: Vec<f32>,
+    j_min_z: Vec<f32>,
+    j_max_z: Vec<f32>,
+    i_min_x: Vec<f32>,
+    i_max_x: Vec<f32>,
+    i_min_y: Vec<f32>,
+    i_max_y: Vec<f32>,
+    i_min_z: Vec<f32>,
+    i_max_z: Vec<f32>,
+
+    outer_slabs: Vec<(u32, u8, u32, u32)>,
+    outer_j: Vec<u32>,
+    outer_slabs_tmp: Vec<(u32, u8, u32, u32)>,
+    outer_j_tmp: Vec<u32>,
+    inner_slabs: Vec<(u32, u8, u32, u32)>,
+    inner_j: Vec<u32>,
+
+    shift_x: [f32; 27],
+    shift_y: [f32; 27],
+    shift_z: [f32; 27],
+
+    tmp_px: Vec<f32>,
+    tmp_py: Vec<f32>,
+    tmp_pz: Vec<f32>,
+    tmp_vx: Vec<f32>,
+    tmp_vy: Vec<f32>,
+    tmp_vz: Vec<f32>,
+    tmp_id: Vec<usize>,
+    col_start: Vec<usize>,
+    col_fill: Vec<usize>,
+    col_atoms: Vec<usize>,
+    col_jc_start: Vec<usize>,
+    buckets0: [Vec<u32>; 27],
+    buckets1: [Vec<u32>; 27],
+
+    outer_rebuilds: u64,
+    inner_prunes: u64,
+    outer_tiles: u64,
+    inner_tiles: u64,
+}
+
+impl ClusterSystemF32 {
+    pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF32 {
+        let params = *sys.params();
+        let n = sys.len();
+        let (skin_outer, skin_inner) =
+            clamp_skins(params.cutoff, params.box_len, req_skin_outer, req_skin_inner);
+        let sig6 = params.sigma_sq * params.sigma_sq * params.sigma_sq;
+        let sig12 = sig6 * sig6;
+
+        let mut shift_x = [0.0f32; 27];
+        let mut shift_y = [0.0f32; 27];
+        let mut shift_z = [0.0f32; 27];
+        let mut idx = 0;
+        let mut sx = -1_i32;
+        while sx <= 1 {
+            let mut sy = -1_i32;
+            while sy <= 1 {
+                let mut sz = -1_i32;
+                while sz <= 1 {
+                    shift_x[idx] = ((sx as f64) * params.box_len) as f32;
+                    shift_y[idx] = ((sy as f64) * params.box_len) as f32;
+                    shift_z[idx] = ((sz as f64) * params.box_len) as f32;
+                    idx += 1;
+                    sz += 1;
+                }
+                sy += 1;
+            }
+            sx += 1;
+        }
+
+        let pos = sys.positions();
+        let vel = sys.velocities();
+        let mut tmp_px = Vec::with_capacity(n);
+        let mut tmp_py = Vec::with_capacity(n);
+        let mut tmp_pz = Vec::with_capacity(n);
+        let mut tmp_vx = Vec::with_capacity(n);
+        let mut tmp_vy = Vec::with_capacity(n);
+        let mut tmp_vz = Vec::with_capacity(n);
+        let mut tmp_id = Vec::with_capacity(n);
+        for i in 0..n {
+            tmp_px.push(pos[i].x as f32);
+            tmp_py.push(pos[i].y as f32);
+            tmp_pz.push(pos[i].z as f32);
+            tmp_vx.push(vel[i].x as f32);
+            tmp_vy.push(vel[i].y as f32);
+            tmp_vz.push(vel[i].z as f32);
+            tmp_id.push(i);
+        }
+
+        let mut sim = ClusterSystemF32 {
+            n,
+            params,
+            rc2: params.cutoff_sq as f32,
+            c6: (24.0 * params.epsilon * sig6) as f32,
+            c12: (48.0 * params.epsilon * sig12) as f32,
+            e6: (4.0 * params.epsilon * sig6) as f32,
+            e12: (4.0 * params.epsilon * sig12) as f32,
+            vshift: params.energy_shift as f32,
+            skin_outer,
+            skin_inner,
+            n_jclusters: 0,
+            x: Vec::new(),
+            y: Vec::new(),
+            z: Vec::new(),
+            ref_outer_x: Vec::new(),
+            ref_outer_y: Vec::new(),
+            ref_outer_z: Vec::new(),
+            ref_inner_x: Vec::new(),
+            ref_inner_y: Vec::new(),
+            ref_inner_z: Vec::new(),
+            vx: Vec::new(),
+            vy: Vec::new(),
+            vz: Vec::new(),
+            fx: Vec::new(),
+            fy: Vec::new(),
+            fz: Vec::new(),
+            inv_m: Vec::new(),
+            orig_id: Vec::new(),
+            j_min_x: Vec::new(),
+            j_max_x: Vec::new(),
+            j_min_y: Vec::new(),
+            j_max_y: Vec::new(),
+            j_min_z: Vec::new(),
+            j_max_z: Vec::new(),
+            i_min_x: Vec::new(),
+            i_max_x: Vec::new(),
+            i_min_y: Vec::new(),
+            i_max_y: Vec::new(),
+            i_min_z: Vec::new(),
+            i_max_z: Vec::new(),
+            outer_slabs: Vec::with_capacity(4096),
+            outer_j: Vec::with_capacity(65536),
+            outer_slabs_tmp: Vec::with_capacity(4096),
+            outer_j_tmp: Vec::with_capacity(65536),
+            inner_slabs: Vec::with_capacity(4096),
+            inner_j: Vec::with_capacity(32768),
+            shift_x,
+            shift_y,
+            shift_z,
+            tmp_px,
+            tmp_py,
+            tmp_pz,
+            tmp_vx,
+            tmp_vy,
+            tmp_vz,
+            tmp_id,
+            col_start: Vec::new(),
+            col_fill: Vec::new(),
+            col_atoms: Vec::new(),
+            col_jc_start: Vec::new(),
+            buckets0: [
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(),
+            ],
+            buckets1: [
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(),
+            ],
+            outer_rebuilds: 0,
+            inner_prunes: 0,
+            outer_tiles: 0,
+            inner_tiles: 0,
+        };
+        sim.rebuild_outer_from_tmp();
+        sim.kernel_self_no_energy();
+        sim.kernel_fused_prune_and_force(true);
+        sim
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn params(&self) -> &SimParams {
+        &self.params
+    }
+
+    pub fn stats(&self) -> ClusterStats {
+        ClusterStats {
+            outer_rebuilds: self.outer_rebuilds,
+            inner_prunes: self.inner_prunes,
+            outer_tiles: self.outer_tiles,
+            inner_tiles: self.inner_tiles,
+            n_clusters: self.n_jclusters,
+            skin_outer: self.skin_outer,
+            skin_inner: self.skin_inner,
+        }
+    }
+
+    pub fn total_momentum(&self) -> Vec3 {
+        let mut px = 0.0_f64;
+        let mut py = 0.0_f64;
+        let mut pz = 0.0_f64;
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                if self.inv_m[jc].0[k] != 0.0 {
+                    px += self.vx[jc].0[k] as f64;
+                    py += self.vy[jc].0[k] as f64;
+                    pz += self.vz[jc].0[k] as f64;
+                }
+            }
+        }
+        Vec3::new(px * self.params.mass, py * self.params.mass, pz * self.params.mass)
+    }
+
+    pub fn forces_by_original_id(&self) -> Vec<Vec3> {
+        let mut out = vec![ZERO; self.n];
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                if self.inv_m[jc].0[k] != 0.0 {
+                    let id = self.orig_id[jc * 8 + k];
+                    out[id] = Vec3::new(
+                        self.fx[jc].0[k] as f64,
+                        self.fy[jc].0[k] as f64,
+                        self.fz[jc].0[k] as f64,
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn rebuild_outer(&mut self) {
+        let l = self.params.box_len as f32;
+        let inv_l = 1.0_f32 / l;
+        self.tmp_px.clear();
+        self.tmp_py.clear();
+        self.tmp_pz.clear();
+        self.tmp_vx.clear();
+        self.tmp_vy.clear();
+        self.tmp_vz.clear();
+        self.tmp_id.clear();
+
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                if self.inv_m[jc].0[k] != 0.0 {
+                    let mut x = self.x[jc].0[k];
+                    let mut y = self.y[jc].0[k];
+                    let mut z = self.z[jc].0[k];
+                    if x < 0.0 {
+                        x += l;
+                        if x < 0.0 { x -= l * (x * inv_l).floor(); }
+                    } else if x >= l {
+                        x -= l;
+                        if x >= l { x -= l * (x * inv_l).floor(); }
+                    }
+                    if y < 0.0 {
+                        y += l;
+                        if y < 0.0 { y -= l * (y * inv_l).floor(); }
+                    } else if y >= l {
+                        y -= l;
+                        if y >= l { y -= l * (y * inv_l).floor(); }
+                    }
+                    if z < 0.0 {
+                        z += l;
+                        if z < 0.0 { z -= l * (z * inv_l).floor(); }
+                    } else if z >= l {
+                        z -= l;
+                        if z >= l { z -= l * (z * inv_l).floor(); }
+                    }
+                    self.tmp_px.push(x);
+                    self.tmp_py.push(y);
+                    self.tmp_pz.push(z);
+                    self.tmp_vx.push(self.vx[jc].0[k]);
+                    self.tmp_vy.push(self.vy[jc].0[k]);
+                    self.tmp_vz.push(self.vz[jc].0[k]);
+                    self.tmp_id.push(self.orig_id[jc * 8 + k]);
+                }
+            }
+        }
+        self.rebuild_outer_from_tmp();
+    }
+
+    fn rebuild_outer_from_tmp(&mut self) {
+        let l = self.params.box_len as f32;
+        let n = self.tmp_px.len();
+        let inv_m = (1.0 / self.params.mass) as f32;
+
+        let rho = (n as f64) / self.params.volume();
+        let target_w = (8.0 / rho).cbrt();
+        let mut ncx = (self.params.box_len / target_w).round() as usize;
+        if ncx < 3 { ncx = 3; }
+        if ncx > 32 { ncx = 32; }
+        let ncy = ncx;
+        let ncols = ncx * ncy;
+        let inv_col_x = (ncx as f32) / l;
+        let inv_col_y = (ncy as f32) / l;
+
+        self.col_start.clear();
+        self.col_start.resize(ncols + 1, 0);
+        for i in 0..n {
+            let mut cx = (self.tmp_px[i] * inv_col_x) as usize;
+            if cx >= ncx { cx = ncx - 1; }
+            let mut cy = (self.tmp_py[i] * inv_col_y) as usize;
+            if cy >= ncy { cy = ncy - 1; }
+            self.col_start[cx * ncy + cy + 1] += 1;
+        }
+        for c in 0..ncols {
+            self.col_start[c + 1] += self.col_start[c];
+        }
+        self.col_fill.clear();
+        self.col_fill.extend_from_slice(&self.col_start[..ncols]);
+        self.col_atoms.clear();
+        self.col_atoms.resize(n, 0);
+        for i in 0..n {
+            let mut cx = (self.tmp_px[i] * inv_col_x) as usize;
+            if cx >= ncx { cx = ncx - 1; }
+            let mut cy = (self.tmp_py[i] * inv_col_y) as usize;
+            if cy >= ncy { cy = ncy - 1; }
+            let c = cx * ncy + cy;
+            let slot = self.col_fill[c];
+            self.col_atoms[slot] = i;
+            self.col_fill[c] = slot + 1;
+        }
+
+        self.x.clear(); self.y.clear(); self.z.clear();
+        self.vx.clear(); self.vy.clear(); self.vz.clear();
+        self.inv_m.clear(); self.orig_id.clear();
+        self.j_min_x.clear(); self.j_max_x.clear();
+        self.j_min_y.clear(); self.j_max_y.clear();
+        self.j_min_z.clear(); self.j_max_z.clear();
+        self.i_min_x.clear(); self.i_max_x.clear();
+        self.i_min_y.clear(); self.i_max_y.clear();
+        self.i_min_z.clear(); self.i_max_z.clear();
+        self.col_jc_start.clear();
+
+        let mut dummy_seq: u32 = 1;
+        for c in 0..ncols {
+            self.col_jc_start.push(self.x.len());
+            let s = self.col_start[c];
+            let e = self.col_start[c + 1];
+            for k in (s + 1)..e {
+                let a = self.col_atoms[k];
+                let za = self.tmp_pz[a];
+                let mut m = k;
+                while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
+                    self.col_atoms[m] = self.col_atoms[m - 1];
+                    m -= 1;
+                }
+                self.col_atoms[m] = a;
+            }
+            let count = e - s;
+            let n_jc = (count + 7) / 8;
+            for jc_local in 0..n_jc {
+                let mut bx = [0.0f32; 8];
+                let mut by = [0.0f32; 8];
+                let mut bz = [0.0f32; 8];
+                let mut bvx = [0.0f32; 8];
+                let mut bvy = [0.0f32; 8];
+                let mut bvz = [0.0f32; 8];
+                let mut bim = [0.0f32; 8];
+                let mut jminx = 1e30f32; let mut jmaxx = -1e30f32;
+                let mut jminy = 1e30f32; let mut jmaxy = -1e30f32;
+                let mut jminz = 1e30f32; let mut jmaxz = -1e30f32;
+                for half in 0..2 {
+                    let mut iminx = 1e30f32; let mut imaxx = -1e30f32;
+                    let mut iminy = 1e30f32; let mut imaxy = -1e30f32;
+                    let mut iminz = 1e30f32; let mut imaxz = -1e30f32;
+                    for lane in 0..4 {
+                        let k8 = half * 4 + lane;
+                        let off = jc_local * 8 + k8;
+                        if off < count {
+                            let a = self.col_atoms[s + off];
+                            let x = self.tmp_px[a];
+                            let y = self.tmp_py[a];
+                            let z = self.tmp_pz[a];
+                            bx[k8] = x; by[k8] = y; bz[k8] = z;
+                            bvx[k8] = self.tmp_vx[a];
+                            bvy[k8] = self.tmp_vy[a];
+                            bvz[k8] = self.tmp_vz[a];
+                            bim[k8] = inv_m;
+                            self.orig_id.push(self.tmp_id[a]);
+                            if x < iminx { iminx = x; } if x > imaxx { imaxx = x; }
+                            if y < iminy { iminy = y; } if y > imaxy { imaxy = y; }
+                            if z < iminz { iminz = z; } if z > imaxz { imaxz = z; }
+                        } else {
+                            let dc = -1.0e4_f32 - (dummy_seq as f32) * 50.0;
+                            dummy_seq += 1;
+                            bx[k8] = dc; by[k8] = dc; bz[k8] = dc;
+                            self.orig_id.push(usize::MAX);
+                        }
+                    }
+                    self.i_min_x.push(iminx); self.i_max_x.push(imaxx);
+                    self.i_min_y.push(iminy); self.i_max_y.push(imaxy);
+                    self.i_min_z.push(iminz); self.i_max_z.push(imaxz);
+                    if iminx < jminx { jminx = iminx; } if imaxx > jmaxx { jmaxx = imaxx; }
+                    if iminy < jminy { jminy = iminy; } if imaxy > jmaxy { jmaxy = imaxy; }
+                    if iminz < jminz { jminz = iminz; } if imaxz > jmaxz { jmaxz = imaxz; }
+                }
+                self.x.push(F32x8(bx)); self.y.push(F32x8(by)); self.z.push(F32x8(bz));
+                self.vx.push(F32x8(bvx)); self.vy.push(F32x8(bvy)); self.vz.push(F32x8(bvz));
+                self.inv_m.push(F32x8(bim));
+                self.j_min_x.push(jminx); self.j_max_x.push(jmaxx);
+                self.j_min_y.push(jminy); self.j_max_y.push(jmaxy);
+                self.j_min_z.push(jminz); self.j_max_z.push(jmaxz);
+            }
+        }
+        self.col_jc_start.push(self.x.len());
+        self.n_jclusters = self.x.len();
+
+        // Pad SoA AABBs by +8 for safe unmasked 8-wide SIMD loads.
+        for _ in 0..8 {
+            self.j_min_x.push(1e20); self.j_max_x.push(1e20);
+            self.j_min_y.push(1e20); self.j_max_y.push(1e20);
+            self.j_min_z.push(1e20); self.j_max_z.push(1e20);
+        }
+
+        self.ref_outer_x.clear(); self.ref_outer_x.extend_from_slice(&self.x);
+        self.ref_outer_y.clear(); self.ref_outer_y.extend_from_slice(&self.y);
+        self.ref_outer_z.clear(); self.ref_outer_z.extend_from_slice(&self.z);
+        self.fx.resize(self.n_jclusters, F32x8([0.0; 8]));
+        self.fy.resize(self.n_jclusters, F32x8([0.0; 8]));
+        self.fz.resize(self.n_jclusters, F32x8([0.0; 8]));
+
+        // 8-wide SIMD column-AABB outer list builder.
+        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
+        let r_outer_sq = r_outer * r_outer;
+        let half_l = 0.5 * l;
+        let col_w = l / (ncx as f32);
+        let mut d_col = (r_outer / col_w).ceil() as isize;
+        let max_d = (ncx as isize) / 2;
+        if d_col > max_d { d_col = max_d; }
+
+        self.outer_slabs.clear();
+        self.outer_j.clear();
+
+        let r_outer_sq_v = V8::splat(r_outer_sq);
+        let zero_v = V8::zero();
+        let l_v = V8::splat(l);
+        let neg_l_v = V8::splat(-l);
+        let half_l_v = V8::splat(half_l);
+        let neg_half_l_v = V8::splat(-half_l);
+        let half_v = V8::splat(0.5);
+
+        for cx in 0..ncx {
+            for cy in 0..ncy {
+                let col_i = cx * ncy + cy;
+                let jc_i_start = self.col_jc_start[col_i];
+                let jc_i_end = self.col_jc_start[col_i + 1];
+
+                let mut nbr_cols: [(usize, f32, f32, isize, isize); 49] = [(0, 0.0, 0.0, 0, 0); 49];
+                let mut n_nbr = 0;
+                let mut dx_c = -d_col;
+                while dx_c <= d_col {
+                    if (2 * d_col + 1) > (ncx as isize) && dx_c == -d_col {
+                        dx_c += 1;
+                        continue;
+                    }
+                    let adx = if dx_c < 0 { -dx_c } else { dx_c };
+                    let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f32) * col_w;
+                    if min_dx >= r_outer {
+                        dx_c += 1;
+                        continue;
+                    }
+                    let mut nx = (cx as isize) + dx_c;
+                    let mut sx_i: isize = 0;
+                    if nx < 0 { nx += ncx as isize; sx_i = 1; }
+                    else if nx >= ncx as isize { nx -= ncx as isize; sx_i = -1; }
+                    let nx_u = nx as usize;
+                    if nx_u < cx {
+                        dx_c += 1;
+                        continue;
+                    }
+                    let mut dy_c = -d_col;
+                    while dy_c <= d_col {
+                        if (2 * d_col + 1) > (ncy as isize) && dy_c == -d_col {
+                            dy_c += 1;
+                            continue;
+                        }
+                        let ady = if dy_c < 0 { -dy_c } else { dy_c };
+                        let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f32) * col_w;
+                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq {
+                            dy_c += 1;
+                            continue;
+                        }
+                        let mut ny = (cy as isize) + dy_c;
+                        let mut sy_i: isize = 0;
+                        if ny < 0 { ny += ncy as isize; sy_i = 1; }
+                        else if ny >= ncy as isize { ny -= ncy as isize; sy_i = -1; }
+                        let ny_u = ny as usize;
+                        if nx_u == cx && ny_u < cy {
+                            dy_c += 1;
+                            continue;
+                        }
+                        nbr_cols[n_nbr] = (nx_u * ncy + ny_u, (sx_i as f32) * l, (sy_i as f32) * l, sx_i, sy_i);
+                        n_nbr += 1;
+                        dy_c += 1;
+                    }
+                    dx_c += 1;
+                }
+
+                for jc_i in jc_i_start..jc_i_end {
+                    let iminx_j = self.j_min_x[jc_i];
+                    let imaxx_j = self.j_max_x[jc_i];
+                    let iminy_j = self.j_min_y[jc_i];
+                    let imaxy_j = self.j_max_y[jc_i];
+                    let iminz_j = self.j_min_z[jc_i];
+                    let imaxz_j = self.j_max_z[jc_i];
+                    let mid_iz_v = V8::splat(0.5 * (iminz_j + imaxz_j));
+                    let iminz_v = V8::splat(iminz_j);
+                    let imaxz_v = V8::splat(imaxz_j);
+
+                    let ci0 = jc_i * 2;
+                    let ci1 = ci0 + 1;
+                    let i0_minx = self.i_min_x[ci0]; let i0_maxx = self.i_max_x[ci0];
+                    let i0_miny = self.i_min_y[ci0]; let i0_maxy = self.i_max_y[ci0];
+                    let i0_minz = self.i_min_z[ci0]; let i0_maxz = self.i_max_z[ci0];
+                    let i1_minx = self.i_min_x[ci1]; let i1_maxx = self.i_max_x[ci1];
+                    let i1_miny = self.i_min_y[ci1]; let i1_maxy = self.i_max_y[ci1];
+                    let i1_minz = self.i_min_z[ci1]; let i1_maxz = self.i_max_z[ci1];
+                    let has1 = i1_minx <= i1_maxx;
+
+                    let mut mask0: u32 = 0;
+                    let mut mask1: u32 = 0;
+
+                    for nb in 0..n_nbr {
+                        let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
+                        let j_start = if col_j == col_i { jc_i + 1 } else { self.col_jc_start[col_j] };
+                        let j_end = self.col_jc_start[col_j + 1];
+                        if j_start >= j_end { continue; }
+                        let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
+                        let iminx_s = V8::splat(iminx_j + sx);
+                        let imaxx_s = V8::splat(imaxx_j + sx);
+                        let iminy_s = V8::splat(iminy_j + sy);
+                        let imaxy_s = V8::splat(imaxy_j + sy);
+
+                        let mut jb = j_start;
+                        while jb < j_end {
+                            let rem = j_end - jb;
+                            let valid_bits: u32 = if rem >= 8 { 0xFF } else { (1u32 << rem) - 1 };
+
+                            let jminx = V8::from_slice(&self.j_min_x[jb..jb + 8]);
+                            let jmaxx = V8::from_slice(&self.j_max_x[jb..jb + 8]);
+                            let jminy = V8::from_slice(&self.j_min_y[jb..jb + 8]);
+                            let jmaxy = V8::from_slice(&self.j_max_y[jb..jb + 8]);
+                            let jminz = V8::from_slice(&self.j_min_z[jb..jb + 8]);
+                            let jmaxz = V8::from_slice(&self.j_max_z[jb..jb + 8]);
+
+                            let mid_jz = half_v.mul(jminz.add(jmaxz));
+                            let dz_mid = mid_iz_v.sub(mid_jz);
+                            let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
+                                .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
+
+                            let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
+                            let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
+                            let dz = zero_v.max(
+                                iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                            );
+                            let d2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                            let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+
+                            if hit_bits != 0 {
+                                let sz_arr = sz_v.to_array();
+                                while hit_bits != 0 {
+                                    let lane = hit_bits.trailing_zeros() as usize;
+                                    hit_bits &= hit_bits - 1;
+                                    let jc_j = jb + lane;
+                                    let sz = sz_arr[lane];
+                                    let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
+                                    let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
+                                    let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
+                                    let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
+
+                                    let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
+                                    let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
+                                    let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
+                                    if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
+                                        if (mask0 & (1 << s_idx)) == 0 {
+                                            self.buckets0[s_idx].clear();
+                                            mask0 |= 1 << s_idx;
+                                        }
+                                        self.buckets0[s_idx].push(jc_j as u32);
+                                    }
+                                    if has1 {
+                                        let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
+                                        let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
+                                        let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
+                                        if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
+                                            if (mask1 & (1 << s_idx)) == 0 {
+                                                self.buckets1[s_idx].clear();
+                                                mask1 |= 1 << s_idx;
+                                            }
+                                            self.buckets1[s_idx].push(jc_j as u32);
+                                        }
+                                    }
+                                }
+                            }
+                            jb += 8;
+                        }
+                    }
+
+                    let mut m0 = mask0;
+                    while m0 != 0 {
+                        let su = m0.trailing_zeros() as usize;
+                        m0 &= m0 - 1;
+                        let start = self.outer_j.len() as u32;
+                        self.outer_j.extend_from_slice(&self.buckets0[su]);
+                        self.outer_slabs.push((ci0 as u32, su as u8, start, self.outer_j.len() as u32));
+                    }
+                    let mut m1 = mask1;
+                    while m1 != 0 {
+                        let su = m1.trailing_zeros() as usize;
+                        m1 &= m1 - 1;
+                        let start = self.outer_j.len() as u32;
+                        self.outer_j.extend_from_slice(&self.buckets1[su]);
+                        self.outer_slabs.push((ci1 as u32, su as u8, start, self.outer_j.len() as u32));
+                    }
+                }
+            }
+        }
+        self.outer_rebuilds += 1;
+        self.outer_tiles = self.outer_j.len() as u64;
+    }
+
+    /// 4-rotation SIMD self-cluster kernel (all 28 pairs of an 8-atom cluster in 4 vector passes,
+    /// with zero horizontal reductions).
+    fn kernel_self_no_energy(&mut self) {
+        let rc2_v = V8::splat(self.rc2);
+        let c6_v = V8::splat(self.c6);
+        let c12_v = V8::splat(self.c12);
+        let zero_v = V8::zero();
+
+        for jc in 0..self.n_jclusters {
+            let x = V8::from_array(self.x[jc].0);
+            let y = V8::from_array(self.y[jc].0);
+            let z = V8::from_array(self.z[jc].0);
+            let mut fx = zero_v;
+            let mut fy = zero_v;
+            let mut fz = zero_v;
+
+            macro_rules! self_rot {
+                ($k:literal) => {
+                    let dx = x.sub(x.rotate_left::<$k>());
+                    let dy = y.sub(y.rotate_left::<$k>());
+                    let dz = z.sub(z.rotate_left::<$k>());
+                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                    let inv_r2 = r2.lt(rc2_v).mask_zero(r2.rcp());
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                    let dfx = dx.mul(fs);
+                    let dfy = dy.mul(fs);
+                    let dfz = dz.mul(fs);
+                    fx = fx.add(dfx.sub(dfx.rotate_right::<$k>()));
+                    fy = fy.add(dfy.sub(dfy.rotate_right::<$k>()));
+                    fz = fz.add(dfz.sub(dfz.rotate_right::<$k>()));
+                };
+            }
+            self_rot!(1);
+            self_rot!(2);
+            self_rot!(3);
+            // Rotation by 4 is its own inverse: pairs (0,4)..(3,7) appear in both directions.
+            {
+                let dx = x.sub(x.rotate_left::<4>());
+                let dy = y.sub(y.rotate_left::<4>());
+                let dz = z.sub(z.rotate_left::<4>());
+                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                let inv_r2 = r2.lt(rc2_v).mask_zero(r2.rcp());
+                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                fx = dx.fmadd(fs, fx);
+                fy = dy.fmadd(fs, fy);
+                fz = dz.fmadd(fs, fz);
+            }
+
+            self.fx[jc] = F32x8(fx.to_array());
+            self.fy[jc] = F32x8(fy.to_array());
+            self.fz[jc] = F32x8(fz.to_array());
+        }
+    }
+
+    /// Fused prune-and-force pass over `outer_slabs`.
+    fn kernel_fused_prune_and_force(&mut self, compact_outer: bool) {
+        self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
+        self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
+        self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
+
+        self.inner_slabs.clear();
+        self.inner_j.clear();
+        if compact_outer {
+            self.outer_slabs_tmp.clear();
+            self.outer_j_tmp.clear();
+        }
+
+        let r_inner = (self.params.cutoff + self.skin_inner) as f32;
+        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
+        let rc2_v = V8::splat(self.rc2);
+        let r_in2_v = V8::splat(r_inner * r_inner);
+        let r_out2_v = V8::splat(r_outer * r_outer);
+        let c6_v = V8::splat(self.c6);
+        let c12_v = V8::splat(self.c12);
+        let zero_v = V8::zero();
+
+        for s_idx in 0..self.outer_slabs.len() {
+            let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
+            let ci = ci_u as usize;
+            let jc_i = ci >> 1;
+            let off = (ci & 1) << 2;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xi0 = self.x[jc_i].0[off + 0] + sx;
+            let xi1 = self.x[jc_i].0[off + 1] + sx;
+            let xi2 = self.x[jc_i].0[off + 2] + sx;
+            let xi3 = self.x[jc_i].0[off + 3] + sx;
+            let yi0 = self.y[jc_i].0[off + 0] + sy;
+            let yi1 = self.y[jc_i].0[off + 1] + sy;
+            let yi2 = self.y[jc_i].0[off + 2] + sy;
+            let yi3 = self.y[jc_i].0[off + 3] + sy;
+            let zi0 = self.z[jc_i].0[off + 0] + sz;
+            let zi1 = self.z[jc_i].0[off + 1] + sz;
+            let zi2 = self.z[jc_i].0[off + 2] + sz;
+            let zi3 = self.z[jc_i].0[off + 3] + sz;
+
+            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+            let in_start = self.inner_j.len() as u32;
+            let out_start = self.outer_j_tmp.len() as u32;
+
+            for p in (js as usize)..(je as usize) {
+                let jc_u = self.outer_j[p];
+                let jc = jc_u as usize;
+                let xj = V8::from_array(self.x[jc].0);
+                let yj = V8::from_array(self.y[jc].0);
+                let zj = V8::from_array(self.z[jc].0);
+
+                let dx0 = V8::splat(xi0).sub(xj);
+                let dy0 = V8::splat(yi0).sub(yj);
+                let dz0 = V8::splat(zi0).sub(zj);
+                let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
+
+                let dx1 = V8::splat(xi1).sub(xj);
+                let dy1 = V8::splat(yi1).sub(yj);
+                let dz1 = V8::splat(zi1).sub(zj);
+                let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
+
+                let dx2 = V8::splat(xi2).sub(xj);
+                let dy2 = V8::splat(yi2).sub(yj);
+                let dz2 = V8::splat(zi2).sub(zj);
+                let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
+
+                let dx3 = V8::splat(xi3).sub(xj);
+                let dy3 = V8::splat(yi3).sub(yj);
+                let dz3 = V8::splat(zi3).sub(zj);
+                let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
+
+                let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
+                if compact_outer {
+                    if min_r2.lt(r_out2_v).any() {
+                        self.outer_j_tmp.push(jc_u);
+                    } else {
+                        continue;
+                    }
+                }
+                if min_r2.lt(r_in2_v).any() {
+                    self.inner_j.push(jc_u);
+                    if min_r2.lt(rc2_v).any() {
+                        let mut fxj = V8::from_array(self.fx[jc].0);
+                        let mut fyj = V8::from_array(self.fy[jc].0);
+                        let mut fzj = V8::from_array(self.fz[jc].0);
+
+                        macro_rules! finish_lj {
+                            ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                let inv_r2 = $r2.lt(rc2_v).mask_zero($r2.rcp());
+                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                                $fxi = $dx.fmadd(fs, $fxi);
+                                $fyi = $dy.fmadd(fs, $fyi);
+                                $fzi = $dz.fmadd(fs, $fzi);
+                                fxj = $dx.fnmadd(fs, fxj);
+                                fyj = $dy.fnmadd(fs, fyj);
+                                fzj = $dz.fnmadd(fs, fzj);
+                            };
+                        }
+                        finish_lj!(dx0, dy0, dz0, r2_0, fxi0, fyi0, fzi0);
+                        finish_lj!(dx1, dy1, dz1, r2_1, fxi1, fyi1, fzi1);
+                        finish_lj!(dx2, dy2, dz2, r2_2, fxi2, fyi2, fzi2);
+                        finish_lj!(dx3, dy3, dz3, r2_3, fxi3, fyi3, fzi3);
+
+                        self.fx[jc] = F32x8(fxj.to_array());
+                        self.fy[jc] = F32x8(fyj.to_array());
+                        self.fz[jc] = F32x8(fzj.to_array());
+                    }
+                }
+            }
+
+            let in_end = self.inner_j.len() as u32;
+            if in_end > in_start {
+                self.inner_slabs.push((ci_u, sh_u, in_start, in_end));
+                let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
+                let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
+                let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
+                for a in 0..4 {
+                    self.fx[jc_i].0[off + a] += sx4[a];
+                    self.fy[jc_i].0[off + a] += sy4[a];
+                    self.fz[jc_i].0[off + a] += sz4[a];
+                }
+            }
+            if compact_outer {
+                let out_end = self.outer_j_tmp.len() as u32;
+                if out_end > out_start {
+                    self.outer_slabs_tmp.push((ci_u, sh_u, out_start, out_end));
+                }
+            }
+        }
+
+        if compact_outer {
+            core::mem::swap(&mut self.outer_slabs, &mut self.outer_slabs_tmp);
+            core::mem::swap(&mut self.outer_j, &mut self.outer_j_tmp);
+            self.outer_tiles = self.outer_j.len() as u64;
+        }
+        self.inner_prunes += 1;
+        self.inner_tiles = self.inner_j.len() as u64;
+    }
+
+    /// Hot-path 4x8 SIMD force kernel over pruned `inner_slabs`.
+    fn kernel_inter_no_energy(&mut self) {
+        let rc2_v = V8::splat(self.rc2);
+        let c6_v = V8::splat(self.c6);
+        let c12_v = V8::splat(self.c12);
+        let zero_v = V8::zero();
+
+        for s_idx in 0..self.inner_slabs.len() {
+            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
+            let ci = ci_u as usize;
+            let jc_i = ci >> 1;
+            let off = (ci & 1) << 2;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xi0 = self.x[jc_i].0[off + 0] + sx;
+            let xi1 = self.x[jc_i].0[off + 1] + sx;
+            let xi2 = self.x[jc_i].0[off + 2] + sx;
+            let xi3 = self.x[jc_i].0[off + 3] + sx;
+            let yi0 = self.y[jc_i].0[off + 0] + sy;
+            let yi1 = self.y[jc_i].0[off + 1] + sy;
+            let yi2 = self.y[jc_i].0[off + 2] + sy;
+            let yi3 = self.y[jc_i].0[off + 3] + sy;
+            let zi0 = self.z[jc_i].0[off + 0] + sz;
+            let zi1 = self.z[jc_i].0[off + 1] + sz;
+            let zi2 = self.z[jc_i].0[off + 2] + sz;
+            let zi3 = self.z[jc_i].0[off + 3] + sz;
+
+            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+            for p in (js as usize)..(je as usize) {
+                let jc = self.inner_j[p] as usize;
+                let xj = V8::from_array(self.x[jc].0);
+                let yj = V8::from_array(self.y[jc].0);
+                let zj = V8::from_array(self.z[jc].0);
+                let mut fxj = V8::from_array(self.fx[jc].0);
+                let mut fyj = V8::from_array(self.fy[jc].0);
+                let mut fzj = V8::from_array(self.fz[jc].0);
+
+                macro_rules! step_i {
+                    ($xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                        let dx = V8::splat($xi).sub(xj);
+                        let dy = V8::splat($yi).sub(yj);
+                        let dz = V8::splat($zi).sub(zj);
+                        let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                        let inv_r2 = r2.lt(rc2_v).mask_zero(r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                        $fxi = dx.fmadd(fs, $fxi);
+                        $fyi = dy.fmadd(fs, $fyi);
+                        $fzi = dz.fmadd(fs, $fzi);
+                        fxj = dx.fnmadd(fs, fxj);
+                        fyj = dy.fnmadd(fs, fyj);
+                        fzj = dz.fnmadd(fs, fzj);
+                    };
+                }
+                step_i!(xi0, yi0, zi0, fxi0, fyi0, fzi0);
+                step_i!(xi1, yi1, zi1, fxi1, fyi1, fzi1);
+                step_i!(xi2, yi2, zi2, fxi2, fyi2, fzi2);
+                step_i!(xi3, yi3, zi3, fxi3, fyi3, fzi3);
+
+                self.fx[jc] = F32x8(fxj.to_array());
+                self.fy[jc] = F32x8(fyj.to_array());
+                self.fz[jc] = F32x8(fzj.to_array());
+            }
+
+            let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
+            let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
+            let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
+            for a in 0..4 {
+                self.fx[jc_i].0[off + a] += sx4[a];
+                self.fy[jc_i].0[off + a] += sy4[a];
+                self.fz[jc_i].0[off + a] += sz4[a];
+            }
+        }
+    }
+
+    /// Evaluates forces, potential energy, and virial (called only on observable/logging steps).
+    pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
+        for jc in 0..self.n_jclusters {
+            self.fx[jc] = F32x8([0.0; 8]);
+            self.fy[jc] = F32x8([0.0; 8]);
+            self.fz[jc] = F32x8([0.0; 8]);
+        }
+        let rc2 = self.rc2;
+        let c6 = self.c6; let c12 = self.c12;
+        let e6 = self.e6; let e12 = self.e12; let vshift = self.vshift;
+        let mut pe = 0.0_f64;
+        let mut vir = 0.0_f64;
+
+        for jc in 0..self.n_jclusters {
+            let x = self.x[jc].0; let y = self.y[jc].0; let z = self.z[jc].0;
+            for a in 0..8 {
+                for b in (a + 1)..8 {
+                    let dx = x[a] - x[b]; let dy = y[a] - y[b]; let dz = z[a] - z[b];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 < rc2 {
+                        let inv_r2 = 1.0 / r2;
+                        let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                        let w = inv_r6 * (c12 * inv_r6 - c6);
+                        let fs = w * inv_r2;
+                        self.fx[jc].0[a] += dx * fs; self.fy[jc].0[a] += dy * fs; self.fz[jc].0[a] += dz * fs;
+                        self.fx[jc].0[b] -= dx * fs; self.fy[jc].0[b] -= dy * fs; self.fz[jc].0[b] -= dz * fs;
+                        pe += (inv_r6 * (e12 * inv_r6 - e6) - vshift) as f64;
+                        vir += w as f64;
+                    }
+                }
+            }
+        }
+        for s_idx in 0..self.inner_slabs.len() {
+            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
+            let ci = ci_u as usize;
+            let jc_i = ci >> 1;
+            let off = (ci & 1) << 2;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+            for p in (js as usize)..(je as usize) {
+                let jc = self.inner_j[p] as usize;
+                for a in 0..4 {
+                    let xi = self.x[jc_i].0[off + a] + sx;
+                    let yi = self.y[jc_i].0[off + a] + sy;
+                    let zi = self.z[jc_i].0[off + a] + sz;
+                    for k in 0..8 {
+                        let dx = xi - self.x[jc].0[k];
+                        let dy = yi - self.y[jc].0[k];
+                        let dz = zi - self.z[jc].0[k];
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        if r2 < rc2 {
+                            let inv_r2 = 1.0 / r2;
+                            let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                            let w = inv_r6 * (c12 * inv_r6 - c6);
+                            let fs = w * inv_r2;
+                            self.fx[jc_i].0[off + a] += dx * fs;
+                            self.fy[jc_i].0[off + a] += dy * fs;
+                            self.fz[jc_i].0[off + a] += dz * fs;
+                            self.fx[jc].0[k] -= dx * fs;
+                            self.fy[jc].0[k] -= dy * fs;
+                            self.fz[jc].0[k] -= dz * fs;
+                            pe += (inv_r6 * (e12 * inv_r6 - e6) - vshift) as f64;
+                            vir += w as f64;
+                        }
+                    }
+                }
+            }
+        }
+        (pe, vir)
+    }
+
+    pub fn metrics(&mut self) -> StepMetrics {
+        let (pe, vir) = self.compute_forces_with_energy();
+        let ke = self.kinetic_energy();
+        let temp = if self.n > 1 {
+            (2.0 * ke) / (3.0 * ((self.n - 1) as f64))
+        } else {
+            0.0
+        };
+        let press = ((self.n as f64) * temp + vir / 3.0) / self.params.volume();
+        StepMetrics {
+            kinetic_energy: ke,
+            potential_energy: pe,
+            total_energy: ke + pe,
+            temperature: temp,
+            pressure: press,
+            virial: vir,
+        }
+    }
+
+    pub fn kinetic_energy(&self) -> f64 {
+        let mut ke2 = 0.0_f64;
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                if self.inv_m[jc].0[k] != 0.0 {
+                    let vx = self.vx[jc].0[k] as f64;
+                    let vy = self.vy[jc].0[k] as f64;
+                    let vz = self.vz[jc].0[k] as f64;
+                    ke2 += vx * vx + vy * vy + vz * vz;
+                }
+            }
+        }
+        0.5 * self.params.mass * ke2
+    }
+
+    fn kick_drift(&mut self, kick_dt: f32, drift_dt: f32) -> u8 {
+        let kdt_v = V8::splat(kick_dt);
+        let ddt_v = V8::splat(drift_dt);
+        let inner_half = (0.5 * self.skin_inner) as f32;
+        let inner_half_sq_v = V8::splat(inner_half * inner_half);
+        let mut max_in_v = V8::zero();
+
+        for jc in 0..self.n_jclusters {
+            let h = kdt_v.mul(V8::from_array(self.inv_m[jc].0));
+            let vx = V8::from_array(self.fx[jc].0).fmadd(h, V8::from_array(self.vx[jc].0));
+            let vy = V8::from_array(self.fy[jc].0).fmadd(h, V8::from_array(self.vy[jc].0));
+            let vz = V8::from_array(self.fz[jc].0).fmadd(h, V8::from_array(self.vz[jc].0));
+            self.vx[jc] = F32x8(vx.to_array());
+            self.vy[jc] = F32x8(vy.to_array());
+            self.vz[jc] = F32x8(vz.to_array());
+
+            let x = vx.fmadd(ddt_v, V8::from_array(self.x[jc].0));
+            let y = vy.fmadd(ddt_v, V8::from_array(self.y[jc].0));
+            let z = vz.fmadd(ddt_v, V8::from_array(self.z[jc].0));
+            self.x[jc] = F32x8(x.to_array());
+            self.y[jc] = F32x8(y.to_array());
+            self.z[jc] = F32x8(z.to_array());
+
+            let dx = x.sub(V8::from_array(self.ref_inner_x[jc].0));
+            let dy = y.sub(V8::from_array(self.ref_inner_y[jc].0));
+            let dz = z.sub(V8::from_array(self.ref_inner_z[jc].0));
+            let d2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+            max_in_v = max_in_v.max(d2);
+        }
+
+        if !max_in_v.gt(inner_half_sq_v).any() {
+            return 0;
+        }
+        let mut in1 = 0.0f32; let mut in2 = 0.0f32;
+        let mut out1 = 0.0f32; let mut out2 = 0.0f32;
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                let dx = self.x[jc].0[k] - self.ref_inner_x[jc].0[k];
+                let dy = self.y[jc].0[k] - self.ref_inner_y[jc].0[k];
+                let dz = self.z[jc].0[k] - self.ref_inner_z[jc].0[k];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > in1 { in2 = in1; in1 = d2; } else if d2 > in2 { in2 = d2; }
+
+                let ox = self.x[jc].0[k] - self.ref_outer_x[jc].0[k];
+                let oy = self.y[jc].0[k] - self.ref_outer_y[jc].0[k];
+                let oz = self.z[jc].0[k] - self.ref_outer_z[jc].0[k];
+                let o2 = ox * ox + oy * oy + oz * oz;
+                if o2 > out1 { out2 = out1; out1 = o2; } else if o2 > out2 { out2 = o2; }
+            }
+        }
+        if ((in1.sqrt() + in2.sqrt()) as f64) <= self.skin_inner - 1.0e-5 {
+            return 0;
+        }
+        if ((out1.sqrt() + out2.sqrt()) as f64) > (self.skin_outer - self.skin_inner) - 1.0e-5 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Runs `steps` Velocity-Verlet NVE steps with fused interior kicks, returning `StepMetrics`
+    /// at the final step.
+    pub fn run_nve(&mut self, steps: usize) -> StepMetrics {
+        if steps == 0 {
+            return self.metrics();
+        }
+        let dt = self.params.dt as f32;
+        for step in 1..=steps {
+            let kick_dt = if step == 1 { 0.5 * dt } else { dt };
+            let action = self.kick_drift(kick_dt, dt);
+
+            if step < steps {
+                if action == 2 {
+                    self.rebuild_outer();
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(true);
+                } else if action == 1 {
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(false);
+                } else {
+                    self.kernel_self_no_energy();
+                    self.kernel_inter_no_energy();
+                }
+            } else {
+                if action == 2 {
+                    self.rebuild_outer();
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(true);
+                } else if action == 1 {
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(false);
+                }
+                let (pe, vir) = self.compute_forces_with_energy();
+                let hdt = 0.5 * dt;
+                let mut ke2 = 0.0_f64;
+                for jc in 0..self.n_jclusters {
+                    for k in 0..8 {
+                        let h = hdt * self.inv_m[jc].0[k];
+                        let vx = self.vx[jc].0[k] + self.fx[jc].0[k] * h;
+                        let vy = self.vy[jc].0[k] + self.fy[jc].0[k] * h;
+                        let vz = self.vz[jc].0[k] + self.fz[jc].0[k] * h;
+                        self.vx[jc].0[k] = vx;
+                        self.vy[jc].0[k] = vy;
+                        self.vz[jc].0[k] = vz;
+                        if self.inv_m[jc].0[k] != 0.0 {
+                            let vxd = vx as f64;
+                            let vyd = vy as f64;
+                            let vzd = vz as f64;
+                            ke2 += vxd * vxd + vyd * vyd + vzd * vzd;
+                        }
+                    }
+                }
+                let ke = 0.5 * self.params.mass * ke2;
+                let temp = if self.n > 1 {
+                    (2.0 * ke) / (3.0 * ((self.n - 1) as f64))
+                } else {
+                    0.0
+                };
+                let press = ((self.n as f64) * temp + vir / 3.0) / self.params.volume();
+                return StepMetrics {
+                    kinetic_energy: ke,
+                    potential_energy: pe,
+                    total_energy: ke + pe,
+                    temperature: temp,
+                    pressure: press,
+                    virial: vir,
+                };
+            }
+        }
+        self.metrics()
+    }
+}
+
+// =========================================================================
+// ENGINE 2: Pure Double-Precision NBN 4x4 (`f64` 4-wide SIMD, two-level)
+// =========================================================================
+
+pub struct ClusterSystemF64 {
+    n: usize,
+    params: SimParams,
+    rc2: f64,
+    c6: f64,
+    c12: f64,
+    e6: f64,
+    e12: f64,
+    vshift: f64,
+    skin_outer: f64,
+    skin_inner: f64,
+
+    n_clusters: usize,
+    x: Vec<F64x4>,
+    y: Vec<F64x4>,
+    z: Vec<F64x4>,
+    ref_outer_x: Vec<F64x4>,
+    ref_outer_y: Vec<F64x4>,
+    ref_outer_z: Vec<F64x4>,
+    ref_inner_x: Vec<F64x4>,
+    ref_inner_y: Vec<F64x4>,
+    ref_inner_z: Vec<F64x4>,
+    vx: Vec<F64x4>,
+    vy: Vec<F64x4>,
+    vz: Vec<F64x4>,
+    fx: Vec<F64x4>,
+    fy: Vec<F64x4>,
+    fz: Vec<F64x4>,
+    inv_m: Vec<F64x4>,
+    orig_id: Vec<usize>,
+
+    min_x: Vec<f64>,
+    max_x: Vec<f64>,
+    min_y: Vec<f64>,
+    max_y: Vec<f64>,
+    min_z: Vec<f64>,
+    max_z: Vec<f64>,
+
+    outer_slabs: Vec<(u32, u8, u32, u32)>,
+    outer_j: Vec<u32>,
+    outer_slabs_tmp: Vec<(u32, u8, u32, u32)>,
+    outer_j_tmp: Vec<u32>,
+    inner_slabs: Vec<(u32, u8, u32, u32)>,
+    inner_j: Vec<u32>,
+
+    shift_x: [f64; 27],
+    shift_y: [f64; 27],
+    shift_z: [f64; 27],
+
+    tmp_px: Vec<f64>,
+    tmp_py: Vec<f64>,
+    tmp_pz: Vec<f64>,
+    tmp_vx: Vec<f64>,
+    tmp_vy: Vec<f64>,
+    tmp_vz: Vec<f64>,
+    tmp_id: Vec<usize>,
+    col_start: Vec<usize>,
+    col_fill: Vec<usize>,
+    col_atoms: Vec<usize>,
+    col_c_start: Vec<usize>,
+    buckets: [Vec<u32>; 27],
+
+    outer_rebuilds: u64,
+    inner_prunes: u64,
+    outer_tiles: u64,
+    inner_tiles: u64,
+}
+
+impl ClusterSystemF64 {
+    pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF64 {
+        let params = *sys.params();
+        let n = sys.len();
+        let (skin_outer, skin_inner) =
+            clamp_skins(params.cutoff, params.box_len, req_skin_outer, req_skin_inner);
+        let sig6 = params.sigma_sq * params.sigma_sq * params.sigma_sq;
+        let sig12 = sig6 * sig6;
+
+        let mut shift_x = [0.0f64; 27];
+        let mut shift_y = [0.0f64; 27];
+        let mut shift_z = [0.0f64; 27];
+        let mut idx = 0;
+        let mut sx = -1_i32;
+        while sx <= 1 {
+            let mut sy = -1_i32;
+            while sy <= 1 {
+                let mut sz = -1_i32;
+                while sz <= 1 {
+                    shift_x[idx] = (sx as f64) * params.box_len;
+                    shift_y[idx] = (sy as f64) * params.box_len;
+                    shift_z[idx] = (sz as f64) * params.box_len;
+                    idx += 1;
+                    sz += 1;
+                }
+                sy += 1;
+            }
+            sx += 1;
+        }
+
+        let pos = sys.positions();
+        let vel = sys.velocities();
+        let mut tmp_px = Vec::with_capacity(n);
+        let mut tmp_py = Vec::with_capacity(n);
+        let mut tmp_pz = Vec::with_capacity(n);
+        let mut tmp_vx = Vec::with_capacity(n);
+        let mut tmp_vy = Vec::with_capacity(n);
+        let mut tmp_vz = Vec::with_capacity(n);
+        let mut tmp_id = Vec::with_capacity(n);
+        for i in 0..n {
+            tmp_px.push(pos[i].x);
+            tmp_py.push(pos[i].y);
+            tmp_pz.push(pos[i].z);
+            tmp_vx.push(vel[i].x);
+            tmp_vy.push(vel[i].y);
+            tmp_vz.push(vel[i].z);
+            tmp_id.push(i);
+        }
+
+        let mut sim = ClusterSystemF64 {
+            n,
+            params,
+            rc2: params.cutoff_sq,
+            c6: 24.0 * params.epsilon * sig6,
+            c12: 48.0 * params.epsilon * sig12,
+            e6: 4.0 * params.epsilon * sig6,
+            e12: 4.0 * params.epsilon * sig12,
+            vshift: params.energy_shift,
+            skin_outer,
+            skin_inner,
+            n_clusters: 0,
+            x: Vec::new(), y: Vec::new(), z: Vec::new(),
+            ref_outer_x: Vec::new(), ref_outer_y: Vec::new(), ref_outer_z: Vec::new(),
+            ref_inner_x: Vec::new(), ref_inner_y: Vec::new(), ref_inner_z: Vec::new(),
+            vx: Vec::new(), vy: Vec::new(), vz: Vec::new(),
+            fx: Vec::new(), fy: Vec::new(), fz: Vec::new(),
+            inv_m: Vec::new(), orig_id: Vec::new(),
+            min_x: Vec::new(), max_x: Vec::new(),
+            min_y: Vec::new(), max_y: Vec::new(),
+            min_z: Vec::new(), max_z: Vec::new(),
+            outer_slabs: Vec::with_capacity(4096), outer_j: Vec::with_capacity(65536),
+            outer_slabs_tmp: Vec::with_capacity(4096), outer_j_tmp: Vec::with_capacity(65536),
+            inner_slabs: Vec::with_capacity(4096), inner_j: Vec::with_capacity(65536),
+            shift_x, shift_y, shift_z,
+            tmp_px, tmp_py, tmp_pz, tmp_vx, tmp_vy, tmp_vz, tmp_id,
+            col_start: Vec::new(), col_fill: Vec::new(), col_atoms: Vec::new(),
+            col_c_start: Vec::new(),
+            buckets: [
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                Vec::new(), Vec::new(), Vec::new(),
+            ],
+            outer_rebuilds: 0, inner_prunes: 0, outer_tiles: 0, inner_tiles: 0,
+        };
+        sim.rebuild_outer_from_tmp();
+        sim.kernel_self_no_energy();
+        sim.kernel_fused_prune_and_force(true);
+        sim
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn params(&self) -> &SimParams {
+        &self.params
+    }
+
+    pub fn stats(&self) -> ClusterStats {
+        ClusterStats {
+            outer_rebuilds: self.outer_rebuilds,
+            inner_prunes: self.inner_prunes,
+            outer_tiles: self.outer_tiles,
+            inner_tiles: self.inner_tiles,
+            n_clusters: self.n_clusters,
+            skin_outer: self.skin_outer,
+            skin_inner: self.skin_inner,
+        }
+    }
+
+    pub fn total_momentum(&self) -> Vec3 {
+        let mut px = 0.0_f64;
+        let mut py = 0.0_f64;
+        let mut pz = 0.0_f64;
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                if self.inv_m[c].0[k] != 0.0 {
+                    px += self.vx[c].0[k];
+                    py += self.vy[c].0[k];
+                    pz += self.vz[c].0[k];
+                }
+            }
+        }
+        Vec3::new(px * self.params.mass, py * self.params.mass, pz * self.params.mass)
+    }
+
+    pub fn forces_by_original_id(&self) -> Vec<Vec3> {
+        let mut out = vec![ZERO; self.n];
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                if self.inv_m[c].0[k] != 0.0 {
+                    let id = self.orig_id[c * 4 + k];
+                    out[id] = Vec3::new(self.fx[c].0[k], self.fy[c].0[k], self.fz[c].0[k]);
+                }
+            }
+        }
+        out
+    }
+
+    fn rebuild_outer(&mut self) {
+        let l = self.params.box_len;
+        let inv_l = 1.0 / l;
+        self.tmp_px.clear(); self.tmp_py.clear(); self.tmp_pz.clear();
+        self.tmp_vx.clear(); self.tmp_vy.clear(); self.tmp_vz.clear();
+        self.tmp_id.clear();
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                if self.inv_m[c].0[k] != 0.0 {
+                    let mut x = self.x[c].0[k];
+                    let mut y = self.y[c].0[k];
+                    let mut z = self.z[c].0[k];
+                    if x < 0.0 { x += l; if x < 0.0 { x -= l * (x * inv_l).floor(); } }
+                    else if x >= l { x -= l; if x >= l { x -= l * (x * inv_l).floor(); } }
+                    if y < 0.0 { y += l; if y < 0.0 { y -= l * (y * inv_l).floor(); } }
+                    else if y >= l { y -= l; if y >= l { y -= l * (y * inv_l).floor(); } }
+                    if z < 0.0 { z += l; if z < 0.0 { z -= l * (z * inv_l).floor(); } }
+                    else if z >= l { z -= l; if z >= l { z -= l * (z * inv_l).floor(); } }
+                    self.tmp_px.push(x); self.tmp_py.push(y); self.tmp_pz.push(z);
+                    self.tmp_vx.push(self.vx[c].0[k]);
+                    self.tmp_vy.push(self.vy[c].0[k]);
+                    self.tmp_vz.push(self.vz[c].0[k]);
+                    self.tmp_id.push(self.orig_id[c * 4 + k]);
+                }
+            }
+        }
+        self.rebuild_outer_from_tmp();
+    }
+
+    fn rebuild_outer_from_tmp(&mut self) {
+        let l = self.params.box_len;
+        let n = self.tmp_px.len();
+        let inv_m = 1.0 / self.params.mass;
+
+        let rho = (n as f64) / self.params.volume();
+        let target_w = (4.0 / rho).cbrt();
+        let mut ncx = (l / target_w).round() as usize;
+        if ncx < 3 { ncx = 3; }
+        if ncx > 32 { ncx = 32; }
+        let ncy = ncx;
+        let ncols = ncx * ncy;
+        let inv_col_x = (ncx as f64) / l;
+        let inv_col_y = (ncy as f64) / l;
+
+        self.col_start.clear(); self.col_start.resize(ncols + 1, 0);
+        for i in 0..n {
+            let mut cx = (self.tmp_px[i] * inv_col_x) as usize;
+            if cx >= ncx { cx = ncx - 1; }
+            let mut cy = (self.tmp_py[i] * inv_col_y) as usize;
+            if cy >= ncy { cy = ncy - 1; }
+            self.col_start[cx * ncy + cy + 1] += 1;
+        }
+        for c in 0..ncols { self.col_start[c + 1] += self.col_start[c]; }
+        self.col_fill.clear(); self.col_fill.extend_from_slice(&self.col_start[..ncols]);
+        self.col_atoms.clear(); self.col_atoms.resize(n, 0);
+        for i in 0..n {
+            let mut cx = (self.tmp_px[i] * inv_col_x) as usize;
+            if cx >= ncx { cx = ncx - 1; }
+            let mut cy = (self.tmp_py[i] * inv_col_y) as usize;
+            if cy >= ncy { cy = ncy - 1; }
+            let c = cx * ncy + cy;
+            let slot = self.col_fill[c];
+            self.col_atoms[slot] = i;
+            self.col_fill[c] = slot + 1;
+        }
+
+        self.x.clear(); self.y.clear(); self.z.clear();
+        self.vx.clear(); self.vy.clear(); self.vz.clear();
+        self.inv_m.clear(); self.orig_id.clear();
+        self.min_x.clear(); self.max_x.clear();
+        self.min_y.clear(); self.max_y.clear();
+        self.min_z.clear(); self.max_z.clear();
+        self.col_c_start.clear();
+
+        let mut dummy_seq: u64 = 1;
+        for c in 0..ncols {
+            self.col_c_start.push(self.x.len());
+            let s = self.col_start[c]; let e = self.col_start[c + 1];
+            for k in (s + 1)..e {
+                let a = self.col_atoms[k]; let za = self.tmp_pz[a];
+                let mut m = k;
+                while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
+                    self.col_atoms[m] = self.col_atoms[m - 1]; m -= 1;
+                }
+                self.col_atoms[m] = a;
+            }
+            let count = e - s;
+            let n_cl = (count + 3) / 4;
+            for cl in 0..n_cl {
+                let mut bx = [0.0f64; 4]; let mut by = [0.0f64; 4]; let mut bz = [0.0f64; 4];
+                let mut bvx = [0.0f64; 4]; let mut bvy = [0.0f64; 4]; let mut bvz = [0.0f64; 4];
+                let mut bim = [0.0f64; 4];
+                let mut mn_x = 1e30; let mut mx_x = -1e30;
+                let mut mn_y = 1e30; let mut mx_y = -1e30;
+                let mut mn_z = 1e30; let mut mx_z = -1e30;
+                for lane in 0..4 {
+                    let off = cl * 4 + lane;
+                    if off < count {
+                        let a = self.col_atoms[s + off];
+                        let x = self.tmp_px[a]; let y = self.tmp_py[a]; let z = self.tmp_pz[a];
+                        bx[lane] = x; by[lane] = y; bz[lane] = z;
+                        bvx[lane] = self.tmp_vx[a]; bvy[lane] = self.tmp_vy[a]; bvz[lane] = self.tmp_vz[a];
+                        bim[lane] = inv_m;
+                        self.orig_id.push(self.tmp_id[a]);
+                        if x < mn_x { mn_x = x; } if x > mx_x { mx_x = x; }
+                        if y < mn_y { mn_y = y; } if y > mx_y { mx_y = y; }
+                        if z < mn_z { mn_z = z; } if z > mx_z { mx_z = z; }
+                    } else {
+                        let dc = -1.0e5 - (dummy_seq as f64) * 50.0;
+                        dummy_seq += 1;
+                        bx[lane] = dc; by[lane] = dc; bz[lane] = dc;
+                        self.orig_id.push(usize::MAX);
+                    }
+                }
+                self.x.push(F64x4(bx)); self.y.push(F64x4(by)); self.z.push(F64x4(bz));
+                self.vx.push(F64x4(bvx)); self.vy.push(F64x4(bvy)); self.vz.push(F64x4(bvz));
+                self.inv_m.push(F64x4(bim));
+                self.min_x.push(mn_x); self.max_x.push(mx_x);
+                self.min_y.push(mn_y); self.max_y.push(mx_y);
+                self.min_z.push(mn_z); self.max_z.push(mx_z);
+            }
+        }
+        self.col_c_start.push(self.x.len());
+        self.n_clusters = self.x.len();
+
+        for _ in 0..4 {
+            self.min_x.push(1e20); self.max_x.push(1e20);
+            self.min_y.push(1e20); self.max_y.push(1e20);
+            self.min_z.push(1e20); self.max_z.push(1e20);
+        }
+
+        self.ref_outer_x.clear(); self.ref_outer_x.extend_from_slice(&self.x);
+        self.ref_outer_y.clear(); self.ref_outer_y.extend_from_slice(&self.y);
+        self.ref_outer_z.clear(); self.ref_outer_z.extend_from_slice(&self.z);
+        self.fx.resize(self.n_clusters, F64x4([0.0; 4]));
+        self.fy.resize(self.n_clusters, F64x4([0.0; 4]));
+        self.fz.resize(self.n_clusters, F64x4([0.0; 4]));
+
+        let r_outer = self.params.cutoff + self.skin_outer;
+        let r_outer_sq = r_outer * r_outer;
+        let half_l = 0.5 * l;
+        let col_w = l / (ncx as f64);
+        let mut d_col = (r_outer / col_w).ceil() as isize;
+        let max_d = (ncx as isize) / 2;
+        if d_col > max_d { d_col = max_d; }
+
+        self.outer_slabs.clear();
+        self.outer_j.clear();
+
+        let r_outer_sq_v = V4::splat(r_outer_sq);
+        let zero_v = V4::zero();
+        let l_v = V4::splat(l);
+        let neg_l_v = V4::splat(-l);
+        let half_l_v = V4::splat(half_l);
+        let neg_half_l_v = V4::splat(-half_l);
+        let half_v = V4::splat(0.5);
+
+        for cx in 0..ncx {
+            for cy in 0..ncy {
+                let col_i = cx * ncy + cy;
+                let ci_start = self.col_c_start[col_i];
+                let ci_end = self.col_c_start[col_i + 1];
+
+                let mut nbr_cols: [(usize, f64, f64, isize, isize); 49] = [(0, 0.0, 0.0, 0, 0); 49];
+                let mut n_nbr = 0;
+                let mut dx_c = -d_col;
+                while dx_c <= d_col {
+                    if (2 * d_col + 1) > (ncx as isize) && dx_c == -d_col { dx_c += 1; continue; }
+                    let adx = if dx_c < 0 { -dx_c } else { dx_c };
+                    let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f64) * col_w;
+                    if min_dx >= r_outer { dx_c += 1; continue; }
+                    let mut nx = (cx as isize) + dx_c;
+                    let mut sx_i: isize = 0;
+                    if nx < 0 { nx += ncx as isize; sx_i = 1; }
+                    else if nx >= ncx as isize { nx -= ncx as isize; sx_i = -1; }
+                    let nx_u = nx as usize;
+                    if nx_u < cx { dx_c += 1; continue; }
+                    let mut dy_c = -d_col;
+                    while dy_c <= d_col {
+                        if (2 * d_col + 1) > (ncy as isize) && dy_c == -d_col { dy_c += 1; continue; }
+                        let ady = if dy_c < 0 { -dy_c } else { dy_c };
+                        let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f64) * col_w;
+                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq { dy_c += 1; continue; }
+                        let mut ny = (cy as isize) + dy_c;
+                        let mut sy_i: isize = 0;
+                        if ny < 0 { ny += ncy as isize; sy_i = 1; }
+                        else if ny >= ncy as isize { ny -= ncy as isize; sy_i = -1; }
+                        let ny_u = ny as usize;
+                        if nx_u == cx && ny_u < cy { dy_c += 1; continue; }
+                        nbr_cols[n_nbr] = (nx_u * ncy + ny_u, (sx_i as f64) * l, (sy_i as f64) * l, sx_i, sy_i);
+                        n_nbr += 1;
+                        dy_c += 1;
+                    }
+                    dx_c += 1;
+                }
+
+                for ci in ci_start..ci_end {
+                    let iminx = self.min_x[ci]; let imaxx = self.max_x[ci];
+                    let iminy = self.min_y[ci]; let imaxy = self.max_y[ci];
+                    let iminz = self.min_z[ci]; let imaxz = self.max_z[ci];
+                    let mid_iz_v = V4::splat(0.5 * (iminz + imaxz));
+                    let iminz_v = V4::splat(iminz);
+                    let imaxz_v = V4::splat(imaxz);
+
+                    let mut mask_b: u32 = 0;
+                    for nb in 0..n_nbr {
+                        let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
+                        let j_start = if col_j == col_i { ci + 1 } else { self.col_c_start[col_j] };
+                        let j_end = self.col_c_start[col_j + 1];
+                        if j_start >= j_end { continue; }
+                        let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
+                        let iminx_s = V4::splat(iminx + sx);
+                        let imaxx_s = V4::splat(imaxx + sx);
+                        let iminy_s = V4::splat(iminy + sy);
+                        let imaxy_s = V4::splat(imaxy + sy);
+
+                        let mut jb = j_start;
+                        while jb < j_end {
+                            let rem = j_end - jb;
+                            let valid_bits: u32 = if rem >= 4 { 0xF } else { (1u32 << rem) - 1 };
+                            let jminx = V4::from_slice(&self.min_x[jb..jb + 4]);
+                            let jmaxx = V4::from_slice(&self.max_x[jb..jb + 4]);
+                            let jminy = V4::from_slice(&self.min_y[jb..jb + 4]);
+                            let jmaxy = V4::from_slice(&self.max_y[jb..jb + 4]);
+                            let jminz = V4::from_slice(&self.min_z[jb..jb + 4]);
+                            let jmaxz = V4::from_slice(&self.max_z[jb..jb + 4]);
+
+                            let mid_jz = half_v.mul(jminz.add(jmaxz));
+                            let dz_mid = mid_iz_v.sub(mid_jz);
+                            let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
+                                .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
+
+                            let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
+                            let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
+                            let dz = zero_v.max(
+                                iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
+                            );
+                            let d2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                            let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
+
+                            if hit_bits != 0 {
+                                let sz_arr = sz_v.to_array();
+                                while hit_bits != 0 {
+                                    let lane = hit_bits.trailing_zeros() as usize;
+                                    hit_bits &= hit_bits - 1;
+                                    let cj = jb + lane;
+                                    let sz = sz_arr[lane];
+                                    let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
+                                    if (mask_b & (1 << s_idx)) == 0 {
+                                        self.buckets[s_idx].clear();
+                                        mask_b |= 1 << s_idx;
+                                    }
+                                    self.buckets[s_idx].push(cj as u32);
+                                }
+                            }
+                            jb += 4;
+                        }
+                    }
+
+                    let mut m = mask_b;
+                    while m != 0 {
+                        let su = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let start = self.outer_j.len() as u32;
+                        self.outer_j.extend_from_slice(&self.buckets[su]);
+                        self.outer_slabs.push((ci as u32, su as u8, start, self.outer_j.len() as u32));
+                    }
+                }
+            }
+        }
+        self.outer_rebuilds += 1;
+        self.outer_tiles = self.outer_j.len() as u64;
+    }
+
+    fn kernel_self_no_energy(&mut self) {
+        for c in 0..self.n_clusters {
+            let x = self.x[c].0; let y = self.y[c].0; let z = self.z[c].0;
+            let mut fx = [0.0f64; 4]; let mut fy = [0.0f64; 4]; let mut fz = [0.0f64; 4];
+            for a in 0..4 {
+                for b in (a + 1)..4 {
+                    let dx = x[a] - x[b]; let dy = y[a] - y[b]; let dz = z[a] - z[b];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 < self.rc2 {
+                        let inv_r2 = 1.0 / r2;
+                        let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                        let fs = inv_r6 * (self.c12 * inv_r6 - self.c6) * inv_r2;
+                        fx[a] += dx * fs; fy[a] += dy * fs; fz[a] += dz * fs;
+                        fx[b] -= dx * fs; fy[b] -= dy * fs; fz[b] -= dz * fs;
+                    }
+                }
+            }
+            self.fx[c] = F64x4(fx);
+            self.fy[c] = F64x4(fy);
+            self.fz[c] = F64x4(fz);
+        }
+    }
+
+    fn kernel_fused_prune_and_force(&mut self, compact_outer: bool) {
+        self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
+        self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
+        self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
+
+        self.inner_slabs.clear();
+        self.inner_j.clear();
+        if compact_outer {
+            self.outer_slabs_tmp.clear();
+            self.outer_j_tmp.clear();
+        }
+
+        let r_inner = self.params.cutoff + self.skin_inner;
+        let r_outer = self.params.cutoff + self.skin_outer;
+        let rc2_v = V4::splat(self.rc2);
+        let r_in2_v = V4::splat(r_inner * r_inner);
+        let r_out2_v = V4::splat(r_outer * r_outer);
+        let c6_v = V4::splat(self.c6);
+        let c12_v = V4::splat(self.c12);
+        let one_v = V4::splat(1.0);
+        let zero_v = V4::zero();
+
+        for s_idx in 0..self.outer_slabs.len() {
+            let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
+            let ci = ci_u as usize;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xi0 = self.x[ci].0[0] + sx; let xi1 = self.x[ci].0[1] + sx;
+            let xi2 = self.x[ci].0[2] + sx; let xi3 = self.x[ci].0[3] + sx;
+            let yi0 = self.y[ci].0[0] + sy; let yi1 = self.y[ci].0[1] + sy;
+            let yi2 = self.y[ci].0[2] + sy; let yi3 = self.y[ci].0[3] + sy;
+            let zi0 = self.z[ci].0[0] + sz; let zi1 = self.z[ci].0[1] + sz;
+            let zi2 = self.z[ci].0[2] + sz; let zi3 = self.z[ci].0[3] + sz;
+
+            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+            let in_start = self.inner_j.len() as u32;
+            let out_start = self.outer_j_tmp.len() as u32;
+
+            for p in (js as usize)..(je as usize) {
+                let cj_u = self.outer_j[p];
+                let cj = cj_u as usize;
+                let xj = V4::from_array(self.x[cj].0);
+                let yj = V4::from_array(self.y[cj].0);
+                let zj = V4::from_array(self.z[cj].0);
+
+                let dx0 = V4::splat(xi0).sub(xj); let dy0 = V4::splat(yi0).sub(yj); let dz0 = V4::splat(zi0).sub(zj);
+                let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
+                let dx1 = V4::splat(xi1).sub(xj); let dy1 = V4::splat(yi1).sub(yj); let dz1 = V4::splat(zi1).sub(zj);
+                let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
+                let dx2 = V4::splat(xi2).sub(xj); let dy2 = V4::splat(yi2).sub(yj); let dz2 = V4::splat(zi2).sub(zj);
+                let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
+                let dx3 = V4::splat(xi3).sub(xj); let dy3 = V4::splat(yi3).sub(yj); let dz3 = V4::splat(zi3).sub(zj);
+                let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
+
+                let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
+                if compact_outer {
+                    if min_r2.lt(r_out2_v).any() {
+                        self.outer_j_tmp.push(cj_u);
+                    } else {
+                        continue;
+                    }
+                }
+                if min_r2.lt(r_in2_v).any() {
+                    self.inner_j.push(cj_u);
+                    if min_r2.lt(rc2_v).any() {
+                        let mut fxj = V4::from_array(self.fx[cj].0);
+                        let mut fyj = V4::from_array(self.fy[cj].0);
+                        let mut fzj = V4::from_array(self.fz[cj].0);
+
+                        macro_rules! finish_lj4 {
+                            ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                let inv_r2 = $r2.lt(rc2_v).mask_zero(one_v.div($r2));
+                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                                $fxi = $dx.fmadd(fs, $fxi);
+                                $fyi = $dy.fmadd(fs, $fyi);
+                                $fzi = $dz.fmadd(fs, $fzi);
+                                fxj = $dx.fnmadd(fs, fxj);
+                                fyj = $dy.fnmadd(fs, fyj);
+                                fzj = $dz.fnmadd(fs, fzj);
+                            };
+                        }
+                        finish_lj4!(dx0, dy0, dz0, r2_0, fxi0, fyi0, fzi0);
+                        finish_lj4!(dx1, dy1, dz1, r2_1, fxi1, fyi1, fzi1);
+                        finish_lj4!(dx2, dy2, dz2, r2_2, fxi2, fyi2, fzi2);
+                        finish_lj4!(dx3, dy3, dz3, r2_3, fxi3, fyi3, fzi3);
+
+                        self.fx[cj] = F64x4(fxj.to_array());
+                        self.fy[cj] = F64x4(fyj.to_array());
+                        self.fz[cj] = F64x4(fzj.to_array());
+                    }
+                }
+            }
+
+            let in_end = self.inner_j.len() as u32;
+            if in_end > in_start {
+                self.inner_slabs.push((ci_u, sh_u, in_start, in_end));
+                let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
+                let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
+                let sz4 = V4::reduce4(fzi0, fzi1, fzi2, fzi3);
+                for a in 0..4 {
+                    self.fx[ci].0[a] += sx4[a];
+                    self.fy[ci].0[a] += sy4[a];
+                    self.fz[ci].0[a] += sz4[a];
+                }
+            }
+            if compact_outer {
+                let out_end = self.outer_j_tmp.len() as u32;
+                if out_end > out_start {
+                    self.outer_slabs_tmp.push((ci_u, sh_u, out_start, out_end));
+                }
+            }
+        }
+
+        if compact_outer {
+            core::mem::swap(&mut self.outer_slabs, &mut self.outer_slabs_tmp);
+            core::mem::swap(&mut self.outer_j, &mut self.outer_j_tmp);
+            self.outer_tiles = self.outer_j.len() as u64;
+        }
+        self.inner_prunes += 1;
+        self.inner_tiles = self.inner_j.len() as u64;
+    }
+
+    fn kernel_inter_no_energy(&mut self) {
+        let rc2_v = V4::splat(self.rc2);
+        let c6_v = V4::splat(self.c6);
+        let c12_v = V4::splat(self.c12);
+        let one_v = V4::splat(1.0);
+        let zero_v = V4::zero();
+
+        for s_idx in 0..self.inner_slabs.len() {
+            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
+            let ci = ci_u as usize;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+
+            let xi0 = self.x[ci].0[0] + sx; let xi1 = self.x[ci].0[1] + sx;
+            let xi2 = self.x[ci].0[2] + sx; let xi3 = self.x[ci].0[3] + sx;
+            let yi0 = self.y[ci].0[0] + sy; let yi1 = self.y[ci].0[1] + sy;
+            let yi2 = self.y[ci].0[2] + sy; let yi3 = self.y[ci].0[3] + sy;
+            let zi0 = self.z[ci].0[0] + sz; let zi1 = self.z[ci].0[1] + sz;
+            let zi2 = self.z[ci].0[2] + sz; let zi3 = self.z[ci].0[3] + sz;
+
+            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
+            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
+            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
+            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
+
+            for p in (js as usize)..(je as usize) {
+                let cj = self.inner_j[p] as usize;
+                let xj = V4::from_array(self.x[cj].0);
+                let yj = V4::from_array(self.y[cj].0);
+                let zj = V4::from_array(self.z[cj].0);
+                let mut fxj = V4::from_array(self.fx[cj].0);
+                let mut fyj = V4::from_array(self.fy[cj].0);
+                let mut fzj = V4::from_array(self.fz[cj].0);
+
+                macro_rules! step_d {
+                    ($xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                        let dx = V4::splat($xi).sub(xj);
+                        let dy = V4::splat($yi).sub(yj);
+                        let dz = V4::splat($zi).sub(zj);
+                        let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                        let inv_r2 = r2.lt(rc2_v).mask_zero(one_v.div(r2));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                        $fxi = dx.fmadd(fs, $fxi);
+                        $fyi = dy.fmadd(fs, $fyi);
+                        $fzi = dz.fmadd(fs, $fzi);
+                        fxj = dx.fnmadd(fs, fxj);
+                        fyj = dy.fnmadd(fs, fyj);
+                        fzj = dz.fnmadd(fs, fzj);
+                    };
+                }
+                step_d!(xi0, yi0, zi0, fxi0, fyi0, fzi0);
+                step_d!(xi1, yi1, zi1, fxi1, fyi1, fzi1);
+                step_d!(xi2, yi2, zi2, fxi2, fyi2, fzi2);
+                step_d!(xi3, yi3, zi3, fxi3, fyi3, fzi3);
+
+                self.fx[cj] = F64x4(fxj.to_array());
+                self.fy[cj] = F64x4(fyj.to_array());
+                self.fz[cj] = F64x4(fzj.to_array());
+            }
+
+            let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
+            let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
+            let sz4 = V4::reduce4(fzi0, fzi1, fzi2, fzi3);
+            for a in 0..4 {
+                self.fx[ci].0[a] += sx4[a];
+                self.fy[ci].0[a] += sy4[a];
+                self.fz[ci].0[a] += sz4[a];
+            }
+        }
+    }
+
+    pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
+        let mut pe = 0.0_f64;
+        let mut vir = 0.0_f64;
+        for c in 0..self.n_clusters {
+            self.fx[c] = F64x4([0.0; 4]);
+            self.fy[c] = F64x4([0.0; 4]);
+            self.fz[c] = F64x4([0.0; 4]);
+            let x = self.x[c].0; let y = self.y[c].0; let z = self.z[c].0;
+            for a in 0..4 {
+                for b in (a + 1)..4 {
+                    let dx = x[a] - x[b]; let dy = y[a] - y[b]; let dz = z[a] - z[b];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 < self.rc2 {
+                        let inv_r2 = 1.0 / r2;
+                        let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                        let w = inv_r6 * (self.c12 * inv_r6 - self.c6);
+                        let fs = w * inv_r2;
+                        self.fx[c].0[a] += dx * fs; self.fy[c].0[a] += dy * fs; self.fz[c].0[a] += dz * fs;
+                        self.fx[c].0[b] -= dx * fs; self.fy[c].0[b] -= dy * fs; self.fz[c].0[b] -= dz * fs;
+                        pe += inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift;
+                        vir += w;
+                    }
+                }
+            }
+        }
+        for s_idx in 0..self.inner_slabs.len() {
+            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
+            let ci = ci_u as usize;
+            let sx = self.shift_x[sh_u as usize];
+            let sy = self.shift_y[sh_u as usize];
+            let sz = self.shift_z[sh_u as usize];
+            for p in (js as usize)..(je as usize) {
+                let cj = self.inner_j[p] as usize;
+                for a in 0..4 {
+                    let xi = self.x[ci].0[a] + sx;
+                    let yi = self.y[ci].0[a] + sy;
+                    let zi = self.z[ci].0[a] + sz;
+                    for b in 0..4 {
+                        let dx = xi - self.x[cj].0[b];
+                        let dy = yi - self.y[cj].0[b];
+                        let dz = zi - self.z[cj].0[b];
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        if r2 < self.rc2 {
+                            let inv_r2 = 1.0 / r2;
+                            let inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                            let w = inv_r6 * (self.c12 * inv_r6 - self.c6);
+                            let fs = w * inv_r2;
+                            self.fx[ci].0[a] += dx * fs; self.fy[ci].0[a] += dy * fs; self.fz[ci].0[a] += dz * fs;
+                            self.fx[cj].0[b] -= dx * fs; self.fy[cj].0[b] -= dy * fs; self.fz[cj].0[b] -= dz * fs;
+                            pe += inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift;
+                            vir += w;
+                        }
+                    }
+                }
+            }
+        }
+        (pe, vir)
+    }
+
+    pub fn kinetic_energy(&self) -> f64 {
+        let mut ke2 = 0.0_f64;
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                if self.inv_m[c].0[k] != 0.0 {
+                    let vx = self.vx[c].0[k];
+                    let vy = self.vy[c].0[k];
+                    let vz = self.vz[c].0[k];
+                    ke2 += vx * vx + vy * vy + vz * vz;
+                }
+            }
+        }
+        0.5 * self.params.mass * ke2
+    }
+
+    pub fn metrics(&mut self) -> StepMetrics {
+        let (pe, vir) = self.compute_forces_with_energy();
+        let ke = self.kinetic_energy();
+        let temp = if self.n > 1 {
+            (2.0 * ke) / (3.0 * ((self.n - 1) as f64))
+        } else {
+            0.0
+        };
+        let press = ((self.n as f64) * temp + vir / 3.0) / self.params.volume();
+        StepMetrics {
+            kinetic_energy: ke,
+            potential_energy: pe,
+            total_energy: ke + pe,
+            temperature: temp,
+            pressure: press,
+            virial: vir,
+        }
+    }
+
+    fn kick_drift(&mut self, kick_dt: f64, drift_dt: f64) -> u8 {
+        let kdt_v = V4::splat(kick_dt);
+        let ddt_v = V4::splat(drift_dt);
+        let inner_half = 0.5 * self.skin_inner;
+        let inner_half_sq_v = V4::splat(inner_half * inner_half);
+        let mut max_in_v = V4::zero();
+
+        for c in 0..self.n_clusters {
+            let h = kdt_v.mul(V4::from_array(self.inv_m[c].0));
+            let vx = V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0));
+            let vy = V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0));
+            let vz = V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0));
+            self.vx[c] = F64x4(vx.to_array());
+            self.vy[c] = F64x4(vy.to_array());
+            self.vz[c] = F64x4(vz.to_array());
+
+            let x = vx.fmadd(ddt_v, V4::from_array(self.x[c].0));
+            let y = vy.fmadd(ddt_v, V4::from_array(self.y[c].0));
+            let z = vz.fmadd(ddt_v, V4::from_array(self.z[c].0));
+            self.x[c] = F64x4(x.to_array());
+            self.y[c] = F64x4(y.to_array());
+            self.z[c] = F64x4(z.to_array());
+
+            let dx = x.sub(V4::from_array(self.ref_inner_x[c].0));
+            let dy = y.sub(V4::from_array(self.ref_inner_y[c].0));
+            let dz = z.sub(V4::from_array(self.ref_inner_z[c].0));
+            let d2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+            max_in_v = max_in_v.max(d2);
+        }
+
+        if !max_in_v.gt(inner_half_sq_v).any() {
+            return 0;
+        }
+        let mut in1 = 0.0f64; let mut in2 = 0.0f64;
+        let mut out1 = 0.0f64; let mut out2 = 0.0f64;
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                let dx = self.x[c].0[k] - self.ref_inner_x[c].0[k];
+                let dy = self.y[c].0[k] - self.ref_inner_y[c].0[k];
+                let dz = self.z[c].0[k] - self.ref_inner_z[c].0[k];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > in1 { in2 = in1; in1 = d2; } else if d2 > in2 { in2 = d2; }
+
+                let ox = self.x[c].0[k] - self.ref_outer_x[c].0[k];
+                let oy = self.y[c].0[k] - self.ref_outer_y[c].0[k];
+                let oz = self.z[c].0[k] - self.ref_outer_z[c].0[k];
+                let o2 = ox * ox + oy * oy + oz * oz;
+                if o2 > out1 { out2 = out1; out1 = o2; } else if o2 > out2 { out2 = o2; }
+            }
+        }
+        if in1.sqrt() + in2.sqrt() <= self.skin_inner - 1.0e-12 {
+            return 0;
+        }
+        if out1.sqrt() + out2.sqrt() > (self.skin_outer - self.skin_inner) - 1.0e-12 {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn run_nve(&mut self, steps: usize) -> StepMetrics {
+        if steps == 0 {
+            return self.metrics();
+        }
+        let dt = self.params.dt;
+        for step in 1..=steps {
+            let kick_dt = if step == 1 { 0.5 * dt } else { dt };
+            let action = self.kick_drift(kick_dt, dt);
+
+            if step < steps {
+                if action == 2 {
+                    self.rebuild_outer();
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(true);
+                } else if action == 1 {
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(false);
+                } else {
+                    self.kernel_self_no_energy();
+                    self.kernel_inter_no_energy();
+                }
+            } else {
+                if action == 2 {
+                    self.rebuild_outer();
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(true);
+                } else if action == 1 {
+                    self.kernel_self_no_energy();
+                    self.kernel_fused_prune_and_force(false);
+                }
+                let (pe, vir) = self.compute_forces_with_energy();
+                let hdt = 0.5 * dt;
+                let mut ke2 = 0.0_f64;
+                for c in 0..self.n_clusters {
+                    for k in 0..4 {
+                        let h = hdt * self.inv_m[c].0[k];
+                        let vx = self.vx[c].0[k] + self.fx[c].0[k] * h;
+                        let vy = self.vy[c].0[k] + self.fy[c].0[k] * h;
+                        let vz = self.vz[c].0[k] + self.fz[c].0[k] * h;
+                        self.vx[c].0[k] = vx;
+                        self.vy[c].0[k] = vy;
+                        self.vz[c].0[k] = vz;
+                        if self.inv_m[c].0[k] != 0.0 {
+                            ke2 += vx * vx + vy * vy + vz * vz;
+                        }
+                    }
+                }
+                let ke = 0.5 * self.params.mass * ke2;
+                let temp = if self.n > 1 {
+                    (2.0 * ke) / (3.0 * ((self.n - 1) as f64))
+                } else {
+                    0.0
+                };
+                let press = ((self.n as f64) * temp + vir / 3.0) / self.params.volume();
+                return StepMetrics {
+                    kinetic_energy: ke,
+                    potential_energy: pe,
+                    total_energy: ke + pe,
+                    temperature: temp,
+                    pressure: press,
+                    virial: vir,
+                };
+            }
+        }
+        self.metrics()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn cluster_f64_matches_all_pairs_to_machine_precision() {
+        let mut ref_sys = System::fcc_lattice(6, 0.7, 2.0, 0.005, 19).ok().unwrap();
+        // Equilibrate briefly so atoms are disordered
+        for _ in 0..30 {
+            let _ = ref_sys.step_velocity_verlet();
+        }
+        ref_sys.set_neighbor_list(None);
+        let (pe_ref, vir_ref) = ref_sys.compute_forces();
+
+        let mut c64 = ClusterSystemF64::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+        let m0 = c64.metrics();
+        assert!((m0.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs());
+        assert!((m0.virial - vir_ref).abs() < 1.0e-9 * vir_ref.abs().max(1.0));
+
+        let f_c64 = c64.forces_by_original_id();
+        for i in 0..ref_sys.len() {
+            let d = (f_c64[i] - ref_sys.forces()[i]).norm();
+            assert!(d < 1.0e-10, "atom {i}: force diff {d}");
+        }
+
+        // Track 100 NVE steps
+        let mut m_ref = m0;
+        for _ in 0..100 {
+            m_ref = ref_sys.step_velocity_verlet();
+        }
+        let m_end = c64.run_nve(100);
+        assert!((m_end.total_energy - m_ref.total_energy).abs() < 1.0e-8 * m_ref.total_energy.abs());
+        assert!(c64.total_momentum().norm() < 1.0e-10);
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_f32_matches_all_pairs_and_conserves_energy() {
+        let mut ref_sys = System::fcc_lattice(6, 0.7, 2.0, 0.005, 19).ok().unwrap();
+        for _ in 0..30 {
+            let _ = ref_sys.step_velocity_verlet();
+        }
+        ref_sys.set_neighbor_list(None);
+        let (pe_ref, _) = ref_sys.compute_forces();
+
+        let mut c32 = ClusterSystemF32::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+        let m0 = c32.metrics();
+        assert!((m0.potential_energy - pe_ref).abs() < 1.0e-5 * pe_ref.abs());
+
+        let m_end = c32.run_nve(200);
+        let rel_drift = (m_end.total_energy - m0.total_energy).abs() / m0.total_energy.abs();
+        assert!(rel_drift < 1.0e-3, "rel_drift = {rel_drift}");
+        assert!(c32.total_momentum().norm() < 1.0e-3);
+    }
+}

@@ -1,0 +1,2 @@
+# Inherit local options from your bootstrapped Rattle checkout if present.
+try-import %workspace%/../rattle/rattle/user.bazelrc

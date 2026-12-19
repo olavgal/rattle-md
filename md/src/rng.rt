@@ -1,0 +1,40 @@
+//! Deterministic PRNG (SplitMix64 + Box-Muller Gaussian) for reproducible Maxwell-Boltzmann velocities.
+
+#![dialect(Rust)]
+
+use core::f64::consts::TAU;
+
+/// Deterministic 64-bit SplitMix PRNG using wrapping arithmetic so it is unconditionally total.
+#[derive(Clone, Copy)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub const fn new(seed: u64) -> Rng {
+        let s = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+        Rng { state: s }
+    }
+
+    /// Generates the next pseudo-random `u64` using SplitMix64.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Returns a uniform `f64` strictly inside `(0, 1]` using 53 bits of precision.
+    pub fn next_unit_open_zero(&mut self) -> f64 {
+        let bits = (self.next_u64() >> 11).wrapping_add(1);
+        (bits as f64) * (1.0 / 9_007_199_254_740_992.0)
+    }
+
+    /// Returns a standard normal `N(0, 1)` variate via the Box-Muller transform.
+    pub fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_unit_open_zero();
+        let u2 = self.next_unit_open_zero();
+        (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+    }
+}

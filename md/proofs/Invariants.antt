@@ -1,0 +1,173 @@
+-- Loop invariants and termination measures for `md::system::System`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ◌≡◌
+use Rattle.md.crate.given
+
+abbrev pub system-impl-System-from_state {𝓁} : given.system-impl-System-from_state-given {𝓁, _}
+system-impl-System-from_state = record {
+  init_f = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.positions)
+      × (length now.forces ≡ now.i)
+      × (length now.atom_energy ≡ now.i)
+      × (length now.atom_virial ≡ now.i);
+  init_f-measure = λ now. now.n - now.i;
+}
+
+abbrev pub system-impl-System-fcc_lattice {𝓁} : given.system-impl-System-fcc_lattice-given {𝓁, _}
+system-impl-System-fcc_lattice = record {
+  cell_x = λ now.
+      let c = now.args.cells_per_side in
+      (now.ix ≤ c)
+      × (length now.positions ≡ 4 * now.ix * c * c)
+      × (length now.velocities ≡ length now.positions);
+  cell_x-measure = λ now. now.args.cells_per_side - now.ix;
+
+  cell_y = λ now.
+      let c = now.args.cells_per_side in
+      (now.ix < c)
+      × (now.iy ≤ c)
+      × (length now.positions ≡ 4 * (now.ix * c + now.iy) * c)
+      × (length now.velocities ≡ length now.positions);
+  cell_y-measure = λ now. now.args.cells_per_side - now.iy;
+
+  cell_z = λ now.
+      let c = now.args.cells_per_side in
+      (now.ix < c)
+      × (now.iy < c)
+      × (now.iz ≤ c)
+      × (length now.positions ≡ 4 * ((now.ix * c + now.iy) * c + now.iz))
+      × (length now.velocities ≡ length now.positions);
+  cell_z-measure = λ now. now.args.cells_per_side - now.iz;
+
+  basis_loop = λ now.
+      let c = now.args.cells_per_side in
+      (now.ix < c)
+      × (now.iy < c)
+      × (now.iz < c)
+      × (now.b ≤ 4)
+      × (length now.positions ≡ 4 * ((now.ix * c + now.iy) * c + now.iz) + now.b)
+      × (length now.velocities ≡ length now.positions);
+  basis_loop-measure = λ now. 4 - now.b;
+}
+
+abbrev pub system-impl-System-total_momentum {𝓁} : given.system-impl-System-total_momentum-given {𝓁, _}
+system-impl-System-total_momentum = record {
+  mom = λ now. (now.i ≤ now.n) × (now.n ≡ length now.self.now.velocities);
+  mom-measure = λ now. now.n - now.i;
+}
+
+abbrev pub system-impl-System-zero_momentum {𝓁} : given.system-impl-System-zero_momentum-given {𝓁, _}
+system-impl-System-zero_momentum = record {
+  sum_loop = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.old.velocities)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (length now.self.old.velocities ≡ length now.self.old.positions)
+      × (length now.self.old.forces ≡ length now.self.old.positions);
+  sum_loop-measure = λ now. now.n - now.i;
+
+  sub_loop = λ now.
+      (now.j ≤ now.n)
+      × (now.n ≡ length now.self.old.velocities)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (length now.self.old.velocities ≡ length now.self.old.positions)
+      × (length now.self.old.forces ≡ length now.self.old.positions);
+  sub_loop-measure = λ now. now.n - now.j;
+}
+
+abbrev pub system-impl-System-kinetic_energy {𝓁} : given.system-impl-System-kinetic_energy-given {𝓁, _}
+system-impl-System-kinetic_energy = record {
+  ke_loop = λ now. (now.i ≤ now.n) × (now.n ≡ length now.self.now.velocities);
+  ke_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub system-impl-System-rescale_temperature {𝓁} :
+    given.system-impl-System-rescale_temperature-given {𝓁, _}
+system-impl-System-rescale_temperature = record {
+  rescale_loop = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.old.velocities)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (length now.self.old.velocities ≡ length now.self.old.positions)
+      × (length now.self.old.forces ≡ length now.self.old.positions);
+  rescale_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub system-impl-System-compute_forces_neighbor_list {𝓁} :
+    given.system-impl-System-compute_forces_neighbor_list-given {𝓁, _}
+system-impl-System-compute_forces_neighbor_list = record {
+  sum_atoms = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.old.positions)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (now.self.old.velocities ≡ now.args.self.old.velocities)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
+  sum_atoms-measure = λ now. now.n - now.i;
+}
+
+abbrev pub system-impl-System-compute_forces_all_pairs {𝓁} :
+    given.system-impl-System-compute_forces_all_pairs-given {𝓁, _}
+system-impl-System-compute_forces_all_pairs = record {
+  zero_f = λ now.
+      (now.k ≤ now.n)
+      × (now.n ≡ length now.self.old.positions)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (now.self.old.velocities ≡ now.args.self.old.velocities)
+      × (length now.self.old.forces ≡ now.n);
+  zero_f-measure = λ now. now.n - now.k;
+
+  pair_outer = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.old.positions)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (now.self.old.velocities ≡ now.args.self.old.velocities)
+      × (length now.self.old.forces ≡ now.n);
+  pair_outer-measure = λ now. now.n - now.i;
+
+  pair_inner = λ now.
+      (now.i < now.n)
+      × (now.j ≤ now.n)
+      × (now.n ≡ length now.self.old.positions)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (now.self.old.velocities ≡ now.args.self.old.velocities)
+      × (length now.self.old.forces ≡ now.n);
+  pair_inner-measure = λ now. now.n - now.j;
+}
+
+abbrev pub system-impl-System-step_velocity_verlet {𝓁} :
+    given.system-impl-System-step_velocity_verlet-given {𝓁, _}
+system-impl-System-step_velocity_verlet = record {
+  kick_drift = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.self.old.positions)
+      × (length now.self.old.positions ≡ now.n)
+      × (length now.self.old.velocities ≡ now.n)
+      × (length now.self.old.forces ≡ now.n);
+  kick_drift-measure = λ now. now.n - now.i;
+
+  second_kick = λ now.
+      (now.j ≤ now.n)
+      × (now.n ≡ length now.args.self.old.positions)
+      × (length now.self.old.positions ≡ now.n)
+      × (length now.self.old.velocities ≡ now.n)
+      × (length now.self.old.forces ≡ now.n);
+  second_kick-measure = λ now. now.n - now.j;
+}
+
+abbrev pub system-impl-System-apply_berendsen_thermostat {𝓁} :
+    given.system-impl-System-apply_berendsen_thermostat-given {𝓁, _}
+system-impl-System-apply_berendsen_thermostat = record {
+  thermo_loop = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.old.velocities)
+      × (now.self.old.positions ≡ now.args.self.old.positions)
+      × (length now.self.old.velocities ≡ length now.self.old.positions)
+      × (length now.self.old.forces ≡ length now.self.old.positions);
+  thermo_loop-measure = λ now. now.n - now.i;
+}

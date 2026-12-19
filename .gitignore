@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Bazel
+bazel-*
+
+# Rust / build scratch
+target/
+*.rlib
+
+# Simulation outputs
+*.xyz
+*.state

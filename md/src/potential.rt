@@ -1,0 +1,59 @@
+//! Truncated-and-shifted Lennard-Jones 12-6 pair potential and force evaluation.
+
+#![dialect(Rust)]
+
+use crate::params::SimParams;
+use crate::vec3::{Vec3, ZERO};
+
+/// Lower clamp on squared pair distance to prevent division by zero or overflow
+/// if two particles are initialized arbitrarily close.
+const MIN_R2: f64 = 1.0e-12;
+
+/// Result of evaluating a single interacting particle pair `(i, j)` with `dr = r_i - r_j`.
+#[derive(Clone, Copy)]
+pub struct PairEval {
+    /// Force acting on particle `i` due to particle `j`. By Newton's 3rd law, particle `j` receives `-force`.
+    pub force: Vec3,
+    /// Shifted Lennard-Jones potential energy `V(r) - V(r_c)`.
+    pub energy: f64,
+    /// Pair virial contribution `dr · F_ij`.
+    pub virial: f64,
+}
+
+pub const ZERO_PAIR: PairEval = PairEval {
+    force: ZERO,
+    energy: 0.0,
+    virial: 0.0,
+};
+
+/// Evaluates the truncated-and-shifted Lennard-Jones 12-6 interaction for minimum-image
+/// displacement `dr = r_i - r_j`:
+///
+/// - `V(r) = 4 * epsilon * ((sigma/r)^12 - (sigma/r)^6) - V(r_c)` for `r < r_c`, else `0`
+/// - `F_i = (24 * epsilon / r^2) * (2 * (sigma/r)^12 - (sigma/r)^6) * dr`
+/// - `W_ij = dr · F_i = 24 * epsilon * (2 * (sigma/r)^12 - (sigma/r)^6)`
+///
+/// Requires no `sqrt` call in the hot `O(N^2)` force loop.
+#[inline]
+pub fn lj_pair(dr: Vec3, params: &SimParams) -> PairEval {
+    let r2_raw = dr.norm_sq();
+    if r2_raw >= params.cutoff_sq {
+        return ZERO_PAIR;
+    }
+
+    let r2 = if r2_raw < MIN_R2 { MIN_R2 } else { r2_raw };
+    let inv_r2 = 1.0 / r2;
+    let s2 = params.sigma_sq * inv_r2;
+    let s6 = s2 * s2 * s2;
+    let s12 = s6 * s6;
+
+    let energy = 4.0 * params.epsilon * (s12 - s6) - params.energy_shift;
+    let virial = 24.0 * params.epsilon * (2.0 * s12 - s6);
+    let force_scalar = virial * inv_r2;
+
+    PairEval {
+        force: dr * force_scalar,
+        energy,
+        virial,
+    }
+}

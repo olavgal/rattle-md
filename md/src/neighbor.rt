@@ -1,0 +1,385 @@
+//! Verlet neighbor lists, rebuilt from a cell list, laid out for parallel force evaluation.
+//!
+//! The list is *full*: each pair appears under both of its atoms. Each atom then computes its own
+//! force from its own neighbors and writes only its own output, so atoms are independent work
+//! items for CPU threads or GPU threads, with no atomics. This costs twice the pair evaluations of
+//! a half list with Newton's third law, which is the usual trade on GPUs.
+//!
+//! Neighbors are stored in fixed-size slots: atom `i`'s neighbors are
+//! `neighbors[i * stride .. i * stride + counts[i]]`. Each atom fills only its own slots, so the
+//! build is parallel too. If an atom has more neighbors than `stride`, the build widens the slots
+//! and runs once more.
+//!
+//! A neighbor is listed when its minimum-image distance is below `r_list = cutoff + skin`. The
+//! list stays valid while every atom has moved at most `skin / 2` since the last build: a pair
+//! that was at least `r_list` apart is then still at least `cutoff` apart.
+
+#![dialect(Rust)]
+
+use crate::vec3::Vec3;
+
+/// Default Verlet skin in reduced units, as in LAMMPS's `units lj`.
+pub const DEFAULT_SKIN: f64 = 0.3;
+
+/// Bounds the memory of the cell grid. Larger boxes get cells larger than `r_list`, which is
+/// still correct.
+const MAX_CELLS_PER_SIDE: usize = 64;
+
+/// Atoms binned into cubic cells of side at least `r_list`, sorted by cell.
+struct CellGrid {
+    /// Cells per side, or 0 if the box is too small for a grid and builds scan all atoms.
+    cells_per_side: usize,
+    atom_cell: Vec<usize>,
+    /// `cell_atoms[cell_start[c] .. cell_start[c + 1]]` are the atoms of cell `c`, in increasing order.
+    cell_start: Vec<usize>,
+    cell_fill: Vec<usize>,
+    cell_atoms: Vec<usize>,
+}
+
+impl CellGrid {
+    fn new() -> CellGrid {
+        CellGrid {
+            cells_per_side: 0,
+            atom_cell: Vec::new(),
+            cell_start: Vec::new(),
+            cell_fill: Vec::new(),
+            cell_atoms: Vec::new(),
+        }
+    }
+
+    /// Bins `positions`, which must lie in `[0, box_len)^3`, by counting sort.
+    fn bin(&mut self, positions: &[Vec3], box_len: f64, cells: usize) {
+        let n = positions.len();
+        let total_cells = cells * cells * cells;
+        let inv_cell_len = (cells as f64) / box_len;
+        self.cells_per_side = cells;
+
+        self.atom_cell.clear();
+        for i in 0..n {
+            self.atom_cell.push(cell_of(positions[i], inv_cell_len, cells));
+        }
+
+        self.cell_start.clear();
+        self.cell_start.resize(total_cells + 1, 0);
+        for i in 0..n {
+            self.cell_start[self.atom_cell[i] + 1] += 1;
+        }
+        for c in 0..total_cells {
+            self.cell_start[c + 1] += self.cell_start[c];
+        }
+
+        self.cell_fill.clear();
+        self.cell_fill.extend_from_slice(&self.cell_start[..total_cells]);
+        self.cell_atoms.clear();
+        self.cell_atoms.resize(n, 0);
+        for i in 0..n {
+            let c = self.atom_cell[i];
+            let slot = self.cell_fill[c];
+            self.cell_atoms[slot] = i;
+            self.cell_fill[c] = slot + 1;
+        }
+    }
+}
+
+pub struct NeighborList {
+    /// The skin that was asked for.
+    requested_skin: f64,
+    /// The skin of the current list, after `effective_skin` has shrunk it to fit the box.
+    skin: f64,
+    list_cutoff_sq: f64,
+    built_cutoff: f64,
+    built_box_len: f64,
+    /// Neighbor slots per atom. It only grows, so later builds reuse the memory.
+    stride: usize,
+    /// How many of atom `i`'s slots are filled. Always at most `stride` after a build.
+    counts: Vec<usize>,
+    /// `neighbors[i * stride .. i * stride + counts[i]]` are atom `i`'s neighbors.
+    neighbors: Vec<usize>,
+    /// Positions at the last build, to measure how far atoms have moved since.
+    ref_positions: Vec<Vec3>,
+    grid: CellGrid,
+    built: bool,
+    rebuilds: u64,
+}
+
+impl NeighborList {
+    /// A list that is built on first use. A skin that isn't finite and positive counts as 0,
+    /// which rebuilds whenever any atom moves.
+    pub fn new(skin: f64) -> NeighborList {
+        let requested_skin = if skin.is_finite() && skin > 0.0 { skin } else { 0.0 };
+        NeighborList {
+            requested_skin,
+            skin: 0.0,
+            list_cutoff_sq: 0.0,
+            built_cutoff: 0.0,
+            built_box_len: 0.0,
+            stride: 0,
+            counts: Vec::new(),
+            neighbors: Vec::new(),
+            ref_positions: Vec::new(),
+            grid: CellGrid::new(),
+            built: false,
+            rebuilds: 0,
+        }
+    }
+
+    /// The skin that a build uses: the requested one, shrunk so that `cutoff + skin <= box_len / 2`.
+    /// Past that, an atom could be within `r_list` of two periodic images of another, and the
+    /// minimum-image convention would see only one of them.
+    pub fn effective_skin(&self, cutoff: f64, box_len: f64) -> f64 {
+        let room = 0.5 * box_len - cutoff;
+        if !(room > 0.0) {
+            0.0
+        } else if self.requested_skin < room {
+            self.requested_skin
+        } else {
+            room
+        }
+    }
+
+    /// Atom `i`'s neighbors, or none if `i` is out of range.
+    #[inline]
+    pub fn neighbors_of(&self, i: usize) -> &[usize] {
+        if i >= self.counts.len() {
+            return &[];
+        }
+        let start = i * self.stride;
+        let count = if self.counts[i] < self.stride { self.counts[i] } else { self.stride };
+        &self.neighbors[start..start + count]
+    }
+
+    /// The number of listed (atom, neighbor) entries, which counts each pair twice.
+    pub fn entries(&self) -> usize {
+        let mut total = 0;
+        for i in 0..self.counts.len() {
+            total += self.counts[i];
+        }
+        total
+    }
+
+    #[inline]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// How many times the list has been built.
+    #[inline]
+    pub fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    #[inline]
+    pub fn requested_skin(&self) -> f64 {
+        self.requested_skin
+    }
+
+    /// The skin of the current list.
+    #[inline]
+    pub fn skin(&self) -> f64 {
+        self.skin
+    }
+
+    /// Cells per side at the last build, or 0 if it scanned all atoms.
+    #[inline]
+    pub fn cells_per_side(&self) -> usize {
+        self.grid.cells_per_side
+    }
+
+    /// Whether the list may miss an interacting pair: it was never built, the cutoff, box or atom
+    /// count changed, or some atom has moved more than `skin / 2` since the last build.
+    pub fn needs_rebuild(&self, positions: &[Vec3], cutoff: f64, box_len: f64) -> bool {
+        if !self.built
+            || self.ref_positions.len() != positions.len()
+            || cutoff != self.built_cutoff
+            || box_len != self.built_box_len
+        {
+            return true;
+        }
+        let half_skin = 0.5 * self.skin;
+        let limit_sq = half_skin * half_skin;
+        for i in 0..positions.len() {
+            // Positions are wrapped into the box each step, so compare by minimum image.
+            let moved = (positions[i] - self.ref_positions[i]).min_image(box_len);
+            if moved.norm_sq() > limit_sq {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Rebuilds the list for `positions`, which must lie in `[0, box_len)^3`.
+    pub fn build(&mut self, positions: &[Vec3], cutoff: f64, box_len: f64) {
+        let n = positions.len();
+        let skin = self.effective_skin(cutoff, box_len);
+        let r_list = cutoff + skin;
+        self.skin = skin;
+        self.list_cutoff_sq = r_list * r_list;
+        self.built_cutoff = cutoff;
+        self.built_box_len = box_len;
+
+        let per_side = (box_len / r_list).floor();
+        let cells = if !(per_side >= 3.0) {
+            0
+        } else if per_side >= MAX_CELLS_PER_SIDE as f64 {
+            MAX_CELLS_PER_SIDE
+        } else {
+            per_side as usize
+        };
+        if cells >= 3 {
+            self.grid.bin(positions, box_len, cells);
+        } else {
+            self.grid.cells_per_side = 0;
+        }
+
+        if self.stride == 0 {
+            self.stride = initial_stride(n, r_list, box_len);
+        }
+        let most = self.fill_slots(positions, box_len);
+        if most > self.stride {
+            // Some atom overflowed its slots. Widen them with headroom, so that later builds
+            // rarely need to, and fill again. The second pass fits, since the counts don't change.
+            self.stride = most + most / 4 + 8;
+            let _ = self.fill_slots(positions, box_len);
+        }
+
+        self.ref_positions.clear();
+        self.ref_positions.extend_from_slice(positions);
+        self.built = true;
+        self.rebuilds = self.rebuilds.wrapping_add(1);
+    }
+
+    /// Fills every atom's slots and returns the largest neighbor count, which may exceed `stride`.
+    fn fill_slots(&mut self, positions: &[Vec3], box_len: f64) -> usize {
+        let n = positions.len();
+        let stride = self.stride;
+        self.counts.clear();
+        self.counts.resize(n, 0);
+        self.neighbors.clear();
+        self.neighbors.resize(n * stride, 0);
+
+        // Each iteration reads shared data and writes only atom `i`'s count and slots,
+        // so this loop can be split across threads as it stands.
+        let mut most = 0;
+        for i in 0..n {
+            let start = i * stride;
+            let count = gather_neighbors(
+                i,
+                positions,
+                &self.grid,
+                box_len,
+                self.list_cutoff_sq,
+                &mut self.neighbors[start..start + stride],
+            );
+            self.counts[i] = count;
+            if count > most {
+                most = count;
+            }
+        }
+        most
+    }
+}
+
+/// Writes atom `i`'s neighbors into `slots`, as many as fit, and returns how many it has, which
+/// may be more than fit. It reads only shared data, so atoms can be gathered in parallel.
+fn gather_neighbors(
+    i: usize,
+    positions: &[Vec3],
+    grid: &CellGrid,
+    box_len: f64,
+    list_cutoff_sq: f64,
+    slots: &mut [usize],
+) -> usize {
+    let n = positions.len();
+    let ri = positions[i];
+    let mut count = 0;
+    let cells = grid.cells_per_side;
+    if cells >= 3 {
+        // With at least 3 cells per side, the 27 cells around atom `i`'s are distinct, so each
+        // neighbor is found exactly once.
+        let c = grid.atom_cell[i];
+        let cx = c / (cells * cells);
+        let cy = (c / cells) % cells;
+        let cz = c % cells;
+        for dx in 0..3 {
+            let nx = (cx + cells + dx - 1) % cells;
+            for dy in 0..3 {
+                let ny = (cy + cells + dy - 1) % cells;
+                for dz in 0..3 {
+                    let nz = (cz + cells + dz - 1) % cells;
+                    let nc = (nx * cells + ny) * cells + nz;
+                    for k in grid.cell_start[nc]..grid.cell_start[nc + 1] {
+                        let j = grid.cell_atoms[k];
+                        if j != i {
+                            count = keep_if_near(ri, j, positions, box_len, list_cutoff_sq, slots, count);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for j in 0..n {
+            if j != i {
+                count = keep_if_near(ri, j, positions, box_len, list_cutoff_sq, slots, count);
+            }
+        }
+    }
+    count
+}
+
+/// Records `j` as the next neighbor if it is within the list cutoff, and returns the new count.
+#[inline]
+fn keep_if_near(
+    ri: Vec3,
+    j: usize,
+    positions: &[Vec3],
+    box_len: f64,
+    list_cutoff_sq: f64,
+    slots: &mut [usize],
+    count: usize,
+) -> usize {
+    let dr = (ri - positions[j]).min_image(box_len);
+    if dr.norm_sq() < list_cutoff_sq {
+        if count < slots.len() {
+            slots[count] = j;
+        }
+        count + 1
+    } else {
+        count
+    }
+}
+
+/// A first guess at the slots per atom: the expected neighbors in a sphere of radius `r_list` at
+/// the mean density, with 25% headroom for density fluctuations, and no more than `n - 1`.
+fn initial_stride(n: usize, r_list: f64, box_len: f64) -> usize {
+    if n <= 1 {
+        return 1;
+    }
+    let density = (n as f64) / (box_len * box_len * box_len);
+    let expected = 4.188_790_204_786_391 * r_list * r_list * r_list * density;
+    let guess = (1.25 * expected).ceil() + 8.0;
+    let most = n - 1;
+    if !(guess >= 1.0) {
+        1
+    } else if guess >= most as f64 {
+        most
+    } else {
+        guess as usize
+    }
+}
+
+#[inline]
+fn cell_of(p: Vec3, inv_cell_len: f64, cells: usize) -> usize {
+    let last = cells - 1;
+    let cx = clamp_cell(p.x * inv_cell_len, last);
+    let cy = clamp_cell(p.y * inv_cell_len, last);
+    let cz = clamp_cell(p.z * inv_cell_len, last);
+    (cx * cells + cy) * cells + cz
+}
+
+/// A cast to `usize` saturates in the Rust dialect, so a coordinate that rounding left at
+/// `-0.0` or at `box_len` still lands in a valid cell.
+#[inline]
+fn clamp_cell(scaled: f64, last: usize) -> usize {
+    let c = scaled as usize;
+    if c > last { last } else { c }
+}

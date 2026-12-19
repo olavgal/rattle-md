@@ -1,0 +1,119 @@
+//! Validated simulation parameters for a 3D Lennard-Jones fluid in periodic boundary conditions.
+
+#![dialect(Rust)]
+
+#[derive(Clone, Copy)]
+pub enum ParamsError {
+    InvalidTimestep,
+    InvalidBoxLength,
+    InvalidCutoff,
+    CutoffExceedsHalfBox,
+    InvalidSigma,
+    InvalidEpsilon,
+    InvalidMass,
+    InvalidCells,
+    InvalidDensity,
+    InvalidTemperature,
+}
+
+impl ParamsError {
+    pub fn describe(self) -> &'static str {
+        match self {
+            ParamsError::InvalidTimestep => "timestep dt must be finite and > 0",
+            ParamsError::InvalidBoxLength => "box_len must be finite and > 0",
+            ParamsError::InvalidCutoff => "cutoff must be finite and > 0",
+            ParamsError::CutoffExceedsHalfBox => "cutoff must be <= 0.5 * box_len for minimum-image convention",
+            ParamsError::InvalidSigma => "sigma must be finite and > 0",
+            ParamsError::InvalidEpsilon => "epsilon must be finite and > 0",
+            ParamsError::InvalidMass => "mass must be finite and > 0",
+            ParamsError::InvalidCells => "cells_per_side must be between 1 and 16",
+            ParamsError::InvalidDensity => "reduced density must be finite and > 0",
+            ParamsError::InvalidTemperature => "target temperature must be finite and >= 0",
+        }
+    }
+}
+
+/// Physical and numerical parameters for Lennard-Jones 12-6 molecular dynamics.
+///
+/// Precomputes `cutoff_sq`, `sigma_sq`, and `energy_shift = V_LJ(cutoff)` so the inner
+/// pair-force loop avoids redundant work and guarantees a continuous potential at `cutoff`.
+#[derive(Clone, Copy)]
+pub struct SimParams {
+    pub dt: f64,
+    pub box_len: f64,
+    pub cutoff: f64,
+    pub cutoff_sq: f64,
+    pub sigma: f64,
+    pub sigma_sq: f64,
+    pub epsilon: f64,
+    pub mass: f64,
+    pub energy_shift: f64,
+}
+
+impl SimParams {
+    /// Constructs validated simulation parameters.
+    pub fn new(
+        dt: f64,
+        box_len: f64,
+        cutoff: f64,
+        sigma: f64,
+        epsilon: f64,
+        mass: f64,
+    ) -> Result<SimParams, ParamsError> {
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(ParamsError::InvalidTimestep);
+        }
+        if !(box_len.is_finite() && box_len > 0.0) {
+            return Err(ParamsError::InvalidBoxLength);
+        }
+        if !(cutoff.is_finite() && cutoff > 0.0) {
+            return Err(ParamsError::InvalidCutoff);
+        }
+        if cutoff > 0.5 * box_len {
+            return Err(ParamsError::CutoffExceedsHalfBox);
+        }
+        if !(sigma.is_finite() && sigma > 0.0) {
+            return Err(ParamsError::InvalidSigma);
+        }
+        if !(epsilon.is_finite() && epsilon > 0.0) {
+            return Err(ParamsError::InvalidEpsilon);
+        }
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(ParamsError::InvalidMass);
+        }
+
+        let sigma_sq = sigma * sigma;
+        let cutoff_sq = cutoff * cutoff;
+        let s2 = sigma_sq / cutoff_sq;
+        let s6 = s2 * s2 * s2;
+        let energy_shift = 4.0 * epsilon * (s6 * s6 - s6);
+
+        Ok(SimParams {
+            dt,
+            box_len,
+            cutoff,
+            cutoff_sq,
+            sigma,
+            sigma_sq,
+            epsilon,
+            mass,
+            energy_shift,
+        })
+    }
+
+    /// Standard reduced Lennard-Jones units (`sigma = 1`, `epsilon = 1`, `mass = 1`),
+    /// with cutoff `min(2.5, 0.49 * box_len)`.
+    pub fn lj_reduced(box_len: f64, dt: f64) -> Result<SimParams, ParamsError> {
+        if !(box_len.is_finite() && box_len > 0.0) {
+            return Err(ParamsError::InvalidBoxLength);
+        }
+        let half_box_safe = 0.49 * box_len;
+        let cutoff = if 2.5 < half_box_safe { 2.5 } else { half_box_safe };
+        SimParams::new(dt, box_len, cutoff, 1.0, 1.0, 1.0)
+    }
+
+    #[inline]
+    pub fn volume(&self) -> f64 {
+        self.box_len * self.box_len * self.box_len
+    }
+}

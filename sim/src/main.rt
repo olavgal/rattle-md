@@ -1,0 +1,540 @@
+//! Command-line driver for the Rattle 3D Lennard-Jones molecular dynamics simulator.
+//!
+//! Runs optional Berendsen NVT equilibration followed by NVE Velocity-Verlet production,
+//! prints thermodynamic observables, supports full-precision state I/O for cross-engine
+//! validation, and optionally exports an `.xyz` trajectory file.
+
+#![dialect(Rust)]
+
+use md::{
+    ClusterSystemF32, ClusterSystemF64, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, SimParams,
+    StepMetrics, System, Vec3,
+};
+use std::fs::{self, File};
+use std::io::Write;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+enum EngineKind {
+    Nlist,
+    AllPairs,
+    ClusterF32,
+    ClusterF64,
+}
+
+struct Config {
+    cells: usize,
+    density: f64,
+    temperature: f64,
+    dt: f64,
+    equil_steps: usize,
+    prod_steps: usize,
+    tau: f64,
+    print_every: usize,
+    xyz_path: Option<String>,
+    xyz_every: usize,
+    load_state: Option<String>,
+    dump_state: Option<String>,
+    dump_final: Option<String>,
+    skin: f64,
+    skin_outer: f64,
+    skin_inner: f64,
+    engine: EngineKind,
+    seed: u64,
+}
+
+impl Config {
+    fn defaults() -> Config {
+        Config {
+            cells: 3,
+            density: 0.8,
+            temperature: 1.0,
+            dt: 0.005,
+            equil_steps: 200,
+            prod_steps: 1000,
+            tau: 0.5,
+            print_every: 100,
+            xyz_path: None,
+            xyz_every: 50,
+            load_state: None,
+            dump_state: None,
+            dump_final: None,
+            skin: md::DEFAULT_SKIN,
+            skin_outer: DEFAULT_SKIN_OUTER,
+            skin_inner: DEFAULT_SKIN_INNER,
+            engine: EngineKind::Nlist,
+            seed: 42,
+        }
+    }
+}
+
+fn usage() {
+    eprintln!("usage: md_sim [options]");
+    eprintln!("  --cells N         FCC cells per side, N in 1..=16 (default: 3 -> 108 atoms)");
+    eprintln!("  --density RHO     Reduced number density rho* (default: 0.8)");
+    eprintln!("  --temp T          Target reduced temperature T* (default: 1.0)");
+    eprintln!("  --dt DT           Reduced timestep dt* (default: 0.005)");
+    eprintln!("  --equil STEPS     Berendsen NVT equilibration steps (default: 200)");
+    eprintln!("  --steps STEPS     NVE Velocity-Verlet production steps (default: 1000)");
+    eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5)");
+    eprintln!("  --print-every K   Log observables every K steps (default: 100)");
+    eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
+    eprintln!("  --xyz-every K     Write XYZ frame every K production steps (default: 50)");
+    eprintln!("  --load-state PATH Load initial phase-space state instead of FCC lattice");
+    eprintln!("  --dump-state PATH Dump state after equilibration (before NVE production)");
+    eprintln!("  --dump-final PATH Dump state after NVE production");
+    eprintln!("  --engine KIND     Force engine: nlist | all-pairs | cluster-f32 | cluster-f64");
+    eprintln!("  --skin S          Verlet neighbor-list skin for nlist (default: 0.3)");
+    eprintln!("  --skin-outer S    Outer cluster-list skin (default: 1.15)");
+    eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25)");
+    eprintln!("  --no-nlist        Alias for --engine all-pairs");
+    eprintln!("  --seed S          Deterministic PRNG seed (default: 42)");
+}
+
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut cfg = Config::defaults();
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if flag == "--help" || flag == "-h" {
+            usage();
+            std::process::exit(0);
+        }
+        if flag == "--no-nlist" {
+            cfg.engine = EngineKind::AllPairs;
+            i += 1;
+            continue;
+        }
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        let val = args[i + 1].as_str();
+        match flag {
+            "--cells" => cfg.cells = val.parse().map_err(|_| format!("invalid --cells: {val}"))?,
+            "--density" => cfg.density = val.parse().map_err(|_| format!("invalid --density: {val}"))?,
+            "--temp" => cfg.temperature = val.parse().map_err(|_| format!("invalid --temp: {val}"))?,
+            "--dt" => cfg.dt = val.parse().map_err(|_| format!("invalid --dt: {val}"))?,
+            "--equil" => cfg.equil_steps = val.parse().map_err(|_| format!("invalid --equil: {val}"))?,
+            "--steps" => cfg.prod_steps = val.parse().map_err(|_| format!("invalid --steps: {val}"))?,
+            "--tau" => cfg.tau = val.parse().map_err(|_| format!("invalid --tau: {val}"))?,
+            "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
+            "--xyz" => cfg.xyz_path = Some(val.to_string()),
+            "--xyz-every" => cfg.xyz_every = val.parse().map_err(|_| format!("invalid --xyz-every: {val}"))?,
+            "--load-state" => cfg.load_state = Some(val.to_string()),
+            "--dump-state" => cfg.dump_state = Some(val.to_string()),
+            "--dump-final" => cfg.dump_final = Some(val.to_string()),
+            "--skin" => cfg.skin = val.parse().map_err(|_| format!("invalid --skin: {val}"))?,
+            "--skin-outer" => cfg.skin_outer = val.parse().map_err(|_| format!("invalid --skin-outer: {val}"))?,
+            "--skin-inner" => cfg.skin_inner = val.parse().map_err(|_| format!("invalid --skin-inner: {val}"))?,
+            "--engine" => {
+                cfg.engine = match val {
+                    "nlist" => EngineKind::Nlist,
+                    "all-pairs" => EngineKind::AllPairs,
+                    "cluster-f32" => EngineKind::ClusterF32,
+                    "cluster-f64" => EngineKind::ClusterF64,
+                    other => return Err(format!("unknown --engine: {other}")),
+                };
+            }
+            "--seed" => cfg.seed = val.parse().map_err(|_| format!("invalid --seed: {val}"))?,
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 2;
+    }
+    if cfg.print_every == 0 {
+        cfg.print_every = 1;
+    }
+    if cfg.xyz_every == 0 {
+        cfg.xyz_every = 1;
+    }
+    Ok(cfg)
+}
+
+fn dump_state_file(path: &str, system: &mut System) -> Result<(), String> {
+    let (pe, virial) = system.compute_forces();
+    let ke = system.kinetic_energy();
+    let p = *system.params();
+    let mut file = File::create(path).map_err(|e| format!("create '{path}': {e}"))?;
+    writeln!(
+        file,
+        "{} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
+        system.len(),
+        p.box_len,
+        p.cutoff,
+        p.dt,
+        p.sigma,
+        p.epsilon,
+        p.mass,
+        ke,
+        pe,
+        virial,
+    )
+    .map_err(|e| format!("write header: {e}"))?;
+
+    let pos = system.positions();
+    let vel = system.velocities();
+    let frc = system.forces();
+    let mut i = 0;
+    while i < pos.len() {
+        writeln!(
+            file,
+            "{:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
+            pos[i].x, pos[i].y, pos[i].z,
+            vel[i].x, vel[i].y, vel[i].z,
+            frc[i].x, frc[i].y, frc[i].z,
+        )
+        .map_err(|e| format!("write atom {i}: {e}"))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<System, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
+    let mut lines = text.lines();
+    let header = lines.next().ok_or_else(|| "empty state file".to_string())?;
+    let cols: Vec<&str> = header.split_whitespace().collect();
+    if cols.len() < 7 {
+        return Err("invalid state header".to_string());
+    }
+    let n: usize = cols[0].parse().map_err(|_| "bad N".to_string())?;
+    let box_len: f64 = cols[1].parse().map_err(|_| "bad box_len".to_string())?;
+    let cutoff: f64 = cols[2].parse().map_err(|_| "bad cutoff".to_string())?;
+    let file_dt: f64 = cols[3].parse().map_err(|_| "bad dt".to_string())?;
+    let sigma: f64 = cols[4].parse().map_err(|_| "bad sigma".to_string())?;
+    let epsilon: f64 = cols[5].parse().map_err(|_| "bad epsilon".to_string())?;
+    let mass: f64 = cols[6].parse().map_err(|_| "bad mass".to_string())?;
+
+    let dt = match dt_override {
+        Some(v) => v,
+        None => file_dt,
+    };
+    let params = SimParams::new(dt, box_len, cutoff, sigma, epsilon, mass)
+        .map_err(|e| e.describe().to_string())?;
+
+    let mut positions = Vec::with_capacity(n);
+    let mut velocities = Vec::with_capacity(n);
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = trimmed.split_whitespace().collect();
+        if f.len() < 6 {
+            return Err("invalid atom row".to_string());
+        }
+        let rx: f64 = f[0].parse().map_err(|_| "bad rx".to_string())?;
+        let ry: f64 = f[1].parse().map_err(|_| "bad ry".to_string())?;
+        let rz: f64 = f[2].parse().map_err(|_| "bad rz".to_string())?;
+        let vx: f64 = f[3].parse().map_err(|_| "bad vx".to_string())?;
+        let vy: f64 = f[4].parse().map_err(|_| "bad vy".to_string())?;
+        let vz: f64 = f[5].parse().map_err(|_| "bad vz".to_string())?;
+        positions.push(Vec3::new(rx, ry, rz));
+        velocities.push(Vec3::new(vx, vy, vz));
+    }
+    if positions.len() != n || velocities.len() != n {
+        return Err(format!("expected {n} atoms, got {}", positions.len()));
+    }
+    Ok(System::from_state(positions, velocities, params))
+}
+
+fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics) -> std::io::Result<()> {
+    let n = system.len();
+    writeln!(file, "{n}")?;
+    writeln!(
+        file,
+        "step={step} E={:.6} T={:.6} P={:.6} L={:.6}",
+        m.total_energy, m.temperature, m.pressure, system.params().box_len
+    )?;
+    for p in system.positions() {
+        writeln!(file, "Ar {:12.6} {:12.6} {:12.6}", p.x, p.y, p.z)?;
+    }
+    Ok(())
+}
+
+fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64) {
+    println!(
+        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e}",
+        ke = m.kinetic_energy,
+        pe = m.potential_energy,
+        etot = m.total_energy,
+        temp = m.temperature,
+        press = m.pressure,
+        p = p_norm,
+    );
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            usage();
+            std::process::exit(2);
+        }
+    };
+
+    let mut system = match &cfg.load_state {
+        Some(path) => match load_state_file(path, None) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("failed to load state '{path}': {err}");
+                std::process::exit(1);
+            }
+        },
+        None => match System::fcc_lattice(cfg.cells, cfg.density, cfg.temperature, cfg.dt, cfg.seed) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("invalid simulation parameters: {}", err.describe());
+                std::process::exit(1);
+            }
+        },
+    };
+
+    // Builds a fresh list, or none, at the next force evaluation.
+    let use_all_pairs = match cfg.engine {
+        EngineKind::AllPairs => true,
+        _ => false,
+    };
+    system.set_neighbor_list(if use_all_pairs { None } else { Some(cfg.skin) });
+    let _ = system.compute_forces();
+
+    let mut xyz_file = match &cfg.xyz_path {
+        Some(path) => match File::create(path) {
+            Ok(f) => Some(f),
+            Err(err) => {
+                eprintln!("failed to create XYZ file '{path}': {err}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
+    let p = *system.params();
+    println!(
+        "# Rattle 3D Lennard-Jones MD | N={} L={:.6} rc={:.6} dt*={:.6} | {}",
+        system.len(),
+        p.box_len,
+        p.cutoff,
+        p.dt,
+        describe_forces(&system),
+    );
+    println!(
+        "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
+        "phase", "step", "t*", "KE*", "PE*", "E_tot*", "T*", "P*", "|P_cm|"
+    );
+
+    // Phase 1: Optional Berendsen NVT equilibration (skipped if loaded from state and --equil 0)
+    let mut step = 1;
+    while step <= cfg.equil_steps {
+        let m = system.step_velocity_verlet();
+        system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
+        if step % cfg.print_every == 0 || step == cfg.equil_steps {
+            let t = (step as f64) * p.dt;
+            print_row("NVT", step, t, m, system.total_momentum().norm());
+        }
+        step += 1;
+    }
+
+    if cfg.equil_steps > 0 {
+        system.zero_momentum();
+    }
+
+    if let Some(ref path) = cfg.dump_state {
+        if let Err(err) = dump_state_file(path, &mut system) {
+            eprintln!("failed to dump state: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    // Print step 0 before NVE production
+    let (pe0, vir0) = system.compute_forces();
+    let ke0 = system.kinetic_energy();
+    let n = system.len();
+    let t0 = if n > 1 { (2.0 * ke0) / (3.0 * ((n - 1) as f64)) } else { 0.0 };
+    let p0 = ((n as f64) * t0 + vir0 / 3.0) / p.volume();
+    let m0 = StepMetrics {
+        kinetic_energy: ke0,
+        potential_energy: pe0,
+        total_energy: ke0 + pe0,
+        temperature: t0,
+        pressure: p0,
+        virial: vir0,
+    };
+    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm());
+
+    // Phase 2: Symplectic NVE Velocity-Verlet production
+    match cfg.engine {
+        EngineKind::ClusterF32 => {
+            let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            let m0_c = cl.metrics();
+            let e0 = m0_c.total_energy;
+            let t_start = Instant::now();
+            let mut done = 0;
+            let mut m_last = m0_c;
+            let mut max_abs_de = 0.0_f64;
+            while done < cfg.prod_steps {
+                let chunk = (cfg.prod_steps - done).min(cfg.print_every);
+                m_last = cl.run_nve(chunk);
+                done += chunk;
+                let de = (m_last.total_energy - e0).abs();
+                if de > max_abs_de { max_abs_de = de; }
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm());
+            }
+            let elapsed_s = t_start.elapsed().as_secs_f64();
+            if cfg.prod_steps > 0 {
+                let st = cl.stats();
+                let rel_drift = max_abs_de / e0.abs().max(1.0);
+                println!();
+                println!(
+                    "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+                    cfg.prod_steps,
+                    m_last.kinetic_energy,
+                    m_last.potential_energy,
+                    m_last.temperature,
+                    m_last.pressure,
+                    rel_drift,
+                    cl.total_momentum().norm(),
+                    elapsed_s,
+                );
+                println!(
+                    "# ClusterF32 4x8: outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
+                    st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
+                    st.n_clusters, st.skin_outer, st.skin_inner,
+                );
+            }
+            return;
+        }
+        EngineKind::ClusterF64 => {
+            let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            let m0_c = cl.metrics();
+            let e0 = m0_c.total_energy;
+            let t_start = Instant::now();
+            let mut done = 0;
+            let mut m_last = m0_c;
+            let mut max_abs_de = 0.0_f64;
+            while done < cfg.prod_steps {
+                let chunk = (cfg.prod_steps - done).min(cfg.print_every);
+                m_last = cl.run_nve(chunk);
+                done += chunk;
+                let de = (m_last.total_energy - e0).abs();
+                if de > max_abs_de { max_abs_de = de; }
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm());
+            }
+            let elapsed_s = t_start.elapsed().as_secs_f64();
+            if cfg.prod_steps > 0 {
+                let st = cl.stats();
+                let rel_drift = max_abs_de / e0.abs().max(1.0);
+                println!();
+                println!(
+                    "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+                    cfg.prod_steps,
+                    m_last.kinetic_energy,
+                    m_last.potential_energy,
+                    m_last.temperature,
+                    m_last.pressure,
+                    rel_drift,
+                    cl.total_momentum().norm(),
+                    elapsed_s,
+                );
+                println!(
+                    "# ClusterF64 4x4: outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
+                    st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
+                    st.n_clusters, st.skin_outer, st.skin_inner,
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let t_start = Instant::now();
+    let e0 = m0.total_energy;
+    let mut max_abs_de = 0.0_f64;
+    let mut sum_ke = 0.0;
+    let mut sum_pe = 0.0;
+    let mut sum_temp = 0.0;
+    let mut sum_press = 0.0;
+
+    let mut prod = 1;
+    while prod <= cfg.prod_steps {
+        let m = system.step_velocity_verlet();
+        let de = (m.total_energy - e0).abs();
+        if de > max_abs_de {
+            max_abs_de = de;
+        }
+        sum_ke += m.kinetic_energy;
+        sum_pe += m.potential_energy;
+        sum_temp += m.temperature;
+        sum_press += m.pressure;
+
+        if prod % cfg.print_every == 0 || prod == cfg.prod_steps {
+            let t = (prod as f64) * p.dt;
+            print_row("NVE", prod, t, m, system.total_momentum().norm());
+        }
+
+        if let Some(ref mut file) = xyz_file {
+            if prod == 1 || prod % cfg.xyz_every == 0 || prod == cfg.prod_steps {
+                if let Err(err) = write_xyz_frame(file, &system, prod, m) {
+                    eprintln!("failed to write XYZ frame: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        prod += 1;
+    }
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+
+    if let Some(ref path) = cfg.dump_final {
+        if let Err(err) = dump_state_file(path, &mut system) {
+            eprintln!("failed to dump final state: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    if cfg.prod_steps > 0 {
+        let denom = cfg.prod_steps as f64;
+        let rel_drift = max_abs_de / e0.abs().max(1.0);
+        println!();
+        println!(
+            "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+            cfg.prod_steps,
+            sum_ke / denom,
+            sum_pe / denom,
+            sum_temp / denom,
+            sum_press / denom,
+            rel_drift,
+            system.total_momentum().norm(),
+            elapsed_s,
+        );
+        if let Some(nl) = system.neighbor_list() {
+            println!(
+                "# Neighbor list: rebuilds={} entries={} stride={} skin={:.6} cells_per_side={}",
+                nl.rebuilds(),
+                nl.entries(),
+                nl.stride(),
+                nl.skin(),
+                nl.cells_per_side(),
+            );
+        }
+    }
+}
+
+fn describe_forces(system: &System) -> String {
+    match system.neighbor_list() {
+        Some(nl) => {
+            let grid = if nl.cells_per_side() >= 3 {
+                format!("{}^3 cell grid", nl.cells_per_side())
+            } else {
+                "all-atom scan".to_string()
+            };
+            format!(
+                "neighbor list skin={:.4} (asked {:.4}), rebuilt by {grid}",
+                nl.skin(),
+                nl.requested_skin()
+            )
+        }
+        None => "all pairs O(N^2)".to_string(),
+    }
+}

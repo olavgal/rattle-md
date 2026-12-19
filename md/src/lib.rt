@@ -1,0 +1,26 @@
+//! A verified 3D Lennard-Jones molecular dynamics library in Rattle.
+//!
+//! Physics modules use `#![dialect(Rust)]` so individual IEEE-754 float operators do not
+//! generate per-operator NaN obligations, while keeping `#![total]` termination/panic-freedom
+//! contracts, IEEE-754 operator specifications, and `ghost` structural invariants on `System`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod cluster;
+pub mod neighbor;
+pub mod params;
+pub mod potential;
+pub mod rng;
+pub mod simd_ops;
+pub mod system;
+pub mod vec3;
+
+pub use cluster::{
+    ClusterStats, ClusterSystemF32, ClusterSystemF64, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
+};
+pub use neighbor::{NeighborList, DEFAULT_SKIN};
+pub use params::{ParamsError, SimParams};
+pub use potential::PairEval;
+pub use system::{forces_for_atoms, StepMetrics, System};
+pub use vec3::Vec3;

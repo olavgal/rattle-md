@@ -1,0 +1,6 @@
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # Point this to the `rattle/` directory of a bootstrapped anthropics/rattle checkout.
+    path = "../rattle/rattle",
+)

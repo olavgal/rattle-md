@@ -1,0 +1,12 @@
+-- Proofs for the `md` crate.
+--
+-- The default tactic combines Rattle's `auto` rule set with list/length lemmas to discharge
+-- bounds checks, ghost structural invariants, termination measures, and IEEE-754 operator clauses.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from native.List use length-set, lengths
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, lengths, length-set)
