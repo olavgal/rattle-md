@@ -33,6 +33,15 @@ impl Vec3 {
     }
 
     #[inline]
+    pub fn cross(self, v: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.y * v.z - self.z * v.y,
+            y: self.z * v.x - self.x * v.z,
+            z: self.x * v.y - self.y * v.x,
+        }
+    }
+
+    #[inline]
     pub fn norm_sq(self) -> f64
         ensures { Dot self self result }
     {

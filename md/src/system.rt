@@ -4,9 +4,13 @@
 
 use crate::neighbor::{NeighborList, DEFAULT_SKIN};
 use crate::params::{ParamsError, SimParams};
-use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams};
+use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_PME_RTOL};
 use crate::potential::lj_pair;
 use crate::rng::Rng;
+use crate::topology::{
+    build_water_lattice, eval_bonded_and_exclusions_vec3, lj_pair_typed, settle_positions_one,
+    settle_velocities_one, Topology, WaterModel, KE_KJ_NM_MOL_E2,
+};
 use crate::vec3::{Vec3, ZERO};
 
 /// Generates a neutral alternating `+q_mag / -q_mag` charge vector of length `n`.
@@ -52,6 +56,10 @@ pub struct System {
     /// Optional PME electrostatics parameters and reciprocal-space solver.
     pme: Option<PmeParams>,
     pme_grid: Option<PmeGridF64>,
+    /// Optional molecular topology (per-type LJ, masses, bonds, angles, exclusions, SETTLE).
+    topology: Option<Topology>,
+    /// Scratch buffer for saving pre-drift positions during SETTLE position constraints.
+    old_positions: Vec<Vec3>,
     ghost same_vel_len: { length velocities ≡ length positions },
     ghost same_force_len: { length forces ≡ length positions },
     ghost same_charge_len: { length charges ≡ length positions },
@@ -109,6 +117,55 @@ impl System {
     #[inline]
     pub fn pme_params(&self) -> Option<&PmeParams> {
         self.pme.as_ref()
+    }
+
+    #[inline]
+    pub fn topology(&self) -> Option<&Topology> {
+        self.topology.as_ref()
+    }
+
+    #[inline]
+    pub fn mass_of(&self, i: usize) -> f64 {
+        match self.topology.as_ref() {
+            Some(t) => t.masses[i],
+            None => self.params.mass,
+        }
+    }
+
+    #[inline]
+    pub fn kb(&self) -> f64 {
+        match self.topology.as_ref() {
+            Some(t) => t.kb,
+            None => 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn n_dof(&self) -> usize {
+        match self.topology.as_ref() {
+            Some(t) => t.n_dof,
+            None => {
+                let n = self.positions.len();
+                if n > 1 { 3 * (n - 1) } else { 1 }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn pressure_scale(&self) -> f64 {
+        match self.topology.as_ref() {
+            Some(t) => t.pressure_scale,
+            None => 1.0,
+        }
+    }
+
+    /// Assigns molecular topology, per-atom charges, and PME parameters, re-evaluating initial forces.
+    pub fn set_topology_and_pme(&mut self, topo: Topology, charges: Vec<f64>, pme: PmeParams) {
+        self.pme_grid = Some(PmeGridF64::new(self.params.box_len, pme, &charges));
+        self.charges = charges;
+        self.pme = Some(pme);
+        self.topology = Some(topo);
+        let _ = self.compute_forces();
     }
 
     /// Assigns per-atom charges and enables Smooth PME electrostatics, re-evaluating initial forces.
@@ -176,9 +233,56 @@ impl System {
             nlist: Some(NeighborList::new(DEFAULT_SKIN)),
             pme: None,
             pme_grid: None,
+            topology: None,
+            old_positions: Vec::new(),
         };
         let _ = system.compute_forces();
         system
+    }
+
+    /// Initializes a cubic liquid-water box (`n_side^3` molecules, `3 * n_side^3` atoms) in
+    /// GROMACS/OpenMM native units (`nm`, `ps`, `u`, `kJ/mol`, `e`, `K`) with PME electrostatics.
+    pub fn water_box(
+        model: WaterModel,
+        n_side: usize,
+        density_g_cm3: f64,
+        temp_k: f64,
+        dt_ps: f64,
+        cutoff_nm: f64,
+        seed: u64,
+    ) -> Result<System, ParamsError> {
+        if n_side == 0 || n_side > 32 {
+            return Err(ParamsError::InvalidCells);
+        }
+        if !(density_g_cm3.is_finite() && density_g_cm3 > 0.0) {
+            return Err(ParamsError::InvalidDensity);
+        }
+        if !(temp_k.is_finite() && temp_k >= 0.0) {
+            return Err(ParamsError::InvalidTemperature);
+        }
+        let s = model.spec();
+        let (box_len, positions, velocities, charges, topo) =
+            build_water_lattice(model, n_side, density_g_cm3, temp_k, cutoff_nm, seed);
+        let rc = cutoff_nm.min(0.49 * box_len);
+        let params = SimParams::new(dt_ps, box_len, rc, s.sigma_o, s.epsilon_o, s.m_o)?;
+        let pme = PmeParams::auto(box_len, rc, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2);
+        let n = positions.len();
+        let mut system = System {
+            positions,
+            velocities,
+            forces: vec![ZERO; n],
+            charges: charges.clone(),
+            atom_energy: vec![0.0; n],
+            atom_virial: vec![0.0; n],
+            params,
+            nlist: Some(NeighborList::new((0.15 * rc).min(0.15))),
+            pme: Some(pme),
+            pme_grid: Some(PmeGridF64::new(box_len, pme, &charges)),
+            topology: Some(topo),
+            old_positions: Vec::new(),
+        };
+        let _ = system.compute_forces();
+        Ok(system)
     }
 
     /// Initializes an `N = 4 * cells_per_side^3` Lennard-Jones fluid on a face-centered cubic
@@ -262,13 +366,13 @@ impl System {
         Ok(system)
     }
 
-    /// Computes total linear momentum `P = sum_i m * v_i`.
+    /// Computes total linear momentum `P = sum_i m_i * v_i`.
     pub fn total_momentum(&self) -> Vec3 {
         let n = self.velocities.len();
         let mut p = ZERO;
         let mut i = 0;
         'mom: while i < n {
-            p += self.velocities[i] * self.params.mass;
+            p += self.velocities[i] * self.mass_of(i);
             i += 1;
         }
         p
@@ -283,13 +387,16 @@ impl System {
         if n == 0 {
             return;
         }
-        let mut sum_v = ZERO;
+        let mut sum_p = ZERO;
+        let mut sum_m = 0.0;
         let mut i = 0;
         'sum_loop: while i < n {
-            sum_v += self.velocities[i];
+            let m = self.mass_of(i);
+            sum_p += self.velocities[i] * m;
+            sum_m += m;
             i += 1;
         }
-        let v_cm = sum_v / (n as f64);
+        let v_cm = sum_p / sum_m;
         let mut j = 0;
         'sub_loop: while j < n {
             self.velocities[j] -= v_cm;
@@ -297,25 +404,25 @@ impl System {
         }
     }
 
-    /// Computes total kinetic energy `K = 0.5 * m * sum_i ||v_i||^2`.
+    /// Computes total kinetic energy `K = 0.5 * sum_i m_i * ||v_i||^2`.
     pub fn kinetic_energy(&self) -> f64 {
         let n = self.velocities.len();
-        let mut sum_v2 = 0.0;
+        let mut sum_mv2 = 0.0;
         let mut i = 0;
         'ke_loop: while i < n {
-            sum_v2 += self.velocities[i].norm_sq();
+            sum_mv2 += self.mass_of(i) * self.velocities[i].norm_sq();
             i += 1;
         }
-        0.5 * self.params.mass * sum_v2
+        0.5 * sum_mv2
     }
 
-    /// Computes instantaneous kinetic temperature `T = 2K / (3 * (N - 1))` (with `k_B = 1`).
+    /// Computes instantaneous kinetic temperature `T = 2K / (k_B * N_dof)`.
     pub fn instantaneous_temperature(&self) -> f64 {
         let n = self.velocities.len();
         if n <= 1 {
             return 0.0;
         }
-        (2.0 * self.kinetic_energy()) / (3.0 * ((n - 1) as f64))
+        (2.0 * self.kinetic_energy()) / (self.kb() * (self.n_dof() as f64))
     }
 
     /// Rescales all velocities uniformly to match `target_temp` exactly (when `N > 1` and `T > 0`).
@@ -374,7 +481,20 @@ impl System {
         // One call over all atoms. A parallel version splits `forces`, `atom_energy` and
         // `atom_virial` into disjoint chunks and passes each to its own thread with its `first`.
         if let Some(nl) = self.nlist.as_ref() {
-            if let Some(pme) = self.pme.as_ref() {
+            if let Some(topo) = self.topology.as_ref() {
+                forces_for_atoms_topology(
+                    &self.positions,
+                    &self.charges,
+                    nl,
+                    &self.params,
+                    topo,
+                    self.pme.as_ref(),
+                    0,
+                    &mut self.forces,
+                    &mut self.atom_energy,
+                    &mut self.atom_virial,
+                );
+            } else if let Some(pme) = self.pme.as_ref() {
                 forces_for_atoms_charged(
                     &self.positions,
                     &self.charges,
@@ -407,6 +527,18 @@ impl System {
             total_potential += self.atom_energy[i];
             total_virial += self.atom_virial[i];
             i += 1;
+        }
+        if let Some(topo) = self.topology.as_ref() {
+            let (e_b, w_b) = eval_bonded_and_exclusions_vec3(
+                &self.positions,
+                &self.charges,
+                topo,
+                box_len,
+                self.pme.as_ref(),
+                &mut self.forces,
+            );
+            total_potential += e_b;
+            total_virial += w_b;
         }
         if let Some(grid) = self.pme_grid.as_mut() {
             let (e_rec, w_rec) = grid.compute_vec3(&self.positions, &self.charges, &mut self.forces);
@@ -447,23 +579,56 @@ impl System {
             let mut fi = self.forces[i];
             let mut j = i + 1;
             'pair_inner: while j < n {
-                let dr = (ri - self.positions[j]).min_image(box_len);
-                let eval = lj_pair(dr, &params);
-                fi += eval.force;
-                self.forces[j] -= eval.force;
-                total_potential += eval.energy;
-                total_virial += eval.virial;
-                if let Some(pme) = pme_opt.as_ref() {
-                    let ce = ewald_real_pair(dr, qi * self.charges[j], &params, pme);
-                    fi += ce.force;
-                    self.forces[j] -= ce.force;
-                    total_potential += ce.energy;
-                    total_virial += ce.virial;
+                if let Some(topo) = self.topology.as_ref() {
+                    if !topo.is_excluded(i, j) {
+                        let dr = (ri - self.positions[j]).min_image(box_len);
+                        let ti = topo.atom_type_of[i] as usize;
+                        let tj = topo.atom_type_of[j] as usize;
+                        let eval = lj_pair_typed(dr, ti, tj, topo, params.cutoff_sq);
+                        fi += eval.force;
+                        self.forces[j] -= eval.force;
+                        total_potential += eval.energy;
+                        total_virial += eval.virial;
+                        if let Some(pme) = pme_opt.as_ref() {
+                            let ce = ewald_real_pair(dr, qi * self.charges[j], &params, pme);
+                            fi += ce.force;
+                            self.forces[j] -= ce.force;
+                            total_potential += ce.energy;
+                            total_virial += ce.virial;
+                        }
+                    }
+                } else {
+                    let dr = (ri - self.positions[j]).min_image(box_len);
+                    let eval = lj_pair(dr, &params);
+                    fi += eval.force;
+                    self.forces[j] -= eval.force;
+                    total_potential += eval.energy;
+                    total_virial += eval.virial;
+                    if let Some(pme) = pme_opt.as_ref() {
+                        let ce = ewald_real_pair(dr, qi * self.charges[j], &params, pme);
+                        fi += ce.force;
+                        self.forces[j] -= ce.force;
+                        total_potential += ce.energy;
+                        total_virial += ce.virial;
+                    }
                 }
                 j += 1;
             }
             self.forces[i] = fi;
             i += 1;
+        }
+
+        if let Some(topo) = self.topology.as_ref() {
+            let (e_b, w_b) = eval_bonded_and_exclusions_vec3(
+                &self.positions,
+                &self.charges,
+                topo,
+                box_len,
+                pme_opt.as_ref(),
+                &mut self.forces,
+            );
+            total_potential += e_b;
+            total_virial += w_b;
         }
 
         if let Some(grid) = self.pme_grid.as_mut() {
@@ -475,44 +640,109 @@ impl System {
         (total_potential, total_virial)
     }
 
-    /// Advances the system by one timestep `dt` using the symplectic Velocity-Verlet integrator:
-    ///
-    /// 1. `v(t + dt/2) = v(t) + (dt / (2m)) * F(t)`
-    /// 2. `r(t + dt)   = wrap(r(t) + dt * v(t + dt/2))`
-    /// 3. `F(t + dt)   = force(r(t + dt))`
-    /// 4. `v(t + dt)   = v(t + dt/2) + (dt / (2m)) * F(t + dt)`
+    /// Advances the system by one timestep `dt` using the symplectic Velocity-Verlet integrator
+    /// (with analytical SETTLE position + RATTLE velocity constraints when rigid water is active).
     pub fn step_velocity_verlet(&mut self) -> StepMetrics
         ensures same_len { length self.new.positions ≡ length self.old.positions }
     {
         let n = self.positions.len();
         let dt = self.params.dt;
+        let inv_dt = 1.0 / dt;
         let box_len = self.params.box_len;
-        let half_dt_over_m = 0.5 * dt / self.params.mass;
+        let has_settle = match self.topology.as_ref() {
+            Some(t) => t.has_settle(),
+            None => false,
+        };
 
-        let mut i = 0;
-        'kick_drift: while i < n {
-            let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
-            self.velocities[i] = v_half;
-            self.positions[i] = (self.positions[i] + v_half * dt).wrap_box(box_len);
-            i += 1;
+        let mut w_constr = 0.0_f64;
+        if has_settle {
+            self.old_positions.clear();
+            self.old_positions.extend_from_slice(&self.positions);
+            let mut i = 0;
+            while i < n {
+                let half_dt_over_m = 0.5 * dt / self.mass_of(i);
+                let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
+                self.velocities[i] = v_half;
+                self.positions[i] = self.positions[i] + v_half * dt;
+                i += 1;
+            }
+            if let Some(topo) = self.topology.as_ref() {
+                let inv_dt2 = inv_dt * inv_dt;
+                for t in &topo.settles {
+                    let sp = &topo.settle_params[t.param_idx];
+                    let ro1 = self.positions[t.o];
+                    let rh11 = self.positions[t.h1];
+                    let rh21 = self.positions[t.h2];
+                    let (ro_n, rh1_n, rh2_n, w_dt2) = settle_positions_one(
+                        sp,
+                        self.old_positions[t.o],
+                        self.old_positions[t.h1],
+                        self.old_positions[t.h2],
+                        ro1,
+                        rh11,
+                        rh21,
+                        box_len,
+                    );
+                    self.velocities[t.o] += (ro_n - ro1) * inv_dt;
+                    self.velocities[t.h1] += (rh1_n - rh11) * inv_dt;
+                    self.velocities[t.h2] += (rh2_n - rh21) * inv_dt;
+                    self.positions[t.o] = ro_n.wrap_box(box_len);
+                    self.positions[t.h1] = rh1_n.wrap_box(box_len);
+                    self.positions[t.h2] = rh2_n.wrap_box(box_len);
+                    w_constr += w_dt2 * inv_dt2;
+                }
+            }
+        } else {
+            let mut i = 0;
+            'kick_drift: while i < n {
+                let half_dt_over_m = 0.5 * dt / self.mass_of(i);
+                let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
+                self.velocities[i] = v_half;
+                self.positions[i] = (self.positions[i] + v_half * dt).wrap_box(box_len);
+                i += 1;
+            }
         }
 
-        let (potential_energy, virial) = self.compute_forces();
+        let (potential_energy, virial_raw) = self.compute_forces();
 
         let mut j = 0;
         'second_kick: while j < n {
+            let half_dt_over_m = 0.5 * dt / self.mass_of(j);
             self.velocities[j] += self.forces[j] * half_dt_over_m;
             j += 1;
         }
 
+        if has_settle {
+            if let Some(topo) = self.topology.as_ref() {
+                for t in &topo.settles {
+                    let sp = &topo.settle_params[t.param_idx];
+                    let (vo, vh1, vh2, w_dt) = settle_velocities_one(
+                        sp,
+                        self.positions[t.o],
+                        self.positions[t.h1],
+                        self.positions[t.h2],
+                        self.velocities[t.o],
+                        self.velocities[t.h1],
+                        self.velocities[t.h2],
+                        box_len,
+                    );
+                    self.velocities[t.o] = vo;
+                    self.velocities[t.h1] = vh1;
+                    self.velocities[t.h2] = vh2;
+                    w_constr += w_dt * inv_dt;
+                }
+            }
+        }
+        let virial = virial_raw + w_constr;
+
         let kinetic_energy = self.kinetic_energy();
         let total_energy = kinetic_energy + potential_energy;
-        let temperature = if n > 1 {
-            (2.0 * kinetic_energy) / (3.0 * ((n - 1) as f64))
+        let temperature = self.instantaneous_temperature();
+        let pressure = if let Some(topo) = self.topology.as_ref() {
+            ((2.0 * kinetic_energy + virial) / (3.0 * self.params.volume())) * topo.pressure_scale
         } else {
-            0.0
+            ((n as f64) * temperature + virial / 3.0) / self.params.volume()
         };
-        let pressure = ((n as f64) * temperature + virial / 3.0) / self.params.volume();
 
         StepMetrics {
             kinetic_energy,
@@ -643,6 +873,55 @@ pub fn forces_for_atoms_charged(
                 fi += ce.force;
                 ei += ce.energy;
                 wi += ce.virial;
+            }
+        }
+        forces[k] = fi;
+        energy[k] = 0.5 * ei;
+        virial[k] = 0.5 * wi;
+    }
+}
+
+/// Real-space multi-species LJ + Ewald Coulomb + exclusion-aware counterpart of [`forces_for_atoms`].
+pub fn forces_for_atoms_topology(
+    positions: &[Vec3],
+    charges: &[f64],
+    nlist: &NeighborList,
+    params: &SimParams,
+    topo: &Topology,
+    pme: Option<&PmeParams>,
+    first: usize,
+    forces: &mut [Vec3],
+    energy: &mut [f64],
+    virial: &mut [f64],
+) {
+    let n = positions.len();
+    let box_len = params.box_len;
+    let mut count = forces.len();
+    if energy.len() < count { count = energy.len(); }
+    if virial.len() < count { count = virial.len(); }
+    for k in 0..count {
+        let i = first + k;
+        if i >= n { break; }
+        let ri = positions[i];
+        let qi = charges[i];
+        let ti = topo.atom_type_of[i] as usize;
+        let mut fi = ZERO;
+        let mut ei = 0.0;
+        let mut wi = 0.0;
+        for &j in nlist.neighbors_of(i) {
+            if j < n && !topo.is_excluded(i, j) {
+                let dr = (ri - positions[j]).min_image(box_len);
+                let tj = topo.atom_type_of[j] as usize;
+                let eval = lj_pair_typed(dr, ti, tj, topo, params.cutoff_sq);
+                fi += eval.force;
+                ei += eval.energy;
+                wi += eval.virial;
+                if let Some(pme_p) = pme {
+                    let ce = ewald_real_pair(dr, qi * charges[j], params, pme_p);
+                    fi += ce.force;
+                    ei += ce.energy;
+                    wi += ce.virial;
+                }
             }
         }
         forces[k] = fi;

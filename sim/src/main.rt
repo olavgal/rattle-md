@@ -7,8 +7,9 @@
 #![dialect(Rust)]
 
 use md::{
-    alternating_charges, ClusterSystemF32, ClusterSystemF64, DEFAULT_PME_RTOL, DEFAULT_SKIN_INNER,
-    DEFAULT_SKIN_OUTER, PmeParams, SimParams, StepMetrics, System, Vec3,
+    alternating_charges, ClusterSystemF32, ClusterSystemF64, WaterModel, DEFAULT_PME_RTOL,
+    DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
+    System, Vec3,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -23,13 +24,21 @@ enum EngineKind {
 }
 
 struct Config {
+    water: Option<WaterModel>,
+    molecules_side: usize,
     cells: usize,
     density: f64,
+    density_set: bool,
     temperature: f64,
+    temp_set: bool,
     dt: f64,
+    dt_set: bool,
+    cutoff: f64,
+    cutoff_set: bool,
     equil_steps: usize,
     prod_steps: usize,
     tau: f64,
+    tau_set: bool,
     print_every: usize,
     xyz_path: Option<String>,
     xyz_every: usize,
@@ -37,12 +46,16 @@ struct Config {
     dump_state: Option<String>,
     dump_final: Option<String>,
     skin: f64,
+    skin_set: bool,
     skin_outer: f64,
+    skin_outer_set: bool,
     skin_inner: f64,
+    skin_inner_set: bool,
     engine: EngineKind,
     seed: u64,
     charge: f64,
     coulomb_const: f64,
+    coulomb_const_set: bool,
     pme_alpha: Option<f64>,
     pme_grid: Option<usize>,
     pme_rtol: f64,
@@ -51,13 +64,21 @@ struct Config {
 impl Config {
     fn defaults() -> Config {
         Config {
+            water: None,
+            molecules_side: 8,
             cells: 3,
             density: 0.8,
+            density_set: false,
             temperature: 1.0,
+            temp_set: false,
             dt: 0.005,
+            dt_set: false,
+            cutoff: 2.5,
+            cutoff_set: false,
             equil_steps: 200,
             prod_steps: 1000,
             tau: 0.5,
+            tau_set: false,
             print_every: 100,
             xyz_path: None,
             xyz_every: 50,
@@ -65,12 +86,16 @@ impl Config {
             dump_state: None,
             dump_final: None,
             skin: md::DEFAULT_SKIN,
+            skin_set: false,
             skin_outer: DEFAULT_SKIN_OUTER,
+            skin_outer_set: false,
             skin_inner: DEFAULT_SKIN_INNER,
+            skin_inner_set: false,
             engine: EngineKind::Nlist,
             seed: 42,
             charge: 0.0,
             coulomb_const: 1.0,
+            coulomb_const_set: false,
             pme_alpha: None,
             pme_grid: None,
             pme_rtol: DEFAULT_PME_RTOL,
@@ -80,27 +105,32 @@ impl Config {
 
 fn usage() {
     eprintln!("usage: md_sim [options]");
-    eprintln!("  --cells N         FCC cells per side, N in 1..=16 (default: 3 -> 108 atoms)");
-    eprintln!("  --density RHO     Reduced number density rho* (default: 0.8)");
-    eprintln!("  --temp T          Target reduced temperature T* (default: 1.0)");
-    eprintln!("  --dt DT           Reduced timestep dt* (default: 0.005)");
+    eprintln!("  --water MODEL     Water model in GROMACS/OpenMM units (nm, ps, u, kJ/mol, K, bar):");
+    eprintln!("                    rigid SETTLE: spce | spc | tip3p");
+    eprintln!("                    flexible:     spcfw | spce-flex | tip3p-flex");
+    eprintln!("  --molecules-side N Water cubic lattice side (default: 8 -> 512 waters / 1536 atoms)");
+    eprintln!("  --cutoff RC       Nonbonded cutoff (default: 0.9 nm for water, 2.5 for reduced LJ)");
+    eprintln!("  --cells N         FCC cells per side for LJ, N in 1..=16 (default: 3 -> 108 atoms)");
+    eprintln!("  --density RHO     Reduced rho* (default: 0.8) or water g/cm^3 (default: 0.997)");
+    eprintln!("  --temp T          Target temperature T* (default: 1.0) or K (default: 300.0)");
+    eprintln!("  --dt DT           Timestep dt* (0.005) or ps (0.002 rigid / 0.0005 flex water)");
     eprintln!("  --equil STEPS     Berendsen NVT equilibration steps (default: 200)");
     eprintln!("  --steps STEPS     NVE Velocity-Verlet production steps (default: 1000)");
-    eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5)");
+    eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5 / 0.1 ps)");
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
     eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
     eprintln!("  --xyz-every K     Write XYZ frame every K production steps (default: 50)");
-    eprintln!("  --load-state PATH Load initial phase-space state instead of FCC lattice");
+    eprintln!("  --load-state PATH Load initial phase-space state instead of building a lattice");
     eprintln!("  --dump-state PATH Dump state after equilibration (before NVE production)");
     eprintln!("  --dump-final PATH Dump state after NVE production");
     eprintln!("  --engine KIND     Force engine: nlist | all-pairs | cluster-f32 | cluster-f64");
-    eprintln!("  --skin S          Verlet neighbor-list skin for nlist (default: 0.3)");
-    eprintln!("  --skin-outer S    Outer cluster-list skin (default: 1.15)");
-    eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25)");
+    eprintln!("  --skin S          Verlet neighbor-list skin for nlist (default: 0.3 / 0.12 nm)");
+    eprintln!("  --skin-outer S    Outer cluster-list skin (default: 1.15 / 0.35 nm)");
+    eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25 / 0.10 nm)");
     eprintln!("  --no-nlist        Alias for --engine all-pairs");
     eprintln!("  --seed S          Deterministic PRNG seed (default: 42)");
     eprintln!("  --charge Q        Enable alternating +Q/-Q charges + PME (default: 0.0)");
-    eprintln!("  --coulomb-const K Coulomb prefactor k_e (default: 1.0)");
+    eprintln!("  --coulomb-const K Coulomb prefactor k_e (default: 1.0, or 138.9355 for water)");
     eprintln!("  --pme-alpha A     Override Ewald splitting parameter alpha");
     eprintln!("  --pme-grid K      Override cubic PME grid size K (rounded to smooth even)");
     eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
@@ -126,22 +156,56 @@ fn parse_args() -> Result<Config, String> {
         }
         let val = args[i + 1].as_str();
         match flag {
+            "--water" => {
+                cfg.water = Some(
+                    WaterModel::from_name(val)
+                        .ok_or_else(|| format!("unknown --water model: {val}"))?,
+                );
+            }
+            "--molecules-side" => {
+                cfg.molecules_side = val.parse().map_err(|_| format!("invalid --molecules-side: {val}"))?;
+            }
+            "--cutoff" => {
+                cfg.cutoff = val.parse().map_err(|_| format!("invalid --cutoff: {val}"))?;
+                cfg.cutoff_set = true;
+            }
             "--cells" => cfg.cells = val.parse().map_err(|_| format!("invalid --cells: {val}"))?,
-            "--density" => cfg.density = val.parse().map_err(|_| format!("invalid --density: {val}"))?,
-            "--temp" => cfg.temperature = val.parse().map_err(|_| format!("invalid --temp: {val}"))?,
-            "--dt" => cfg.dt = val.parse().map_err(|_| format!("invalid --dt: {val}"))?,
+            "--density" => {
+                cfg.density = val.parse().map_err(|_| format!("invalid --density: {val}"))?;
+                cfg.density_set = true;
+            }
+            "--temp" => {
+                cfg.temperature = val.parse().map_err(|_| format!("invalid --temp: {val}"))?;
+                cfg.temp_set = true;
+            }
+            "--dt" => {
+                cfg.dt = val.parse().map_err(|_| format!("invalid --dt: {val}"))?;
+                cfg.dt_set = true;
+            }
             "--equil" => cfg.equil_steps = val.parse().map_err(|_| format!("invalid --equil: {val}"))?,
             "--steps" => cfg.prod_steps = val.parse().map_err(|_| format!("invalid --steps: {val}"))?,
-            "--tau" => cfg.tau = val.parse().map_err(|_| format!("invalid --tau: {val}"))?,
+            "--tau" => {
+                cfg.tau = val.parse().map_err(|_| format!("invalid --tau: {val}"))?;
+                cfg.tau_set = true;
+            }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
             "--xyz" => cfg.xyz_path = Some(val.to_string()),
             "--xyz-every" => cfg.xyz_every = val.parse().map_err(|_| format!("invalid --xyz-every: {val}"))?,
             "--load-state" => cfg.load_state = Some(val.to_string()),
             "--dump-state" => cfg.dump_state = Some(val.to_string()),
             "--dump-final" => cfg.dump_final = Some(val.to_string()),
-            "--skin" => cfg.skin = val.parse().map_err(|_| format!("invalid --skin: {val}"))?,
-            "--skin-outer" => cfg.skin_outer = val.parse().map_err(|_| format!("invalid --skin-outer: {val}"))?,
-            "--skin-inner" => cfg.skin_inner = val.parse().map_err(|_| format!("invalid --skin-inner: {val}"))?,
+            "--skin" => {
+                cfg.skin = val.parse().map_err(|_| format!("invalid --skin: {val}"))?;
+                cfg.skin_set = true;
+            }
+            "--skin-outer" => {
+                cfg.skin_outer = val.parse().map_err(|_| format!("invalid --skin-outer: {val}"))?;
+                cfg.skin_outer_set = true;
+            }
+            "--skin-inner" => {
+                cfg.skin_inner = val.parse().map_err(|_| format!("invalid --skin-inner: {val}"))?;
+                cfg.skin_inner_set = true;
+            }
             "--engine" => {
                 cfg.engine = match val {
                     "nlist" => EngineKind::Nlist,
@@ -153,13 +217,28 @@ fn parse_args() -> Result<Config, String> {
             }
             "--seed" => cfg.seed = val.parse().map_err(|_| format!("invalid --seed: {val}"))?,
             "--charge" => cfg.charge = val.parse().map_err(|_| format!("invalid --charge: {val}"))?,
-            "--coulomb-const" => cfg.coulomb_const = val.parse().map_err(|_| format!("invalid --coulomb-const: {val}"))?,
+            "--coulomb-const" => {
+                cfg.coulomb_const = val.parse().map_err(|_| format!("invalid --coulomb-const: {val}"))?;
+                cfg.coulomb_const_set = true;
+            }
             "--pme-alpha" => cfg.pme_alpha = Some(val.parse().map_err(|_| format!("invalid --pme-alpha: {val}"))?),
             "--pme-grid" => cfg.pme_grid = Some(val.parse().map_err(|_| format!("invalid --pme-grid: {val}"))?),
             "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| format!("invalid --pme-rtol: {val}"))?,
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
+    }
+    if let Some(model) = cfg.water {
+        let spec = model.spec();
+        if !cfg.density_set { cfg.density = 0.997; }
+        if !cfg.temp_set { cfg.temperature = 300.0; }
+        if !cfg.cutoff_set { cfg.cutoff = 0.9; }
+        if !cfg.dt_set { cfg.dt = if spec.rigid { 0.002 } else { 0.0005 }; }
+        if !cfg.tau_set { cfg.tau = 0.1; }
+        if !cfg.skin_set { cfg.skin = 0.12; }
+        if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
+        if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
+        if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
     }
     if cfg.print_every == 0 {
         cfg.print_every = 1;
@@ -289,13 +368,33 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Opti
 fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics) -> std::io::Result<()> {
     let n = system.len();
     writeln!(file, "{n}")?;
+    let is_water = system.topology().is_some();
+    let coord_scale = if is_water { 10.0 } else { 1.0 }; // nm -> Angstrom for standard XYZ viewers
     writeln!(
         file,
-        "step={step} E={:.6} T={:.6} P={:.6} L={:.6}",
-        m.total_energy, m.temperature, m.pressure, system.params().box_len
+        "step={step} E={:.6} T={:.6} P={:.6} L={:.6}{}",
+        m.total_energy,
+        m.temperature,
+        m.pressure,
+        system.params().box_len * coord_scale,
+        if is_water { " units=Angstrom,kJ/mol,K,bar" } else { "" },
     )?;
-    for p in system.positions() {
-        writeln!(file, "Ar {:12.6} {:12.6} {:12.6}", p.x, p.y, p.z)?;
+    let pos = system.positions();
+    if let Some(topo) = system.topology() {
+        for (i, p) in pos.iter().enumerate() {
+            let sym = topo.atom_types[topo.atom_type_of[i] as usize].label;
+            writeln!(
+                file,
+                "{sym:<2} {:12.6} {:12.6} {:12.6}",
+                p.x * coord_scale,
+                p.y * coord_scale,
+                p.z * coord_scale,
+            )?;
+        }
+    } else {
+        for p in pos {
+            writeln!(file, "Ar {:12.6} {:12.6} {:12.6}", p.x, p.y, p.z)?;
+        }
     }
     Ok(())
 }
@@ -322,20 +421,38 @@ fn main() {
         }
     };
 
+    let dt_override = if cfg.dt_set { Some(cfg.dt) } else { None };
     let (mut system, loaded_charges) = match &cfg.load_state {
-        Some(path) => match load_state_file(path, None) {
+        Some(path) => match load_state_file(path, dt_override) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("failed to load state '{path}': {err}");
                 std::process::exit(1);
             }
         },
-        None => match System::fcc_lattice(cfg.cells, cfg.density, cfg.temperature, cfg.dt, cfg.seed) {
-            Ok(s) => (s, None),
-            Err(err) => {
-                eprintln!("invalid simulation parameters: {}", err.describe());
-                std::process::exit(1);
-            }
+        None => match cfg.water {
+            Some(model) => match System::water_box(
+                model,
+                cfg.molecules_side,
+                cfg.density,
+                cfg.temperature,
+                cfg.dt,
+                cfg.cutoff,
+                cfg.seed,
+            ) {
+                Ok(s) => (s, None),
+                Err(err) => {
+                    eprintln!("invalid water simulation parameters: {}", err.describe());
+                    std::process::exit(1);
+                }
+            },
+            None => match System::fcc_lattice(cfg.cells, cfg.density, cfg.temperature, cfg.dt, cfg.seed) {
+                Ok(s) => (s, None),
+                Err(err) => {
+                    eprintln!("invalid simulation parameters: {}", err.describe());
+                    std::process::exit(1);
+                }
+            },
         },
     };
 
@@ -346,15 +463,8 @@ fn main() {
     };
     system.set_neighbor_list(if use_all_pairs { None } else { Some(cfg.skin) });
 
-    // Configure charges + PME if requested via --charge or loaded from state file.
-    let active_charges = if let Some(q_vec) = loaded_charges {
-        Some(q_vec)
-    } else if cfg.charge != 0.0 {
-        Some(alternating_charges(system.len(), cfg.charge))
-    } else {
-        None
-    };
-    if let Some(q_vec) = active_charges {
+    // Configure topology + charges + PME.
+    if let Some(model) = cfg.water {
         let p = *system.params();
         let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
         if let Some(a) = cfg.pme_alpha {
@@ -363,9 +473,41 @@ fn main() {
         if let Some(k) = cfg.pme_grid {
             pme = PmeParams::new(pme.alpha, k, cfg.coulomb_const);
         }
-        system.set_charges_and_pme(q_vec, pme);
+        if system.topology().is_none() {
+            if system.len() % 3 != 0 {
+                eprintln!("loaded state has N={} atoms, not divisible by 3 for 3-site water", system.len());
+                std::process::exit(1);
+            }
+            let (topo, q_vec) = model.build_topology(system.len() / 3, p.cutoff);
+            system.set_topology_and_pme(topo, q_vec, pme);
+        } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() || cfg.coulomb_const_set {
+            let topo = system.topology().cloned().unwrap();
+            let q_vec = system.charges().to_vec();
+            system.set_topology_and_pme(topo, q_vec, pme);
+        } else {
+            let _ = system.compute_forces();
+        }
     } else {
-        let _ = system.compute_forces();
+        let active_charges = if let Some(q_vec) = loaded_charges {
+            Some(q_vec)
+        } else if cfg.charge != 0.0 {
+            Some(alternating_charges(system.len(), cfg.charge))
+        } else {
+            None
+        };
+        if let Some(q_vec) = active_charges {
+            let p = *system.params();
+            let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
+            if let Some(a) = cfg.pme_alpha {
+                pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const);
+            }
+            if let Some(k) = cfg.pme_grid {
+                pme = PmeParams::new(pme.alpha, k, cfg.coulomb_const);
+            }
+            system.set_charges_and_pme(q_vec, pme);
+        } else {
+            let _ = system.compute_forces();
+        }
     }
 
     let mut xyz_file = match &cfg.xyz_path {
@@ -380,18 +522,42 @@ fn main() {
     };
 
     let p = *system.params();
-    println!(
-        "# Rattle 3D Lennard-Jones MD | N={} L={:.6} rc={:.6} dt*={:.6} | {}",
-        system.len(),
-        p.box_len,
-        p.cutoff,
-        p.dt,
-        describe_forces(&system),
-    );
-    println!(
-        "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
-        "phase", "step", "t*", "KE*", "PE*", "E_tot*", "T*", "P*", "|P_cm|"
-    );
+    if let Some(topo) = system.topology() {
+        let pme_desc = match system.pme_params() {
+            Some(pm) => format!("PME K={} alpha={:.4}", pm.grid_n, pm.alpha),
+            None => "no PME".to_string(),
+        };
+        let mode = if topo.has_settle() { "SETTLE" } else { "flex" };
+        println!(
+            "# Rattle 3D Water MD ({}, {}) | N={} ({} H2O) L={:.6} nm rc={:.6} nm dt={:.6} ps | {} | {}",
+            topo.model_name,
+            mode,
+            system.len(),
+            system.len() / 3,
+            p.box_len,
+            p.cutoff,
+            p.dt,
+            pme_desc,
+            describe_forces(&system),
+        );
+        println!(
+            "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
+            "phase", "step", "t(ps)", "KE(kJ/mol)", "PE(kJ/mol)", "Etot(kJ/mol)", "T(K)", "P(bar)", "|P_cm|"
+        );
+    } else {
+        println!(
+            "# Rattle 3D Lennard-Jones MD | N={} L={:.6} rc={:.6} dt*={:.6} | {}",
+            system.len(),
+            p.box_len,
+            p.cutoff,
+            p.dt,
+            describe_forces(&system),
+        );
+        println!(
+            "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
+            "phase", "step", "t*", "KE*", "PE*", "E_tot*", "T*", "P*", "|P_cm|"
+        );
+    }
 
     // Phase 1: Optional Berendsen NVT equilibration (skipped if loaded from state and --equil 0)
     let mut step = 1;
@@ -506,9 +672,12 @@ fn main() {
     // Print step 0 before NVE production (nlist / all-pairs)
     let (pe0, vir0) = system.compute_forces();
     let ke0 = system.kinetic_energy();
-    let n = system.len();
-    let t0 = if n > 1 { (2.0 * ke0) / (3.0 * ((n - 1) as f64)) } else { 0.0 };
-    let p0 = ((n as f64) * t0 + vir0 / 3.0) / p.volume();
+    let t0 = system.instantaneous_temperature();
+    let p0 = if system.topology().is_some() {
+        ((2.0 * ke0 + vir0) / (3.0 * p.volume())) * system.pressure_scale()
+    } else {
+        ((system.len() as f64) * t0 + vir0 / 3.0) / p.volume()
+    };
     let m0 = StepMetrics {
         kinetic_energy: ke0,
         potential_energy: pe0,

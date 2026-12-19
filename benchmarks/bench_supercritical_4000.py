@@ -54,6 +54,19 @@ impl M8 {
     pub fn mask_zero(self, v: V8) -> V8 {
         unsafe { V8(_mm256_and_ps(self.0, v.0)) }
     }
+    #[inline(always)]
+    pub fn and(self, o: M8) -> M8 {
+        unsafe { M8(_mm256_and_ps(self.0, o.0)) }
+    }
+    #[inline(always)]
+    pub fn from_u8(bits: u8) -> M8 {
+        unsafe {
+            let b = _mm256_set1_epi32(bits as i32);
+            let test = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+            let cmp = _mm256_cmpeq_epi32(_mm256_and_si256(b, test), test);
+            M8(_mm256_castsi256_ps(cmp))
+        }
+    }
 }
 
 impl V8 {
@@ -99,10 +112,9 @@ impl V8 {
     pub fn rsqrt(self) -> V8 {
         unsafe {
             let y = _mm256_rsqrt_ps(self.0);
-            let half = _mm256_set1_ps(0.5);
-            let three_half = _mm256_set1_ps(1.5);
-            let xy2 = _mm256_mul_ps(_mm256_mul_ps(half, self.0), _mm256_mul_ps(y, y));
-            V8(_mm256_mul_ps(y, _mm256_sub_ps(three_half, xy2)))
+            let half_y = _mm256_mul_ps(_mm256_set1_ps(0.5), y);
+            let three = _mm256_set1_ps(3.0);
+            V8(_mm256_mul_ps(half_y, _mm256_fnmadd_ps(_mm256_mul_ps(self.0, y), y, three)))
         }
     }
     #[inline(always)]
@@ -242,6 +254,17 @@ impl M4 {
     pub fn to_bitmask(self) -> u32 { unsafe { _mm256_movemask_pd(self.0) as u32 } }
     #[inline(always)]
     pub fn mask_zero(self, v: V4) -> V4 { unsafe { V4(_mm256_and_pd(self.0, v.0)) } }
+    #[inline(always)]
+    pub fn and(self, o: M4) -> M4 { unsafe { M4(_mm256_and_pd(self.0, o.0)) } }
+    #[inline(always)]
+    pub fn from_u8(bits: u8) -> M4 {
+        unsafe {
+            let b = _mm256_set1_epi64x(bits as i64);
+            let test = _mm256_setr_epi64x(1, 2, 4, 8);
+            let cmp = _mm256_cmpeq_epi64(_mm256_and_si256(b, test), test);
+            M4(_mm256_castsi256_pd(cmp))
+        }
+    }
 }
 
 impl V4 {
@@ -325,7 +348,7 @@ def build_with_simd():
         code = re.sub(r'requires(?:\s+[a-zA-Z0-9_]+)?\s*\{[^}]*\}\s*\n?', '', code)
         return code
 
-    for fn in ["lib.rt", "cluster.rt", "neighbor.rt", "pme.rt", "vec3.rt", "params.rt", "potential.rt", "rng.rt", "system.rt"]:
+    for fn in ["lib.rt", "cluster.rt", "neighbor.rt", "pme.rt", "topology.rt", "vec3.rt", "params.rt", "potential.rt", "rng.rt", "system.rt"]:
         with open(os.path.join(ce.RATTLE_MD_ROOT, "md", "src", fn)) as f:
             code = strip_rattle(f.read())
         with open(os.path.join(build_dir, "md", "src", fn.replace(".rt", ".rs")), "w") as f:

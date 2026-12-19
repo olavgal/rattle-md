@@ -49,7 +49,7 @@ def build_rattle_md():
         code = re.sub(r'requires(?:\s+[a-zA-Z0-9_]+)?\s*\{[^}]*\}\s*\n?', '', code)
         return code
 
-    for fn in ["lib.rt", "cluster.rt", "neighbor.rt", "pme.rt", "vec3.rt", "params.rt", "potential.rt", "rng.rt", "system.rt"]:
+    for fn in ["lib.rt", "cluster.rt", "neighbor.rt", "pme.rt", "topology.rt", "vec3.rt", "params.rt", "potential.rt", "rng.rt", "system.rt"]:
         with open(os.path.join(RATTLE_MD_ROOT, "md", "src", fn)) as f:
             code = strip_rattle(f.read())
         with open(os.path.join(build_dir, "md", "src", fn.replace(".rt", ".rs")), "w") as f:

@@ -15,6 +15,7 @@ pub mod potential;
 pub mod rng;
 pub mod simd_ops;
 pub mod system;
+pub mod topology;
 pub mod vec3;
 
 pub use cluster::{
@@ -25,4 +26,8 @@ pub use params::{ParamsError, SimParams};
 pub use pme::{PmeGridF32, PmeGridF64, PmeParams, DEFAULT_PME_RTOL};
 pub use potential::PairEval;
 pub use system::{alternating_charges, forces_for_atoms, forces_for_atoms_charged, StepMetrics, System};
+pub use topology::{
+    Angle, AtomType, Bond, SettleParams, SettleTriplet, Topology, WaterModel, WaterSpec,
+    BAR_PER_KJ_MOL_NM3, KB_KJ_MOL_K, KE_KJ_NM_MOL_E2,
+};
 pub use vec3::Vec3;

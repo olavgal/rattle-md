@@ -37,6 +37,25 @@ impl M8 {
     pub fn mask_zero(self, v: V8) -> V8 {
         V8(self.0.select(v.0, f32x8::splat(0.0)))
     }
+
+    #[inline]
+    pub fn and(self, o: M8) -> M8 {
+        M8(self.0 & o.0)
+    }
+
+    #[inline]
+    pub fn from_u8(bits: u8) -> M8 {
+        M8(mask32x8::from_array([
+            (bits & 1) != 0,
+            (bits & 2) != 0,
+            (bits & 4) != 0,
+            (bits & 8) != 0,
+            (bits & 16) != 0,
+            (bits & 32) != 0,
+            (bits & 64) != 0,
+            (bits & 128) != 0,
+        ]))
+    }
 }
 
 impl V8 {
@@ -262,6 +281,21 @@ impl M4 {
     #[inline]
     pub fn mask_zero(self, v: V4) -> V4 {
         V4(self.0.select(v.0, f64x4::splat(0.0)))
+    }
+
+    #[inline]
+    pub fn and(self, o: M4) -> M4 {
+        M4(self.0 & o.0)
+    }
+
+    #[inline]
+    pub fn from_u8(bits: u8) -> M4 {
+        M4(mask64x4::from_array([
+            (bits & 1) != 0,
+            (bits & 2) != 0,
+            (bits & 4) != 0,
+            (bits & 8) != 0,
+        ]))
     }
 }
 

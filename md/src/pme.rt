@@ -59,12 +59,12 @@ impl PmeParams {
     }
 
     /// Chooses `alpha` from `erfc(alpha * cutoff) = rtol` and picks a smooth even grid size `K`
-    /// giving reciprocal spacing `alpha * (L / K) <= 0.62` (comparable to GROMACS/OpenMM PME).
+    /// giving reciprocal spacing `alpha * (L / K) <= 0.42` (matching GROMACS's default 0.12 nm
+    /// Fourier spacing for `rc = 0.9 nm`, `rtol = 1e-5`).
     pub fn auto(box_len: f64, cutoff: f64, rtol: f64, coulomb_const: f64) -> PmeParams {
         let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
         let alpha = solve_alpha_from_rtol(cutoff, tol);
-        // Target alpha * h ~ 0.56 for ~1e-5 PME force accuracy with order-4 B-splines
-        let raw_k = (alpha * box_len / 0.56).ceil() as usize;
+        let raw_k = (alpha * box_len / 0.42).ceil() as usize;
         let k = next_smooth_even(if raw_k < 8 { 8 } else { raw_k });
         PmeParams {
             alpha,
