@@ -416,27 +416,12 @@ fn main() {
         }
     }
 
-    // Print step 0 before NVE production
-    let (pe0, vir0) = system.compute_forces();
-    let ke0 = system.kinetic_energy();
-    let n = system.len();
-    let t0 = if n > 1 { (2.0 * ke0) / (3.0 * ((n - 1) as f64)) } else { 0.0 };
-    let p0 = ((n as f64) * t0 + vir0 / 3.0) / p.volume();
-    let m0 = StepMetrics {
-        kinetic_energy: ke0,
-        potential_energy: pe0,
-        total_energy: ke0 + pe0,
-        temperature: t0,
-        pressure: p0,
-        virial: vir0,
-    };
-    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm());
-
     // Phase 2: Symplectic NVE Velocity-Verlet production
     match cfg.engine {
         EngineKind::ClusterF32 => {
             let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
             let m0_c = cl.metrics();
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm());
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
@@ -477,6 +462,7 @@ fn main() {
         EngineKind::ClusterF64 => {
             let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
             let m0_c = cl.metrics();
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm());
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
@@ -516,6 +502,22 @@ fn main() {
         }
         _ => {}
     }
+
+    // Print step 0 before NVE production (nlist / all-pairs)
+    let (pe0, vir0) = system.compute_forces();
+    let ke0 = system.kinetic_energy();
+    let n = system.len();
+    let t0 = if n > 1 { (2.0 * ke0) / (3.0 * ((n - 1) as f64)) } else { 0.0 };
+    let p0 = ((n as f64) * t0 + vir0 / 3.0) / p.volume();
+    let m0 = StepMetrics {
+        kinetic_energy: ke0,
+        potential_energy: pe0,
+        total_energy: ke0 + pe0,
+        temperature: t0,
+        pressure: p0,
+        virial: vir0,
+    };
+    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm());
 
     let t_start = Instant::now();
     let e0 = m0.total_energy;

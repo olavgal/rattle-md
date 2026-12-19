@@ -28,10 +28,10 @@ Portable SIMD operations (`V8`, `M8`, `V4`, `M4`) live behind [`md/src/simd_ops.
 
 Per-atom charges with Smooth Particle Mesh Ewald are available in every engine ([`md/src/pme.rt`](md/src/pme.rt)):
 
-- **Real space**: exact `erfc` (Cody rational approximation) for `all-pairs`/`nlist`; branchless SIMD rational fits of the Ewald force correction (`P5/Q5` in `f32`, `P8/Q8` in `f64`) inside the cluster kernels.
-- **Reciprocal space**: order-4 B-spline spreading/gathering with a halo-padded grid, and a dependency-free mixed-radix (2, 3, 4, 5) 3D R2C/C2R FFT (8-wide batched in `f32`).
+- **Real space**: exact `erfc` (Cody rational approximation) for `all-pairs`/`nlist`; branchless SIMD rational fits of the Ewald force correction (`P5/Q5` Estrin form in `f32`, `P8/Q8` in `f64`) inside the cluster kernels.
+- **Reciprocal space**: 8-wide SIMD order-4 B-spline spreading/gathering (`V8` splines + `F4` factorized grid-row updates) on a halo-padded grid, and a dependency-free L1-fused mixed-radix (8, 4, 2, 3, 5) 3D R2C/C2R FFT using `V8::transpose8`.
 - `alpha` is chosen from `erfc(alpha * rc) = rtol` (default `1e-5`); the grid size is picked automatically as an even 5-smooth number.
-- Tests check `erfc` against reference values, the FFT against a naive DFT, PME against a direct Ewald sum and finite differences, and the cluster engines against the all-pairs reference.
+- Tests check `erfc` against reference values, the FFT against a naive DFT, PME against a direct Ewald sum and finite differences, and the cluster engines against the all-pairs reference across 9 grid sizes.
 
 ```sh
 # 4,000-ion +/-1 molten salt with PME, f32 cluster engine
@@ -39,17 +39,17 @@ md_sim --cells 10 --density 0.7 --temp 2.0 --charge 1.0 --engine cluster-f32
 # Options: --coulomb-const K  --pme-alpha A  --pme-grid K  --pme-rtol TOL
 ```
 
-Single P-core benchmark ([`benchmarks/bench_coulomb_4000.py`](benchmarks/bench_coulomb_4000.py); N=4000, q=±1, ρ\*=0.7, T\*=2.0, rc=2.5, PME 40³, 1,000 NVE steps):
+Single P-core benchmark ([`benchmarks/bench_coulomb_4000.py`](benchmarks/bench_coulomb_4000.py); N=4000, q=±1, ρ\*=0.7, T\*=2.0, rc=2.5, PME 40³, matched 0.25 pair buffer, 1,000 NVE steps):
 
-| Engine | Time (ms) | vs GROMACS | `\|dE/E0\|` |
-|---|---:|---:|---:|
-| GROMACS 2026.3 (4x8 + PME) | 711.0 | 1.00x | `7.9e-03` |
-| Rattle `cluster-f32`\* | 915.6 | 0.78x | `1.2e-04` |
-| Rattle `cluster-f64`\* | 2450.7 | 0.29x | `1.7e-04` |
-| OpenMM 8.6 CPU (PME) | 2504.7 | 0.28x | `6.2e-04` |
-| LAMMPS 2025 (PPPM) | 4349.5 | 0.16x | `1.2e-04` |
+| Engine | Time (ms) | steps/s | Matom-steps/s | vs GROMACS | `\|dE/E0\|` |
+|---|---:|---:|---:|---:|---:|
+| **Rattle `cluster-f32` (4x8+PME)\*** | **661.33** | **1512.1** | **6.05** | **1.17x** | `1.14e-04` |
+| GROMACS 2026.3 (4x8+PME) | 773.00 | 1293.7 | 5.17 | 1.00x | `1.59e-04` |
+| Rattle `cluster-f64` (4x4+PME)\* | 2442.98 | 409.3 | 1.64 | 0.32x | `1.71e-04` |
+| OpenMM 8.6 CPU (`f32`+PME) | 2488.68 | 401.8 | 1.61 | 0.31x | `2.19e-04` |
+| LAMMPS 2025 (`f64`+PPPM) | 4334.35 | 230.7 | 0.92 | 0.18x | `1.21e-04` |
 
-Initial potential energy agrees with GROMACS to 3e-6 relative. LAMMPS uses PPPM (different discretization error); OpenMM uses unshifted LJ.
+Initial potential energy agrees with GROMACS to 3.2e-6 relative (and `cluster-f32` matches `cluster-f64` to 1.5e-8 relative). LAMMPS uses PPPM (different discretization error); OpenMM uses unshifted LJ.
 
 ## Single-Core Benchmark (4,000 Supercritical LJ Atoms)
 

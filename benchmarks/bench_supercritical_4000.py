@@ -108,6 +108,8 @@ impl V8 {
     #[inline(always)]
     pub fn min(self, o: V8) -> V8 { unsafe { V8(_mm256_min_ps(self.0, o.0)) } }
     #[inline(always)]
+    pub fn floor(self) -> V8 { unsafe { V8(_mm256_floor_ps(self.0)) } }
+    #[inline(always)]
     pub fn max(self, o: V8) -> V8 { unsafe { V8(_mm256_max_ps(self.0, o.0)) } }
     #[inline(always)]
     pub fn lt(self, o: V8) -> M8 { unsafe { M8(_mm256_cmp_ps::<_CMP_LT_OQ>(self.0, o.0)) } }
@@ -163,6 +165,66 @@ impl V8 {
             let mut out = [0.0f32; 4];
             _mm_storeu_ps(out.as_mut_ptr(), s4);
             out
+        }
+    }
+    #[inline(always)]
+    pub fn transpose8(r: [V8; 8]) -> [V8; 8] {
+        unsafe {
+            let t0 = _mm256_unpacklo_ps(r[0].0, r[1].0);
+            let t1 = _mm256_unpackhi_ps(r[0].0, r[1].0);
+            let t2 = _mm256_unpacklo_ps(r[2].0, r[3].0);
+            let t3 = _mm256_unpackhi_ps(r[2].0, r[3].0);
+            let t4 = _mm256_unpacklo_ps(r[4].0, r[5].0);
+            let t5 = _mm256_unpackhi_ps(r[4].0, r[5].0);
+            let t6 = _mm256_unpacklo_ps(r[6].0, r[7].0);
+            let t7 = _mm256_unpackhi_ps(r[6].0, r[7].0);
+
+            let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+            let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+            let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+            let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+            let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+            let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+            let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+            let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+
+            [
+                V8(_mm256_permute2f128_ps::<0x20>(s0, s4)),
+                V8(_mm256_permute2f128_ps::<0x20>(s1, s5)),
+                V8(_mm256_permute2f128_ps::<0x20>(s2, s6)),
+                V8(_mm256_permute2f128_ps::<0x20>(s3, s7)),
+                V8(_mm256_permute2f128_ps::<0x31>(s0, s4)),
+                V8(_mm256_permute2f128_ps::<0x31>(s1, s5)),
+                V8(_mm256_permute2f128_ps::<0x31>(s2, s6)),
+                V8(_mm256_permute2f128_ps::<0x31>(s3, s7)),
+            ]
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct F4(__m128);
+
+impl F4 {
+    #[inline(always)]
+    pub fn splat(x: f32) -> F4 { unsafe { F4(_mm_set1_ps(x)) } }
+    #[inline(always)]
+    pub fn zero() -> F4 { unsafe { F4(_mm_setzero_ps()) } }
+    #[inline(always)]
+    pub fn from_array(a: [f32; 4]) -> F4 { unsafe { F4(_mm_loadu_ps(a.as_ptr())) } }
+    #[inline(always)]
+    pub fn from_slice(s: &[f32]) -> F4 { assert!(s.len() >= 4); unsafe { F4(_mm_loadu_ps(s.as_ptr())) } }
+    #[inline(always)]
+    pub fn store_slice(self, dst: &mut [f32]) { assert!(dst.len() >= 4); unsafe { _mm_storeu_ps(dst.as_mut_ptr(), self.0); } }
+    #[inline(always)]
+    pub fn mul(self, o: F4) -> F4 { unsafe { F4(_mm_mul_ps(self.0, o.0)) } }
+    #[inline(always)]
+    pub fn fmadd(self, b: F4, c: F4) -> F4 { unsafe { F4(_mm_fmadd_ps(self.0, b.0, c.0)) } }
+    #[inline(always)]
+    pub fn reduce_sum(self) -> f32 {
+        unsafe {
+            let s2 = _mm_add_ps(self.0, _mm_movehl_ps(self.0, self.0));
+            _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehdup_ps(s2)))
         }
     }
 }
