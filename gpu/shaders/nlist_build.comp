@@ -1,0 +1,75 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
+layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer NlistCount { uint nlist_count[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer NlistIdx { uint nlist_idx[]; };
+
+layout(push_constant) uniform PC {
+    uint n_items;   // n_atoms (stride=1) or n_mol (stride=3)
+    uint n_pad;
+    uint nc;
+    uint max_nbr;
+    uint stride;    // 1 or 3
+    float box_len;
+    float inv_box_len;
+    float rlist_sq;
+} pc;
+
+void main() {
+    uint s = gl_GlobalInvocationID.x;
+    if (s >= pc.n_items) return;
+
+    vec3 pi = sorted_pos_q[s * pc.stride].xyz;
+    uint cid = sorted_meta[s].w;
+
+    uint cnt = 0u;
+    if (pc.nc < 3u) {
+        for (uint j = 0u; j < pc.n_items; j++) {
+            if (j == s) continue;
+            vec3 dr = pi - sorted_pos_q[j * pc.stride].xyz;
+            dr -= pc.box_len * round(dr * pc.inv_box_len);
+            if (dot(dr, dr) < pc.rlist_sq && cnt < pc.max_nbr) {
+                nlist_idx[cnt * pc.n_pad + s] = j;
+                cnt++;
+            }
+        }
+    } else {
+        uint nci = pc.nc;
+        int cz = int(cid % nci);
+        uint tmp = cid / nci;
+        int cy = int(tmp % nci);
+        int cx = int(tmp / nci);
+        int nci_i = int(nci);
+
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = cx + dx;
+            if (nx < 0) nx += nci_i; else if (nx >= nci_i) nx -= nci_i;
+            uint ox = uint(nx) * nci;
+            for (int dy = -1; dy <= 1; dy++) {
+                int ny = cy + dy;
+                if (ny < 0) ny += nci_i; else if (ny >= nci_i) ny -= nci_i;
+                uint oxy = (ox + uint(ny)) * nci;
+                for (int dz = -1; dz <= 1; dz++) {
+                    int nz = cz + dz;
+                    if (nz < 0) nz += nci_i; else if (nz >= nci_i) nz -= nci_i;
+                    uint nc_id = oxy + uint(nz);
+                    uint js = cell_offsets[nc_id];
+                    uint je = cell_offsets[nc_id + 1u];
+                    for (uint j = js; j < je; j++) {
+                        if (j == s) continue;
+                        vec3 dr = pi - sorted_pos_q[j * pc.stride].xyz;
+                        dr -= pc.box_len * round(dr * pc.inv_box_len);
+                        if (dot(dr, dr) < pc.rlist_sq && cnt < pc.max_nbr) {
+                            nlist_idx[cnt * pc.n_pad + s] = j;
+                            cnt++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    nlist_count[s] = cnt;
+}

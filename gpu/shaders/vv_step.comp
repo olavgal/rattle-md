@@ -1,0 +1,34 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ForcePe { vec4 force_pe[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
+
+layout(push_constant) uniform PC {
+    uint n_atoms;
+    uint mode; // 0: kick-drift (optional save old_pos), 1: half-kick only
+    uint save_old;
+    float kick_dt;
+    float drift_dt;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_atoms) return;
+
+    vec4 vi = vel_im[i];
+    vec3 fi = force_pe[i].xyz;
+    float h = pc.kick_dt * vi.w;
+    vec3 vn = vi.xyz + fi * h;
+    vel_im[i].xyz = vn;
+
+    if (pc.mode == 0u) {
+        vec3 p = pos_q[i].xyz;
+        if (pc.save_old != 0u) {
+            old_pos_vir[i] = vec4(p, 0.0);
+        }
+        pos_q[i].xyz = p + vn * pc.drift_dt;
+    }
+}

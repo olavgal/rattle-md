@@ -1,0 +1,50 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) buffer SortedMeta { uvec4 sorted_meta[]; };
+layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
+layout(std430, set = 0, binding = 9) readonly buffer AtomCellSlot { uvec2 atom_cell_slot[]; };
+
+layout(push_constant) uniform PC {
+    uint n_mol;
+    uint mode; // 0: scatter after cell_prefix, 1: sync sorted positions in-place
+    float box_len;
+    float inv_box_len;
+} pc;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.n_mol) return;
+
+    uint orig_m;
+    uint dst_m;
+    if (pc.mode == 0u) {
+        orig_m = tid;
+        uvec2 cs = atom_cell_slot[orig_m];
+        dst_m = cell_offsets[cs.x] + cs.y;
+        sorted_meta[dst_m] = uvec4(orig_m, 0u, orig_m, cs.x);
+    } else {
+        dst_m = tid;
+        orig_m = sorted_meta[dst_m].x;
+    }
+
+    uint io = 3u * orig_m;
+    vec4 po = pos_q[io];
+    vec4 p1 = pos_q[io + 1u];
+    vec4 p2 = pos_q[io + 2u];
+
+    // Wrap O into [0, L) and keep H1, H2 in O's exact periodic image!
+    vec3 f = po.xyz * pc.inv_box_len;
+    vec3 ow = (f - floor(f)) * pc.box_len;
+    vec3 d1 = p1.xyz - po.xyz;
+    d1 -= pc.box_len * round(d1 * pc.inv_box_len);
+    vec3 d2 = p2.xyz - po.xyz;
+    d2 -= pc.box_len * round(d2 * pc.inv_box_len);
+
+    uint out_base = 3u * dst_m;
+    sorted_pos_q[out_base] = vec4(ow, po.w);
+    sorted_pos_q[out_base + 1u] = vec4(ow + d1, p1.w);
+    sorted_pos_q[out_base + 2u] = vec4(ow + d2, p2.w);
+}

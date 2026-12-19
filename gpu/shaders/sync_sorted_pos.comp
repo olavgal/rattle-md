@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
+
+layout(push_constant) uniform PC {
+    uint n_atoms;
+    float box_len;
+    float inv_box_len;
+    uint pad;
+} pc;
+
+void main() {
+    uint s = gl_GlobalInvocationID.x;
+    if (s >= pc.n_atoms) return;
+
+    uint orig = sorted_meta[s].x;
+    vec4 pq = pos_q[orig];
+    vec3 f = pq.xyz * pc.inv_box_len;
+    vec3 w = (f - floor(f)) * pc.box_len;
+    sorted_pos_q[s] = vec4(w, pq.w);
+}

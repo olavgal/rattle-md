@@ -1,0 +1,164 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 2) buffer ForcePe { vec4 force_pe[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
+
+layout(push_constant) uniform PC {
+    uint n_mol;
+    uint flags; // bit0: has_coul, bit1: is_flexible, bit2: compute_energy
+    float box_len;
+    float inv_box_len;
+    float r0;
+    float kb;
+    float theta0;
+    float ktheta;
+    float coul_ke;
+    float alpha;
+    float alpha2_div16;
+    float alpha3;
+} pc;
+
+float ewald_fcorr(float v) {
+    float v2 = v * v;
+    float v4 = v2 * v2;
+    float p01 = fma(0.24512704, v, 0.7522574);
+    float p23 = fma(4.141027, v, 4.1262064);
+    float p45 = fma(-0.31777468, v, 2.8874264);
+    float num = fma(p45, v4, fma(p23, v2, p01));
+    float q01 = fma(9.926963, v, 1.0);
+    float q23 = fma(130.25385, v, 45.869965);
+    float q45 = fma(338.7157, v, 231.62735);
+    float den = fma(q45, v4, fma(q23, v2, q01));
+    return num / den;
+}
+
+float ewald_ecorr(float v) {
+    float num = fma(fma(fma(fma(fma(2.070915, v, 18.87232), v, 16.389282), v, 13.685803), v, 3.1391468), v, 1.128379);
+    float den = fma(fma(fma(fma(fma(39.299145, v, 79.675476), v, 63.24114), v, 29.812336), v, 8.115295), v, 1.0);
+    return num / den;
+}
+
+vec3 min_image(vec3 d) {
+    return d - pc.box_len * round(d * pc.inv_box_len);
+}
+
+void main() {
+    uint m = gl_GlobalInvocationID.x;
+    if (m >= pc.n_mol) return;
+
+    uint io = 3u * m;
+    uint i1 = io + 1u;
+    uint i2 = io + 2u;
+
+    vec4 po = pos_q[io];
+    vec4 p1 = pos_q[i1];
+    vec4 p2 = pos_q[i2];
+
+    vec3 d1 = min_image(p1.xyz - po.xyz); // H1 - O
+    vec3 d2 = min_image(p2.xyz - po.xyz); // H2 - O
+    vec3 d12 = min_image(p1.xyz - p2.xyz); // H1 - H2
+
+    vec3 fo = vec3(0.0);
+    vec3 f1 = vec3(0.0);
+    vec3 f2 = vec3(0.0);
+    float pe = 0.0;
+    float vir = 0.0;
+
+    bool has_coul = (pc.flags & 1u) != 0u;
+    bool is_flex = (pc.flags & 2u) != 0u;
+    bool calc_e = (pc.flags & 4u) != 0u;
+
+    if (is_flex) {
+        // Two harmonic O-H bonds
+        float r1 = length(d1);
+        float dr1 = r1 - pc.r0;
+        float fb1 = -pc.kb * dr1 / max(r1, 1e-12);
+        f1 += d1 * fb1;
+        fo -= d1 * fb1;
+        if (calc_e) {
+            pe += 0.5 * pc.kb * dr1 * dr1;
+            vir += fb1 * r1 * r1;
+        }
+
+        float r2 = length(d2);
+        float dr2 = r2 - pc.r0;
+        float fb2 = -pc.kb * dr2 / max(r2, 1e-12);
+        f2 += d2 * fb2;
+        fo -= d2 * fb2;
+        if (calc_e) {
+            pe += 0.5 * pc.kb * dr2 * dr2;
+            vir += fb2 * r2 * r2;
+        }
+
+        // Harmonic H1-O-H2 angle
+        float inv_r1 = 1.0 / max(r1, 1e-12);
+        float inv_r2 = 1.0 / max(r2, 1e-12);
+        vec3 u = d1 * inv_r1;
+        vec3 v = d2 * inv_r2;
+        float cth = clamp(dot(u, v), -0.9999999, 0.9999999);
+        float th = acos(cth);
+        float dth = th - pc.theta0;
+        float sth = max(sqrt(max(1.0 - cth * cth, 0.0)), 1e-12);
+        float c = (pc.ktheta * dth) / sth;
+        vec3 fa1 = (v - cth * u) * (c * inv_r1);
+        vec3 fa2 = (u - cth * v) * (c * inv_r2);
+        f1 += fa1;
+        f2 += fa2;
+        fo -= (fa1 + fa2);
+        if (calc_e) {
+            pe += 0.5 * pc.ktheta * dth * dth;
+        }
+    }
+
+    if (has_coul) {
+        // PME intramolecular exclusions: (O, H1), (O, H2), (H1, H2)
+        // Pair (H1, O) with dr = d1 = r_h1 - r_o
+        {
+            float r2 = dot(d1, d1);
+            float v = min(r2 * pc.alpha2_div16, 1.0);
+            float qq = pc.coul_ke * po.w * p1.w;
+            float fs = -qq * pc.alpha3 * ewald_fcorr(v);
+            f1 += d1 * fs;
+            fo -= d1 * fs;
+            if (calc_e) {
+                pe -= qq * pc.alpha * ewald_ecorr(v);
+                vir += fs * r2;
+            }
+        }
+        // Pair (H2, O) with dr = d2 = r_h2 - r_o
+        {
+            float r2 = dot(d2, d2);
+            float v = min(r2 * pc.alpha2_div16, 1.0);
+            float qq = pc.coul_ke * po.w * p2.w;
+            float fs = -qq * pc.alpha3 * ewald_fcorr(v);
+            f2 += d2 * fs;
+            fo -= d2 * fs;
+            if (calc_e) {
+                pe -= qq * pc.alpha * ewald_ecorr(v);
+                vir += fs * r2;
+            }
+        }
+        // Pair (H1, H2) with dr = d12 = r_h1 - r_h2
+        {
+            float r2 = dot(d12, d12);
+            float v = min(r2 * pc.alpha2_div16, 1.0);
+            float qq = pc.coul_ke * p1.w * p2.w;
+            float fs = -qq * pc.alpha3 * ewald_fcorr(v);
+            f1 += d12 * fs;
+            f2 -= d12 * fs;
+            if (calc_e) {
+                pe -= qq * pc.alpha * ewald_ecorr(v);
+                vir += fs * r2;
+            }
+        }
+    }
+
+    force_pe[io] += vec4(fo, pe);
+    force_pe[i1].xyz += f1;
+    force_pe[i2].xyz += f2;
+    if (calc_e) {
+        old_pos_vir[io].w += vir;
+    }
+}

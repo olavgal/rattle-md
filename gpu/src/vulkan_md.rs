@@ -1,0 +1,1706 @@
+//! Native Vulkan 1.1+ GPU-resident Molecular Dynamics engine (`VulkanMdSystem`).
+//!
+//! Runs the entire Velocity-Verlet NVE loop 100% on the GPU with zero per-step CPU↔GPU copies:
+//!   - GPU cell-list builder + spatially sorted transposed-SoA Verlet neighbor list
+//!   - Coalesced full-list nonbonded forces (LJ, Charged LJ + Ewald P5/Q5, Water O-only LJ)
+//!   - GPU Smooth PME (4th-order B-spline fixed-point spread -> fused mixed-radix Stockham 3D FFT -> gather)
+//!   - GPU harmonic bonds, harmonic angles, PME exclusions, and double-precision analytical SETTLE/RATTLE
+//!   - Multi-step command buffer batching to eliminate per-step Vulkan submission latency.
+
+use crate::vulkan_sys::*;
+use md::{PmeParams, StepMetrics, System, Vec3};
+use std::f64::consts::PI;
+use std::ffi::{c_void, CStr, CString};
+use std::path::Path;
+use std::ptr;
+
+const Q_FIXED_SCALE: f32 = 4_194_304.0; // 2^22 (~2.4e-7 e resolution, overflow-safe)
+const INV_Q_FIXED_SCALE: f32 = 1.0 / Q_FIXED_SCALE;
+const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+
+fn vk_check(res: VkResult, what: &str) -> Result<(), String> {
+    if res == VK_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("Vulkan error {res} in {what}"))
+    }
+}
+
+fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
+    let mut b2 = vec![0.0_f64; k];
+    for j in 0..k {
+        let theta = 2.0 * PI * (j as f64) / (k as f64);
+        let denom = (2.0 / 3.0) + (1.0 / 3.0) * theta.cos();
+        b2[j] = 1.0 / (denom * denom);
+    }
+    b2
+}
+
+/// Factorizes a smooth grid size `k <= 128` into radices from `{4, 3, 5, 2}` for `pme_fft.comp`.
+fn factorize_fft(mut k: usize) -> Result<Vec<u8>, String> {
+    if k == 0 || k > 128 {
+        return Err(format!("GPU PME FFT requires 1 <= K <= 128, got {k}"));
+    }
+    let mut factors = Vec::new();
+    while k % 4 == 0 {
+        factors.push(4);
+        k /= 4;
+    }
+    while k % 3 == 0 {
+        factors.push(3);
+        k /= 3;
+    }
+    while k % 5 == 0 {
+        factors.push(5);
+        k /= 5;
+    }
+    while k % 2 == 0 {
+        factors.push(2);
+        k /= 2;
+    }
+    if k != 1 {
+        return Err(format!("GPU PME grid K has unsupported prime factor {k}"));
+    }
+    if factors.len() > 8 {
+        return Err("Too many FFT stages (>8)".to_string());
+    }
+    Ok(factors)
+}
+
+fn pack_factors(factors: &[u8]) -> (u32, u32) {
+    let mut f0 = 0u32;
+    let mut f1 = 0u32;
+    for (i, &r) in factors.iter().enumerate() {
+        if i < 4 {
+            f0 |= (r as u32) << (i * 8);
+        } else {
+            f1 |= (r as u32) << ((i - 4) * 8);
+        }
+    }
+    (f0, f1)
+}
+
+struct GpuBuffer {
+    buffer: VkBuffer,
+    memory: VkDeviceMemory,
+    size: VkDeviceSize,
+    mapped: *mut c_void,
+}
+
+impl GpuBuffer {
+    unsafe fn as_slice<T>(&self, count: usize) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.mapped as *const T, count) }
+    }
+    unsafe fn as_slice_mut<T>(&mut self, count: usize) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.mapped as *mut T, count) }
+    }
+}
+
+struct ComputePipe {
+    module: VkShaderModule,
+    layout: VkPipelineLayout,
+    pipeline: VkPipeline,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcCellCount {
+    n_items: u32,
+    nc: u32,
+    stride: u32,
+    box_len: f32,
+    inv_box_len: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcCellPrefix {
+    n_cells: u32,
+    n_blocks: u32,
+    mode: u32,
+    block_base: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcCellScatter {
+    n_atoms: u32,
+    box_len: f32,
+    inv_box_len: f32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcWaterPack {
+    n_mol: u32,
+    mode: u32,
+    box_len: f32,
+    inv_box_len: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcNlistBuild {
+    n_items: u32,
+    n_pad: u32,
+    nc: u32,
+    max_nbr: u32,
+    stride: u32,
+    box_len: f32,
+    inv_box_len: f32,
+    rlist_sq: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcWaterNb {
+    n_mol: u32,
+    n_mol_pad: u32,
+    flags: u32,
+    box_len: f32,
+    inv_box_len: f32,
+    rc2: f32,
+    r2_oo_max: f32,
+    c6: f32,
+    c12: f32,
+    e6: f32,
+    e12: f32,
+    vshift: f32,
+    qq_oo: f32,
+    qq_oh: f32,
+    qq_hh: f32,
+    alpha: f32,
+    alpha2_div16: f32,
+    alpha3: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcNbForces {
+    n_atoms: u32,
+    n_pad: u32,
+    flags: u32,
+    box_len: f32,
+    inv_box_len: f32,
+    rc2: f32,
+    c6: f32,
+    c12: f32,
+    e6: f32,
+    e12: f32,
+    vshift: f32,
+    coul_ke: f32,
+    alpha: f32,
+    alpha2_div16: f32,
+    alpha3: f32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcBondedExcl {
+    n_mol: u32,
+    flags: u32,
+    box_len: f32,
+    inv_box_len: f32,
+    r0: f32,
+    kb: f32,
+    theta0: f32,
+    ktheta: f32,
+    coul_ke: f32,
+    alpha: f32,
+    alpha2_div16: f32,
+    alpha3: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcPmeSpread {
+    n_atoms: u32,
+    k_grid: u32,
+    inv_box_len: f32,
+    q_fixed_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcPmeFft {
+    k_grid: u32,
+    mode: u32,
+    n_stages: u32,
+    compute_energy: u32,
+    inv_q_fixed: f32,
+    f0: u32,
+    f1: u32,
+    ev_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcPmeGather {
+    n_atoms: u32,
+    k_grid: u32,
+    inv_box_len: f32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcVvStep {
+    n_atoms: u32,
+    mode: u32,
+    save_old: u32,
+    kick_dt: f32,
+    drift_dt: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcSettle {
+    n_mol: u32,
+    mode: u32,
+    compute_vir: u32,
+    pad0: u32,
+    box_len: f64,
+    dt: f64,
+    m_o: f64,
+    m_h: f64,
+    d_oh: f64,
+    d_hh: f64,
+}
+
+pub struct VulkanMdSystem {
+    // Vulkan core objects
+    instance: VkInstance,
+    device: VkDevice,
+    queue: VkQueue,
+    cmd_pool: VkCommandPool,
+    cmd_buf: VkCommandBuffer,
+    fence: VkFence,
+    desc_layout: VkDescriptorSetLayout,
+    desc_pool: VkDescriptorPool,
+    desc_set: VkDescriptorSet,
+    device_name: String,
+
+    // 16 SSBOs
+    bufs: Vec<GpuBuffer>,
+
+    // 14 compute pipelines
+    p_cell_count: ComputePipe,
+    p_cell_prefix: ComputePipe,
+    p_cell_scatter: ComputePipe,
+    p_sync_pos: ComputePipe,
+    p_water_pack: ComputePipe,
+    p_nlist_build: ComputePipe,
+    p_nb_forces: ComputePipe,
+    p_water_nb: ComputePipe,
+    p_bonded_excl: ComputePipe,
+    p_pme_spread: ComputePipe,
+    p_pme_fft: ComputePipe,
+    p_pme_gather: ComputePipe,
+    p_vv_step: ComputePipe,
+    p_settle: ComputePipe,
+
+    // Simulation parameters
+    n_atoms: usize,
+    n_pad: usize,
+    n_mol: usize,
+    n_items: usize,
+    n_items_pad: usize,
+    use_water_mol: bool,
+    nc: usize,
+    n_cells: usize,
+    n_blocks: usize,
+    block_base: usize,
+    max_nbr: usize,
+    nstlist: usize,
+    batch_steps: usize,
+    step_counter: usize,
+
+    box_len: f64,
+    dt: f64,
+    cutoff: f64,
+    skin: f64,
+    c6: f32,
+    c12: f32,
+    e6: f32,
+    e12: f32,
+    vshift: f32,
+    q_o: f32,
+    q_h: f32,
+
+    has_coul: bool,
+    water_lj: bool,
+    is_water: bool,
+    is_rigid: bool,
+    is_flexible: bool,
+    pme: Option<PmeParams>,
+    pme_k: usize,
+    pme_kh: usize,
+    pme_ev_offset: usize,
+    pme_ev_count: usize,
+    fft_n_stages: u32,
+    fft_f0: u32,
+    fft_f1: u32,
+    e_self_bg: f64,
+
+    // Water bonded / SETTLE parameters
+    r0: f32,
+    kb_bond: f32,
+    theta0: f32,
+    ktheta: f32,
+    m_o: f64,
+    m_h: f64,
+    d_oh: f64,
+    d_hh: f64,
+
+    // Thermodynamics metadata
+    masses: Vec<f64>,
+    kb_thermo: f64,
+    pressure_scale: f64,
+    n_dof: usize,
+}
+
+impl VulkanMdSystem {
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn from_system(
+        sys: &System,
+        spv_dir: &Path,
+        skin: f64,
+        nstlist: usize,
+        batch_steps: usize,
+    ) -> Result<VulkanMdSystem, String> {
+        let n_atoms = sys.len();
+        let n_pad = ((n_atoms + 127) / 128) * 128;
+        let params = sys.params();
+        let box_len = params.box_len;
+        let cutoff = params.cutoff;
+        let dt = params.dt;
+
+        let topo = sys.topology();
+        let is_water = topo.is_some();
+        let (is_rigid, is_flexible, water_lj, n_mol, r0, kb_bond, theta0, ktheta, m_o, m_h, d_oh, d_hh) =
+            if let Some(t) = topo {
+                let rigid = t.has_settle();
+                let flex = !t.bonds.is_empty();
+                let wlj = t.single_lj_type.is_some();
+                let nm = if rigid {
+                    t.settles.len()
+                } else if flex {
+                    t.angles.len()
+                } else {
+                    0
+                };
+                let (r0, kb) = if !t.bonds.is_empty() {
+                    (t.bonds[0].r0 as f32, t.bonds[0].kb as f32)
+                } else {
+                    (0.0, 0.0)
+                };
+                let (th0, kth) = if !t.angles.is_empty() {
+                    (t.angles[0].theta0 as f32, t.angles[0].ktheta as f32)
+                } else {
+                    (0.0, 0.0)
+                };
+                let (mo, mh, doh, dhh) = if rigid {
+                    let sp = &t.settle_params[0];
+                    (sp.m_o, sp.m_h, sp.d_oh, sp.d_hh)
+                } else {
+                    (params.mass, 1.0, 0.1, 0.16)
+                };
+                (rigid, flex, wlj, nm, r0, kb, th0, kth, mo, mh, doh, dhh)
+            } else {
+                (false, false, false, 0, 0.0, 0.0, 0.0, 0.0, params.mass, 1.0, 0.1, 0.16)
+            };
+
+        let (c6, c12, e6, e12, vshift) = if let Some(t) = topo {
+            let tid = t.single_lj_type.unwrap_or(0) as usize;
+            let nt = t.atom_types.len();
+            let idx = tid * nt + tid;
+            (
+                t.c6_tab[idx] as f32,
+                t.c12_tab[idx] as f32,
+                t.e6_tab[idx] as f32,
+                t.e12_tab[idx] as f32,
+                t.vshift_tab[idx] as f32,
+            )
+        } else {
+            let s6 = params.sigma.powi(6);
+            let s12 = s6 * s6;
+            let rc6 = cutoff.powi(6);
+            let inv_rc6 = 1.0 / rc6;
+            let vs = 4.0 * params.epsilon * (s12 * inv_rc6 * inv_rc6 - s6 * inv_rc6);
+            (
+                (24.0 * params.epsilon * s6) as f32,
+                (48.0 * params.epsilon * s12) as f32,
+                (4.0 * params.epsilon * s6) as f32,
+                (4.0 * params.epsilon * s12) as f32,
+                vs as f32,
+            )
+        };
+
+        let pme_opt = sys.pme_params().copied();
+        let has_coul = pme_opt.is_some();
+        let (pme_k, fft_n_stages, fft_f0, fft_f1, e_self_bg) = if let Some(pme) = pme_opt {
+            let k = pme.grid_n;
+            let facs = factorize_fft(k)?;
+            let (f0, f1) = pack_factors(&facs);
+            let mut sum_q = 0.0_f64;
+            let mut sum_q2 = 0.0_f64;
+            for &q in sys.charges() {
+                sum_q += q;
+                sum_q2 += q * q;
+            }
+            let vol = box_len * box_len * box_len;
+            let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
+            let e_bg = -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
+            (k, facs.len() as u32, f0, f1, e_self + e_bg)
+        } else {
+            (4, 1, 4, 0, 0.0)
+        };
+
+        let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
+        let (q_o, q_h) = if use_water_mol {
+            (sys.charges()[0] as f32, sys.charges()[1] as f32)
+        } else {
+            (0.0, 0.0)
+        };
+        let pme_kh = pme_k / 2 + 1;
+        let pme_gy = (pme_k + 7) / 8;
+        let pme_ev_offset = pme_kh * pme_k * pme_k;
+        let pme_ev_count = pme_kh * pme_gy;
+
+        // Cell grid & Verlet neighbor list sizing (molecule-level for 3-site water, atom-level otherwise)
+        let n_items = if use_water_mol { n_mol } else { n_atoms };
+        let n_items_pad = ((n_items + 127) / 128) * 128;
+        let rlist = if use_water_mol {
+            (cutoff + 0.25 + skin).min(0.49 * box_len)
+        } else {
+            (cutoff + skin).min(0.49 * box_len)
+        };
+        let nc_raw = (box_len / rlist).floor() as usize;
+        let nc = if nc_raw < 3 { 1 } else { nc_raw.min(40) };
+        let n_cells = nc * nc * nc;
+        let n_blocks = ((n_cells + 255) / 256).max(1);
+        let block_base = n_cells + 1;
+        let rho_items = (n_items as f64) / (box_len * box_len * box_len);
+        let avg_nbr = rho_items * (4.0 / 3.0) * PI * rlist.powi(3);
+        let max_nbr = ((((avg_nbr * 1.65) as usize) + 96 + 63) / 64) * 64;
+
+        let masses = if let Some(t) = topo {
+            t.masses.clone()
+        } else {
+            vec![params.mass; n_atoms]
+        };
+        let (kb_thermo, pressure_scale, n_dof) = if let Some(t) = topo {
+            (t.kb, t.pressure_scale, t.n_dof)
+        } else {
+            (1.0, 1.0, 3 * n_atoms - 3)
+        };
+
+        // Initialize Vulkan instance, physical device, logical device, queue
+        unsafe {
+            let app_name = CString::new("rattle-md-gpu").unwrap();
+            let app_info = VkApplicationInfo {
+                sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                pNext: ptr::null(),
+                pApplicationName: app_name.as_ptr(),
+                applicationVersion: 1,
+                pEngineName: app_name.as_ptr(),
+                engineVersion: 1,
+                apiVersion: vk_make_api_version(0, 1, 1, 0),
+            };
+            let inst_ci = VkInstanceCreateInfo {
+                sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                pApplicationInfo: &app_info,
+                enabledLayerCount: 0,
+                ppEnabledLayerNames: ptr::null(),
+                enabledExtensionCount: 0,
+                ppEnabledExtensionNames: ptr::null(),
+            };
+            let mut instance: VkInstance = ptr::null_mut();
+            vk_check(vkCreateInstance(&inst_ci, ptr::null(), &mut instance), "vkCreateInstance")?;
+
+            let mut dev_count = 0u32;
+            vk_check(vkEnumeratePhysicalDevices(instance, &mut dev_count, ptr::null_mut()), "vkEnumeratePhysicalDevices(count)")?;
+            if dev_count == 0 {
+                return Err("No Vulkan GPU found".to_string());
+            }
+            let mut phys_devs = vec![ptr::null_mut(); dev_count as usize];
+            vk_check(vkEnumeratePhysicalDevices(instance, &mut dev_count, phys_devs.as_mut_ptr()), "vkEnumeratePhysicalDevices")?;
+
+            // Pick first discrete or integrated GPU (prefer discrete if present, else first GPU)
+            let mut chosen_phys = phys_devs[0];
+            let mut chosen_name = String::new();
+            let mut chosen_fp64 = false;
+            for &pd in &phys_devs {
+                let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
+                vkGetPhysicalDeviceProperties(pd, &mut props);
+                let mut feats = VkPhysicalDeviceFeatures::empty();
+                vkGetPhysicalDeviceFeatures(pd, &mut feats);
+                let name = CStr::from_ptr(props.deviceName.as_ptr()).to_string_lossy().into_owned();
+                if chosen_name.is_empty() || props.deviceType == 2 {
+                    chosen_phys = pd;
+                    chosen_name = name;
+                    chosen_fp64 = feats.has_shader_float64();
+                    if props.deviceType == 2 {
+                        break;
+                    }
+                }
+            }
+            if is_rigid && !chosen_fp64 {
+                return Err(format!("GPU '{chosen_name}' lacks shaderFloat64 required by double-precision SETTLE"));
+            }
+
+            // Pick compute queue family (prefer dedicated compute queue if available)
+            let mut qf_count = 0u32;
+            vkGetPhysicalDeviceQueueFamilyProperties(chosen_phys, &mut qf_count, ptr::null_mut());
+            let mut qfs = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); qf_count as usize];
+            vkGetPhysicalDeviceQueueFamilyProperties(chosen_phys, &mut qf_count, qfs.as_mut_ptr());
+            let mut qf_idx = None;
+            for (idx, qf) in qfs.iter().enumerate() {
+                if (qf.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 {
+                    qf_idx = Some(idx as u32);
+                    // Prefer dedicated compute (no graphics bit = 1)
+                    if (qf.queueFlags & 1) == 0 {
+                        break;
+                    }
+                }
+            }
+            let qf_idx = qf_idx.ok_or_else(|| "No Vulkan compute queue family found".to_string())?;
+
+            let prio = 1.0_f32;
+            let q_ci = VkDeviceQueueCreateInfo {
+                sType: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                queueFamilyIndex: qf_idx,
+                queueCount: 1,
+                pQueuePriorities: &prio,
+            };
+            let mut enabled_feats = VkPhysicalDeviceFeatures::empty();
+            if chosen_fp64 {
+                enabled_feats.set_shader_float64(true);
+            }
+            let dev_ci = VkDeviceCreateInfo {
+                sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                queueCreateInfoCount: 1,
+                pQueueCreateInfos: &q_ci,
+                enabledLayerCount: 0,
+                ppEnabledLayerNames: ptr::null(),
+                enabledExtensionCount: 0,
+                ppEnabledExtensionNames: ptr::null(),
+                pEnabledFeatures: &enabled_feats,
+            };
+            let mut device: VkDevice = ptr::null_mut();
+            vk_check(vkCreateDevice(chosen_phys, &dev_ci, ptr::null(), &mut device), "vkCreateDevice")?;
+
+            let mut queue: VkQueue = ptr::null_mut();
+            vkGetDeviceQueue(device, qf_idx, 0, &mut queue);
+
+            let mut mem_props: VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
+            vkGetPhysicalDeviceMemoryProperties(chosen_phys, &mut mem_props);
+
+            let find_mem_type = |type_bits: u32, prefer_device: bool| -> Result<u32, String> {
+                // First try DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy unified memory!)
+                let ideal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                if prefer_device {
+                    for i in 0..mem_props.memoryTypeCount {
+                        if (type_bits & (1 << i)) != 0
+                            && (mem_props.memoryTypes[i as usize].propertyFlags & ideal) == ideal
+                        {
+                            return Ok(i);
+                        }
+                    }
+                }
+                let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                for i in 0..mem_props.memoryTypeCount {
+                    if (type_bits & (1 << i)) != 0
+                        && (mem_props.memoryTypes[i as usize].propertyFlags & fallback) == fallback
+                    {
+                        return Ok(i);
+                    }
+                }
+                Err("No suitable Vulkan HOST_VISIBLE | HOST_COHERENT memory type".to_string())
+            };
+
+            let create_buf = |byte_size: usize| -> Result<GpuBuffer, String> {
+                let sz = (byte_size.max(64)) as VkDeviceSize;
+                let bci = VkBufferCreateInfo {
+                    sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: 0,
+                    size: sz,
+                    usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                        | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                        | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+                    queueFamilyIndexCount: 0,
+                    pQueueFamilyIndices: ptr::null(),
+                };
+                let mut buffer: VkBuffer = 0;
+                vk_check(vkCreateBuffer(device, &bci, ptr::null(), &mut buffer), "vkCreateBuffer")?;
+                let mut reqs: VkMemoryRequirements = std::mem::zeroed();
+                vkGetBufferMemoryRequirements(device, buffer, &mut reqs);
+                let mt = find_mem_type(reqs.memoryTypeBits, true)?;
+                let mai = VkMemoryAllocateInfo {
+                    sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    pNext: ptr::null(),
+                    allocationSize: reqs.size,
+                    memoryTypeIndex: mt,
+                };
+                let mut memory: VkDeviceMemory = 0;
+                vk_check(vkAllocateMemory(device, &mai, ptr::null(), &mut memory), "vkAllocateMemory")?;
+                vk_check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?;
+                let mut mapped: *mut c_void = ptr::null_mut();
+                vk_check(vkMapMemory(device, memory, 0, sz, 0, &mut mapped), "vkMapMemory")?;
+                ptr::write_bytes(mapped as *mut u8, 0, sz as usize);
+                Ok(GpuBuffer { buffer, memory, size: sz, mapped })
+            };
+
+            // Allocate all 16 SSBOs
+            let k3 = pme_k * pme_k * pme_k;
+            let k_half3 = pme_kh * pme_k * pme_k;
+            let buf_sizes = [
+                n_pad * 16,                             // 0: pos_q
+                n_pad * 16,                             // 1: vel_im
+                n_pad * 16,                             // 2: force_pe
+                n_pad * 16,                             // 3: old_pos_vir
+                n_pad * 16,                             // 4: atom_meta
+                n_pad * 16,                             // 5: sorted_pos_q
+                n_pad * 16,                             // 6: sorted_meta
+                (n_cells + 4) * 4,                      // 7: cell_counts
+                (block_base + n_blocks + 4) * 4,        // 8: cell_offsets (+ block sums tail)
+                n_items_pad * 8,                        // 9: atom_cell_slot
+                n_items_pad * 4,                        // 10: nlist_count
+                n_items_pad * max_nbr * 4,              // 11: nlist_idx (transposed SoA)
+                k3 * 4,                                 // 12: pme_q_i32
+                k3 * 8,                                 // 13: pme_fft_a
+                (pme_ev_offset + pme_ev_count) * 8,     // 14: pme_fft_b (+ ev tail)
+                k_half3 * 8,                            // 15: pme_g_table (half-Z)
+            ];
+            let mut bufs = Vec::with_capacity(16);
+            for &sz in &buf_sizes {
+                bufs.push(create_buf(sz)?);
+            }
+
+            // Upload initial atom data into buffers 0, 1, 4
+            {
+                let positions = sys.positions();
+                let velocities = sys.velocities();
+                let charges = sys.charges();
+                {
+                    let pos_q = bufs[0].as_slice_mut::<[f32; 4]>(n_pad);
+                    for i in 0..n_atoms {
+                        let p = positions[i];
+                        pos_q[i] = [p.x as f32, p.y as f32, p.z as f32, charges[i] as f32];
+                    }
+                }
+                {
+                    let vel_im = bufs[1].as_slice_mut::<[f32; 4]>(n_pad);
+                    for i in 0..n_atoms {
+                        let v = velocities[i];
+                        vel_im[i] = [v.x as f32, v.y as f32, v.z as f32, (1.0 / masses[i]) as f32];
+                    }
+                }
+                {
+                    let meta = bufs[4].as_slice_mut::<[u32; 4]>(n_pad);
+                    for i in 0..n_atoms {
+                        let at = if let Some(t) = topo { t.atom_type_of[i] as u32 } else { 0u32 };
+                        let mol = if is_water { (i / 3) as u32 } else { i as u32 };
+                        meta[i] = [at, mol, (masses[i] as f32).to_bits(), 0];
+                    }
+                }
+            }
+
+            // Upload PME G(k) & virial_factor(k) table in half-Z (iz, iy, ix) layout matching pme_fft Mode 2!
+            if let Some(pme) = pme_opt {
+                let k = pme_k;
+                let half_k = k / 2;
+                let b2 = bspline4_moduli_sq(k);
+                let vol = box_len * box_len * box_len;
+                let two_pi_l = 2.0 * PI / box_len;
+                let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
+                let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
+                let pre = 4.0 * PI * pme.coulomb_const / vol;
+                let gtab = bufs[15].as_slice_mut::<[f32; 2]>(k_half3);
+                for iz in 0..pme_kh {
+                    let kz = two_pi_l * (iz as f64);
+                    let bz2 = b2[iz];
+                    for iy in 0..k {
+                        let my = if iy <= half_k { iy as f64 } else { (iy as isize - k as isize) as f64 };
+                        let ky = two_pi_l * my;
+                        let byz2 = bz2 * b2[iy];
+                        let base = (iz * k + iy) * k;
+                        for ix in 0..k {
+                            let mx = if ix <= half_k { ix as f64 } else { (ix as isize - k as isize) as f64 };
+                            let kx = two_pi_l * mx;
+                            let k2 = kx * kx + ky * ky + kz * kz;
+                            if k2 > 0.0 {
+                                let g = pre * ((-k2 * inv_4a2).exp() / k2) * byz2 * b2[ix];
+                                let vf = 1.0 - k2 * inv_2a2;
+                                gtab[base + ix] = [g as f32, vf as f32];
+                            } else {
+                                gtab[base + ix] = [0.0, 0.0];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Create unified descriptor set layout (16 storage buffers)
+            let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..16u32)
+                .map(|b| VkDescriptorSetLayoutBinding {
+                    binding: b,
+                    descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptorCount: 1,
+                    stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+                    pImmutableSamplers: ptr::null(),
+                })
+                .collect();
+            let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+                sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                bindingCount: 16,
+                pBindings: bindings.as_ptr(),
+            };
+            let mut desc_layout: VkDescriptorSetLayout = 0;
+            vk_check(vkCreateDescriptorSetLayout(device, &dsl_ci, ptr::null(), &mut desc_layout), "vkCreateDescriptorSetLayout")?;
+
+            let pool_size = VkDescriptorPoolSize {
+                typ: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: 16,
+            };
+            let dp_ci = VkDescriptorPoolCreateInfo {
+                sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                maxSets: 1,
+                poolSizeCount: 1,
+                pPoolSizes: &pool_size,
+            };
+            let mut desc_pool: VkDescriptorPool = 0;
+            vk_check(vkCreateDescriptorPool(device, &dp_ci, ptr::null(), &mut desc_pool), "vkCreateDescriptorPool")?;
+
+            let dsa_ci = VkDescriptorSetAllocateInfo {
+                sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                pNext: ptr::null(),
+                descriptorPool: desc_pool,
+                descriptorSetCount: 1,
+                pSetLayouts: &desc_layout,
+            };
+            let mut desc_set: VkDescriptorSet = 0;
+            vk_check(vkAllocateDescriptorSets(device, &dsa_ci, &mut desc_set), "vkAllocateDescriptorSets")?;
+
+            let buf_infos: Vec<VkDescriptorBufferInfo> = bufs
+                .iter()
+                .map(|b| VkDescriptorBufferInfo {
+                    buffer: b.buffer,
+                    offset: 0,
+                    range: b.size,
+                })
+                .collect();
+            let writes: Vec<VkWriteDescriptorSet> = (0..16u32)
+                .map(|i| VkWriteDescriptorSet {
+                    sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    pNext: ptr::null(),
+                    dstSet: desc_set,
+                    dstBinding: i,
+                    dstArrayElement: 0,
+                    descriptorCount: 1,
+                    descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    pImageInfo: ptr::null(),
+                    pBufferInfo: &buf_infos[i as usize],
+                    pTexelBufferView: ptr::null(),
+                })
+                .collect();
+            vkUpdateDescriptorSets(device, 16, writes.as_ptr(), 0, ptr::null());
+
+            // Helper to load a SPIR-V shader and create compute pipeline
+            let entry_main = CString::new("main").unwrap();
+            let load_pipe = |name: &str, pc_size: u32| -> Result<ComputePipe, String> {
+                let path = spv_dir.join(format!("{name}.spv"));
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("failed to read shader {}: {e}", path.display()))?;
+                if bytes.len() % 4 != 0 {
+                    return Err(format!("invalid SPIR-V size for {name}"));
+                }
+                let words: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let sm_ci = VkShaderModuleCreateInfo {
+                    sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: 0,
+                    codeSize: bytes.len(),
+                    pCode: words.as_ptr(),
+                };
+                let mut module: VkShaderModule = 0;
+                vk_check(vkCreateShaderModule(device, &sm_ci, ptr::null(), &mut module), name)?;
+
+                let pc_range = VkPushConstantRange {
+                    stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+                    offset: 0,
+                    size: pc_size,
+                };
+                let pl_ci = VkPipelineLayoutCreateInfo {
+                    sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: 0,
+                    setLayoutCount: 1,
+                    pSetLayouts: &desc_layout,
+                    pushConstantRangeCount: 1,
+                    pPushConstantRanges: &pc_range,
+                };
+                let mut layout: VkPipelineLayout = 0;
+                vk_check(vkCreatePipelineLayout(device, &pl_ci, ptr::null(), &mut layout), name)?;
+
+                let cp_ci = VkComputePipelineCreateInfo {
+                    sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: 0,
+                    stage: VkPipelineShaderStageCreateInfo {
+                        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        pNext: ptr::null(),
+                        flags: 0,
+                        stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                        module,
+                        pName: entry_main.as_ptr(),
+                        pSpecializationInfo: ptr::null(),
+                    },
+                    layout,
+                    basePipelineHandle: 0,
+                    basePipelineIndex: -1,
+                };
+                let mut pipeline: VkPipeline = 0;
+                vk_check(vkCreateComputePipelines(device, 0, 1, &cp_ci, ptr::null(), &mut pipeline), name)?;
+                Ok(ComputePipe { module, layout, pipeline })
+            };
+
+            let p_cell_count = load_pipe("cell_count", std::mem::size_of::<PcCellCount>() as u32)?;
+            let p_cell_prefix = load_pipe("cell_prefix", std::mem::size_of::<PcCellPrefix>() as u32)?;
+            let p_cell_scatter = load_pipe("cell_scatter", std::mem::size_of::<PcCellScatter>() as u32)?;
+            let p_sync_pos = load_pipe("sync_sorted_pos", std::mem::size_of::<PcCellScatter>() as u32)?;
+            let p_water_pack = load_pipe("water_pack", std::mem::size_of::<PcWaterPack>() as u32)?;
+            let p_nlist_build = load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
+            let p_nb_forces = load_pipe("nb_forces", std::mem::size_of::<PcNbForces>() as u32)?;
+            let p_water_nb = load_pipe("water_nb", std::mem::size_of::<PcWaterNb>() as u32)?;
+            let p_bonded_excl = load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
+            let p_pme_spread = load_pipe("pme_spread", std::mem::size_of::<PcPmeSpread>() as u32)?;
+            let p_pme_fft = load_pipe("pme_fft", std::mem::size_of::<PcPmeFft>() as u32)?;
+            let p_pme_gather = load_pipe("pme_gather", std::mem::size_of::<PcPmeGather>() as u32)?;
+            let p_vv_step = load_pipe("vv_step", std::mem::size_of::<PcVvStep>() as u32)?;
+            let p_settle = load_pipe("settle", std::mem::size_of::<PcSettle>() as u32)?;
+
+            let cp_ci = VkCommandPoolCreateInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                queueFamilyIndex: qf_idx,
+            };
+            let mut cmd_pool: VkCommandPool = 0;
+            vk_check(vkCreateCommandPool(device, &cp_ci, ptr::null(), &mut cmd_pool), "vkCreateCommandPool")?;
+
+            let cb_ai = VkCommandBufferAllocateInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                pNext: ptr::null(),
+                commandPool: cmd_pool,
+                level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                commandBufferCount: 1,
+            };
+            let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
+            vk_check(vkAllocateCommandBuffers(device, &cb_ai, &mut cmd_buf), "vkAllocateCommandBuffers")?;
+
+            let f_ci = VkFenceCreateInfo {
+                sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+            };
+            let mut fence: VkFence = 0;
+            vk_check(vkCreateFence(device, &f_ci, ptr::null(), &mut fence), "vkCreateFence")?;
+
+            let mut gpu = VulkanMdSystem {
+                instance,
+                device,
+                queue,
+                cmd_pool,
+                cmd_buf,
+                fence,
+                desc_layout,
+                desc_pool,
+                desc_set,
+                device_name: chosen_name,
+                bufs,
+                p_cell_count,
+                p_cell_prefix,
+                p_cell_scatter,
+                p_sync_pos,
+                p_water_pack,
+                p_nlist_build,
+                p_nb_forces,
+                p_water_nb,
+                p_bonded_excl,
+                p_pme_spread,
+                p_pme_fft,
+                p_pme_gather,
+                p_vv_step,
+                p_settle,
+                n_atoms,
+                n_pad,
+                n_mol,
+                n_items,
+                n_items_pad,
+                use_water_mol,
+                nc,
+                n_cells,
+                n_blocks,
+                block_base,
+                max_nbr,
+                nstlist: nstlist.max(1),
+                batch_steps: batch_steps.max(1),
+                step_counter: 0,
+                box_len,
+                dt,
+                cutoff,
+                skin,
+                c6,
+                c12,
+                e6,
+                e12,
+                vshift,
+                q_o,
+                q_h,
+                has_coul,
+                water_lj,
+                is_water,
+                is_rigid,
+                is_flexible,
+                pme: pme_opt,
+                pme_k,
+                pme_kh,
+                pme_ev_offset,
+                pme_ev_count,
+                fft_n_stages,
+                fft_f0,
+                fft_f1,
+                e_self_bg,
+                r0,
+                kb_bond,
+                theta0,
+                ktheta,
+                m_o,
+                m_h,
+                d_oh,
+                d_hh,
+                masses,
+                kb_thermo,
+                pressure_scale,
+                n_dof,
+            };
+            // Build initial cell list + neighbor list + initial forces
+            let _ = gpu.evaluate_forces_and_metrics(true, false)?;
+            Ok(gpu)
+        }
+    }
+
+    unsafe fn barrier_compute(&self) {
+        let mb = VkMemoryBarrier {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT,
+            dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        unsafe {
+            vkCmdPipelineBarrier(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+    }
+
+    unsafe fn barrier_transfer_to_compute(&self) {
+        let mb = VkMemoryBarrier {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        unsafe {
+            vkCmdPipelineBarrier(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+    }
+
+    unsafe fn barrier_compute_to_transfer(&self) {
+        let mb = VkMemoryBarrier {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            dstAccessMask: VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe {
+            vkCmdPipelineBarrier(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                1,
+                &mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+    }
+
+    unsafe fn dispatch<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32) {
+        unsafe { self.dispatch_2d(pipe, pc, gx, 1); }
+    }
+
+    unsafe fn dispatch_2d<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32, gy: u32) {
+        unsafe {
+            vkCmdBindPipeline(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+            vkCmdBindDescriptorSets(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipe.layout,
+                0,
+                1,
+                &self.desc_set,
+                0,
+                ptr::null(),
+            );
+            vkCmdPushConstants(
+                self.cmd_buf,
+                pipe.layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                std::mem::size_of::<T>() as u32,
+                pc as *const T as *const c_void,
+            );
+            vkCmdDispatch(self.cmd_buf, gx, gy, 1);
+        }
+    }
+
+    unsafe fn record_rebuild_nlist(&self) {
+        let wg_items = ((self.n_items + 127) / 128) as u32;
+        let stride = if self.use_water_mol { 3u32 } else { 1u32 };
+        let l = self.box_len as f32;
+        let inv_l = (1.0 / self.box_len) as f32;
+        let rlist = if self.use_water_mol {
+            (self.cutoff + 0.25 + self.skin).min(0.49 * self.box_len) as f32
+        } else {
+            (self.cutoff + self.skin).min(0.49 * self.box_len) as f32
+        };
+
+        unsafe {
+            self.barrier_compute_to_transfer();
+            vkCmdFillBuffer(self.cmd_buf, self.bufs[7].buffer, 0, (self.n_cells * 4) as VkDeviceSize, 0);
+            self.barrier_transfer_to_compute();
+
+            self.dispatch(
+                &self.p_cell_count,
+                &PcCellCount {
+                    n_items: self.n_items as u32,
+                    nc: self.nc as u32,
+                    stride,
+                    box_len: l,
+                    inv_box_len: inv_l,
+                },
+                wg_items,
+            );
+            self.barrier_compute();
+
+            // 2-level Blelloch exclusive prefix sum on GPU
+            self.dispatch(
+                &self.p_cell_prefix,
+                &PcCellPrefix {
+                    n_cells: self.n_cells as u32,
+                    n_blocks: self.n_blocks as u32,
+                    mode: 0,
+                    block_base: self.block_base as u32,
+                },
+                self.n_blocks as u32,
+            );
+            self.barrier_compute();
+
+            self.dispatch(
+                &self.p_cell_prefix,
+                &PcCellPrefix {
+                    n_cells: self.n_cells as u32,
+                    n_blocks: self.n_blocks as u32,
+                    mode: 1,
+                    block_base: self.block_base as u32,
+                },
+                1,
+            );
+            self.barrier_compute();
+
+            if self.n_blocks > 1 {
+                self.dispatch(
+                    &self.p_cell_prefix,
+                    &PcCellPrefix {
+                        n_cells: self.n_cells as u32,
+                        n_blocks: self.n_blocks as u32,
+                        mode: 2,
+                        block_base: self.block_base as u32,
+                    },
+                    self.n_blocks as u32,
+                );
+                self.barrier_compute();
+            }
+
+            if self.use_water_mol {
+                self.dispatch(
+                    &self.p_water_pack,
+                    &PcWaterPack {
+                        n_mol: self.n_mol as u32,
+                        mode: 0,
+                        box_len: l,
+                        inv_box_len: inv_l,
+                    },
+                    wg_items,
+                );
+            } else {
+                self.dispatch(
+                    &self.p_cell_scatter,
+                    &PcCellScatter { n_atoms: self.n_atoms as u32, box_len: l, inv_box_len: inv_l, pad: 0 },
+                    wg_items,
+                );
+            }
+            self.barrier_compute();
+
+            self.dispatch(
+                &self.p_nlist_build,
+                &PcNlistBuild {
+                    n_items: self.n_items as u32,
+                    n_pad: self.n_items_pad as u32,
+                    nc: self.nc as u32,
+                    max_nbr: self.max_nbr as u32,
+                    stride,
+                    box_len: l,
+                    inv_box_len: inv_l,
+                    rlist_sq: rlist * rlist,
+                },
+                wg_items,
+            );
+            self.barrier_compute();
+        }
+    }
+
+    unsafe fn record_forces(&self, rebuild_nl: bool, compute_energy: bool, add_vir: bool) {
+        let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
+        let wg_mol = ((self.n_mol + 127) / 128) as u32;
+        let l = self.box_len as f32;
+        let inv_l = (1.0 / self.box_len) as f32;
+
+        unsafe {
+            // Stage A: rebuild/sync sorted positions CONCURRENTLY with PME charge spread!
+            // (Both only read pos_q; pme_q_i32 was already zeroed on-read by prior PME Mode 0.)
+            if rebuild_nl {
+                self.record_rebuild_nlist();
+                if self.has_coul {
+                    self.dispatch(
+                        &self.p_pme_spread,
+                        &PcPmeSpread {
+                            n_atoms: self.n_atoms as u32,
+                            k_grid: self.pme_k as u32,
+                            inv_box_len: inv_l,
+                            q_fixed_scale: Q_FIXED_SCALE,
+                        },
+                        wg_atoms,
+                    );
+                    self.barrier_compute();
+                }
+            } else {
+                if self.use_water_mol {
+                    self.dispatch(
+                        &self.p_water_pack,
+                        &PcWaterPack { n_mol: self.n_mol as u32, mode: 1, box_len: l, inv_box_len: inv_l },
+                        wg_mol,
+                    );
+                } else {
+                    self.dispatch(
+                        &self.p_sync_pos,
+                        &PcCellScatter { n_atoms: self.n_atoms as u32, box_len: l, inv_box_len: inv_l, pad: 0 },
+                        wg_atoms,
+                    );
+                }
+                if self.has_coul {
+                    self.dispatch(
+                        &self.p_pme_spread,
+                        &PcPmeSpread {
+                            n_atoms: self.n_atoms as u32,
+                            k_grid: self.pme_k as u32,
+                            inv_box_len: inv_l,
+                            q_fixed_scale: Q_FIXED_SCALE,
+                        },
+                        wg_atoms,
+                    );
+                }
+                self.barrier_compute();
+            }
+
+            let mut flags = 0u32;
+            if self.has_coul { flags |= 1; }
+            if self.water_lj { flags |= 2; }
+            if compute_energy { flags |= 4; }
+            if add_vir { flags |= 8; }
+
+            let (coul_ke, alpha, a2_16, a3) = if let Some(pme) = self.pme {
+                let a = pme.alpha as f32;
+                (pme.coulomb_const as f32, a, (a * a) * 0.0625, a * a * a)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+            let k = self.pme_k as u32;
+            let kh = self.pme_kh as u32;
+            let gy = ((self.pme_k + 7) / 8) as u32;
+            let gx_modes = [k, kh, kh, kh, k];
+
+            // Stage B: nonbonded forces CONCURRENTLY with PME FFT Mode 0 (Z-fwd + zero-on-read)!
+            if self.use_water_mol {
+                let r_oo_max = (self.cutoff + 0.25) as f32;
+                let wg_water_nb = ((self.n_mol + 31) / 32) as u32;
+                self.dispatch(
+                    &self.p_water_nb,
+                    &PcWaterNb {
+                        n_mol: self.n_mol as u32,
+                        n_mol_pad: self.n_items_pad as u32,
+                        flags,
+                        box_len: l,
+                        inv_box_len: inv_l,
+                        rc2: (self.cutoff * self.cutoff) as f32,
+                        r2_oo_max: r_oo_max * r_oo_max,
+                        c6: self.c6,
+                        c12: self.c12,
+                        e6: self.e6,
+                        e12: self.e12,
+                        vshift: self.vshift,
+                        qq_oo: coul_ke * self.q_o * self.q_o,
+                        qq_oh: coul_ke * self.q_o * self.q_h,
+                        qq_hh: coul_ke * self.q_h * self.q_h,
+                        alpha,
+                        alpha2_div16: a2_16,
+                        alpha3: a3,
+                    },
+                    wg_water_nb,
+                );
+            } else {
+                let wg_nb = ((self.n_atoms + 31) / 32) as u32;
+                self.dispatch(
+                    &self.p_nb_forces,
+                    &PcNbForces {
+                        n_atoms: self.n_atoms as u32,
+                        n_pad: self.n_pad as u32,
+                        flags,
+                        box_len: l,
+                        inv_box_len: inv_l,
+                        rc2: (self.cutoff * self.cutoff) as f32,
+                        c6: self.c6,
+                        c12: self.c12,
+                        e6: self.e6,
+                        e12: self.e12,
+                        vshift: self.vshift,
+                        coul_ke,
+                        alpha,
+                        alpha2_div16: a2_16,
+                        alpha3: a3,
+                        pad0: 0,
+                    },
+                    wg_nb,
+                );
+            }
+            if self.has_coul {
+                self.dispatch_2d(
+                    &self.p_pme_fft,
+                    &PcPmeFft {
+                        k_grid: k,
+                        mode: 0,
+                        n_stages: self.fft_n_stages,
+                        compute_energy: 0,
+                        inv_q_fixed: INV_Q_FIXED_SCALE,
+                        f0: self.fft_f0,
+                        f1: self.fft_f1,
+                        ev_offset: self.pme_ev_offset as u32,
+                    },
+                    gx_modes[0],
+                    gy,
+                );
+            }
+            self.barrier_compute();
+
+            // Stage C: bonded + PME exclusions CONCURRENTLY with PME FFT Mode 1 (Y-fwd)!
+            let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
+            if run_bonded {
+                let mut bflags = 0u32;
+                if self.has_coul { bflags |= 1; }
+                if self.is_flexible { bflags |= 2; }
+                if compute_energy { bflags |= 4; }
+                self.dispatch(
+                    &self.p_bonded_excl,
+                    &PcBondedExcl {
+                        n_mol: self.n_mol as u32,
+                        flags: bflags,
+                        box_len: l,
+                        inv_box_len: inv_l,
+                        r0: self.r0,
+                        kb: self.kb_bond,
+                        theta0: self.theta0,
+                        ktheta: self.ktheta,
+                        coul_ke,
+                        alpha,
+                        alpha2_div16: a2_16,
+                        alpha3: a3,
+                    },
+                    wg_mol,
+                );
+            }
+            if self.has_coul {
+                self.dispatch_2d(
+                    &self.p_pme_fft,
+                    &PcPmeFft {
+                        k_grid: k,
+                        mode: 1,
+                        n_stages: self.fft_n_stages,
+                        compute_energy: 0,
+                        inv_q_fixed: INV_Q_FIXED_SCALE,
+                        f0: self.fft_f0,
+                        f1: self.fft_f1,
+                        ev_offset: self.pme_ev_offset as u32,
+                    },
+                    gx_modes[1],
+                    gy,
+                );
+                self.barrier_compute();
+
+                for mode in 2u32..5u32 {
+                    self.dispatch_2d(
+                        &self.p_pme_fft,
+                        &PcPmeFft {
+                            k_grid: k,
+                            mode,
+                            n_stages: self.fft_n_stages,
+                            compute_energy: if compute_energy && mode == 2 { 1 } else { 0 },
+                            inv_q_fixed: INV_Q_FIXED_SCALE,
+                            f0: self.fft_f0,
+                            f1: self.fft_f1,
+                            ev_offset: self.pme_ev_offset as u32,
+                        },
+                        gx_modes[mode as usize],
+                        gy,
+                    );
+                    self.barrier_compute();
+                }
+
+                self.dispatch(
+                    &self.p_pme_gather,
+                    &PcPmeGather {
+                        n_atoms: self.n_atoms as u32,
+                        k_grid: k,
+                        inv_box_len: inv_l,
+                        scale: (self.pme_k as f32) * inv_l,
+                    },
+                    wg_atoms,
+                );
+                self.barrier_compute();
+            } else if run_bonded {
+                self.barrier_compute();
+            }
+        }
+    }
+
+    unsafe fn begin_cmd(&self) -> Result<(), String> {
+        unsafe {
+            vk_check(vkResetCommandBuffer(self.cmd_buf, 0), "vkResetCommandBuffer")?;
+            let bi = VkCommandBufferBeginInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                pNext: ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                pInheritanceInfo: ptr::null(),
+            };
+            vk_check(vkBeginCommandBuffer(self.cmd_buf, &bi), "vkBeginCommandBuffer")
+        }
+    }
+
+    unsafe fn submit_and_wait(&self) -> Result<(), String> {
+        unsafe {
+            vk_check(vkEndCommandBuffer(self.cmd_buf), "vkEndCommandBuffer")?;
+            vk_check(vkResetFences(self.device, 1, &self.fence), "vkResetFences")?;
+            let si = VkSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                pWaitDstStageMask: ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: &self.cmd_buf,
+                signalSemaphoreCount: 0,
+                pSignalSemaphores: ptr::null(),
+            };
+            vk_check(vkQueueSubmit(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
+            vk_check(vkWaitForFences(self.device, 1, &self.fence, VK_TRUE, u64::MAX), "vkWaitForFences")
+        }
+    }
+
+    fn read_metrics(&self) -> StepMetrics {
+        unsafe {
+            let vel_im = self.bufs[1].as_slice::<[f32; 4]>(self.n_atoms);
+            let force_pe = self.bufs[2].as_slice::<[f32; 4]>(self.n_atoms);
+            let old_vir = self.bufs[3].as_slice::<[f32; 4]>(self.n_atoms);
+
+            let mut ke2 = 0.0_f64;
+            let mut pe = self.e_self_bg;
+            let mut vir = 0.0_f64;
+            for i in 0..self.n_atoms {
+                let vx = vel_im[i][0] as f64;
+                let vy = vel_im[i][1] as f64;
+                let vz = vel_im[i][2] as f64;
+                ke2 += self.masses[i] * (vx * vx + vy * vy + vz * vz);
+                pe += force_pe[i][3] as f64;
+                vir += old_vir[i][3] as f64;
+            }
+            if self.has_coul {
+                let off = self.pme_ev_offset;
+                let cnt = self.pme_ev_count;
+                let fft_b = self.bufs[14].as_slice::<[f32; 2]>(off + cnt);
+                for wg in 0..cnt {
+                    pe += fft_b[off + wg][0] as f64;
+                    vir += fft_b[off + wg][1] as f64;
+                }
+            }
+            let ke = 0.5 * ke2;
+            let temp = (2.0 * ke) / ((self.n_dof as f64) * self.kb_thermo);
+            let vol = self.box_len * self.box_len * self.box_len;
+            let pressure = if self.is_water {
+                ((2.0 * ke + vir) / (3.0 * vol)) * self.pressure_scale
+            } else {
+                ((self.n_atoms as f64) * temp + vir / 3.0) / vol
+            };
+            StepMetrics {
+                kinetic_energy: ke,
+                potential_energy: pe,
+                total_energy: ke + pe,
+                temperature: temp,
+                pressure,
+                virial: vir,
+            }
+        }
+    }
+
+    pub fn evaluate_forces_and_metrics(&mut self, rebuild_nl: bool, add_vir: bool) -> Result<StepMetrics, String> {
+        unsafe {
+            self.begin_cmd()?;
+            self.record_forces(rebuild_nl, true, add_vir);
+            self.submit_and_wait()?;
+        }
+        Ok(self.read_metrics())
+    }
+
+    pub fn metrics(&self) -> StepMetrics {
+        self.read_metrics()
+    }
+
+    pub fn total_momentum(&self) -> Vec3 {
+        unsafe {
+            let vel_im = self.bufs[1].as_slice::<[f32; 4]>(self.n_atoms);
+            let mut px = 0.0_f64;
+            let mut py = 0.0_f64;
+            let mut pz = 0.0_f64;
+            for i in 0..self.n_atoms {
+                let m = self.masses[i];
+                px += m * (vel_im[i][0] as f64);
+                py += m * (vel_im[i][1] as f64);
+                pz += m * (vel_im[i][2] as f64);
+            }
+            Vec3::new(px, py, pz)
+        }
+    }
+
+    pub fn positions(&self) -> Vec<Vec3> {
+        unsafe {
+            let pq = self.bufs[0].as_slice::<[f32; 4]>(self.n_atoms);
+            pq.iter().map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64)).collect()
+        }
+    }
+
+    pub fn forces(&self) -> Vec<Vec3> {
+        unsafe {
+            let fp = self.bufs[2].as_slice::<[f32; 4]>(self.n_atoms);
+            fp.iter().map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64)).collect()
+        }
+    }
+
+    /// Runs `steps` Velocity-Verlet NVE steps 100% on the GPU, batching `batch_steps` per Vulkan submit.
+    pub fn run_nve(&mut self, steps: usize) -> Result<StepMetrics, String> {
+        if steps == 0 {
+            return Ok(self.read_metrics());
+        }
+        let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
+        let wg_mol = ((self.n_mol + 127) / 128) as u32;
+        let dt_f32 = self.dt as f32;
+        let hdt_f32 = 0.5 * dt_f32;
+
+        let mut done = 0usize;
+        while done < steps {
+            let batch = (steps - done).min(self.batch_steps);
+            unsafe {
+                self.begin_cmd()?;
+                for b in 0..batch {
+                    let s_global = done + b + 1;
+                    let is_first = s_global == 1;
+                    let is_last = s_global == steps;
+                    self.step_counter += 1;
+                    let do_rebuild = (self.step_counter % self.nstlist) == 0;
+
+                    if self.is_rigid {
+                        self.dispatch(
+                            &self.p_vv_step,
+                            &PcVvStep {
+                                n_atoms: self.n_atoms as u32,
+                                mode: 0,
+                                save_old: 1,
+                                kick_dt: hdt_f32,
+                                drift_dt: dt_f32,
+                            },
+                            wg_atoms,
+                        );
+                        self.barrier_compute();
+
+                        self.dispatch(
+                            &self.p_settle,
+                            &PcSettle {
+                                n_mol: self.n_mol as u32,
+                                mode: 0,
+                                compute_vir: if is_last { 1 } else { 0 },
+                                pad0: 0,
+                                box_len: self.box_len,
+                                dt: self.dt,
+                                m_o: self.m_o,
+                                m_h: self.m_h,
+                                d_oh: self.d_oh,
+                                d_hh: self.d_hh,
+                            },
+                            wg_mol,
+                        );
+                        self.barrier_compute();
+
+                        self.record_forces(do_rebuild, is_last, is_last);
+
+                        self.dispatch(
+                            &self.p_settle,
+                            &PcSettle {
+                                n_mol: self.n_mol as u32,
+                                mode: 1,
+                                compute_vir: if is_last { 1 } else { 0 },
+                                pad0: 0,
+                                box_len: self.box_len,
+                                dt: self.dt,
+                                m_o: self.m_o,
+                                m_h: self.m_h,
+                                d_oh: self.d_oh,
+                                d_hh: self.d_hh,
+                            },
+                            wg_mol,
+                        );
+                        self.barrier_compute();
+                    } else {
+                        let kdt = if is_first { hdt_f32 } else { dt_f32 };
+                        self.dispatch(
+                            &self.p_vv_step,
+                            &PcVvStep {
+                                n_atoms: self.n_atoms as u32,
+                                mode: 0,
+                                save_old: 0,
+                                kick_dt: kdt,
+                                drift_dt: dt_f32,
+                            },
+                            wg_atoms,
+                        );
+                        self.barrier_compute();
+
+                        self.record_forces(do_rebuild, is_last, false);
+
+                        if is_last {
+                            self.dispatch(
+                                &self.p_vv_step,
+                                &PcVvStep {
+                                    n_atoms: self.n_atoms as u32,
+                                    mode: 1,
+                                    save_old: 0,
+                                    kick_dt: hdt_f32,
+                                    drift_dt: 0.0,
+                                },
+                                wg_atoms,
+                            );
+                            self.barrier_compute();
+                        }
+                    }
+                }
+                self.submit_and_wait()?;
+            }
+            done += batch;
+        }
+        Ok(self.read_metrics())
+    }
+}
+
+impl Drop for VulkanMdSystem {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = vkQueueWaitIdle(self.queue);
+            vkDestroyFence(self.device, self.fence, ptr::null());
+            vkDestroyCommandPool(self.device, self.cmd_pool, ptr::null());
+            for p in [
+                &self.p_cell_count, &self.p_cell_prefix, &self.p_cell_scatter,
+                &self.p_sync_pos, &self.p_water_pack, &self.p_nlist_build,
+                &self.p_nb_forces, &self.p_water_nb, &self.p_bonded_excl,
+                &self.p_pme_spread, &self.p_pme_fft, &self.p_pme_gather,
+                &self.p_vv_step, &self.p_settle,
+            ] {
+                vkDestroyPipeline(self.device, p.pipeline, ptr::null());
+                vkDestroyPipelineLayout(self.device, p.layout, ptr::null());
+                vkDestroyShaderModule(self.device, p.module, ptr::null());
+            }
+            vkDestroyDescriptorPool(self.device, self.desc_pool, ptr::null());
+            vkDestroyDescriptorSetLayout(self.device, self.desc_layout, ptr::null());
+            for b in &self.bufs {
+                vkUnmapMemory(self.device, b.memory);
+                vkDestroyBuffer(self.device, b.buffer, ptr::null());
+                vkFreeMemory(self.device, b.memory, ptr::null());
+            }
+            vkDestroyDevice(self.device, ptr::null());
+            vkDestroyInstance(self.instance, ptr::null());
+        }
+    }
+}

@@ -1,0 +1,74 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 7) readonly buffer CellCounts { uint cell_counts[]; };
+layout(std430, set = 0, binding = 8) buffer CellOffsets { uint cell_offsets[]; };
+
+layout(push_constant) uniform PC {
+    uint n_cells;
+    uint n_blocks;
+    uint mode; // 0 = block scan, 1 = scan block sums, 2 = add block sums
+    uint block_base;
+} pc;
+
+shared uint s_data[256];
+
+void scan256(uint lid) {
+    // Up-sweep
+    for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+        uint idx = (lid + 1u) * (stride << 1u) - 1u;
+        if (idx < 256u) {
+            s_data[idx] += s_data[idx - stride];
+        }
+        barrier();
+    }
+    if (lid == 255u) {
+        s_data[255u] = 0u;
+    }
+    barrier();
+    // Down-sweep
+    for (uint stride = 128u; stride >= 1u; stride >>= 1u) {
+        uint idx = (lid + 1u) * (stride << 1u) - 1u;
+        if (idx < 256u) {
+            uint t = s_data[idx - stride];
+            s_data[idx - stride] = s_data[idx];
+            s_data[idx] += t;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint gid = wg * 256u + lid;
+
+    if (pc.mode == 0u) {
+        uint val = (gid < pc.n_cells) ? cell_counts[gid] : 0u;
+        s_data[lid] = val;
+        barrier();
+        scan256(lid);
+        if (gid < pc.n_cells) {
+            cell_offsets[gid] = s_data[lid];
+        }
+        if (lid == 255u) {
+            cell_offsets[pc.block_base + wg] = s_data[255u] + val;
+        }
+    } else if (pc.mode == 1u) {
+        uint val = (lid < pc.n_blocks) ? cell_offsets[pc.block_base + lid] : 0u;
+        s_data[lid] = val;
+        barrier();
+        scan256(lid);
+        if (lid < pc.n_blocks) {
+            cell_offsets[pc.block_base + lid] = s_data[lid];
+        }
+        if (lid == 255u) {
+            cell_offsets[pc.n_cells] = s_data[255u] + val;
+        }
+    } else {
+        uint add = cell_offsets[pc.block_base + wg];
+        if (gid < pc.n_cells) {
+            cell_offsets[gid] += add;
+        }
+    }
+}

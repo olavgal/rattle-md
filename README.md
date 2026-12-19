@@ -1,103 +1,111 @@
-# Rattle 3D Lennard-Jones Molecular Dynamics Simulator
+# Rattle 3D Molecular Dynamics Simulator
 
-A 3D molecular dynamics simulator written in [Rattle](https://github.com/anthropics/rattle) (Anthropic's dependently-typed, Rust-like systems language with AnTT formal specifications and proofs).
+A high-performance 3D molecular dynamics simulator written in [Rattle](https://github.com/anthropics/rattle) (Anthropic's dependently-typed, Rust-like systems language with AnTT formal specifications) with multi-core CPU execution (`--threads N`) and a portable **Vulkan 1.1+ Compute GPU** backend (`gpu/`).
 
-## Physics Model
+## Physics & Force Fields
 
-- **Interaction potential**: Truncated-and-shifted Lennard-Jones 12-6 potential in reduced units ($\sigma = 1$, $\varepsilon = 1$, $m = 1$, $k_B = 1$) with energy shift $V_{\text{shift}} = V(r_c)$ for continuity at $r_c$.
-- **Boundary conditions**: Cubic periodic boundary conditions (PBC) with minimum-image convention ($r_c \le L/2$ enforced at parameter validation).
-- **Time integration**: Symplectic **Velocity-Verlet** integrator.
-- **Initialization**: Face-centered cubic (FCC) crystal lattice ($N = 4 n_c^3$) with deterministic SplitMix64 + Box-Muller Maxwell-Boltzmann velocities, zeroed center-of-mass drift, and exact initial temperature scaling.
-- **Thermostat**: Optional Berendsen weak-coupling NVT equilibration followed by microcanonical (NVE) production.
-- **Observables**: Kinetic energy, potential energy, total energy, instantaneous temperature, virial pressure, center-of-mass momentum, and optional `.xyz` trajectory export.
+- **Lennard-Jones 12-6**: Truncated-and-shifted LJ with per-atom-type Lorentz-Berthelot pair tables (reduced LJ units or physical GROMACS/OpenMM units `nm, ps, u, kJ/mol, e, K, bar`).
+- **Electrostatics (Smooth PME)**: 8-wide SIMD order-4 Cardinal B-spline spreading/gathering on halo-padded grids, L1-fused mixed-radix (8, 4, 2, 3, 5) 3D R2C/C2R FFT (`md/src/pme.rt`), and branchless rational minimax Ewald real-space force/energy fits (`P5/Q5` in `f32`, `P8/Q8` in `f64`).
+- **Bonded Interactions & Rigid Constraints** ([`md/src/topology.rt`](md/src/topology.rt)):
+  - Harmonic bonds $V_b(r) = \frac{1}{2}k_b(r - r_0)^2$ and harmonic angles $V_\theta(\theta) = \frac{1}{2}k_\theta(\theta - \theta_0)^2$.
+  - Analytical **Miyamoto-Kollman SETTLE** position constraints + **RATTLE** velocity constraints (4-wide `f64` SIMD on CPU, `fp64` compute shader on GPU) with exact position and velocity constraint virials.
+  - Intramolecular nonbonded exclusions (CSR adjacency + AABB guard + 8-wide SIMD PME `erf(alpha*r)/r` subtraction).
+- **6 Canonical 3-Site Water Models** (`--water <model>`):
+  - Rigid (SETTLE, $\Delta t = 2\text{ fs}$): `spce`, `spc`, `tip3p`
+  - Flexible (harmonic bonds + angles, $\Delta t = 0.5\text{ fs}$): `spcfw`, `spce-flex`, `tip3p-flex`
+- **Boundary Conditions & Integration**: Cubic PBC with minimum-image convention, symplectic **Velocity-Verlet** NVE production, optional Berendsen NVT equilibration, deterministic SplitMix64 + Box-Muller initialization, full-precision state I/O, and `.xyz` trajectory export.
 
-## Force Engines
+## Execution Backends
 
-Select the force engine via `--engine <name>`:
-
-| Engine | Module | Precision | Algorithm |
+| Backend | Files | Precision | Highlights |
 |---|---|---|---|
-| `cluster-f32` | [`md/src/cluster.rt`](md/src/cluster.rt) | `f32` SIMD (`V8` / 8-wide) | Two-level fused prune-and-force **NBN 4x8** cluster engine (2D X-Y columns + Z-sorted 8-atom clusters, 27 periodic shift slabs, 4-rotation self-cluster kernel, fast `rcp` + 1 Newton-Raphson FMA, fused SIMD Verlet + top-2 displacement trigger). |
-| `cluster-f64` | [`md/src/cluster.rt`](md/src/cluster.rt) | `f64` SIMD (`V4` / 4-wide) | Two-level fused prune-and-force **NBN 4x4** cluster engine in pure double precision. |
-| `nlist` (default) | [`md/src/neighbor.rt`](md/src/neighbor.rt), [`md/src/system.rt`](md/src/system.rt) | `f64` scalar | Full Verlet neighbor list rebuilt from a cell list, designed for lock-free atom-parallel execution. |
-| `all-pairs` | [`md/src/system.rt`](md/src/system.rt) | `f64` scalar | Reference $O(N^2)$ loop with Newton's 3rd law. |
+| `cluster-f32` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt), [`md/src/pme.rt`](md/src/pme.rt) | `f32` SIMD (`V8`) | Zero-`unsafe` two-level fused **NBN 4x8** cluster engine, O-first water lane packing, 4-wide `f64` SIMD SETTLE, persistent `std::thread::scope` + `SpinBarrier` dynamic `AtomicUsize` work-stealing across hybrid P/E cores, parallel outer rebuilds, parallel SETTLE, and sparse X-slab parallel 3D PME FFT. |
+| `cluster-f64` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt) | `f64` SIMD (`V4`) | Two-level fused **NBN 4x4** cluster engine in pure double precision with multi-core worker pool. |
+| `nlist` / `all-pairs` (CPU) | [`md/src/system.rt`](md/src/system.rt), [`md/src/neighbor.rt`](md/src/neighbor.rt) | `f64` scalar | Full Verlet neighbor list and $O(N^2)$ reference solver. |
+| **Vulkan 1.1+ GPU** (`md_gpu`) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` + `fp64` SETTLE | 100% GPU-resident NVE loop with multi-step command-buffer batching (zero per-step CPU↔GPU copies): GPU cell-list + transposed-SoA Verlet neighbor list, 4-way subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z 8-pencil coalesced tiled mixed-radix Stockham 3D PME FFT (overlapped with nonbonded/bonded kernels and zero-on-read charge grid), and `fp64` GPU SETTLE/RATTLE. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
 
-Portable SIMD operations (`V8`, `M8`, `V4`, `M4`) live behind [`md/src/simd_ops.rt`](md/src/simd_ops.rt) using Rattle's `core::simd` (`f32x8`, `f64x4`), keeping [`md/src/cluster.rt`](md/src/cluster.rt) free of `unsafe` and architecture-specific intrinsics.
+Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) live behind [`md/src/simd_ops.rt`](md/src/simd_ops.rt), keeping `md/src/*.rt` and `sim/src/main.rt` 100% zero-`unsafe`.
 
-## Electrostatics (Smooth PME)
+## Benchmarks
 
-Per-atom charges with Smooth Particle Mesh Ewald are available in every engine ([`md/src/pme.rt`](md/src/pme.rt)):
+All benchmarks were measured on an **Intel Core Ultra 7 258V (Lunar Lake)**: 8 physical cores (4 Lion Cove P-cores `0-3` + 4 Skymont LP-E-cores `4-7`, AVX2+FMA) and integrated **Intel Arc Graphics 140V (Xe2)** GPU (Vulkan 1.4, Mesa ANV 26.3.1, unified memory). Reported timings are median wall-clock times across 3 runs from identical equilibrated starting states.
 
-- **Real space**: exact `erfc` (Cody rational approximation) for `all-pairs`/`nlist`; branchless SIMD rational fits of the Ewald force correction (`P5/Q5` Estrin form in `f32`, `P8/Q8` in `f64`) inside the cluster kernels.
-- **Reciprocal space**: 8-wide SIMD order-4 B-spline spreading/gathering (`V8` splines + `F4` factorized grid-row updates) on a halo-padded grid, and a dependency-free L1-fused mixed-radix (8, 4, 2, 3, 5) 3D R2C/C2R FFT using `V8::transpose8`.
-- `alpha` is chosen from `erfc(alpha * rc) = rtol` (default `1e-5`); the grid size is picked automatically as an even 5-smooth number.
-- Tests check `erfc` against reference values, the FFT against a naive DFT, PME against a direct Ewald sum and finite differences, and the cluster engines against the all-pairs reference across 9 grid sizes.
+> **Compiler caveat**: Because the `rattle` compiler is not bootstrapped locally, `.rt` sources are compiled with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native` after stripping Rattle proof annotations and substituting `md/src/simd_ops.rt` (`core::simd`) with an equivalent AVX2+FMA shim (`benchmarks/bench_supercritical_4000.py`). GPU shaders are compiled with `glslc -O --target-env=vulkan1.1` and validated with `spirv-val`.
+
+### 1. Multi-Core CPU Scaling vs GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
+
+Measured via [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) on 1 P-core (`taskset -c 0`), 4 P-cores (`taskset -c 0-3`), and all 8 hybrid P+E cores (`taskset -c 0-7`):
+
+| Workload (1,000 NVE steps) | Engine | 1 core (ms) | 4 P-cores (ms) | 8 cores (ms) | Best Speed / Throughput |
+|---|---|---:|---:|---:|---:|
+| **4,000 Supercritical LJ** ($\rho^*=0.7, T^*=2.0, r_c=2.5$) | **Rattle `cluster-f32`** | **249.2** | **101.3** (`2.46x`) | **108.5** (`2.30x`) | **39.5M atom-st/s (`1.37x` GMX 4c, `2.53x` GMX 8c)** |
+| | GROMACS 2026.3 | 305.0 | 139.0 (`2.19x`) | 274.0 (`1.11x`) | 28.8M atom-st/s |
+| | LAMMPS 2025 (`-sf omp`) | 1315.8 | 502.7 (`2.62x`) | 546.2 (`2.41x`) | 8.0M atom-st/s |
+| | OpenMM 8.6.1 CPU | 1413.5 | 688.0 (`2.05x`) | 739.8 (`1.91x`) | 5.8M atom-st/s |
+| **1,000 Rigid SPC/E Water** (3,000 atoms, SETTLE, PME $32^3$, $\Delta t=2\text{ fs}$) | **Rattle `cluster-f32`** | 1282.2 | **489.7** (`2.62x`) | **493.9** (`2.60x`) | **352.9 ns/day (`1.09x` GMX 4c, `1.61x` GMX 8c)** |
+| | GROMACS 2026.3 | **1249.0** | 535.0 (`2.33x`) | 793.0 (`1.58x`) | 323.0 ns/day |
+| | OpenMM 8.6.1 CPU | 5568.4 | 2389.7 (`2.33x`) | 2032.9 (`2.74x`) | 85.0 ns/day |
+| | LAMMPS 2025 (`-sf omp`) | 7989.6 | 4969.4 (`1.61x`) | 5123.3 (`1.56x`) | 34.8 ns/day |
+| **1,000 Flexible SPC/Fw Water** (3,000 atoms, Bonds+Angles, PME $32^3$, $\Delta t=0.5\text{ fs}$) | **Rattle `cluster-f32`** | **1174.6** | **411.0** (`2.86x`) | **373.1** (`3.15x`) | **115.8 ns/day (`1.30x` GMX 4c, `1.99x` GMX 8c)** |
+| | GROMACS 2026.3 | 1262.0 | 533.0 (`2.37x`) | 744.0 (`1.70x`) | 81.1 ns/day |
+| | OpenMM 8.6.1 CPU | 5251.6 | 2251.7 (`2.33x`) | 1798.7 (`2.92x`) | 24.0 ns/day |
+| | LAMMPS 2025 (`-sf omp`) | 6542.8 | 4673.3 (`1.40x`) | 4553.9 (`1.44x`) | 9.5 ns/day |
+
+On hybrid P+E core CPUs, Rattle MD's dynamic `AtomicUsize` work-stealing automatically feeds more tiles to the faster P-cores without stalling on E-cores, whereas GROMACS's static OpenMP decomposition slows down significantly at 8 threads.
+
+### 2. Vulkan 1.1+ Compute GPU (`Intel Arc 140V Xe2`) vs Multi-Core CPU
+
+Measured via [`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py):
+
+| Workload | CPU 1c (ms) | CPU 4c (ms) | CPU 8c (ms) | **Vulkan GPU (ms)** | GPU vs 1c | GPU vs 8c | **GPU Throughput** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **4,000 Neutral LJ** (1,000 st) | 275.8 | 99.4 | 105.4 | **58.9** | **4.68x** | **1.79x** | **67.9 M atom-st/s** |
+| **32,000 Neutral LJ** (200 st) | 386.5 | 162.5 | 173.5 | **76.4** | **5.06x** | **2.27x** | **83.8 M atom-st/s** |
+| **108,000 Neutral LJ** (100 st) | 641.4 | 301.6 | 297.3 | **146.0** | **4.39x** | **2.04x** | **74.0 M atom-st/s** |
+| **4,000 Charged LJ + PME** (1,000 st) | 921.8 | 374.2 | 426.0 | **358.7** | **2.57x** | **1.19x** | **11.2 M atom-st/s** |
+| **1,000 Rigid SPC/E Water** (3k at, 1,000 st) | 1319.1 | 478.7 | 479.7 | **273.9** | **4.82x** | **1.75x** | **631.0 ns/day** |
+| **1,000 Flex SPC/Fw Water** (3k at, 1,000 st) | 1169.3 | 402.0 | 371.1 | **259.3** | **4.51x** | **1.43x** | **166.6 ns/day** |
+| **4,096 Rigid SPC/E Water** (12k at, 200 st) | 1188.9 | 464.5 | 418.9 | **160.7** | **7.40x** | **2.61x** | **215.1 ns/day** |
+| **8,000 Rigid SPC/E Water** (24k at, 200 st) | 2373.9 | 938.2 | 817.7 | **283.3** | **8.38x** | **2.89x** | **122.0 ns/day** |
+
+### 3. Accuracy Validation
+
+- **Cross-engine water validation** ([`benchmarks/bench_water.py`](benchmarks/bench_water.py)): step-0 potential energies match GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025 to `1.9e-5`–`5.5e-5` relative across both rigid SPC/E and flexible SPC/Fw, with Rattle `cluster-f64` matching `all-pairs` to `< 1e-11`.
+- **Vulkan GPU vs CPU `f64` reference** ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)):
+  - 4k Neutral LJ: `PE_rel = 5.2e-8`, `vir_rel = 5.6e-9`, `F_rms = 1.1e-5`, `|dE/E0| = 7.9e-5`
+  - 4k Charged LJ PME: `PE_rel = 1.1e-8`, `vir_rel = 7.5e-7`, `F_rms = 1.2e-5`, `|dE/E0| = 2.2e-6`
+  - 1k Rigid SPC/E Water: `PE_rel = 3.9e-7`, `vir_rel = 1.0e-6`, `F_rms = 3.5e-6`, SETTLE `max|dOH - r0| = 2.7e-7 nm`, `|dE/E0| = 8.4e-5`
+  - 1k Flex SPC/Fw Water: `PE_rel = 2.0e-5`, `vir_rel = 1.6e-5`, `F_rms = 1.9e-4`, `|dE/E0| = 6.7e-7`
+- **Unit tests**: 19 Rust/Rattle unit tests covering `erfc`, mixed-radix FFT, direct Ewald + virial + finite differences, harmonic bonds/angles FD, SETTLE PBC invariants, rigid & flexible water NVE conservation, and multi-core parity (`1` vs `4` threads) across LJ, PME, rigid water, and flexible water.
+
+## Usage Examples
 
 ```sh
-# 4,000-ion +/-1 molten salt with PME, f32 cluster engine
-md_sim --cells 10 --density 0.7 --temp 2.0 --charge 1.0 --engine cluster-f32
-# Options: --coulomb-const K  --pme-alpha A  --pme-grid K  --pme-rtol TOL
+# 4,000-atom supercritical LJ on 4 CPU threads
+md_sim --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --threads 4
+
+# 1,000 rigid SPC/E water molecules (3,000 atoms) on all CPU cores
+md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0
+
+# 1,000 flexible SPC/Fw water molecules on all CPU cores
+md_sim --water spcfw --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0
+
+# 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU
+md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
+
+# Run benchmark suites
+python3 benchmarks/bench_water.py
+python3 benchmarks/bench_multicore.py
+python3 benchmarks/bench_gpu.py
 ```
-
-Single P-core benchmark ([`benchmarks/bench_coulomb_4000.py`](benchmarks/bench_coulomb_4000.py); N=4000, q=±1, ρ\*=0.7, T\*=2.0, rc=2.5, PME 40³, matched 0.25 pair buffer, 1,000 NVE steps):
-
-| Engine | Time (ms) | steps/s | Matom-steps/s | vs GROMACS | `\|dE/E0\|` |
-|---|---:|---:|---:|---:|---:|
-| **Rattle `cluster-f32` (4x8+PME)\*** | **661.33** | **1512.1** | **6.05** | **1.17x** | `1.14e-04` |
-| GROMACS 2026.3 (4x8+PME) | 773.00 | 1293.7 | 5.17 | 1.00x | `1.59e-04` |
-| Rattle `cluster-f64` (4x4+PME)\* | 2442.98 | 409.3 | 1.64 | 0.32x | `1.71e-04` |
-| OpenMM 8.6 CPU (`f32`+PME) | 2488.68 | 401.8 | 1.61 | 0.31x | `2.19e-04` |
-| LAMMPS 2025 (`f64`+PPPM) | 4334.35 | 230.7 | 0.92 | 0.18x | `1.21e-04` |
-
-Initial potential energy agrees with GROMACS to 3.2e-6 relative (and `cluster-f32` matches `cluster-f64` to 1.5e-8 relative). LAMMPS uses PPPM (different discretization error); OpenMM uses unshifted LJ.
-
-## Single-Core Benchmark (4,000 Supercritical LJ Atoms)
-
-Pinned to a single P-core (`taskset -c 0`, median of 3 runs) on Intel Core Ultra 7 258V (Lunar Lake, AVX2+FMA) for $N = 4000$, $\rho^* = 0.7$, $T^* = 2.0$, $r_c = 2.5$, $\Delta t^* = 0.005$, 1,000 NVE steps via [`benchmarks/bench_supercritical_4000.py`](benchmarks/bench_supercritical_4000.py):
-
-| Engine | Time (ms) | steps/s | Matom-steps/s | vs GROMACS | `\|dE/E0\|` |
-|---|---:|---:|---:|---:|---:|
-| **Rattle `cluster-f32` (4x8 AVX2)\*** | **274.53** | **3642.6** | **14.57** | **1.15x** | `6.65e-05` |
-| GROMACS 2026.3 (4x8 `f32` AVX2) | 317.00 | 3154.6 | 12.62 | 1.00x | `3.77e-04` |
-| **Rattle `cluster-f64` (4x4 AVX2)\*** | **376.66** | **2654.9** | **10.62** | **0.84x** | `3.00e-04` |
-| LAMMPS 2025 (`f64` half Verlet) | 1643.56 | 608.4 | 2.43 | 0.19x | `3.00e-04` |
-| OpenMM 8.6 CPU (`f32` SIMD NB) | 1708.39 | 585.3 | 2.34 | 0.19x | `9.13e-04` |
-| Rattle `nlist` (`f64` scalar full)\* | 3626.74 | 275.7 | 1.10 | 0.09x | `4.68e-04` |
-
-> \* **Compiler caveat**: Because the `rattle` compiler is not bootstrapped locally, all tests and benchmarks above were compiled with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native` after stripping Rattle proof annotations and substituting `md/src/simd_ops.rt` (`core::simd`) with an equivalent AVX2+FMA shim (`benchmarks/bench_supercritical_4000.py`).
-
-## Designed for Parallel CPUs and GPUs
-
-- **Full neighbor list (`nlist`)**: Each pair is stored under both atoms in fixed-size slots (`neighbors[i*stride .. i*stride + counts[i]]`), so atoms compute forces and build entries independently with no atomics. [`forces_for_atoms`](md/src/system.rt) processes any atom range with bit-identical reduction order regardless of partition.
-- **Cluster engines (`cluster-f32`, `cluster-f64`)**: Spatially sorted fixed-width clusters (4x8 / 4x4) with 27 periodic shift slabs match the layout used by GROMACS NBNxM for both multi-core CPU threading (thread-local force reduction or full-list cluster dispatch) and GPU warp/wavefront kernels.
-- **Not built yet**: Multi-threaded CPU execution (`std::thread::scope`), GPU kernels (Rattle currently targets x86-64 Linux, so GPU kernels would live outside Rattle's proof boundary), and a planned local-LLM frontend that translates natural-language system descriptions into run files.
 
 ## Rattle Verification Design
 
 > [!WARNING]
-> No Rattle compiler is bootstrapped here, so none of the contracts, ghost invariants, or `Invariants.antt` entries have been checked by AnTT. They follow `anthropics/rattle`'s conventions but may not prove as written. `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, and `pme.rt` do not have formal contracts yet.
-
-Following the architecture of Rattle's verified ray tracer (`examples/ray_tracer/plain`):
+> No Rattle compiler is bootstrapped here, so none of the contracts, ghost invariants, or `Invariants.antt` entries have been checked by AnTT. They follow `anthropics/rattle`'s conventions but may not prove as written. `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, `pme.rt`, and `topology.rt` do not have formal contracts yet, and the Vulkan GPU FFI lives outside the Rattle proof boundary in `gpu/`.
 
 - `md/src/lib.rt` sets `#![targets("x86_64-linux")]` and `#![total]` across the core physics library.
-- `md/src/vec3.rt` attaches exact IEEE-754 `binary64` operator contracts (`md/specs/Operators.antt`) to `Vec3` arithmetic.
-- `md/src/system.rt` attaches `ghost` struct invariants to `System` stating `length velocities ≡ length positions` and `length forces ≡ length positions`, plus `ensures` clauses for particle count preservation and exact FCC lattice sizing `4 * cells^3`.
-- `md/proofs/Invariants.antt` and `md/proofs/Lib.antt` provide loop invariants, termination measures, and `default_tactic` rules for AnTT.
-- `sim/src/main.rt` is the CLI driver (`rattle_binary` with `o3 = True`).
-
-## Building & Running
-
-Prerequisites for a native Rattle build: x86-64 Linux with AVX2, Bazelisk (`bazel`), and a bootstrapped checkout of `anthropics/rattle`. Update `local_path_override` in `MODULE.bazel` to point to your `rattle/rattle` directory.
-
-```sh
-# Incremental verification of the core MD library
-bazel run //md:md.dev
-
-# Full verified build + unit tests
-bazel build //md //sim:md_sim
-bazel test //md:md_test
-
-# Run a 4,000-atom supercritical LJ simulation with the AVX2 NBN 4x8 cluster engine
-bazel run //sim:md_sim -- --cells 10 --density 0.7 --temp 2.0 --dt 0.005 \
-  --equil 200 --steps 1000 --engine cluster-f32 --skin-outer 1.15 --skin-inner 0.25
-```
+- `md/src/vec3.rt` attaches IEEE-754 `binary64` operator contracts (`md/specs/Operators.antt`) to `Vec3` arithmetic.
+- `md/src/system.rt` attaches `ghost` struct invariants and `ensures` clauses for particle count preservation and FCC lattice sizing.
+- `md/proofs/Invariants.antt` and `md/proofs/Lib.antt` provide loop invariants and termination measures for AnTT.
+- Future plan (deferred): a local-LLM frontend that translates natural-language simulation descriptions into reproducible run configurations.

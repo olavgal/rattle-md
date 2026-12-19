@@ -1,0 +1,338 @@
+//! Command-line driver for the Vulkan 1.1+ Compute GPU Molecular Dynamics engine (`md_gpu`).
+
+use md::{
+    alternating_charges, PmeParams, SimParams, StepMetrics, System, Vec3, WaterModel,
+    DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2,
+};
+use md_gpu::VulkanMdSystem;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+struct Config {
+    water: Option<WaterModel>,
+    molecules_side: usize,
+    cells: usize,
+    density: f64,
+    density_set: bool,
+    temperature: f64,
+    temp_set: bool,
+    dt: f64,
+    dt_set: bool,
+    cutoff: f64,
+    cutoff_set: bool,
+    equil_steps: usize,
+    prod_steps: usize,
+    tau: f64,
+    tau_set: bool,
+    print_every: usize,
+    load_state: Option<String>,
+    spv_dir: PathBuf,
+    skin: f64,
+    skin_set: bool,
+    nstlist: usize,
+    batch_steps: usize,
+    seed: u64,
+    charge: f64,
+    coulomb_const: f64,
+    coulomb_const_set: bool,
+    pme_alpha: Option<f64>,
+    pme_grid: Option<usize>,
+    pme_rtol: f64,
+    validate: bool,
+}
+
+impl Config {
+    fn defaults() -> Config {
+        Config {
+            water: None,
+            molecules_side: 8,
+            cells: 10,
+            density: 0.7,
+            density_set: false,
+            temperature: 2.0,
+            temp_set: false,
+            dt: 0.005,
+            dt_set: false,
+            cutoff: 2.5,
+            cutoff_set: false,
+            equil_steps: 50,
+            prod_steps: 1000,
+            tau: 0.5,
+            tau_set: false,
+            print_every: 1000,
+            load_state: None,
+            spv_dir: PathBuf::from("/tmp/rattle-md-bench/spv"),
+            skin: 0.40,
+            skin_set: false,
+            nstlist: 10,
+            batch_steps: 50,
+            seed: 42,
+            charge: 0.0,
+            coulomb_const: 1.0,
+            coulomb_const_set: false,
+            pme_alpha: None,
+            pme_grid: None,
+            pme_rtol: DEFAULT_PME_RTOL,
+            validate: false,
+        }
+    }
+}
+
+fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Vec<f64>), String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next().ok_or("empty state file")?;
+    let parts: Vec<&str> = header.split_whitespace().collect();
+    if parts.len() < 7 {
+        return Err("invalid state header".to_string());
+    }
+    let n: usize = parts[0].parse().map_err(|_| "bad N")?;
+    let box_len: f64 = parts[1].parse().map_err(|_| "bad L")?;
+    let cutoff: f64 = parts[2].parse().map_err(|_| "bad rc")?;
+    let dt_file: f64 = parts[3].parse().map_err(|_| "bad dt")?;
+    let sigma: f64 = parts[4].parse().map_err(|_| "bad sigma")?;
+    let epsilon: f64 = parts[5].parse().map_err(|_| "bad epsilon")?;
+    let mass: f64 = parts[6].parse().map_err(|_| "bad mass")?;
+    let dt = dt_override.unwrap_or(dt_file);
+    let params = SimParams::new(dt, box_len, cutoff, sigma, epsilon, mass)
+        .map_err(|e| format!("invalid params: {}", e.describe()))?;
+
+    let mut pos = Vec::with_capacity(n);
+    let mut vel = Vec::with_capacity(n);
+    let mut charges = Vec::with_capacity(n);
+    for line in lines {
+        let c: Vec<&str> = line.split_whitespace().collect();
+        if c.len() < 6 {
+            return Err("short atom row".to_string());
+        }
+        let px: f64 = c[0].parse().map_err(|_| "bad px")?;
+        let py: f64 = c[1].parse().map_err(|_| "bad py")?;
+        let pz: f64 = c[2].parse().map_err(|_| "bad pz")?;
+        let vx: f64 = c[3].parse().map_err(|_| "bad vx")?;
+        let vy: f64 = c[4].parse().map_err(|_| "bad vy")?;
+        let vz: f64 = c[5].parse().map_err(|_| "bad vz")?;
+        let q: f64 = if c.len() >= 10 { c[9].parse().unwrap_or(0.0) } else { 0.0 };
+        pos.push(Vec3::new(px, py, pz));
+        vel.push(Vec3::new(vx, vy, vz));
+        charges.push(q);
+    }
+    if pos.len() != n {
+        return Err(format!("expected {n} atoms, got {}", pos.len()));
+    }
+    let sys = System::from_state(pos, vel, params);
+    Ok((sys, charges))
+}
+
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut cfg = Config::defaults();
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if flag == "--validate" {
+            cfg.validate = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        let val = args[i + 1].as_str();
+        match flag {
+            "--water" => cfg.water = Some(WaterModel::from_name(val).ok_or_else(|| format!("unknown --water: {val}"))?),
+            "--molecules-side" => cfg.molecules_side = val.parse().map_err(|_| "bad --molecules-side")?,
+            "--cells" => cfg.cells = val.parse().map_err(|_| "bad --cells")?,
+            "--density" => { cfg.density = val.parse().map_err(|_| "bad --density")?; cfg.density_set = true; }
+            "--temp" => { cfg.temperature = val.parse().map_err(|_| "bad --temp")?; cfg.temp_set = true; }
+            "--dt" => { cfg.dt = val.parse().map_err(|_| "bad --dt")?; cfg.dt_set = true; }
+            "--cutoff" => { cfg.cutoff = val.parse().map_err(|_| "bad --cutoff")?; cfg.cutoff_set = true; }
+            "--equil" => cfg.equil_steps = val.parse().map_err(|_| "bad --equil")?,
+            "--steps" => cfg.prod_steps = val.parse().map_err(|_| "bad --steps")?,
+            "--tau" => { cfg.tau = val.parse().map_err(|_| "bad --tau")?; cfg.tau_set = true; }
+            "--print-every" => cfg.print_every = val.parse().map_err(|_| "bad --print-every")?,
+            "--load-state" => cfg.load_state = Some(val.to_string()),
+            "--spv-dir" => cfg.spv_dir = PathBuf::from(val),
+            "--skin" => { cfg.skin = val.parse().map_err(|_| "bad --skin")?; cfg.skin_set = true; }
+            "--nstlist" => cfg.nstlist = val.parse().map_err(|_| "bad --nstlist")?,
+            "--batch" => cfg.batch_steps = val.parse().map_err(|_| "bad --batch")?,
+            "--seed" => cfg.seed = val.parse().map_err(|_| "bad --seed")?,
+            "--charge" => cfg.charge = val.parse().map_err(|_| "bad --charge")?,
+            "--coulomb-const" => { cfg.coulomb_const = val.parse().map_err(|_| "bad --coulomb-const")?; cfg.coulomb_const_set = true; }
+            "--pme-alpha" => cfg.pme_alpha = Some(val.parse().map_err(|_| "bad --pme-alpha")?),
+            "--pme-grid" => cfg.pme_grid = Some(val.parse().map_err(|_| "bad --pme-grid")?),
+            "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| "bad --pme-rtol")?,
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 2;
+    }
+    if let Some(model) = cfg.water {
+        let spec = model.spec();
+        if !cfg.density_set { cfg.density = 0.997; }
+        if !cfg.temp_set { cfg.temperature = 300.0; }
+        if !cfg.cutoff_set { cfg.cutoff = 0.9; }
+        if !cfg.dt_set { cfg.dt = if spec.rigid { 0.002 } else { 0.0005 }; }
+        if !cfg.tau_set { cfg.tau = 0.1; }
+        if !cfg.skin_set { cfg.skin = 0.12; }
+        if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
+    }
+    if cfg.print_every == 0 { cfg.print_every = 1; }
+    Ok(cfg)
+}
+
+fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64) {
+    println!(
+        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e}",
+        ke = m.kinetic_energy,
+        pe = m.potential_energy,
+        etot = m.total_energy,
+        temp = m.temperature,
+        press = m.pressure,
+        p = p_norm,
+    );
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(2); }
+    };
+
+    let dt_override = if cfg.dt_set { Some(cfg.dt) } else { None };
+    let (mut system, loaded_charges) = match &cfg.load_state {
+        Some(path) => load_state_file(path, dt_override).unwrap_or_else(|e| {
+            eprintln!("failed to load state '{path}': {e}"); std::process::exit(1);
+        }),
+        None => match cfg.water {
+            Some(model) => {
+                let s = System::water_box(model, cfg.molecules_side, cfg.density, cfg.temperature, cfg.dt, cfg.cutoff, cfg.seed)
+                    .unwrap_or_else(|e| { eprintln!("water_box error: {}", e.describe()); std::process::exit(1); });
+                let q = s.charges().to_vec();
+                (s, q)
+            }
+            None => {
+                let s = System::fcc_lattice(cfg.cells, cfg.density, cfg.temperature, cfg.dt, cfg.seed)
+                    .unwrap_or_else(|e| { eprintln!("fcc_lattice error: {}", e.describe()); std::process::exit(1); });
+                (s, Vec::new())
+            }
+        },
+    };
+
+    if let Some(model) = cfg.water {
+        let p = *system.params();
+        let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
+        if let Some(a) = cfg.pme_alpha { pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const); }
+        if let Some(g) = cfg.pme_grid { pme = PmeParams::new(pme.alpha, g, cfg.coulomb_const); }
+        if system.topology().is_none() {
+            let (topo, q_def) = model.build_topology(system.len() / 3, p.cutoff);
+            let q = if loaded_charges.iter().any(|&v| v != 0.0) { loaded_charges } else { q_def };
+            system.set_topology_and_pme(topo, q, pme);
+        } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() {
+            let q = system.charges().to_vec();
+            let topo = system.topology().unwrap().clone();
+            system.set_topology_and_pme(topo, q, pme);
+        }
+    } else {
+        let has_loaded_q = loaded_charges.iter().any(|&q| q != 0.0);
+        if cfg.charge != 0.0 || has_loaded_q {
+            let p = *system.params();
+            let q = if has_loaded_q { loaded_charges } else { alternating_charges(system.len(), cfg.charge) };
+            let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
+            if let Some(a) = cfg.pme_alpha { pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const); }
+            if let Some(g) = cfg.pme_grid { pme = PmeParams::new(pme.alpha, g, cfg.coulomb_const); }
+            system.set_charges_and_pme(q, pme);
+        }
+    }
+
+    for _ in 0..cfg.equil_steps {
+        let _ = system.step_velocity_verlet();
+        system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
+    }
+
+    let (cpu_pe0, cpu_vir0, cpu_f0) = if cfg.validate {
+        let (pe, vir) = system.compute_forces();
+        (pe, vir, system.forces().to_vec())
+    } else {
+        (0.0, 0.0, Vec::new())
+    };
+
+    let mut gpu = VulkanMdSystem::from_system(&system, &cfg.spv_dir, cfg.skin, cfg.nstlist, cfg.batch_steps)
+        .unwrap_or_else(|e| { eprintln!("Vulkan GPU init failed: {e}"); std::process::exit(1); });
+
+    let p = *system.params();
+    println!(
+        "# Vulkan GPU MD ({}) | N={} L={:.4} rc={:.3} dt={} skin={:.3} nstlist={} batch={}",
+        gpu.device_name(), system.len(), p.box_len, p.cutoff, p.dt, cfg.skin, cfg.nstlist, cfg.batch_steps
+    );
+
+    let m0 = gpu.metrics();
+    if cfg.validate {
+        let gf0 = gpu.forces();
+        let mut sq_err = 0.0_f64;
+        let mut sq_ref = 0.0_f64;
+        for i in 0..system.len() {
+            let d = gf0[i] - cpu_f0[i];
+            sq_err += d.norm_sq();
+            sq_ref += cpu_f0[i].norm_sq();
+        }
+        let f_rel_rms = (sq_err / sq_ref.max(1e-30)).sqrt();
+        let pe_rel = (m0.potential_energy - cpu_pe0).abs() / cpu_pe0.abs().max(1.0);
+        let vir_rel = (m0.virial - cpu_vir0).abs() / cpu_vir0.abs().max(1.0);
+        println!(
+            "# VALIDATE step-0 vs CPU f64: PE_gpu={:.6} PE_cpu={:.6} (rel={:.3e}) vir_rel={:.3e} force_rel_rms={:.3e}",
+            m0.potential_energy, cpu_pe0, pe_rel, vir_rel, f_rel_rms
+        );
+    }
+
+    print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm());
+    let e0 = m0.total_energy;
+    let t_start = Instant::now();
+    let mut done = 0usize;
+    let mut m_last = m0;
+    let mut max_abs_de = 0.0_f64;
+    while done < cfg.prod_steps {
+        let chunk = (cfg.prod_steps - done).min(cfg.print_every);
+        m_last = gpu.run_nve(chunk).unwrap_or_else(|e| {
+            eprintln!("Vulkan GPU run_nve failed: {e}"); std::process::exit(1);
+        });
+        done += chunk;
+        let de = (m_last.total_energy - e0).abs();
+        if de > max_abs_de { max_abs_de = de; }
+        print_row("NVE", done, (done as f64) * p.dt, m_last, gpu.total_momentum().norm());
+    }
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+
+    if cfg.validate {
+        if let Some(model) = cfg.water {
+            let spec = model.spec();
+            if spec.rigid {
+                let pos = gpu.positions();
+                let mut max_oh = 0.0_f64;
+                let mut max_hh = 0.0_f64;
+                for m in 0..(system.len() / 3) {
+                    let (io, i1, i2) = (3 * m, 3 * m + 1, 3 * m + 2);
+                    max_oh = max_oh.max(((pos[i1] - pos[io]).min_image(p.box_len).norm() - spec.r_oh).abs());
+                    max_oh = max_oh.max(((pos[i2] - pos[io]).min_image(p.box_len).norm() - spec.r_oh).abs());
+                    max_hh = max_hh.max(((pos[i2] - pos[i1]).min_image(p.box_len).norm() - spec.d_hh).abs());
+                }
+                println!("# VALIDATE SETTLE geometry: max|dOH-r0|={max_oh:.3e} nm max|dHH-d0|={max_hh:.3e} nm");
+            }
+        }
+    }
+
+    if cfg.prod_steps > 0 {
+        let rel_drift = max_abs_de / e0.abs().max(1.0);
+        println!();
+        println!(
+            "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+            cfg.prod_steps,
+            m_last.kinetic_energy,
+            m_last.potential_energy,
+            m_last.temperature,
+            m_last.pressure,
+            rel_drift,
+            gpu.total_momentum().norm(),
+            elapsed_s,
+        );
+    }
+}

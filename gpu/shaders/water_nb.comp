@@ -1,0 +1,165 @@
+#version 450
+// 4 subgroups of 32 consecutive molecules per workgroup (128 threads total):
+// - 32 consecutive molecules along X -> 100% stride-1 coalesced nlist_idx reads!
+// - 4 parallel neighbor-strided lanes along Y -> 4x occupancy on 1k-8k waters!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
+layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
+layout(std430, set = 0, binding = 10) readonly buffer NlistCount { uint nlist_count[]; };
+layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint nlist_idx[]; };
+
+layout(push_constant) uniform PC {
+    uint n_mol;
+    uint n_mol_pad;
+    uint flags; // bit2: compute_energy, bit3: add_vir
+    float box_len;
+    float inv_box_len;
+    float rc2;
+    float r2_oo_max;
+    float c6;
+    float c12;
+    float e6;
+    float e12;
+    float vshift;
+    float qq_oo;
+    float qq_oh;
+    float qq_hh;
+    float alpha;
+    float alpha2_div16;
+    float alpha3;
+} pc;
+
+shared vec4 s_fo[4][32];  // xyz = fo, w = pe
+shared vec4 s_fh1[4][32]; // xyz = fh1, w = vir
+shared vec3 s_fh2[4][32];
+
+float ewald_fcorr(float v) {
+    float v2 = v * v;
+    float v4 = v2 * v2;
+    float p01 = fma(0.24512704, v, 0.7522574);
+    float p23 = fma(4.141027, v, 4.1262064);
+    float p45 = fma(-0.31777468, v, 2.8874264);
+    float num = fma(p45, v4, fma(p23, v2, p01));
+    float q01 = fma(9.926963, v, 1.0);
+    float q23 = fma(130.25385, v, 45.869965);
+    float q45 = fma(338.7157, v, 231.62735);
+    float den = fma(q45, v4, fma(q23, v2, q01));
+    return num / den;
+}
+
+float ewald_ecorr(float v) {
+    float num = fma(fma(fma(fma(fma(2.070915, v, 18.87232), v, 16.389282), v, 13.685803), v, 3.1391468), v, 1.128379);
+    float den = fma(fma(fma(fma(fma(39.299145, v, 79.675476), v, 63.24114), v, 29.812336), v, 8.115295), v, 1.0);
+    return num / den;
+}
+
+void eval_coul(vec3 dr, float qq, bool calc_e, inout vec3 f, inout float pe, inout float vir) {
+    float r2 = dot(dr, dr);
+    if (r2 < pc.rc2) {
+        float inv_r = inversesqrt(r2);
+        float inv_r2 = inv_r * inv_r;
+        float v = min(r2 * pc.alpha2_div16, 1.0);
+        float fc = fma(-pc.alpha3, ewald_fcorr(v), inv_r * inv_r2);
+        float fs = qq * fc;
+        f += dr * fs;
+        if (calc_e) {
+            pe += qq * fma(-pc.alpha, ewald_ecorr(v), inv_r);
+            vir += fs * r2;
+        }
+    }
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint s = gl_WorkGroupID.x * 32u + lx;
+
+    vec3 fo = vec3(0.0);
+    vec3 fh1 = vec3(0.0);
+    vec3 fh2 = vec3(0.0);
+    float pe = 0.0;
+    float vir = 0.0;
+
+    bool valid = s < pc.n_mol;
+    bool calc_e = (pc.flags & 4u) != 0u;
+    bool add_vir = (pc.flags & 8u) != 0u;
+
+    if (valid) {
+        uint bi = 3u * s;
+        vec3 oi = sorted_pos_q[bi].xyz;
+        vec3 h1i = sorted_pos_q[bi + 1u].xyz;
+        vec3 h2i = sorted_pos_q[bi + 2u].xyz;
+
+        uint cnt = nlist_count[s];
+        for (uint k = ly; k < cnt; k += 4u) {
+            uint mj = nlist_idx[k * pc.n_mol_pad + s];
+            uint bj = 3u * mj;
+            vec3 oj = sorted_pos_q[bj].xyz;
+
+            vec3 droo = oi - oj;
+            vec3 shift = -pc.box_len * round(droo * pc.inv_box_len);
+            droo += shift;
+            float r2_oo = dot(droo, droo);
+            if (r2_oo >= pc.r2_oo_max) continue;
+
+            if (r2_oo < pc.rc2) {
+                float inv_r = inversesqrt(r2_oo);
+                float inv_r2 = inv_r * inv_r;
+                float v = min(r2_oo * pc.alpha2_div16, 1.0);
+                float fc = fma(-pc.alpha3, ewald_fcorr(v), inv_r * inv_r2);
+                float fs_c = pc.qq_oo * fc;
+                float inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                float w_lj = inv_r6 * fma(pc.c12, inv_r6, -pc.c6);
+                float fs = fs_c + w_lj * inv_r2;
+                fo += droo * fs;
+                if (calc_e) {
+                    pe += pc.qq_oo * fma(-pc.alpha, ewald_ecorr(v), inv_r)
+                        + fma(inv_r6, fma(pc.e12, inv_r6, -pc.e6), -pc.vshift);
+                    vir += fs_c * r2_oo + w_lj;
+                }
+            }
+
+            vec3 h1j = sorted_pos_q[bj + 1u].xyz;
+            vec3 h2j = sorted_pos_q[bj + 2u].xyz;
+
+            eval_coul((oi - h1j) + shift, pc.qq_oh, calc_e, fo, pe, vir);
+            eval_coul((oi - h2j) + shift, pc.qq_oh, calc_e, fo, pe, vir);
+
+            eval_coul((h1i - oj) + shift, pc.qq_oh, calc_e, fh1, pe, vir);
+            eval_coul((h1i - h1j) + shift, pc.qq_hh, calc_e, fh1, pe, vir);
+            eval_coul((h1i - h2j) + shift, pc.qq_hh, calc_e, fh1, pe, vir);
+
+            eval_coul((h2i - oj) + shift, pc.qq_oh, calc_e, fh2, pe, vir);
+            eval_coul((h2i - h1j) + shift, pc.qq_hh, calc_e, fh2, pe, vir);
+            eval_coul((h2i - h2j) + shift, pc.qq_hh, calc_e, fh2, pe, vir);
+        }
+    }
+
+    s_fo[ly][lx] = vec4(fo, pe);
+    s_fh1[ly][lx] = vec4(fh1, vir);
+    s_fh2[ly][lx] = fh2;
+    barrier();
+
+    if (ly == 0u && valid) {
+        vec4 fo_sum = s_fo[0][lx] + s_fo[1][lx] + s_fo[2][lx] + s_fo[3][lx];
+        vec4 fh1_sum = s_fh1[0][lx] + s_fh1[1][lx] + s_fh1[2][lx] + s_fh1[3][lx];
+        vec3 fh2_sum = s_fh2[0][lx] + s_fh2[1][lx] + s_fh2[2][lx] + s_fh2[3][lx];
+        uint orig_m = sorted_meta[s].x;
+        uint io = 3u * orig_m;
+        force_pe[io] = vec4(fo_sum.xyz, 0.5 * fo_sum.w);
+        force_pe[io + 1u] = vec4(fh1_sum.xyz, 0.0);
+        force_pe[io + 2u] = vec4(fh2_sum, 0.0);
+        if (calc_e) {
+            if (add_vir) {
+                old_pos_vir[io].w += 0.5 * fh1_sum.w;
+            } else {
+                old_pos_vir[io].w = 0.5 * fh1_sum.w;
+                old_pos_vir[io + 1u].w = 0.0;
+                old_pos_vir[io + 2u].w = 0.0;
+            }
+        }
+    }
+}

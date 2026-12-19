@@ -1,0 +1,95 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 2) buffer ForcePe { vec4 force_pe[]; };
+layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { vec2 pme_fft_a[]; };
+
+layout(push_constant) uniform PC {
+    uint n_atoms;
+    uint k_grid;
+    float inv_box_len;
+    float scale; // K / L
+} pc;
+
+void bspline4_wd(float f, out float w[4], out float dw[4]) {
+    float om = 1.0 - f;
+    float f2 = f * f;
+    float om2 = om * om;
+    const float inv6 = 1.0 / 6.0;
+    w[0] = inv6 * om2 * om;
+    w[1] = inv6 * (3.0 * f2 * f - 6.0 * f2 + 4.0);
+    w[2] = inv6 * (-3.0 * f2 * f + 3.0 * f2 + 3.0 * f + 1.0);
+    w[3] = inv6 * f2 * f;
+    dw[0] = -0.5 * om2;
+    dw[1] = 1.5 * f2 - 2.0 * f;
+    dw[2] = -1.5 * f2 + f + 0.5;
+    dw[3] = 0.5 * f2;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_atoms) return;
+
+    vec4 pq = pos_q[i];
+    float q = pq.w;
+    if (q == 0.0) return;
+
+    uint K = pc.k_grid;
+    float kf = float(K);
+    vec3 s = pq.xyz * pc.inv_box_len;
+    vec3 u = (s - floor(s)) * kf;
+    vec3 i0f = min(floor(u), vec3(kf - 1.0));
+    vec3 f = u - i0f;
+
+    uint ix0 = uint(i0f.x);
+    uint iy0 = uint(i0f.y);
+    uint iz0 = uint(i0f.z);
+
+    float wx[4], wy[4], wz[4];
+    float dwx[4], dwy[4], dwz[4];
+    bspline4_wd(f.x, wx, dwx);
+    bspline4_wd(f.y, wy, dwy);
+    bspline4_wd(f.z, wz, dwz);
+
+    uint iz_idx[4];
+    for (uint c = 0u; c < 4u; c++) {
+        uint iz = iz0 + c;
+        iz_idx[c] = (iz < K) ? iz : (iz - K);
+    }
+
+    vec4 wzv = vec4(wz[0], wz[1], wz[2], wz[3]);
+    vec4 dwzv = vec4(dwz[0], dwz[1], dwz[2], dwz[3]);
+
+    vec4 fxv = vec4(0.0);
+    vec4 fyv = vec4(0.0);
+    vec4 fzv = vec4(0.0);
+
+    for (uint a = 0u; a < 4u; a++) {
+        uint ix = ix0 + a;
+        if (ix >= K) ix -= K;
+        uint ox = ix * K;
+        vec4 s_a = vec4(0.0);
+        vec4 d_a = vec4(0.0);
+        for (uint b = 0u; b < 4u; b++) {
+            uint iy = iy0 + b;
+            if (iy >= K) iy -= K;
+            uint oxy = (ox + iy) * K;
+            vec4 pv = vec4(
+                pme_fft_a[oxy + iz_idx[0]].x,
+                pme_fft_a[oxy + iz_idx[1]].x,
+                pme_fft_a[oxy + iz_idx[2]].x,
+                pme_fft_a[oxy + iz_idx[3]].x
+            );
+            s_a += wy[b] * pv;
+            d_a += dwy[b] * pv;
+        }
+        fxv += dwx[a] * s_a;
+        fyv += wx[a] * d_a;
+        fzv += wx[a] * s_a;
+    }
+
+    float fac = -q * pc.scale;
+    vec3 df = vec3(dot(fxv, wzv), dot(fyv, wzv), dot(fzv, dwzv)) * fac;
+    force_pe[i].xyz += df;
+}
