@@ -1,0 +1,11 @@
+#!/bin/sh
+# The hook operates the local CI suite before `git push`.
+# Install: git config core.hooksPath scripts/hooks
+# Skip one time: git push --no-verify
+# Omit the GROMACS stage: RATTLE_SKIP_GROMACS=1 git push
+set -e
+cd "$(git rev-parse --show-toplevel)"
+if [ "${RATTLE_SKIP_GROMACS:-0}" = "1" ]; then
+  exec python3 scripts/run_ci_local.py --skip-gromacs
+fi
+exec python3 scripts/run_ci_local.py

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""The script operates the full GitHub CI suite locally before you push the code.
+
+The runner does three stages in sequence:
+1. The script operates standard checks (`style`, `typecheck`, `consistency`, `test`, `energy`) with `python3 -S`.
+2. The script operates ASD-STE100 validation on all prose with `ste_check.py`.
+3. The script operates energy drift and speed checks against GROMACS with `ci_gromacs_gate.py`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_ste_python() -> str:
+    """The function finds a Python binary with the `ste100` module."""
+    candidates = [
+        os.environ.get("STE_PYTHON"),
+        "/tmp/ste-venv/bin/python",
+        *sorted(glob.glob(os.path.expanduser("~/.gemini/antigravity-cli/brain/*/scratch/ste-env/bin/python"))),
+        sys.executable,
+    ]
+    for cand in candidates:
+        if not cand or not os.path.exists(cand):
+            continue
+        res = subprocess.run([cand, "-c", "import ste100"], capture_output=True)
+        if res.returncode == 0:
+            return cand
+    raise RuntimeError("Python environment with ste100 not found; set STE_PYTHON")
+
+
+def find_gmx_bin() -> str:
+    """The function finds a local GROMACS binary."""
+    candidates = [
+        os.environ.get("GMX_BIN"),
+        shutil.which("gmx"),
+        "/tmp/gmx-env/bin/gmx",
+        *sorted(glob.glob(os.path.expanduser("~/.gemini/antigravity-cli/brain/*/scratch/md-env/bin/gmx"))),
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    raise RuntimeError("GROMACS binary not found; set GMX_BIN")
+
+
+def main() -> None:
+    """The function operates all local CI stages before you push the code."""
+    parser = argparse.ArgumentParser(description="Operate the full CI suite locally.")
+    parser.add_argument("--reps", type=int, default=3, help="GROMACS speed repetitions")
+    parser.add_argument("--threads", type=int, default=0, help="Thread count for GROMACS checks")
+    parser.add_argument("--skip-gromacs", action="store_true", help="Omit the GROMACS benchmark stage")
+    args = parser.parse_args()
+
+    print("=== [1/3] ci_check.py --check all (stdlib-only python3 -S) ===", flush=True)
+    subprocess.run(
+        [sys.executable, "-S", os.path.join(SCRIPTS, "ci_check.py"), "--check", "all"],
+        cwd=ROOT,
+        check=True,
+    )
+
+    print("\n=== [2/3] ASD-STE100 prose validation ===", flush=True)
+    ste_py = find_ste_python()
+    subprocess.run(
+        [ste_py, os.path.join(SCRIPTS, "ste_check.py"), "--fail-on", "error", "--summary-only"],
+        cwd=ROOT,
+        check=True,
+    )
+
+    if not args.skip_gromacs:
+        print("\n=== [3/3] GROMACS energy-drift and speed gate ===", flush=True)
+        env = dict(os.environ, GMX_BIN=find_gmx_bin())
+        cmd = [
+            sys.executable,
+            "-S",
+            os.path.join(SCRIPTS, "ci_gromacs_gate.py"),
+            "--reps",
+            str(args.reps),
+        ]
+        if args.threads > 0:
+            cmd.extend(["--threads", str(args.threads)])
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+
+    print("\nALL LOCAL CI CHECKS PASSED!", flush=True)
+
+
+if __name__ == "__main__":
+    main()
