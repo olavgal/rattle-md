@@ -12,6 +12,7 @@ The script does five checks:
 
 import argparse
 import glob
+import ast
 import math
 import os
 import py_compile
@@ -43,6 +44,19 @@ def run(cmd, *, cwd=None, check=True, capture=False):
     return subprocess.run(cmd, cwd=cwd, check=check, capture_output=capture, text=True)
 
 
+def load_avx2_simd_shim() -> str:
+    """The function reads `AVX2_SIMD_OPS_SHIM` from `benchmarks/bench_supercritical_4000.py` with standard Python only."""
+    shim_path = os.path.join(BENCH_DIR, "bench_supercritical_4000.py")
+    tree = ast.parse(open(shim_path, encoding="utf-8").read(), filename=shim_path)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "AVX2_SIMD_OPS_SHIM":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value
+    raise RuntimeError(f"AVX2_SIMD_OPS_SHIM not found in {shim_path}")
+
+
 def stage_rust_sources(build_dir: str, *, use_real_simd: bool) -> tuple[str, str]:
     """Write clean `.rs` files from `.rt` sources into `build_dir`."""
     md_src = os.path.join(build_dir, "md", "src")
@@ -62,10 +76,8 @@ def stage_rust_sources(build_dir: str, *, use_real_simd: bool) -> tuple[str, str
             f.write(code)
 
     if not use_real_simd:
-        from bench_supercritical_4000 import AVX2_SIMD_OPS_SHIM
-
         with open(os.path.join(md_src, "simd_ops.rs"), "w", encoding="utf-8") as f:
-            f.write(AVX2_SIMD_OPS_SHIM)
+            f.write(load_avx2_simd_shim())
 
     with open(os.path.join(ROOT, "sim", "src", "main.rt"), encoding="utf-8") as f:
         code = strip_rattle(f.read())
@@ -686,10 +698,10 @@ def check_simd_shim_parity() -> list[str]:
     """Make sure `md/src/simd_ops.rt` and `AVX2_SIMD_OPS_SHIM` have the same public API."""
     errors: list[str] = []
     real_src = open(os.path.join(ROOT, "md", "src", "simd_ops.rt"), encoding="utf-8").read()
-    from bench_supercritical_4000 import AVX2_SIMD_OPS_SHIM
+    shim_src = load_avx2_simd_shim()
 
     s_real, m_real = parse_simd_api(real_src)
-    s_shim, m_shim = parse_simd_api(AVX2_SIMD_OPS_SHIM)
+    s_shim, m_shim = parse_simd_api(shim_src)
     if s_real != s_shim:
         errors.append(f"SIMD struct mismatch: simd_ops.rt={sorted(s_real)} vs shim={sorted(s_shim)}")
     for sname in sorted(s_real | s_shim):

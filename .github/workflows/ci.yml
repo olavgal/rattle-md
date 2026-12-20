@@ -111,11 +111,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install GROMACS
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gromacs
+      - name: Install GROMACS via micromamba (conda-forge)
+        run: |
+          curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C /tmp bin/micromamba
+          /tmp/bin/micromamba create -y -p /tmp/gmx-env -c conda-forge gromacs
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run GROMACS energy-drift and speed gate
+        env:
+          GMX_BIN: /tmp/gmx-env/bin/gmx
         run: python3 scripts/ci_gromacs_gate.py --reps 3
