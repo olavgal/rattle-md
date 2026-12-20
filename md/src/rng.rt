@@ -11,12 +11,14 @@ pub struct Rng {
 }
 
 impl Rng {
+    #[total]
     pub const fn new(seed: u64) -> Rng {
         let s = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
         Rng { state: s }
     }
 
     /// Generates the next pseudo-random `u64` using SplitMix64.
+    #[total]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
@@ -26,12 +28,14 @@ impl Rng {
     }
 
     /// Returns a uniform `f64` strictly inside `(0, 1]` using 53 bits of precision.
+    #[total]
     pub fn next_unit_open_zero(&mut self) -> f64 {
         let bits = (self.next_u64() >> 11).wrapping_add(1);
         (bits as f64) * (1.0 / 9_007_199_254_740_992.0)
     }
 
     /// Returns a standard normal `N(0, 1)` variate via the Box-Muller transform.
+    #[total]
     pub fn next_normal(&mut self) -> f64 {
         let u1 = self.next_unit_open_zero();
         let u2 = self.next_unit_open_zero();

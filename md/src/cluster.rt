@@ -23,7 +23,7 @@ use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, settle_positions_one,
-    settle_velocities_one, SettleParams, Topology,
+    settle_velocities_one, Topology,
 };
 use crate::vec3::{Vec3, ZERO};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -709,9 +709,12 @@ impl ClusterSystemF32 {
                             let oid = self.tmp_id[a];
                             self.orig_id.push(oid);
                             self.atom_slot[oid] = jc_idx * 8 + k8;
-                            if x < iminx { iminx = x; } if x > imaxx { imaxx = x; }
-                            if y < iminy { iminy = y; } if y > imaxy { imaxy = y; }
-                            if z < iminz { iminz = z; } if z > imaxz { imaxz = z; }
+                            if x < iminx { iminx = x; }
+                            if x > imaxx { imaxx = x; }
+                            if y < iminy { iminy = y; }
+                            if y > imaxy { imaxy = y; }
+                            if z < iminz { iminz = z; }
+                            if z > imaxz { imaxz = z; }
                         } else {
                             let dc = -1.0e4_f32 - (dummy_seq as f32) * 50.0;
                             dummy_seq += 1;
@@ -722,9 +725,12 @@ impl ClusterSystemF32 {
                     self.i_min_x.push(iminx); self.i_max_x.push(imaxx);
                     self.i_min_y.push(iminy); self.i_max_y.push(imaxy);
                     self.i_min_z.push(iminz); self.i_max_z.push(imaxz);
-                    if iminx < jminx { jminx = iminx; } if imaxx > jmaxx { jmaxx = imaxx; }
-                    if iminy < jminy { jminy = iminy; } if imaxy > jmaxy { jmaxy = imaxy; }
-                    if iminz < jminz { jminz = iminz; } if imaxz > jmaxz { jmaxz = imaxz; }
+                    if iminx < jminx { jminx = iminx; }
+                    if imaxx > jmaxx { jmaxx = imaxx; }
+                    if iminy < jminy { jminy = iminy; }
+                    if imaxy > jmaxy { jmaxy = imaxy; }
+                    if iminz < jminz { jminz = iminz; }
+                    if imaxz > jmaxz { jmaxz = imaxz; }
                 }
                 self.x.push(F32x8(bx)); self.y.push(F32x8(by)); self.z.push(F32x8(bz));
                 self.vx.push(F32x8(bvx)); self.vy.push(F32x8(bvy)); self.vz.push(F32x8(bvz));
@@ -4114,7 +4120,6 @@ impl ClusterSystemF32 {
         let mut pme_k = 0usize;
         let mut pme_grp = 1usize;
         let mut pme_n_grp = 0usize;
-        let mut pme_grid_len = 0usize;
         let mut pme_plane_len = 0usize;
         let mut pme_slab_len = 0usize;
         let mut fft_scratches: Vec<RwLock<PmeWorkerScratchF32>> = Vec::new();
@@ -4127,7 +4132,7 @@ impl ClusterSystemF32 {
             pme_k = pme.k();
             pme_grp = if pme_k >= 40 { 4 } else { 2 };
             pme_n_grp = (pme_k + pme_grp - 1) / pme_grp;
-            pme_grid_len = pme.grid_len();
+            let pme_grid_len = pme.grid_len();
             pme_plane_len = pme.plane_len();
             pme_slab_len = pme.slab_real_len();
             for _ in 0..nt {
@@ -5164,9 +5169,12 @@ impl ClusterSystemF64 {
                         let oid = self.tmp_id[a];
                         self.orig_id.push(oid);
                         self.atom_slot[oid] = c_idx * 4 + lane;
-                        if x < mn_x { mn_x = x; } if x > mx_x { mx_x = x; }
-                        if y < mn_y { mn_y = y; } if y > mx_y { mx_y = y; }
-                        if z < mn_z { mn_z = z; } if z > mx_z { mx_z = z; }
+                        if x < mn_x { mn_x = x; }
+                        if x > mx_x { mx_x = x; }
+                        if y < mn_y { mn_y = y; }
+                        if y > mx_y { mx_y = y; }
+                        if z < mn_z { mn_z = z; }
+                        if z > mx_z { mx_z = z; }
                     } else {
                         let dc = -1.0e5 - (dummy_seq as f64) * 50.0;
                         dummy_seq += 1;

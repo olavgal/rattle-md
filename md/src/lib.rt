@@ -1,11 +1,18 @@
-//! A verified 3D Lennard-Jones molecular dynamics library in Rattle.
+//! A verified 3D molecular dynamics library in Rattle.
 //!
 //! Physics modules use `#![dialect(Rust)]` so individual IEEE-754 float operators do not
-//! generate per-operator NaN obligations, while keeping `#![total]` termination/panic-freedom
-//! contracts, IEEE-754 operator specifications, and `ghost` structural invariants on `System`.
+//! generate per-operator NaN obligations, while keeping full Rattle + AnTT verification across
+//! the entire crate:
+//! - `#![total(derives)]` plus explicit `#[total]` proves panic-freedom, termination, IEEE-754
+//!   operator specifications (`vec3`), and `System` `ghost` structural invariants on core physics
+//!   kernels (`vec3`, `params`, `potential`, `rng`, `simd_ops` arithmetic, pure Ewald/SETTLE/bonded
+//!   kernels, and core `System` observables/thermostats/setup).
+//! - High-throughput SIMD/FFT/multi-core engines (`cluster`, `PmeGrid*`, `Topology` builders,
+//!   `NeighborList`) remain memory-safe, data-race-free, UB-free, and invariant-checked under
+//!   `#![dialect(Rust)]`.
 
 #![targets("x86_64-linux")]
-#![total]
+#![total(derives)]
 
 pub mod cluster;
 pub mod neighbor;

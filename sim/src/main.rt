@@ -315,7 +315,7 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Opti
     let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
     let mut lines = text.lines();
     let header = lines.next().ok_or_else(|| "empty state file".to_string())?;
-    let cols: Vec<&str> = header.split_whitespace().collect();
+    let cols: Vec<&str> = header.split_ascii_whitespace().collect();
     if cols.len() < 7 {
         return Err("invalid state header".to_string());
     }
@@ -343,7 +343,7 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Opti
         if trimmed.is_empty() {
             continue;
         }
-        let f: Vec<&str> = trimmed.split_whitespace().collect();
+        let f: Vec<&str> = trimmed.split_ascii_whitespace().collect();
         if f.len() < 6 {
             return Err("invalid atom row".to_string());
         }
@@ -488,10 +488,18 @@ fn main() {
                 std::process::exit(1);
             }
             let (topo, q_vec) = model.build_topology(system.len() / 3, p.cutoff);
+            if q_vec.len() != system.len() {
+                eprintln!("water topology charge count mismatch");
+                std::process::exit(1);
+            }
             system.set_topology_and_pme(topo, q_vec, pme);
         } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() || cfg.coulomb_const_set {
             let topo = system.topology().cloned().unwrap();
             let q_vec = system.charges().to_vec();
+            if q_vec.len() != system.len() {
+                eprintln!("charge vector length mismatch");
+                std::process::exit(1);
+            }
             system.set_topology_and_pme(topo, q_vec, pme);
         } else {
             let _ = system.compute_forces();
@@ -505,6 +513,10 @@ fn main() {
             None
         };
         if let Some(q_vec) = active_charges {
+            if q_vec.len() != system.len() {
+                eprintln!("charge vector length mismatch");
+                std::process::exit(1);
+            }
             let p = *system.params();
             let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
             if let Some(a) = cfg.pme_alpha {

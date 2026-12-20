@@ -1,4 +1,4 @@
--- Loop invariants and termination measures for `md::system::System`.
+-- Loop invariants and termination measures for `md::system`.
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
@@ -7,15 +7,21 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use length, ◌≡◌
 use Rattle.md.crate.given
 
+abbrev pub system-alternating_charges {𝓁} : given.system-alternating_charges-given {𝓁, _}
+system-alternating_charges = record {
+  gen_q = λ now. (now.i ≤ now.args.n) × (length now.q ≡ now.i);
+  gen_q-measure = λ now. now.args.n - now.i;
+}
+
 abbrev pub system-impl-System-from_state {𝓁} : given.system-impl-System-from_state-given {𝓁, _}
 system-impl-System-from_state = record {
   init_f = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.args.positions)
       × (length now.forces ≡ now.i)
+      × (length now.charges ≡ now.i)
       × (length now.atom_energy ≡ now.i)
       × (length now.atom_virial ≡ now.i);
-  init_f-measure = λ now. now.n - now.i;
 }
 
 abbrev pub system-impl-System-fcc_lattice {𝓁} : given.system-impl-System-fcc_lattice-given {𝓁, _}
@@ -25,7 +31,6 @@ system-impl-System-fcc_lattice = record {
       (now.ix ≤ c)
       × (length now.positions ≡ 4 * now.ix * c * c)
       × (length now.velocities ≡ length now.positions);
-  cell_x-measure = λ now. now.args.cells_per_side - now.ix;
 
   cell_y = λ now.
       let c = now.args.cells_per_side in
@@ -33,7 +38,6 @@ system-impl-System-fcc_lattice = record {
       × (now.iy ≤ c)
       × (length now.positions ≡ 4 * (now.ix * c + now.iy) * c)
       × (length now.velocities ≡ length now.positions);
-  cell_y-measure = λ now. now.args.cells_per_side - now.iy;
 
   cell_z = λ now.
       let c = now.args.cells_per_side in
@@ -42,7 +46,6 @@ system-impl-System-fcc_lattice = record {
       × (now.iz ≤ c)
       × (length now.positions ≡ 4 * ((now.ix * c + now.iy) * c + now.iz))
       × (length now.velocities ≡ length now.positions);
-  cell_z-measure = λ now. now.args.cells_per_side - now.iz;
 
   basis_loop = λ now.
       let c = now.args.cells_per_side in
@@ -52,7 +55,6 @@ system-impl-System-fcc_lattice = record {
       × (now.b ≤ 4)
       × (length now.positions ≡ 4 * ((now.ix * c + now.iy) * c + now.iz) + now.b)
       × (length now.velocities ≡ length now.positions);
-  basis_loop-measure = λ now. 4 - now.b;
 }
 
 abbrev pub system-impl-System-total_momentum {𝓁} : given.system-impl-System-total_momentum-given {𝓁, _}
@@ -68,7 +70,10 @@ system-impl-System-zero_momentum = record {
       × (now.n ≡ length now.self.old.velocities)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (length now.self.old.velocities ≡ length now.self.old.positions)
-      × (length now.self.old.forces ≡ length now.self.old.positions);
+      × (length now.self.old.forces ≡ length now.self.old.positions)
+      × (length now.self.old.charges ≡ length now.self.old.positions)
+      × (length now.self.old.atom_energy ≡ length now.self.old.positions)
+      × (length now.self.old.atom_virial ≡ length now.self.old.positions);
   sum_loop-measure = λ now. now.n - now.i;
 
   sub_loop = λ now.
@@ -76,7 +81,10 @@ system-impl-System-zero_momentum = record {
       × (now.n ≡ length now.self.old.velocities)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (length now.self.old.velocities ≡ length now.self.old.positions)
-      × (length now.self.old.forces ≡ length now.self.old.positions);
+      × (length now.self.old.forces ≡ length now.self.old.positions)
+      × (length now.self.old.charges ≡ length now.self.old.positions)
+      × (length now.self.old.atom_energy ≡ length now.self.old.positions)
+      × (length now.self.old.atom_virial ≡ length now.self.old.positions);
   sub_loop-measure = λ now. now.n - now.j;
 }
 
@@ -94,7 +102,10 @@ system-impl-System-rescale_temperature = record {
       × (now.n ≡ length now.self.old.velocities)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (length now.self.old.velocities ≡ length now.self.old.positions)
-      × (length now.self.old.forces ≡ length now.self.old.positions);
+      × (length now.self.old.forces ≡ length now.self.old.positions)
+      × (length now.self.old.charges ≡ length now.self.old.positions)
+      × (length now.self.old.atom_energy ≡ length now.self.old.positions)
+      × (length now.self.old.atom_virial ≡ length now.self.old.positions);
   rescale_loop-measure = λ now. now.n - now.i;
 }
 
@@ -106,9 +117,10 @@ system-impl-System-compute_forces_neighbor_list = record {
       × (now.n ≡ length now.self.old.positions)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (now.self.old.velocities ≡ now.args.self.old.velocities)
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
       × (length now.self.old.atom_energy ≡ now.n)
       × (length now.self.old.atom_virial ≡ now.n);
-  sum_atoms-measure = λ now. now.n - now.i;
 }
 
 abbrev pub system-impl-System-compute_forces_all_pairs {𝓁} :
@@ -119,16 +131,20 @@ system-impl-System-compute_forces_all_pairs = record {
       × (now.n ≡ length now.self.old.positions)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (now.self.old.velocities ≡ now.args.self.old.velocities)
-      × (length now.self.old.forces ≡ now.n);
-  zero_f-measure = λ now. now.n - now.k;
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
 
   pair_outer = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.self.old.positions)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (now.self.old.velocities ≡ now.args.self.old.velocities)
-      × (length now.self.old.forces ≡ now.n);
-  pair_outer-measure = λ now. now.n - now.i;
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
 
   pair_inner = λ now.
       (now.i < now.n)
@@ -136,28 +152,62 @@ system-impl-System-compute_forces_all_pairs = record {
       × (now.n ≡ length now.self.old.positions)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (now.self.old.velocities ≡ now.args.self.old.velocities)
-      × (length now.self.old.forces ≡ now.n);
-  pair_inner-measure = λ now. now.n - now.j;
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
 }
 
 abbrev pub system-impl-System-step_velocity_verlet {𝓁} :
     given.system-impl-System-step_velocity_verlet-given {𝓁, _}
 system-impl-System-step_velocity_verlet = record {
+  settle_kick_drift = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.self.old.positions)
+      × (length now.self.old.positions ≡ now.n)
+      × (length now.self.old.velocities ≡ now.n)
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
+
+  settle_pos = λ now.
+      (now.n ≡ length now.args.self.old.positions)
+      × (length now.self.old.positions ≡ now.n)
+      × (length now.self.old.velocities ≡ now.n)
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
+
   kick_drift = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.args.self.old.positions)
       × (length now.self.old.positions ≡ now.n)
       × (length now.self.old.velocities ≡ now.n)
-      × (length now.self.old.forces ≡ now.n);
-  kick_drift-measure = λ now. now.n - now.i;
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
 
   second_kick = λ now.
       (now.j ≤ now.n)
       × (now.n ≡ length now.args.self.old.positions)
       × (length now.self.old.positions ≡ now.n)
       × (length now.self.old.velocities ≡ now.n)
-      × (length now.self.old.forces ≡ now.n);
-  second_kick-measure = λ now. now.n - now.j;
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
+
+  settle_vel = λ now.
+      (now.n ≡ length now.args.self.old.positions)
+      × (length now.self.old.positions ≡ now.n)
+      × (length now.self.old.velocities ≡ now.n)
+      × (length now.self.old.forces ≡ now.n)
+      × (length now.self.old.charges ≡ now.n)
+      × (length now.self.old.atom_energy ≡ now.n)
+      × (length now.self.old.atom_virial ≡ now.n);
 }
 
 abbrev pub system-impl-System-apply_berendsen_thermostat {𝓁} :
@@ -168,6 +218,9 @@ system-impl-System-apply_berendsen_thermostat = record {
       × (now.n ≡ length now.self.old.velocities)
       × (now.self.old.positions ≡ now.args.self.old.positions)
       × (length now.self.old.velocities ≡ length now.self.old.positions)
-      × (length now.self.old.forces ≡ length now.self.old.positions);
+      × (length now.self.old.forces ≡ length now.self.old.positions)
+      × (length now.self.old.charges ≡ length now.self.old.positions)
+      × (length now.self.old.atom_energy ≡ length now.self.old.positions)
+      × (length now.self.old.atom_virial ≡ length now.self.old.positions);
   thermo_loop-measure = λ now. now.n - now.i;
 }

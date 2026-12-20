@@ -17,6 +17,7 @@ pub enum ParamsError {
 }
 
 impl ParamsError {
+    #[total]
     pub fn describe(self) -> &'static str {
         match self {
             ParamsError::InvalidTimestep => "timestep dt must be finite and > 0",
@@ -26,7 +27,7 @@ impl ParamsError {
             ParamsError::InvalidSigma => "sigma must be finite and > 0",
             ParamsError::InvalidEpsilon => "epsilon must be finite and > 0",
             ParamsError::InvalidMass => "mass must be finite and > 0",
-            ParamsError::InvalidCells => "cells_per_side must be between 1 and 16",
+            ParamsError::InvalidCells => "cells_per_side must be between 1 and 32",
             ParamsError::InvalidDensity => "reduced density must be finite and > 0",
             ParamsError::InvalidTemperature => "target temperature must be finite and >= 0",
         }
@@ -52,6 +53,7 @@ pub struct SimParams {
 
 impl SimParams {
     /// Constructs validated simulation parameters.
+    #[total]
     pub fn new(
         dt: f64,
         box_len: f64,
@@ -103,6 +105,7 @@ impl SimParams {
 
     /// Standard reduced Lennard-Jones units (`sigma = 1`, `epsilon = 1`, `mass = 1`),
     /// with cutoff `min(2.5, 0.49 * box_len)`.
+    #[total]
     pub fn lj_reduced(box_len: f64, dt: f64) -> Result<SimParams, ParamsError> {
         if !(box_len.is_finite() && box_len > 0.0) {
             return Err(ParamsError::InvalidBoxLength);
@@ -113,6 +116,7 @@ impl SimParams {
     }
 
     #[inline]
+    #[total]
     pub fn volume(&self) -> f64 {
         self.box_len * self.box_len * self.box_len
     }

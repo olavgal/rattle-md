@@ -35,6 +35,7 @@ pub const ZERO_PAIR: PairEval = PairEval {
 ///
 /// Requires no `sqrt` call in the hot `O(N^2)` force loop.
 #[inline]
+#[total]
 pub fn lj_pair(dr: Vec3, params: &SimParams) -> PairEval {
     let r2_raw = dr.norm_sq();
     if r2_raw >= params.cutoff_sq {

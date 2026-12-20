@@ -21,11 +21,13 @@ pub const ZERO: Vec3 = Vec3 {
 
 impl Vec3 {
     #[inline]
+    #[total]
     pub const fn new(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3 { x, y, z }
     }
 
     #[inline]
+    #[total]
     pub fn dot(self, v: Vec3) -> f64
         ensures { Dot self v result }
     {
@@ -33,6 +35,7 @@ impl Vec3 {
     }
 
     #[inline]
+    #[total]
     pub fn cross(self, v: Vec3) -> Vec3 {
         Vec3 {
             x: self.y * v.z - self.z * v.y,
@@ -42,6 +45,7 @@ impl Vec3 {
     }
 
     #[inline]
+    #[total]
     pub fn norm_sq(self) -> f64
         ensures { Dot self self result }
     {
@@ -49,12 +53,14 @@ impl Vec3 {
     }
 
     #[inline]
+    #[total]
     pub fn norm(self) -> f64 {
         self.norm_sq().sqrt()
     }
 
     /// Wraps coordinates into the primary cubic periodic box `[0, box_len)^3`.
     #[inline]
+    #[total]
     pub fn wrap_box(self, box_len: f64) -> Vec3 {
         Vec3 {
             x: self.x - box_len * (self.x / box_len).floor(),
@@ -66,6 +72,7 @@ impl Vec3 {
     /// Applies the minimum-image convention to a displacement vector in a cubic box of side `box_len`,
     /// mapping each component into `[-box_len / 2, box_len / 2]`.
     #[inline]
+    #[total]
     pub fn min_image(self, box_len: f64) -> Vec3 {
         Vec3 {
             x: self.x - box_len * (self.x / box_len).round(),
@@ -80,6 +87,7 @@ impl Add for Vec3 {
     ghost gives = { Each Sum };
 
     #[inline]
+    #[total]
     fn add(self, v: Vec3) -> Vec3 {
         Vec3 {
             x: self.x + v.x,
@@ -94,6 +102,7 @@ impl Sub for Vec3 {
     ghost gives = { Each Difference };
 
     #[inline]
+    #[total]
     fn sub(self, v: Vec3) -> Vec3 {
         Vec3 {
             x: self.x - v.x,
@@ -108,6 +117,7 @@ impl Mul for Vec3 {
     ghost gives = { Each Product };
 
     #[inline]
+    #[total]
     fn mul(self, v: Vec3) -> Vec3 {
         Vec3 {
             x: self.x * v.x,
@@ -122,6 +132,7 @@ impl Mul<f64> for Vec3 {
     ghost gives = { By Product };
 
     #[inline]
+    #[total]
     fn mul(self, k: f64) -> Vec3 {
         Vec3 {
             x: self.x * k,
@@ -136,6 +147,7 @@ impl Div<f64> for Vec3 {
     ghost gives = { By Quotient };
 
     #[inline]
+    #[total]
     fn div(self, k: f64) -> Vec3 {
         Vec3 {
             x: self.x / k,
@@ -150,6 +162,7 @@ impl Neg for Vec3 {
     ghost gives = { λ u result. Negation u.x result.x × Negation u.y result.y × Negation u.z result.z };
 
     #[inline]
+    #[total]
     fn neg(self) -> Vec3 {
         Vec3 {
             x: -self.x,
@@ -163,6 +176,7 @@ impl AddAssign for Vec3 {
     ghost gives = { Each Sum };
 
     #[inline]
+    #[total]
     fn add_assign(&mut self, v: Vec3) {
         self.x += v.x;
         self.y += v.y;
@@ -174,6 +188,7 @@ impl SubAssign for Vec3 {
     ghost gives = { Each Difference };
 
     #[inline]
+    #[total]
     fn sub_assign(&mut self, v: Vec3) {
         self.x -= v.x;
         self.y -= v.y;

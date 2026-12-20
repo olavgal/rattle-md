@@ -72,6 +72,7 @@ pub struct SettleParams {
 }
 
 impl SettleParams {
+    #[total]
     pub fn new(d_oh: f64, d_hh: f64, m_o: f64, m_h: f64) -> SettleParams {
         let m_tot = m_o + 2.0 * m_h;
         let rc = 0.5 * d_hh;
@@ -117,6 +118,7 @@ pub struct SettleTriplet {
     pub param_idx: usize,
 }
 
+#[total]
 fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
     let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
@@ -292,16 +294,19 @@ impl Topology {
     }
 
     #[inline]
+    #[total]
     pub fn n_types(&self) -> usize {
         self.atom_types.len()
     }
 
     #[inline]
+    #[total]
     pub fn has_exclusions(&self) -> bool {
         !self.exclusions.is_empty()
     }
 
     #[inline]
+    #[total]
     pub fn has_settle(&self) -> bool {
         !self.settles.is_empty()
     }
@@ -352,6 +357,7 @@ pub fn lj_pair_typed(dr: Vec3, ti: usize, tj: usize, topo: &Topology, cutoff_sq:
 
 /// Evaluates harmonic bond `V(r) = 0.5 * kb * (r - r0)^2` for `dr = r_i - r_j`.
 #[inline]
+#[total]
 pub fn eval_bond(dr: Vec3, r0: f64, kb: f64) -> PairEval {
     let r2 = dr.norm_sq();
     let r = if r2 < MIN_R2 { MIN_R2.sqrt() } else { r2.sqrt() };
@@ -369,6 +375,7 @@ pub fn eval_bond(dr: Vec3, r0: f64, kb: f64) -> PairEval {
 /// Evaluates harmonic angle `V(theta) = 0.5 * ktheta * (theta - theta0)^2` for `i - j - k`
 /// with `u = r_i - r_j` and `v = r_k - r_j`. Returns `(f_i, f_j, f_k, energy)` (virial is 0).
 #[inline]
+#[total]
 pub fn eval_angle(u: Vec3, v: Vec3, theta0: f64, ktheta: f64) -> (Vec3, Vec3, Vec3, f64) {
     let u2 = u.norm_sq();
     let v2 = v.norm_sq();
@@ -397,6 +404,7 @@ pub fn eval_angle(u: Vec3, v: Vec3, theta0: f64, ktheta: f64) -> (Vec3, Vec3, Ve
 /// Evaluates the PME reciprocal-space exclusion subtraction for an excluded charged pair `(i, j)`:
 /// `V_excl(r) = -k_e * q_i * q_j * erf(alpha * r) / r`.
 #[inline]
+#[total]
 pub fn eval_pme_exclusion(dr: Vec3, qi_qj: f64, pme: &PmeParams) -> PairEval {
     if qi_qj == 0.0 {
         return ZERO_PAIR;
@@ -479,6 +487,7 @@ pub fn eval_bonded_and_exclusions_vec3(
 /// conserving COM and obeying the old-bond Lagrange multipliers, shifts back to the original
 /// periodic images of `H1, H2`, and returns `(rO_new, rH1_new, rH2_new, virial_times_dt2)`.
 #[inline]
+#[total]
 pub fn settle_positions_one(
     p: &SettleParams,
     r_o0: Vec3,
@@ -586,6 +595,7 @@ pub fn settle_positions_one(
 /// Returns `(v_o_new, v_h1_new, v_h2_new, w_dt)` where `w_dt / dt` is the exact
 /// periodic-invariant second half-step RATTLE constraint virial.
 #[inline]
+#[total]
 pub fn settle_velocities_one(
     p: &SettleParams,
     r_o: Vec3,
@@ -660,6 +670,7 @@ pub struct WaterSpec {
 }
 
 impl WaterModel {
+    #[total]
     pub fn from_name(s: &str) -> Option<WaterModel> {
         match s {
             "spce" | "spc/e" => Some(WaterModel::Spce),
@@ -672,6 +683,7 @@ impl WaterModel {
         }
     }
 
+    #[total]
     pub fn spec(self) -> WaterSpec {
         match self {
             WaterModel::Spce => WaterSpec {

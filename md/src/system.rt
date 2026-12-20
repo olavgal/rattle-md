@@ -14,10 +14,13 @@ use crate::topology::{
 use crate::vec3::{Vec3, ZERO};
 
 /// Generates a neutral alternating `+q_mag / -q_mag` charge vector of length `n`.
-pub fn alternating_charges(n: usize, q_mag: f64) -> Vec<f64> {
+#[total]
+pub fn alternating_charges(n: usize, q_mag: f64) -> Vec<f64>
+    ensures { length result ≡ n }
+{
     let mut q = Vec::with_capacity(n);
     let mut i = 0;
-    while i < n {
+    'gen_q: while i < n {
         q.push(if i % 2 == 0 { q_mag } else { -q_mag });
         i += 1;
     }
@@ -70,6 +73,7 @@ pub struct System {
 impl System {
     /// Number of particles in the simulation box.
     #[inline]
+    #[total]
     pub fn len(&self) -> usize
         ensures { result ≡ length self.now.positions }
     {
@@ -77,6 +81,7 @@ impl System {
     }
 
     #[inline]
+    #[total]
     pub fn is_empty(&self) -> bool
         ensures { result ≡ eqb (length self.now.positions) 0 }
     {
@@ -84,6 +89,7 @@ impl System {
     }
 
     #[inline]
+    #[total]
     pub fn positions(&self) -> &[Vec3]
         ensures { result.now ≡ self.now.positions }
     {
@@ -91,6 +97,7 @@ impl System {
     }
 
     #[inline]
+    #[total]
     pub fn velocities(&self) -> &[Vec3]
         ensures { result.now ≡ self.now.velocities }
     {
@@ -98,6 +105,7 @@ impl System {
     }
 
     #[inline]
+    #[total]
     pub fn forces(&self) -> &[Vec3]
         ensures { result.now ≡ self.now.forces }
     {
@@ -105,34 +113,45 @@ impl System {
     }
 
     #[inline]
+    #[total]
     pub fn params(&self) -> &SimParams {
         &self.params
     }
 
     #[inline]
-    pub fn charges(&self) -> &[f64] {
+    #[total]
+    pub fn charges(&self) -> &[f64]
+        ensures { result.now ≡ self.now.charges }
+    {
         &self.charges
     }
 
     #[inline]
+    #[total]
     pub fn pme_params(&self) -> Option<&PmeParams> {
         self.pme.as_ref()
     }
 
     #[inline]
+    #[total]
     pub fn topology(&self) -> Option<&Topology> {
         self.topology.as_ref()
     }
 
     #[inline]
+    #[total]
     pub fn mass_of(&self, i: usize) -> f64 {
         match self.topology.as_ref() {
-            Some(t) => t.masses[i],
+            Some(t) => match t.masses.get(i) {
+                Some(&m) => m,
+                None => self.params.mass,
+            },
             None => self.params.mass,
         }
     }
 
     #[inline]
+    #[total]
     pub fn kb(&self) -> f64 {
         match self.topology.as_ref() {
             Some(t) => t.kb,
@@ -141,17 +160,19 @@ impl System {
     }
 
     #[inline]
+    #[total]
     pub fn n_dof(&self) -> usize {
         match self.topology.as_ref() {
             Some(t) => t.n_dof,
             None => {
                 let n = self.positions.len();
-                if n > 1 { 3 * (n - 1) } else { 1 }
+                if n > 1 { 3usize.saturating_mul(n - 1) } else { 1 }
             }
         }
     }
 
     #[inline]
+    #[total]
     pub fn pressure_scale(&self) -> f64 {
         match self.topology.as_ref() {
             Some(t) => t.pressure_scale,
@@ -160,7 +181,10 @@ impl System {
     }
 
     /// Assigns molecular topology, per-atom charges, and PME parameters, re-evaluating initial forces.
-    pub fn set_topology_and_pme(&mut self, topo: Topology, charges: Vec<f64>, pme: PmeParams) {
+    pub fn set_topology_and_pme(&mut self, topo: Topology, charges: Vec<f64>, pme: PmeParams)
+        requires { length charges ≡ length self.old.positions }
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
         self.pme_grid = Some(PmeGridF64::new(self.params.box_len, pme, &charges));
         self.charges = charges;
         self.pme = Some(pme);
@@ -181,12 +205,14 @@ impl System {
 
     /// The neighbor list, or `None` if forces are computed over all pairs.
     #[inline]
+    #[total]
     pub fn neighbor_list(&self) -> Option<&NeighborList> {
         self.nlist.as_ref()
     }
 
     /// Switches to a neighbor list with this skin, or with `None` to all-pairs evaluation.
     /// A new list is built at the next force evaluation.
+    #[total]
     pub fn set_neighbor_list(&mut self, skin: Option<f64>)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
         ensures keep_pos { self.new.positions ≡ self.old.positions }
@@ -263,21 +289,25 @@ impl System {
         let s = model.spec();
         let (box_len, positions, velocities, charges, topo) =
             build_water_lattice(model, n_side, density_g_cm3, temp_k, cutoff_nm, seed);
+        if velocities.len() != positions.len() || charges.len() != positions.len() {
+            return Err(ParamsError::InvalidCells);
+        }
         let rc = cutoff_nm.min(0.49 * box_len);
         let params = SimParams::new(dt_ps, box_len, rc, s.sigma_o, s.epsilon_o, s.m_o)?;
         let pme = PmeParams::auto(box_len, rc, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2);
         let n = positions.len();
+        let grid = PmeGridF64::new(box_len, pme, &charges);
         let mut system = System {
             positions,
             velocities,
             forces: vec![ZERO; n],
-            charges: charges.clone(),
+            charges,
             atom_energy: vec![0.0; n],
             atom_virial: vec![0.0; n],
             params,
             nlist: Some(NeighborList::new((0.15 * rc).min(0.15))),
             pme: Some(pme),
-            pme_grid: Some(PmeGridF64::new(box_len, pme, &charges)),
+            pme_grid: Some(grid),
             topology: Some(topo),
             old_positions: Vec::new(),
         };
@@ -367,6 +397,7 @@ impl System {
     }
 
     /// Computes total linear momentum `P = sum_i m_i * v_i`.
+    #[total]
     pub fn total_momentum(&self) -> Vec3 {
         let n = self.velocities.len();
         let mut p = ZERO;
@@ -379,6 +410,7 @@ impl System {
     }
 
     /// Removes center-of-mass drift velocity so total momentum is zero.
+    #[total]
     pub fn zero_momentum(&mut self)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
         ensures keep_pos { self.new.positions ≡ self.old.positions }
@@ -405,6 +437,7 @@ impl System {
     }
 
     /// Computes total kinetic energy `K = 0.5 * sum_i m_i * ||v_i||^2`.
+    #[total]
     pub fn kinetic_energy(&self) -> f64 {
         let n = self.velocities.len();
         let mut sum_mv2 = 0.0;
@@ -417,6 +450,7 @@ impl System {
     }
 
     /// Computes instantaneous kinetic temperature `T = 2K / (k_B * N_dof)`.
+    #[total]
     pub fn instantaneous_temperature(&self) -> f64 {
         let n = self.velocities.len();
         if n <= 1 {
@@ -426,6 +460,7 @@ impl System {
     }
 
     /// Rescales all velocities uniformly to match `target_temp` exactly (when `N > 1` and `T > 0`).
+    #[total]
     pub fn rescale_temperature(&mut self, target_temp: f64)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
         ensures keep_pos { self.new.positions ≡ self.old.positions }
@@ -659,7 +694,7 @@ impl System {
             self.old_positions.clear();
             self.old_positions.extend_from_slice(&self.positions);
             let mut i = 0;
-            while i < n {
+            'settle_kick_drift: while i < n {
                 let half_dt_over_m = 0.5 * dt / self.mass_of(i);
                 let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
                 self.velocities[i] = v_half;
@@ -668,7 +703,7 @@ impl System {
             }
             if let Some(topo) = self.topology.as_ref() {
                 let inv_dt2 = inv_dt * inv_dt;
-                for t in &topo.settles {
+                'settle_pos: for t in &topo.settles {
                     let sp = &topo.settle_params[t.param_idx];
                     let ro1 = self.positions[t.o];
                     let rh11 = self.positions[t.h1];
@@ -714,7 +749,7 @@ impl System {
 
         if has_settle {
             if let Some(topo) = self.topology.as_ref() {
-                for t in &topo.settles {
+                'settle_vel: for t in &topo.settles {
                     let sp = &topo.settle_params[t.param_idx];
                     let (vo, vh1, vh2, w_dt) = settle_velocities_one(
                         sp,
@@ -755,6 +790,7 @@ impl System {
     }
 
     /// Applies a single step of the Berendsen weak-coupling thermostat with relaxation time `tau`.
+    #[total]
     pub fn apply_berendsen_thermostat(&mut self, target_temp: f64, tau: f64)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
         ensures keep_pos { self.new.positions ≡ self.old.positions }

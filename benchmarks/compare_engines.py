@@ -41,7 +41,7 @@ def build_rattle_md():
     os.makedirs(os.path.join(build_dir, "sim", "src"), exist_ok=True)
 
     def strip_rattle(code: str) -> str:
-        code = re.sub(r'#!?\[(targets\([^)]*\)|total|dialect\([^)]*\)|partial)\]\s*\n?', '', code)
+        code = re.sub(r'#!?\[(targets\([^)]*\)|total(?:\([^)]*\))?|dialect\([^)]*\)|partial)\]\s*\n?', '', code)
         code = re.sub(r'ghost\s*\{[^}]*\}\s*;\s*\n?', '', code)
         code = re.sub(r'ghost\s+[a-zA-Z0-9_]+\s*:\s*\{[^}]*\}\s*,?\s*\n?', '', code)
         code = re.sub(r'ghost\s+gives\s*=\s*\{[^}]*\}\s*;\s*\n?', '', code)
