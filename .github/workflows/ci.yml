@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  style:
+    name: Style, Clippy & AnTT Static Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan dev headers (for md_gpu clippy)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan-dev
+
+      - name: Setup Rust stable (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Run style, clippy, and AnTT static consistency checks
+        run: python3 scripts/ci_check.py --check style
+
+  typecheck:
+    name: Static Typecheck (Stable, Nightly SIMD, Vulkan SPIR-V)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK tools (glslc, spirv-val, libvulkan-dev)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc spirv-tools libvulkan-dev
+
+      - name: Setup Rust nightly (for real core::simd / portable_simd typecheck)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Setup Rust stable (default toolchain)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run static typecheck and shader validation
+        run: python3 scripts/ci_check.py --check typecheck
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: python3 scripts/ci_check.py --check test
+
+  energy-conservation:
+    name: NVE Energy & Momentum Conservation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run NVE energy conservation suite
+        run: python3 scripts/ci_check.py --check energy
