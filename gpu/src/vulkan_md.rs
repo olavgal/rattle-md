@@ -10,7 +10,7 @@
 use crate::vulkan_sys::*;
 use md::{PmeParams, StepMetrics, System, Vec3};
 use std::f64::consts::PI;
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
 use std::ptr;
 
@@ -85,15 +85,6 @@ struct GpuBuffer {
     memory: VkDeviceMemory,
     size: VkDeviceSize,
     mapped: *mut c_void,
-}
-
-impl GpuBuffer {
-    unsafe fn as_slice<T>(&self, count: usize) -> &[T] {
-        unsafe { std::slice::from_raw_parts(self.mapped as *const T, count) }
-    }
-    unsafe fn as_slice_mut<T>(&mut self, count: usize) -> &mut [T] {
-        unsafe { std::slice::from_raw_parts_mut(self.mapped as *mut T, count) }
-    }
 }
 
 struct ComputePipe {
@@ -282,8 +273,10 @@ pub struct VulkanMdSystem {
     desc_set: VkDescriptorSet,
     device_name: String,
 
-    // 16 SSBOs
+    // 16 SSBOs + optional host staging buffer for discrete GPUs (pure DEVICE_LOCAL VRAM)
     bufs: Vec<GpuBuffer>,
+    staging: Option<GpuBuffer>,
+    is_discrete: bool,
 
     // 14 compute pipelines
     p_cell_count: ComputePipe,
@@ -366,12 +359,27 @@ impl VulkanMdSystem {
         &self.device_name
     }
 
+    pub fn is_discrete(&self) -> bool {
+        self.is_discrete
+    }
+
     pub fn from_system(
         sys: &System,
         spv_dir: &Path,
         skin: f64,
         nstlist: usize,
         batch_steps: usize,
+    ) -> Result<VulkanMdSystem, String> {
+        Self::from_system_on_device(sys, spv_dir, skin, nstlist, batch_steps, None)
+    }
+
+    pub fn from_system_on_device(
+        sys: &System,
+        spv_dir: &Path,
+        skin: f64,
+        nstlist: usize,
+        batch_steps: usize,
+        gpu_index: Option<usize>,
     ) -> Result<VulkanMdSystem, String> {
         let n_atoms = sys.len();
         let n_pad = ((n_atoms + 127) / 128) * 128;
@@ -382,38 +390,63 @@ impl VulkanMdSystem {
 
         let topo = sys.topology();
         let is_water = topo.is_some();
-        let (is_rigid, is_flexible, water_lj, n_mol, r0, kb_bond, theta0, ktheta, m_o, m_h, d_oh, d_hh) =
-            if let Some(t) = topo {
-                let rigid = t.has_settle();
-                let flex = !t.bonds.is_empty();
-                let wlj = t.single_lj_type.is_some();
-                let nm = if rigid {
-                    t.settles.len()
-                } else if flex {
-                    t.angles.len()
-                } else {
-                    0
-                };
-                let (r0, kb) = if !t.bonds.is_empty() {
-                    (t.bonds[0].r0 as f32, t.bonds[0].kb as f32)
-                } else {
-                    (0.0, 0.0)
-                };
-                let (th0, kth) = if !t.angles.is_empty() {
-                    (t.angles[0].theta0 as f32, t.angles[0].ktheta as f32)
-                } else {
-                    (0.0, 0.0)
-                };
-                let (mo, mh, doh, dhh) = if rigid {
-                    let sp = &t.settle_params[0];
-                    (sp.m_o, sp.m_h, sp.d_oh, sp.d_hh)
-                } else {
-                    (params.mass, 1.0, 0.1, 0.16)
-                };
-                (rigid, flex, wlj, nm, r0, kb, th0, kth, mo, mh, doh, dhh)
+        let (
+            is_rigid,
+            is_flexible,
+            water_lj,
+            n_mol,
+            r0,
+            kb_bond,
+            theta0,
+            ktheta,
+            m_o,
+            m_h,
+            d_oh,
+            d_hh,
+        ) = if let Some(t) = topo {
+            let rigid = t.has_settle();
+            let flex = !t.bonds.is_empty();
+            let wlj = t.single_lj_type.is_some();
+            let nm = if rigid {
+                t.settles.len()
+            } else if flex {
+                t.angles.len()
             } else {
-                (false, false, false, 0, 0.0, 0.0, 0.0, 0.0, params.mass, 1.0, 0.1, 0.16)
+                0
             };
+            let (r0, kb) = if !t.bonds.is_empty() {
+                (t.bonds[0].r0 as f32, t.bonds[0].kb as f32)
+            } else {
+                (0.0, 0.0)
+            };
+            let (th0, kth) = if !t.angles.is_empty() {
+                (t.angles[0].theta0 as f32, t.angles[0].ktheta as f32)
+            } else {
+                (0.0, 0.0)
+            };
+            let (mo, mh, doh, dhh) = if rigid {
+                let sp = &t.settle_params[0];
+                (sp.m_o, sp.m_h, sp.d_oh, sp.d_hh)
+            } else {
+                (params.mass, 1.0, 0.1, 0.16)
+            };
+            (rigid, flex, wlj, nm, r0, kb, th0, kth, mo, mh, doh, dhh)
+        } else {
+            (
+                false,
+                false,
+                false,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                params.mass,
+                1.0,
+                0.1,
+                0.16,
+            )
+        };
 
         let (c6, c12, e6, e12, vshift) = if let Some(t) = topo {
             let tid = t.single_lj_type.unwrap_or(0) as usize;
@@ -455,7 +488,8 @@ impl VulkanMdSystem {
             }
             let vol = box_len * box_len * box_len;
             let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
-            let e_bg = -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
+            let e_bg =
+                -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
             (k, facs.len() as u32, f0, f1, e_self + e_bg)
         } else {
             (4, 1, 4, 0, 0.0)
@@ -523,37 +557,72 @@ impl VulkanMdSystem {
                 ppEnabledExtensionNames: ptr::null(),
             };
             let mut instance: VkInstance = ptr::null_mut();
-            vk_check(vkCreateInstance(&inst_ci, ptr::null(), &mut instance), "vkCreateInstance")?;
+            vk_check(
+                vkCreateInstance(&inst_ci, ptr::null(), &mut instance),
+                "vkCreateInstance",
+            )?;
 
             let mut dev_count = 0u32;
-            vk_check(vkEnumeratePhysicalDevices(instance, &mut dev_count, ptr::null_mut()), "vkEnumeratePhysicalDevices(count)")?;
+            vk_check(
+                vkEnumeratePhysicalDevices(instance, &mut dev_count, ptr::null_mut()),
+                "vkEnumeratePhysicalDevices(count)",
+            )?;
             if dev_count == 0 {
                 return Err("No Vulkan GPU found".to_string());
             }
             let mut phys_devs = vec![ptr::null_mut(); dev_count as usize];
-            vk_check(vkEnumeratePhysicalDevices(instance, &mut dev_count, phys_devs.as_mut_ptr()), "vkEnumeratePhysicalDevices")?;
+            vk_check(
+                vkEnumeratePhysicalDevices(instance, &mut dev_count, phys_devs.as_mut_ptr()),
+                "vkEnumeratePhysicalDevices",
+            )?;
 
-            // Pick first discrete or integrated GPU (prefer discrete if present, else first GPU)
+            // Pick GPU: explicit --gpu-index if given, else prefer discrete GPU (deviceType == 2)
             let mut chosen_phys = phys_devs[0];
             let mut chosen_name = String::new();
             let mut chosen_fp64 = false;
-            for &pd in &phys_devs {
+            let mut is_discrete = false;
+            if let Some(idx) = gpu_index {
+                if idx >= phys_devs.len() {
+                    return Err(format!(
+                        "Requested --gpu-index {idx}, but only {} Vulkan GPU(s) found",
+                        phys_devs.len()
+                    ));
+                }
+                let pd = phys_devs[idx];
                 let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
                 vkGetPhysicalDeviceProperties(pd, &mut props);
                 let mut feats = VkPhysicalDeviceFeatures::empty();
                 vkGetPhysicalDeviceFeatures(pd, &mut feats);
-                let name = CStr::from_ptr(props.deviceName.as_ptr()).to_string_lossy().into_owned();
-                if chosen_name.is_empty() || props.deviceType == 2 {
-                    chosen_phys = pd;
-                    chosen_name = name;
-                    chosen_fp64 = feats.has_shader_float64();
-                    if props.deviceType == 2 {
-                        break;
+                chosen_phys = pd;
+                chosen_name = CStr::from_ptr(props.deviceName.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                chosen_fp64 = feats.has_shader_float64();
+                is_discrete = props.deviceType == 2;
+            } else {
+                for &pd in &phys_devs {
+                    let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
+                    vkGetPhysicalDeviceProperties(pd, &mut props);
+                    let mut feats = VkPhysicalDeviceFeatures::empty();
+                    vkGetPhysicalDeviceFeatures(pd, &mut feats);
+                    let name = CStr::from_ptr(props.deviceName.as_ptr())
+                        .to_string_lossy()
+                        .into_owned();
+                    if chosen_name.is_empty() || props.deviceType == 2 {
+                        chosen_phys = pd;
+                        chosen_name = name;
+                        chosen_fp64 = feats.has_shader_float64();
+                        is_discrete = props.deviceType == 2;
+                        if props.deviceType == 2 {
+                            break;
+                        }
                     }
                 }
             }
             if is_rigid && !chosen_fp64 {
-                return Err(format!("GPU '{chosen_name}' lacks shaderFloat64 required by double-precision SETTLE"));
+                return Err(format!(
+                    "GPU '{chosen_name}' lacks shaderFloat64 required by double-precision SETTLE"
+                ));
             }
 
             // Pick compute queue family (prefer dedicated compute queue if available)
@@ -571,7 +640,8 @@ impl VulkanMdSystem {
                     }
                 }
             }
-            let qf_idx = qf_idx.ok_or_else(|| "No Vulkan compute queue family found".to_string())?;
+            let qf_idx =
+                qf_idx.ok_or_else(|| "No Vulkan compute queue family found".to_string())?;
 
             let prio = 1.0_f32;
             let q_ci = VkDeviceQueueCreateInfo {
@@ -599,7 +669,10 @@ impl VulkanMdSystem {
                 pEnabledFeatures: &enabled_feats,
             };
             let mut device: VkDevice = ptr::null_mut();
-            vk_check(vkCreateDevice(chosen_phys, &dev_ci, ptr::null(), &mut device), "vkCreateDevice")?;
+            vk_check(
+                vkCreateDevice(chosen_phys, &dev_ci, ptr::null(), &mut device),
+                "vkCreateDevice",
+            )?;
 
             let mut queue: VkQueue = ptr::null_mut();
             vkGetDeviceQueue(device, qf_idx, 0, &mut queue);
@@ -607,33 +680,35 @@ impl VulkanMdSystem {
             let mut mem_props: VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
             vkGetPhysicalDeviceMemoryProperties(chosen_phys, &mut mem_props);
 
-            let find_mem_type = |type_bits: u32, prefer_device: bool| -> Result<u32, String> {
-                // First try DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy unified memory!)
-                let ideal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-                if prefer_device {
+            let find_mem_type =
+                |type_bits: u32, required: VkFlags, preferred: VkFlags| -> Result<u32, String> {
+                    if preferred != 0 {
+                        for i in 0..mem_props.memoryTypeCount {
+                            if (type_bits & (1 << i)) != 0
+                                && (mem_props.memoryTypes[i as usize].propertyFlags
+                                    & (required | preferred))
+                                    == (required | preferred)
+                            {
+                                return Ok(i);
+                            }
+                        }
+                    }
                     for i in 0..mem_props.memoryTypeCount {
                         if (type_bits & (1 << i)) != 0
-                            && (mem_props.memoryTypes[i as usize].propertyFlags & ideal) == ideal
+                            && (mem_props.memoryTypes[i as usize].propertyFlags & required)
+                                == required
                         {
                             return Ok(i);
                         }
                     }
-                }
-                let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-                for i in 0..mem_props.memoryTypeCount {
-                    if (type_bits & (1 << i)) != 0
-                        && (mem_props.memoryTypes[i as usize].propertyFlags & fallback) == fallback
-                    {
-                        return Ok(i);
-                    }
-                }
-                Err("No suitable Vulkan HOST_VISIBLE | HOST_COHERENT memory type".to_string())
-            };
+                    Err(format!(
+                        "No suitable Vulkan memory type (required=0x{required:x})"
+                    ))
+                };
 
-            let create_buf = |byte_size: usize| -> Result<GpuBuffer, String> {
-                let sz = (byte_size.max(64)) as VkDeviceSize;
+            let create_buf = |byte_size: usize, device_only: bool| -> Result<GpuBuffer, String> {
+                // Round up to 4-byte multiple so vkCmdFillBuffer is always valid.
+                let sz = (((byte_size.max(64)) + 3) & !3) as VkDeviceSize;
                 let bci = VkBufferCreateInfo {
                     sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                     pNext: ptr::null(),
@@ -647,10 +722,29 @@ impl VulkanMdSystem {
                     pQueueFamilyIndices: ptr::null(),
                 };
                 let mut buffer: VkBuffer = 0;
-                vk_check(vkCreateBuffer(device, &bci, ptr::null(), &mut buffer), "vkCreateBuffer")?;
+                vk_check(
+                    vkCreateBuffer(device, &bci, ptr::null(), &mut buffer),
+                    "vkCreateBuffer",
+                )?;
                 let mut reqs: VkMemoryRequirements = std::mem::zeroed();
                 vkGetBufferMemoryRequirements(device, buffer, &mut reqs);
-                let mt = find_mem_type(reqs.memoryTypeBits, true)?;
+                let (mt, do_map) = if device_only {
+                    // Pure DEVICE_LOCAL VRAM (full GDDR7 bandwidth on discrete NVIDIA/AMD GPUs; avoids 256 MB BAR)
+                    (
+                        find_mem_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?,
+                        false,
+                    )
+                } else {
+                    // Integrated / unified memory or host staging buffer
+                    let host_req =
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                    let pref = if is_discrete {
+                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                    } else {
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                    };
+                    (find_mem_type(reqs.memoryTypeBits, host_req, pref)?, true)
+                };
                 let mai = VkMemoryAllocateInfo {
                     sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                     pNext: ptr::null(),
@@ -658,70 +752,88 @@ impl VulkanMdSystem {
                     memoryTypeIndex: mt,
                 };
                 let mut memory: VkDeviceMemory = 0;
-                vk_check(vkAllocateMemory(device, &mai, ptr::null(), &mut memory), "vkAllocateMemory")?;
-                vk_check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?;
+                vk_check(
+                    vkAllocateMemory(device, &mai, ptr::null(), &mut memory),
+                    "vkAllocateMemory",
+                )?;
+                vk_check(
+                    vkBindBufferMemory(device, buffer, memory, 0),
+                    "vkBindBufferMemory",
+                )?;
                 let mut mapped: *mut c_void = ptr::null_mut();
-                vk_check(vkMapMemory(device, memory, 0, sz, 0, &mut mapped), "vkMapMemory")?;
-                ptr::write_bytes(mapped as *mut u8, 0, sz as usize);
-                Ok(GpuBuffer { buffer, memory, size: sz, mapped })
+                if do_map {
+                    vk_check(
+                        vkMapMemory(device, memory, 0, sz, 0, &mut mapped),
+                        "vkMapMemory",
+                    )?;
+                    ptr::write_bytes(mapped as *mut u8, 0, sz as usize);
+                }
+                Ok(GpuBuffer {
+                    buffer,
+                    memory,
+                    size: sz,
+                    mapped,
+                })
             };
 
-            // Allocate all 16 SSBOs
+            // Allocate all 16 SSBOs (pure DEVICE_LOCAL VRAM on discrete GPUs, zero-copy unified on iGPUs)
             let k3 = pme_k * pme_k * pme_k;
             let k_half3 = pme_kh * pme_k * pme_k;
             let buf_sizes = [
-                n_pad * 16,                             // 0: pos_q
-                n_pad * 16,                             // 1: vel_im
-                n_pad * 16,                             // 2: force_pe
-                n_pad * 16,                             // 3: old_pos_vir
-                n_pad * 16,                             // 4: atom_meta
-                n_pad * 16,                             // 5: sorted_pos_q
-                n_pad * 16,                             // 6: sorted_meta
-                (n_cells + 4) * 4,                      // 7: cell_counts
-                (block_base + n_blocks + 4) * 4,        // 8: cell_offsets (+ block sums tail)
-                n_items_pad * 8,                        // 9: atom_cell_slot
-                n_items_pad * 4,                        // 10: nlist_count
-                n_items_pad * max_nbr * 4,              // 11: nlist_idx (transposed SoA)
-                k3 * 4,                                 // 12: pme_q_i32
-                k3 * 8,                                 // 13: pme_fft_a
-                (pme_ev_offset + pme_ev_count) * 8,     // 14: pme_fft_b (+ ev tail)
-                k_half3 * 8,                            // 15: pme_g_table (half-Z)
+                n_pad * 16,                         // 0: pos_q
+                n_pad * 16,                         // 1: vel_im
+                n_pad * 16,                         // 2: force_pe
+                n_pad * 16,                         // 3: old_pos_vir
+                n_pad * 16,                         // 4: atom_meta
+                n_pad * 16,                         // 5: sorted_pos_q
+                n_pad * 16,                         // 6: sorted_meta
+                (n_cells + 4) * 4,                  // 7: cell_counts
+                (block_base + n_blocks + 4) * 4,    // 8: cell_offsets (+ block sums tail)
+                n_items_pad * 8,                    // 9: atom_cell_slot
+                n_items_pad * 4,                    // 10: nlist_count
+                n_items_pad * max_nbr * 4,          // 11: nlist_idx (transposed SoA)
+                k3 * 4,                             // 12: pme_q_i32
+                k3 * 8,                             // 13: pme_fft_a
+                (pme_ev_offset + pme_ev_count) * 8, // 14: pme_fft_b (+ ev tail)
+                k_half3 * 8,                        // 15: pme_g_table (half-Z)
             ];
+            let use_staging = is_discrete || std::env::var("RATTLE_GPU_FORCE_STAGING").is_ok();
             let mut bufs = Vec::with_capacity(16);
             for &sz in &buf_sizes {
-                bufs.push(create_buf(sz)?);
+                bufs.push(create_buf(sz, use_staging)?);
             }
+            let staging = if use_staging {
+                let stage_sz = (n_pad * 16).max(k_half3 * 8).max(pme_ev_count * 8).max(64);
+                Some(create_buf(stage_sz, false)?)
+            } else {
+                None
+            };
 
-            // Upload initial atom data into buffers 0, 1, 4
+            // Build initial host-side arrays for buffers 0, 1, 4, and 15 (uploaded below)
+            let mut init_pos_q = vec![[0.0_f32; 4]; n_pad];
+            let mut init_vel_im = vec![[0.0_f32; 4]; n_pad];
+            let mut init_meta = vec![[0u32; 4]; n_pad];
             {
                 let positions = sys.positions();
                 let velocities = sys.velocities();
                 let charges = sys.charges();
-                {
-                    let pos_q = bufs[0].as_slice_mut::<[f32; 4]>(n_pad);
-                    for i in 0..n_atoms {
-                        let p = positions[i];
-                        pos_q[i] = [p.x as f32, p.y as f32, p.z as f32, charges[i] as f32];
-                    }
-                }
-                {
-                    let vel_im = bufs[1].as_slice_mut::<[f32; 4]>(n_pad);
-                    for i in 0..n_atoms {
-                        let v = velocities[i];
-                        vel_im[i] = [v.x as f32, v.y as f32, v.z as f32, (1.0 / masses[i]) as f32];
-                    }
-                }
-                {
-                    let meta = bufs[4].as_slice_mut::<[u32; 4]>(n_pad);
-                    for i in 0..n_atoms {
-                        let at = if let Some(t) = topo { t.atom_type_of[i] as u32 } else { 0u32 };
-                        let mol = if is_water { (i / 3) as u32 } else { i as u32 };
-                        meta[i] = [at, mol, (masses[i] as f32).to_bits(), 0];
-                    }
+                for i in 0..n_atoms {
+                    let p = positions[i];
+                    init_pos_q[i] = [p.x as f32, p.y as f32, p.z as f32, charges[i] as f32];
+                    let v = velocities[i];
+                    init_vel_im[i] = [v.x as f32, v.y as f32, v.z as f32, (1.0 / masses[i]) as f32];
+                    let at = if let Some(t) = topo {
+                        t.atom_type_of[i] as u32
+                    } else {
+                        0u32
+                    };
+                    let mol = if is_water { (i / 3) as u32 } else { i as u32 };
+                    init_meta[i] = [at, mol, (masses[i] as f32).to_bits(), 0];
                 }
             }
 
-            // Upload PME G(k) & virial_factor(k) table in half-Z (iz, iy, ix) layout matching pme_fft Mode 2!
+            // Build PME G(k) & virial_factor(k) table in half-Z (iz, iy, ix) layout matching pme_fft Mode 2
+            let mut init_gtab = vec![[0.0_f32; 2]; k_half3];
             if let Some(pme) = pme_opt {
                 let k = pme_k;
                 let half_k = k / 2;
@@ -731,25 +843,30 @@ impl VulkanMdSystem {
                 let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
                 let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
                 let pre = 4.0 * PI * pme.coulomb_const / vol;
-                let gtab = bufs[15].as_slice_mut::<[f32; 2]>(k_half3);
                 for iz in 0..pme_kh {
                     let kz = two_pi_l * (iz as f64);
                     let bz2 = b2[iz];
                     for iy in 0..k {
-                        let my = if iy <= half_k { iy as f64 } else { (iy as isize - k as isize) as f64 };
+                        let my = if iy <= half_k {
+                            iy as f64
+                        } else {
+                            (iy as isize - k as isize) as f64
+                        };
                         let ky = two_pi_l * my;
                         let byz2 = bz2 * b2[iy];
                         let base = (iz * k + iy) * k;
                         for ix in 0..k {
-                            let mx = if ix <= half_k { ix as f64 } else { (ix as isize - k as isize) as f64 };
+                            let mx = if ix <= half_k {
+                                ix as f64
+                            } else {
+                                (ix as isize - k as isize) as f64
+                            };
                             let kx = two_pi_l * mx;
                             let k2 = kx * kx + ky * ky + kz * kz;
                             if k2 > 0.0 {
                                 let g = pre * ((-k2 * inv_4a2).exp() / k2) * byz2 * b2[ix];
                                 let vf = 1.0 - k2 * inv_2a2;
-                                gtab[base + ix] = [g as f32, vf as f32];
-                            } else {
-                                gtab[base + ix] = [0.0, 0.0];
+                                init_gtab[base + ix] = [g as f32, vf as f32];
                             }
                         }
                     }
@@ -774,7 +891,10 @@ impl VulkanMdSystem {
                 pBindings: bindings.as_ptr(),
             };
             let mut desc_layout: VkDescriptorSetLayout = 0;
-            vk_check(vkCreateDescriptorSetLayout(device, &dsl_ci, ptr::null(), &mut desc_layout), "vkCreateDescriptorSetLayout")?;
+            vk_check(
+                vkCreateDescriptorSetLayout(device, &dsl_ci, ptr::null(), &mut desc_layout),
+                "vkCreateDescriptorSetLayout",
+            )?;
 
             let pool_size = VkDescriptorPoolSize {
                 typ: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -789,7 +909,10 @@ impl VulkanMdSystem {
                 pPoolSizes: &pool_size,
             };
             let mut desc_pool: VkDescriptorPool = 0;
-            vk_check(vkCreateDescriptorPool(device, &dp_ci, ptr::null(), &mut desc_pool), "vkCreateDescriptorPool")?;
+            vk_check(
+                vkCreateDescriptorPool(device, &dp_ci, ptr::null(), &mut desc_pool),
+                "vkCreateDescriptorPool",
+            )?;
 
             let dsa_ci = VkDescriptorSetAllocateInfo {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -799,7 +922,10 @@ impl VulkanMdSystem {
                 pSetLayouts: &desc_layout,
             };
             let mut desc_set: VkDescriptorSet = 0;
-            vk_check(vkAllocateDescriptorSets(device, &dsa_ci, &mut desc_set), "vkAllocateDescriptorSets")?;
+            vk_check(
+                vkAllocateDescriptorSets(device, &dsa_ci, &mut desc_set),
+                "vkAllocateDescriptorSets",
+            )?;
 
             let buf_infos: Vec<VkDescriptorBufferInfo> = bufs
                 .iter()
@@ -846,7 +972,10 @@ impl VulkanMdSystem {
                     pCode: words.as_ptr(),
                 };
                 let mut module: VkShaderModule = 0;
-                vk_check(vkCreateShaderModule(device, &sm_ci, ptr::null(), &mut module), name)?;
+                vk_check(
+                    vkCreateShaderModule(device, &sm_ci, ptr::null(), &mut module),
+                    name,
+                )?;
 
                 let pc_range = VkPushConstantRange {
                     stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
@@ -863,7 +992,10 @@ impl VulkanMdSystem {
                     pPushConstantRanges: &pc_range,
                 };
                 let mut layout: VkPipelineLayout = 0;
-                vk_check(vkCreatePipelineLayout(device, &pl_ci, ptr::null(), &mut layout), name)?;
+                vk_check(
+                    vkCreatePipelineLayout(device, &pl_ci, ptr::null(), &mut layout),
+                    name,
+                )?;
 
                 let cp_ci = VkComputePipelineCreateInfo {
                     sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -883,19 +1015,33 @@ impl VulkanMdSystem {
                     basePipelineIndex: -1,
                 };
                 let mut pipeline: VkPipeline = 0;
-                vk_check(vkCreateComputePipelines(device, 0, 1, &cp_ci, ptr::null(), &mut pipeline), name)?;
-                Ok(ComputePipe { module, layout, pipeline })
+                vk_check(
+                    vkCreateComputePipelines(device, 0, 1, &cp_ci, ptr::null(), &mut pipeline),
+                    name,
+                )?;
+                Ok(ComputePipe {
+                    module,
+                    layout,
+                    pipeline,
+                })
             };
 
             let p_cell_count = load_pipe("cell_count", std::mem::size_of::<PcCellCount>() as u32)?;
-            let p_cell_prefix = load_pipe("cell_prefix", std::mem::size_of::<PcCellPrefix>() as u32)?;
-            let p_cell_scatter = load_pipe("cell_scatter", std::mem::size_of::<PcCellScatter>() as u32)?;
-            let p_sync_pos = load_pipe("sync_sorted_pos", std::mem::size_of::<PcCellScatter>() as u32)?;
+            let p_cell_prefix =
+                load_pipe("cell_prefix", std::mem::size_of::<PcCellPrefix>() as u32)?;
+            let p_cell_scatter =
+                load_pipe("cell_scatter", std::mem::size_of::<PcCellScatter>() as u32)?;
+            let p_sync_pos = load_pipe(
+                "sync_sorted_pos",
+                std::mem::size_of::<PcCellScatter>() as u32,
+            )?;
             let p_water_pack = load_pipe("water_pack", std::mem::size_of::<PcWaterPack>() as u32)?;
-            let p_nlist_build = load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
+            let p_nlist_build =
+                load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
             let p_nb_forces = load_pipe("nb_forces", std::mem::size_of::<PcNbForces>() as u32)?;
             let p_water_nb = load_pipe("water_nb", std::mem::size_of::<PcWaterNb>() as u32)?;
-            let p_bonded_excl = load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
+            let p_bonded_excl =
+                load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
             let p_pme_spread = load_pipe("pme_spread", std::mem::size_of::<PcPmeSpread>() as u32)?;
             let p_pme_fft = load_pipe("pme_fft", std::mem::size_of::<PcPmeFft>() as u32)?;
             let p_pme_gather = load_pipe("pme_gather", std::mem::size_of::<PcPmeGather>() as u32)?;
@@ -909,7 +1055,10 @@ impl VulkanMdSystem {
                 queueFamilyIndex: qf_idx,
             };
             let mut cmd_pool: VkCommandPool = 0;
-            vk_check(vkCreateCommandPool(device, &cp_ci, ptr::null(), &mut cmd_pool), "vkCreateCommandPool")?;
+            vk_check(
+                vkCreateCommandPool(device, &cp_ci, ptr::null(), &mut cmd_pool),
+                "vkCreateCommandPool",
+            )?;
 
             let cb_ai = VkCommandBufferAllocateInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -919,7 +1068,10 @@ impl VulkanMdSystem {
                 commandBufferCount: 1,
             };
             let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
-            vk_check(vkAllocateCommandBuffers(device, &cb_ai, &mut cmd_buf), "vkAllocateCommandBuffers")?;
+            vk_check(
+                vkAllocateCommandBuffers(device, &cb_ai, &mut cmd_buf),
+                "vkAllocateCommandBuffers",
+            )?;
 
             let f_ci = VkFenceCreateInfo {
                 sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
@@ -927,7 +1079,10 @@ impl VulkanMdSystem {
                 flags: 0,
             };
             let mut fence: VkFence = 0;
-            vk_check(vkCreateFence(device, &f_ci, ptr::null(), &mut fence), "vkCreateFence")?;
+            vk_check(
+                vkCreateFence(device, &f_ci, ptr::null(), &mut fence),
+                "vkCreateFence",
+            )?;
 
             let mut gpu = VulkanMdSystem {
                 instance,
@@ -941,6 +1096,8 @@ impl VulkanMdSystem {
                 desc_set,
                 device_name: chosen_name,
                 bufs,
+                staging,
+                is_discrete,
                 p_cell_count,
                 p_cell_prefix,
                 p_cell_scatter,
@@ -1007,6 +1164,16 @@ impl VulkanMdSystem {
                 pressure_scale,
                 n_dof,
             };
+            // Zero all device-only buffers and upload initial state + PME G-table
+            if use_staging {
+                gpu.zero_all_device_bufs()?;
+            }
+            gpu.upload_buf(0, &init_pos_q)?;
+            gpu.upload_buf(1, &init_vel_im)?;
+            gpu.upload_buf(4, &init_meta)?;
+            if pme_opt.is_some() {
+                gpu.upload_buf(15, &init_gtab)?;
+            }
             // Build initial cell list + neighbor list + initial forces
             let _ = gpu.evaluate_forces_and_metrics(true, false)?;
             Ok(gpu)
@@ -1083,7 +1250,9 @@ impl VulkanMdSystem {
     }
 
     unsafe fn dispatch<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32) {
-        unsafe { self.dispatch_2d(pipe, pc, gx, 1); }
+        unsafe {
+            self.dispatch_2d(pipe, pc, gx, 1);
+        }
     }
 
     unsafe fn dispatch_2d<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32, gy: u32) {
@@ -1124,7 +1293,13 @@ impl VulkanMdSystem {
 
         unsafe {
             self.barrier_compute_to_transfer();
-            vkCmdFillBuffer(self.cmd_buf, self.bufs[7].buffer, 0, (self.n_cells * 4) as VkDeviceSize, 0);
+            vkCmdFillBuffer(
+                self.cmd_buf,
+                self.bufs[7].buffer,
+                0,
+                (self.n_cells * 4) as VkDeviceSize,
+                0,
+            );
             self.barrier_transfer_to_compute();
 
             self.dispatch(
@@ -1193,7 +1368,12 @@ impl VulkanMdSystem {
             } else {
                 self.dispatch(
                     &self.p_cell_scatter,
-                    &PcCellScatter { n_atoms: self.n_atoms as u32, box_len: l, inv_box_len: inv_l, pad: 0 },
+                    &PcCellScatter {
+                        n_atoms: self.n_atoms as u32,
+                        box_len: l,
+                        inv_box_len: inv_l,
+                        pad: 0,
+                    },
                     wg_items,
                 );
             }
@@ -1245,13 +1425,23 @@ impl VulkanMdSystem {
                 if self.use_water_mol {
                     self.dispatch(
                         &self.p_water_pack,
-                        &PcWaterPack { n_mol: self.n_mol as u32, mode: 1, box_len: l, inv_box_len: inv_l },
+                        &PcWaterPack {
+                            n_mol: self.n_mol as u32,
+                            mode: 1,
+                            box_len: l,
+                            inv_box_len: inv_l,
+                        },
                         wg_mol,
                     );
                 } else {
                     self.dispatch(
                         &self.p_sync_pos,
-                        &PcCellScatter { n_atoms: self.n_atoms as u32, box_len: l, inv_box_len: inv_l, pad: 0 },
+                        &PcCellScatter {
+                            n_atoms: self.n_atoms as u32,
+                            box_len: l,
+                            inv_box_len: inv_l,
+                            pad: 0,
+                        },
                         wg_atoms,
                     );
                 }
@@ -1271,10 +1461,18 @@ impl VulkanMdSystem {
             }
 
             let mut flags = 0u32;
-            if self.has_coul { flags |= 1; }
-            if self.water_lj { flags |= 2; }
-            if compute_energy { flags |= 4; }
-            if add_vir { flags |= 8; }
+            if self.has_coul {
+                flags |= 1;
+            }
+            if self.water_lj {
+                flags |= 2;
+            }
+            if compute_energy {
+                flags |= 4;
+            }
+            if add_vir {
+                flags |= 8;
+            }
 
             let (coul_ke, alpha, a2_16, a3) = if let Some(pme) = self.pme {
                 let a = pme.alpha as f32;
@@ -1364,9 +1562,15 @@ impl VulkanMdSystem {
             let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
             if run_bonded {
                 let mut bflags = 0u32;
-                if self.has_coul { bflags |= 1; }
-                if self.is_flexible { bflags |= 2; }
-                if compute_energy { bflags |= 4; }
+                if self.has_coul {
+                    bflags |= 1;
+                }
+                if self.is_flexible {
+                    bflags |= 2;
+                }
+                if compute_energy {
+                    bflags |= 4;
+                }
                 self.dispatch(
                     &self.p_bonded_excl,
                     &PcBondedExcl {
@@ -1442,14 +1646,20 @@ impl VulkanMdSystem {
 
     unsafe fn begin_cmd(&self) -> Result<(), String> {
         unsafe {
-            vk_check(vkResetCommandBuffer(self.cmd_buf, 0), "vkResetCommandBuffer")?;
+            vk_check(
+                vkResetCommandBuffer(self.cmd_buf, 0),
+                "vkResetCommandBuffer",
+            )?;
             let bi = VkCommandBufferBeginInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 pNext: ptr::null(),
                 flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
                 pInheritanceInfo: ptr::null(),
             };
-            vk_check(vkBeginCommandBuffer(self.cmd_buf, &bi), "vkBeginCommandBuffer")
+            vk_check(
+                vkBeginCommandBuffer(self.cmd_buf, &bi),
+                "vkBeginCommandBuffer",
+            )
         }
     }
 
@@ -1468,57 +1678,157 @@ impl VulkanMdSystem {
                 signalSemaphoreCount: 0,
                 pSignalSemaphores: ptr::null(),
             };
-            vk_check(vkQueueSubmit(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
-            vk_check(vkWaitForFences(self.device, 1, &self.fence, VK_TRUE, u64::MAX), "vkWaitForFences")
+            vk_check(
+                vkQueueSubmit(self.queue, 1, &si, self.fence),
+                "vkQueueSubmit",
+            )?;
+            vk_check(
+                vkWaitForFences(self.device, 1, &self.fence, VK_TRUE, u64::MAX),
+                "vkWaitForFences",
+            )
+        }
+    }
+
+    fn zero_all_device_bufs(&self) -> Result<(), String> {
+        unsafe {
+            self.begin_cmd()?;
+            for b in &self.bufs {
+                vkCmdFillBuffer(self.cmd_buf, b.buffer, 0, b.size, 0);
+            }
+            self.barrier_transfer_to_compute();
+            self.submit_and_wait()
+        }
+    }
+
+    fn upload_buf<T: Copy>(&self, buf_idx: usize, data: &[T]) -> Result<(), String> {
+        let byte_len = std::mem::size_of_val(data);
+        if byte_len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            let dst = &self.bufs[buf_idx];
+            if !dst.mapped.is_null() {
+                ptr::copy_nonoverlapping(
+                    data.as_ptr() as *const u8,
+                    dst.mapped as *mut u8,
+                    byte_len,
+                );
+                return Ok(());
+            }
+            let stg = self
+                .staging
+                .as_ref()
+                .ok_or("missing staging buffer for discrete GPU")?;
+            ptr::copy_nonoverlapping(data.as_ptr() as *const u8, stg.mapped as *mut u8, byte_len);
+            self.begin_cmd()?;
+            let region = VkBufferCopy {
+                srcOffset: 0,
+                dstOffset: 0,
+                size: byte_len as VkDeviceSize,
+            };
+            vkCmdCopyBuffer(self.cmd_buf, stg.buffer, dst.buffer, 1, &region);
+            self.barrier_transfer_to_compute();
+            self.submit_and_wait()
+        }
+    }
+
+    fn download_buf<T: Copy + Default>(
+        &self,
+        buf_idx: usize,
+        offset_elems: usize,
+        count: usize,
+    ) -> Result<Vec<T>, String> {
+        let mut out = vec![T::default(); count];
+        if count == 0 {
+            return Ok(out);
+        }
+        let elem_sz = std::mem::size_of::<T>();
+        let byte_off = offset_elems * elem_sz;
+        let byte_len = count * elem_sz;
+        unsafe {
+            let src = &self.bufs[buf_idx];
+            if !src.mapped.is_null() {
+                let p = (src.mapped as *const u8).add(byte_off);
+                ptr::copy_nonoverlapping(p, out.as_mut_ptr() as *mut u8, byte_len);
+                return Ok(out);
+            }
+            let stg = self
+                .staging
+                .as_ref()
+                .ok_or("missing staging buffer for discrete GPU")?;
+            self.begin_cmd()?;
+            let region = VkBufferCopy {
+                srcOffset: byte_off as VkDeviceSize,
+                dstOffset: 0,
+                size: byte_len as VkDeviceSize,
+            };
+            vkCmdCopyBuffer(self.cmd_buf, src.buffer, stg.buffer, 1, &region);
+            self.submit_and_wait()?;
+            ptr::copy_nonoverlapping(
+                stg.mapped as *const u8,
+                out.as_mut_ptr() as *mut u8,
+                byte_len,
+            );
+            Ok(out)
         }
     }
 
     fn read_metrics(&self) -> StepMetrics {
-        unsafe {
-            let vel_im = self.bufs[1].as_slice::<[f32; 4]>(self.n_atoms);
-            let force_pe = self.bufs[2].as_slice::<[f32; 4]>(self.n_atoms);
-            let old_vir = self.bufs[3].as_slice::<[f32; 4]>(self.n_atoms);
+        let vel_im = self
+            .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
+            .expect("download vel_im");
+        let force_pe = self
+            .download_buf::<[f32; 4]>(2, 0, self.n_atoms)
+            .expect("download force_pe");
+        let old_vir = self
+            .download_buf::<[f32; 4]>(3, 0, self.n_atoms)
+            .expect("download old_vir");
 
-            let mut ke2 = 0.0_f64;
-            let mut pe = self.e_self_bg;
-            let mut vir = 0.0_f64;
-            for i in 0..self.n_atoms {
-                let vx = vel_im[i][0] as f64;
-                let vy = vel_im[i][1] as f64;
-                let vz = vel_im[i][2] as f64;
-                ke2 += self.masses[i] * (vx * vx + vy * vy + vz * vz);
-                pe += force_pe[i][3] as f64;
-                vir += old_vir[i][3] as f64;
+        let mut ke2 = 0.0_f64;
+        let mut pe = self.e_self_bg;
+        let mut vir = 0.0_f64;
+        for i in 0..self.n_atoms {
+            let vx = vel_im[i][0] as f64;
+            let vy = vel_im[i][1] as f64;
+            let vz = vel_im[i][2] as f64;
+            ke2 += self.masses[i] * (vx * vx + vy * vy + vz * vz);
+            pe += force_pe[i][3] as f64;
+            vir += old_vir[i][3] as f64;
+        }
+        if self.has_coul {
+            let off = self.pme_ev_offset;
+            let cnt = self.pme_ev_count;
+            let fft_ev = self
+                .download_buf::<[f32; 2]>(14, off, cnt)
+                .expect("download pme_ev");
+            for wg in 0..cnt {
+                pe += fft_ev[wg][0] as f64;
+                vir += fft_ev[wg][1] as f64;
             }
-            if self.has_coul {
-                let off = self.pme_ev_offset;
-                let cnt = self.pme_ev_count;
-                let fft_b = self.bufs[14].as_slice::<[f32; 2]>(off + cnt);
-                for wg in 0..cnt {
-                    pe += fft_b[off + wg][0] as f64;
-                    vir += fft_b[off + wg][1] as f64;
-                }
-            }
-            let ke = 0.5 * ke2;
-            let temp = (2.0 * ke) / ((self.n_dof as f64) * self.kb_thermo);
-            let vol = self.box_len * self.box_len * self.box_len;
-            let pressure = if self.is_water {
-                ((2.0 * ke + vir) / (3.0 * vol)) * self.pressure_scale
-            } else {
-                ((self.n_atoms as f64) * temp + vir / 3.0) / vol
-            };
-            StepMetrics {
-                kinetic_energy: ke,
-                potential_energy: pe,
-                total_energy: ke + pe,
-                temperature: temp,
-                pressure,
-                virial: vir,
-            }
+        }
+        let ke = 0.5 * ke2;
+        let temp = (2.0 * ke) / ((self.n_dof as f64) * self.kb_thermo);
+        let vol = self.box_len * self.box_len * self.box_len;
+        let pressure = if self.is_water {
+            ((2.0 * ke + vir) / (3.0 * vol)) * self.pressure_scale
+        } else {
+            ((self.n_atoms as f64) * temp + vir / 3.0) / vol
+        };
+        StepMetrics {
+            kinetic_energy: ke,
+            potential_energy: pe,
+            total_energy: ke + pe,
+            temperature: temp,
+            pressure,
+            virial: vir,
         }
     }
 
-    pub fn evaluate_forces_and_metrics(&mut self, rebuild_nl: bool, add_vir: bool) -> Result<StepMetrics, String> {
+    pub fn evaluate_forces_and_metrics(
+        &mut self,
+        rebuild_nl: bool,
+        add_vir: bool,
+    ) -> Result<StepMetrics, String> {
         unsafe {
             self.begin_cmd()?;
             self.record_forces(rebuild_nl, true, add_vir);
@@ -1532,33 +1842,37 @@ impl VulkanMdSystem {
     }
 
     pub fn total_momentum(&self) -> Vec3 {
-        unsafe {
-            let vel_im = self.bufs[1].as_slice::<[f32; 4]>(self.n_atoms);
-            let mut px = 0.0_f64;
-            let mut py = 0.0_f64;
-            let mut pz = 0.0_f64;
-            for i in 0..self.n_atoms {
-                let m = self.masses[i];
-                px += m * (vel_im[i][0] as f64);
-                py += m * (vel_im[i][1] as f64);
-                pz += m * (vel_im[i][2] as f64);
-            }
-            Vec3::new(px, py, pz)
+        let vel_im = self
+            .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
+            .expect("download vel_im");
+        let mut px = 0.0_f64;
+        let mut py = 0.0_f64;
+        let mut pz = 0.0_f64;
+        for i in 0..self.n_atoms {
+            let m = self.masses[i];
+            px += m * (vel_im[i][0] as f64);
+            py += m * (vel_im[i][1] as f64);
+            pz += m * (vel_im[i][2] as f64);
         }
+        Vec3::new(px, py, pz)
     }
 
     pub fn positions(&self) -> Vec<Vec3> {
-        unsafe {
-            let pq = self.bufs[0].as_slice::<[f32; 4]>(self.n_atoms);
-            pq.iter().map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64)).collect()
-        }
+        let pq = self
+            .download_buf::<[f32; 4]>(0, 0, self.n_atoms)
+            .expect("download pos_q");
+        pq.iter()
+            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
+            .collect()
     }
 
     pub fn forces(&self) -> Vec<Vec3> {
-        unsafe {
-            let fp = self.bufs[2].as_slice::<[f32; 4]>(self.n_atoms);
-            fp.iter().map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64)).collect()
-        }
+        let fp = self
+            .download_buf::<[f32; 4]>(2, 0, self.n_atoms)
+            .expect("download force_pe");
+        fp.iter()
+            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
+            .collect()
     }
 
     /// Runs `steps` Velocity-Verlet NVE steps 100% on the GPU, batching `batch_steps` per Vulkan submit.
@@ -1682,11 +1996,20 @@ impl Drop for VulkanMdSystem {
             vkDestroyFence(self.device, self.fence, ptr::null());
             vkDestroyCommandPool(self.device, self.cmd_pool, ptr::null());
             for p in [
-                &self.p_cell_count, &self.p_cell_prefix, &self.p_cell_scatter,
-                &self.p_sync_pos, &self.p_water_pack, &self.p_nlist_build,
-                &self.p_nb_forces, &self.p_water_nb, &self.p_bonded_excl,
-                &self.p_pme_spread, &self.p_pme_fft, &self.p_pme_gather,
-                &self.p_vv_step, &self.p_settle,
+                &self.p_cell_count,
+                &self.p_cell_prefix,
+                &self.p_cell_scatter,
+                &self.p_sync_pos,
+                &self.p_water_pack,
+                &self.p_nlist_build,
+                &self.p_nb_forces,
+                &self.p_water_nb,
+                &self.p_bonded_excl,
+                &self.p_pme_spread,
+                &self.p_pme_fft,
+                &self.p_pme_gather,
+                &self.p_vv_step,
+                &self.p_settle,
             ] {
                 vkDestroyPipeline(self.device, p.pipeline, ptr::null());
                 vkDestroyPipelineLayout(self.device, p.layout, ptr::null());
@@ -1695,9 +2018,18 @@ impl Drop for VulkanMdSystem {
             vkDestroyDescriptorPool(self.device, self.desc_pool, ptr::null());
             vkDestroyDescriptorSetLayout(self.device, self.desc_layout, ptr::null());
             for b in &self.bufs {
-                vkUnmapMemory(self.device, b.memory);
+                if !b.mapped.is_null() {
+                    vkUnmapMemory(self.device, b.memory);
+                }
                 vkDestroyBuffer(self.device, b.buffer, ptr::null());
                 vkFreeMemory(self.device, b.memory, ptr::null());
+            }
+            if let Some(ref stg) = self.staging {
+                if !stg.mapped.is_null() {
+                    vkUnmapMemory(self.device, stg.memory);
+                }
+                vkDestroyBuffer(self.device, stg.buffer, ptr::null());
+                vkFreeMemory(self.device, stg.memory, ptr::null());
             }
             vkDestroyDevice(self.device, ptr::null());
             vkDestroyInstance(self.instance, ptr::null());
