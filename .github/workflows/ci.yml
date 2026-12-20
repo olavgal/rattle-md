@@ -72,3 +72,50 @@ jobs:
 
       - name: Run NVE energy conservation suite
         run: python3 scripts/ci_check.py --check energy
+
+  consistency:
+    name: Cross-File Consistency & Determinism
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run zero-unsafe, Vulkan ABI, SIMD shim, water model, and determinism checks
+        run: python3 scripts/ci_check.py --check consistency
+
+  ste:
+    name: ASD-STE100 Simplified Technical English
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install asd-ste100-checker and spaCy model
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/EmilioGambaSDB/asd-ste100-checker.git@e193ecdd66b09ce81b7c611f1c841efd8ba84cc7"
+          python -m spacy download en_core_web_sm
+
+      - name: Validate repository prose against ASD-STE100
+        run: python scripts/ste_check.py --fail-on error
+
+  gromacs-gate:
+    name: Energy Drift & Speed Gate vs GROMACS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GROMACS
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gromacs
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run GROMACS energy-drift and speed gate
+        run: python3 scripts/ci_gromacs_gate.py --reps 3

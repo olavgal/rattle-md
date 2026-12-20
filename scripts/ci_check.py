@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
-"""
-Continuous Integration verification suite for `rattle-md`.
+"""The `rattle-md` CI script does static checks, compiles all binaries, and validates physics.
 
-Checks:
-  1. style     - rustfmt (`gpu/src/*.rs`), clippy (`-D warnings` on correctness/suspicious + rustc
-                 warnings across `md`, `sim`, `gpu`), AnTT spec/proof static consistency, Python
-                 syntax (`py_compile`), and source hygiene (UTF-8, LF endings, no tabs/trailing WS).
-  2. typecheck - Full static type-checking & compilation:
-                 * Nightly `rustc` with `#![feature(portable_simd)]` directly on real `md/src/simd_ops.rt`
-                 * Stable `rustc` release build of `md`, `sim` (`md_sim`), `md_gpu` lib, and `md_gpu` bin
-                 * GLSL -> SPIR-V compilation (`glslc -O --target-env=vulkan1.1`) + `spirv-val` on all 14 shaders
-  3. test      - Runs the full `md` Rust/Rattle unit test suite (19 tests).
-  4. energy    - Deterministic NVE energy & momentum conservation suite across:
-                 * Neutral LJ fluid (`nlist`, `cluster-f64`, `cluster-f32`, 1 & 2 threads)
-                 * Charged LJ + Smooth PME (`nlist`, `cluster-f64`, `cluster-f32`)
-                 * Rigid SPC/E Water + SETTLE + PME (`cluster-f64`, `cluster-f32`, 1 & 2 threads)
-                 * Flexible SPC/Fw Water + Harmonic Bonds/Angles + PME (`cluster-f64`, `cluster-f32`, 1 & 2 threads)
+The script does five checks:
+
+1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
+2. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all 14 SPIR-V shaders.
+3. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
+4. `test`: Operate the 19 unit tests in the `md` crate.
+5. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
 """
 
 import argparse
@@ -36,7 +28,7 @@ if BENCH_DIR not in sys.path:
 
 
 def strip_rattle(code: str) -> str:
-    """Strips Rattle-only proof annotations so `.rt` modules compile with standard `rustc`."""
+    """Remove Rattle proof annotations to compile `.rt` modules with standard `rustc`."""
     code = re.sub(r"#!?\[(targets\([^)]*\)|total(?:\([^)]*\))?|dialect\([^)]*\)|partial)\]\s*\n?", "", code)
     code = re.sub(r"ghost\s*\{[^}]*\}\s*;\s*\n?", "", code)
     code = re.sub(r"ghost\s+[a-zA-Z0-9_]+\s*:\s*\{[^}]*\}\s*,?\s*\n?", "", code)
@@ -52,7 +44,7 @@ def run(cmd, *, cwd=None, check=True, capture=False):
 
 
 def stage_rust_sources(build_dir: str, *, use_real_simd: bool) -> tuple[str, str]:
-    """Stages stripped `.rt` -> `.rs` sources into `build_dir`."""
+    """Write clean `.rs` files from `.rt` sources into `build_dir`."""
     md_src = os.path.join(build_dir, "md", "src")
     sim_src = os.path.join(build_dir, "sim", "src")
     os.makedirs(md_src, exist_ok=True)
@@ -84,7 +76,7 @@ def stage_rust_sources(build_dir: str, *, use_real_simd: bool) -> tuple[str, str
 
 
 def find_clippy_driver() -> str:
-    """Finds the `clippy-driver` matching the active `rustc` sysroot (works locally & on GH Actions)."""
+    """Find the `clippy-driver` binary for the active `rustc` toolchain."""
     res = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True)
     if res.returncode == 0:
         cand = os.path.join(res.stdout.strip(), "bin", "clippy-driver")
@@ -97,7 +89,7 @@ def find_clippy_driver() -> str:
 
 
 def find_nightly_toolchain() -> str | None:
-    """Returns a `+<toolchain>` arg for an installed nightly rustc, or None."""
+    """Give a `+<toolchain>` argument for an installed nightly `rustc`, or `None`."""
     env_tc = os.environ.get("RATTLE_CI_NIGHTLY")
     if env_tc:
         return env_tc if env_tc.startswith("+") else f"+{env_tc}"
@@ -127,10 +119,10 @@ def rustc_target_flags() -> list[str]:
 
 
 def check_antt_static() -> list[str]:
-    """Static consistency & hygiene audit of `.antt`, `BUILD.bazel`, and `system.rt` invariants."""
+    """The function examines `.antt`, `BUILD.bazel`, and `system.rt` files for static invariant parity."""
     errors: list[str] = []
 
-    # 1. Check Bazel files never disable proofs
+    # 1. Make sure Bazel files do not contain `proved = False` or `unproved`.
     for bzl in [os.path.join(ROOT, "md", "BUILD.bazel"), os.path.join(ROOT, "sim", "BUILD.bazel")]:
         with open(bzl, encoding="utf-8") as f:
             txt = f.read()
@@ -139,14 +131,14 @@ def check_antt_static() -> list[str]:
         if re.search(r"\bunproved\s*=", txt):
             errors.append(f"{bzl}: contains forbidden `unproved =`")
 
-    # 2. Check all .antt files for balanced delimiters, no holes/axioms
+    # 2. Examine all `.antt` files for balanced delimiters and no holes or axioms.
     antt_files = sorted(glob.glob(os.path.join(ROOT, "md", "**", "*.antt"), recursive=True))
     if not antt_files:
         errors.append("No .antt files found under md/")
     for path in antt_files:
         with open(path, encoding="utf-8") as f:
             raw = f.read()
-        # Strip `--` line comments
+        # The parser removes `--` comments from each line.
         stripped = "\n".join(line.split("--", 1)[0] for line in raw.splitlines())
         if re.search(r"\?[a-zA-Z_][a-zA-Z0-9_]*", stripped):
             errors.append(f"{path}: contains unfinished AnTT proof hole `?name`")
@@ -168,7 +160,7 @@ def check_antt_static() -> list[str]:
         for ch, lineno in stack:
             errors.append(f"{path}:{lineno}: unclosed `{ch}`")
 
-    # 3. Cross-check Invariants.antt loop names against labels in md/src/system.rt
+    # 3. Compare loop names in `Invariants.antt` with loop names in `md/src/system.rt`.
     with open(os.path.join(ROOT, "md", "src", "system.rt"), encoding="utf-8") as f:
         sys_src = f.read()
     with open(os.path.join(ROOT, "md", "proofs", "Invariants.antt"), encoding="utf-8") as f:
@@ -183,7 +175,7 @@ def check_antt_static() -> list[str]:
     if stale_in_inv:
         errors.append(f"Invariants.antt references nonexistent system.rt loop labels: {sorted(stale_in_inv)}")
 
-    # 4. Verify all 5 System ghost length fields are preserved in &mut self loop invariants
+    # 4. Make sure `&mut self` loop invariants keep all 5 ghost length fields.
     ghost_vecs = ["velocities", "forces", "charges", "atom_energy", "atom_virial"]
     mut_blocks = re.findall(
         r"abbrev pub (system-impl-System-(?:zero_momentum|rescale_temperature|compute_forces_\w+|step_velocity_verlet|apply_berendsen_thermostat))[\s\S]*?^}",
@@ -207,7 +199,7 @@ def check_antt_static() -> list[str]:
 
 
 def check_file_hygiene() -> list[str]:
-    """Checks UTF-8, LF line endings, no tabs, no trailing whitespace, and EOF newline."""
+    """Examine files for UTF-8, `LF` lines, no tabs, no end whitespace, and last newline."""
     errors: list[str] = []
     patterns = [
         "md/src/*.rt",
@@ -249,7 +241,7 @@ def check_file_hygiene() -> list[str]:
 def do_style(build_dir: str) -> None:
     print("\n=== [STYLE] rustfmt + clippy + AnTT static audit + Python & file hygiene ===", flush=True)
 
-    # 1. File hygiene
+    # 1. Examine file bytes and lines.
     hygiene_errs = check_file_hygiene()
     if hygiene_errs:
         for e in hygiene_errs:
@@ -257,18 +249,18 @@ def do_style(build_dir: str) -> None:
         sys.exit(1)
     print("  File hygiene (UTF-8, LF, no tabs/trailing WS): OK")
 
-    # 2. Python syntax check
+    # 2. Examine Python syntax.
     py_files = sorted(glob.glob(os.path.join(ROOT, "benchmarks", "*.py")) + glob.glob(os.path.join(ROOT, "scripts", "*.py")))
     for idx, pf in enumerate(py_files):
         py_compile.compile(pf, cfile=os.path.join(build_dir, f"check_{idx}.pyc"), doraise=True)
     print(f"  Python syntax check ({len(py_files)} files): OK")
 
-    # 3. rustfmt --check on gpu/src/*.rs
+    # Step 3: The script validates `rustfmt` output on `gpu/src/*.rs`.
     gpu_rs = sorted(glob.glob(os.path.join(ROOT, "gpu", "src", "*.rs")))
     run(["rustfmt", "--edition", "2024", "--check", *gpu_rs])
     print("  rustfmt --check (gpu/src/*.rs): OK")
 
-    # 4. AnTT spec/proof static consistency
+    # Step 4: The script examines static parity of AnTT specs and proofs.
     antt_errs = check_antt_static()
     if antt_errs:
         for e in antt_errs:
@@ -276,7 +268,7 @@ def do_style(build_dir: str) -> None:
         sys.exit(1)
     print("  AnTT specs/proofs static consistency: OK")
 
-    # 5. clippy-driver (-D warnings on rustc warnings + correctness + suspicious)
+    # Step 5: The script operates `clippy-driver` with `-D warnings` on all crates.
     md_lib, sim_main = stage_rust_sources(build_dir, use_real_simd=False)
     lib_md = os.path.join(build_dir, "libmd_clippy.rlib")
     bin_sim = os.path.join(build_dir, "md_sim_clippy")
@@ -316,7 +308,7 @@ def do_style(build_dir: str) -> None:
 def do_typecheck(build_dir: str) -> tuple[str, str]:
     print("\n=== [TYPECHECK] Nightly portable_simd + Stable release + Vulkan SPIR-V ===", flush=True)
 
-    # 1. Nightly portable_simd check on REAL md/src/simd_ops.rt (no shim!)
+    # Step 1: Nightly `rustc` compiles `md/src/simd_ops.rt` directly with `portable_simd` and no shim.
     nightly = find_nightly_toolchain()
     if nightly:
         n_dir = os.path.join(build_dir, "nightly")
@@ -330,7 +322,7 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
     else:
         print("  WARNING: No nightly rustc installed; skipping real simd_ops.rt portable_simd check")
 
-    # 2. Stable release build of md + md_sim
+    # 2. Stable `rustc` compiles binaries for `md` and `md_sim`.
     ver = subprocess.run(["rustc", "--version"], capture_output=True, text=True, check=True).stdout.strip()
     print(f"  Default toolchain: {ver}")
     s_dir = os.path.join(build_dir, "stable")
@@ -342,7 +334,7 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
     run(["rustc", *flags, "--extern", f"md={lib_md}", sim_main, "-o", bin_sim])
     print("  Stable release build (md + md_sim): OK")
 
-    # 3. Compile & validate all 14 GLSL compute shaders -> SPIR-V
+    # 3. Compile and validate all 14 GLSL shaders to SPIR-V.
     spv_dir = os.path.join(build_dir, "spv")
     os.makedirs(spv_dir, exist_ok=True)
     shaders = sorted(glob.glob(os.path.join(ROOT, "gpu", "shaders", "*.comp")))
@@ -355,7 +347,7 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
         run(["spirv-val", spv])
     print(f"  Vulkan GLSL -> SPIR-V compile + spirv-val ({len(shaders)} shaders): OK")
 
-    # 4. Build Vulkan GPU Rust crate & binary (`md_gpu`)
+    # 4. Stable `rustc` compiles the `md_gpu` Vulkan crate and binary.
     lib_gpu = os.path.join(s_dir, "libmd_gpu.rlib")
     bin_gpu = os.path.join(s_dir, "md_gpu")
     run([
@@ -430,7 +422,7 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
     st_dir = os.path.join(build_dir, "states")
     os.makedirs(st_dir, exist_ok=True)
 
-    # Pre-equilibrate 4 canonical states once so every engine starts identically
+    # Equilibrate 4 canonical states first to give each engine the same start state.
     states = {
         "lj": (
             os.path.join(st_dir, "lj_256.state"),
@@ -457,15 +449,15 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
     for key, (path, args, _) in states.items():
         run([md_sim, *args, "--steps", "0", "--engine", "nlist", "--dump-state", path], capture=True)
 
-    # Notes on thresholds:
-    # - Pairwise LJ forces satisfy Newton's 3rd law exactly, so f64 engines preserve |P_cm| < 1e-10
-    #   and f32 engines < 1e-3.
-    # - Smooth PME uses exact analytical B-spline differentiation (preserving energy to ~1e-5..1e-4,
-    #   just like GROMACS/OpenMM analytical PME), which has a small O(h^4) grid-aliasing net force
-    #   (|v_cm| = |P_cm|/M_tot ~ 1e-4 nm/ps for water at K=24, i.e. < 0.03% of thermal velocity).
-    # - Cross-engine E0 agreement is also checked against the first (reference f64) engine per state.
+    # Limit notes for NVE energy and momentum tests:
+    # The LJ force between two atoms is equal and opposite.
+    # The `f64` engines keep `|P_cm| < 1e-10`, and `f32` engines keep `|P_cm| < 1e-3`.
+    # Smooth PME uses analytical B-spline derivatives and keeps energy drift near `1e-5` to `1e-4`.
+    # The PME grid causes a small `O(h^4)` residual force (`|v_cm| ~ 1e-4 nm/ps` at `K=24`).
+    # This residual velocity is less than `0.03%` of thermal velocity.
+    # Each engine must also agree on `E0` with the first `f64` engine for each state.
     #
-    # (label, state_key, extra_args, steps, print_every, max_rel_dE_lim, max_slope_per_atom, max_pcm, e0_rel_lim)
+    # Row fields: `(label, state_key, extra_args, steps, print_every, max_rel_dE_lim, max_slope_per_atom, max_pcm, e0_rel_lim)`.
     cases = [
         ("LJ 256 nlist (f64)",           "lj",    ["--engine", "nlist"],                                                          1000, 100, 2.0e-3, 3.0e-4, 1.0e-10, 0.0),
         ("LJ 256 cluster-f64 (1t)",      "lj",    ["--engine", "cluster-f64", "--threads", "1"],                                  1000, 100, 2.0e-3, 3.0e-4, 1.0e-10, 1.0e-9),
@@ -527,11 +519,399 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
     print(f"  All {len(cases)} NVE energy, momentum & cross-engine consistency tests passed!")
 
 
+def strip_rust_comments_and_strings(src: str) -> str:
+    """Remove comments and strings from Rust or Rattle source code."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            depth = 1
+            while i + 1 < n and depth > 0:
+                if src[i] == "/" and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append('""')
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_zero_unsafe_boundary() -> list[str]:
+    """Make sure `md/src` and `sim/src` Rattle files do not contain `unsafe`."""
+    errors: list[str] = []
+    files = sorted(glob.glob(os.path.join(ROOT, "md", "src", "*.rt")) + glob.glob(os.path.join(ROOT, "sim", "src", "*.rt")))
+    for path in files:
+        cleaned = strip_rust_comments_and_strings(open(path, encoding="utf-8").read())
+        if re.search(r"\bunsafe\b", cleaned):
+            errors.append(f"{os.path.relpath(path, ROOT)}: forbidden unsafe block outside gpu/")
+    return errors
+
+
+def check_vulkan_shader_abi() -> list[str]:
+    """Make sure GLSL push-constant structs and buffer bindings agree with `gpu/src/vulkan_md.rs`."""
+    errors: list[str] = []
+    glsl_to_rust = {"uint": "u32", "int": "i32", "float": "f32", "double": "f64"}
+    type_size = {"u32": 4, "i32": 4, "f32": 4, "f64": 8}
+
+    vmd_path = os.path.join(ROOT, "gpu", "src", "vulkan_md.rs")
+    vmd = open(vmd_path, encoding="utf-8").read()
+    rust_structs: dict[str, list[tuple[str, str]]] = {}
+    for m in re.finditer(r"#\[repr\(C\)\]\s*(?:#\[derive\([^)]*\)\]\s*)?struct\s+(Pc\w+)\s*\{([^}]*)\}", vmd, re.S):
+        sname = m.group(1)
+        fields: list[tuple[str, str]] = []
+        for line in m.group(2).splitlines():
+            line = line.split("//", 1)[0].strip().rstrip(",")
+            if not line:
+                continue
+            mf = re.match(r"(\w+)\s*:\s*(\w+)$", line)
+            if mf:
+                fields.append((mf.group(2), mf.group(1)))
+        rust_structs[sname] = fields
+
+    binding_names: dict[int, tuple[str, str]] = {}
+    shaders = sorted(glob.glob(os.path.join(ROOT, "gpu", "shaders", "*.comp")))
+    for sp in shaders:
+        base = os.path.basename(sp)
+        stem = os.path.splitext(base)[0]
+        txt = open(sp, encoding="utf-8").read()
+
+        # Make sure all SSBO bindings stay in range `0..16` and keep one name for each index.
+        for bm in re.finditer(
+            r"layout\s*\([^)]*binding\s*=\s*(\d+)[^)]*\)\s*(?:readonly\s+|writeonly\s+)?buffer\s+(\w+)",
+            txt,
+        ):
+            idx = int(bm.group(1))
+            bname = bm.group(2)
+            if not (0 <= idx < 16):
+                errors.append(f"gpu/shaders/{base}: binding {idx} outside 0..16")
+            elif idx in binding_names and binding_names[idx][0] != bname:
+                prev_name, prev_file = binding_names[idx]
+                errors.append(
+                    f"gpu/shaders/{base}: binding {idx} is {bname}, but {prev_file} uses {prev_name}"
+                )
+            else:
+                binding_names[idx] = (bname, base)
+
+        # Compare push-constant layout with the `#[repr(C)]` Rust struct.
+        pc_match = re.search(r"layout\s*\(\s*push_constant\s*\)\s*uniform\s+\w+\s*\{([^}]*)\}", txt, re.S)
+        if not pc_match:
+            errors.append(f"gpu/shaders/{base}: missing push_constant block")
+            continue
+        glsl_fields: list[tuple[str, str]] = []
+        for line in pc_match.group(1).splitlines():
+            line = line.split("//", 1)[0].strip().rstrip(";")
+            if not line:
+                continue
+            mf = re.match(r"(\w+)\s+(\w+)$", line)
+            if not mf:
+                errors.append(f"gpu/shaders/{base}: cannot parse push-constant field `{line}`")
+                continue
+            gtype, gname = mf.group(1), mf.group(2)
+            if gtype not in glsl_to_rust:
+                errors.append(f"gpu/shaders/{base}: unknown GLSL push-constant type `{gtype}`")
+                continue
+            glsl_fields.append((glsl_to_rust[gtype], gname))
+
+        if stem == "sync_sorted_pos":
+            rust_name = "PcCellScatter"
+        else:
+            rust_name = "Pc" + "".join(part.capitalize() for part in stem.split("_"))
+
+        if rust_name not in rust_structs:
+            errors.append(f"gpu/shaders/{base}: missing Rust struct `{rust_name}` in gpu/src/vulkan_md.rs")
+            continue
+        rfields = rust_structs[rust_name]
+        if glsl_fields != rfields:
+            errors.append(
+                f"gpu/shaders/{base} push_constant != {rust_name}: glsl={glsl_fields} rust={rfields}"
+            )
+        byte_size = sum(type_size[t] for t, _ in rfields)
+        if byte_size > 128:
+            errors.append(f"{rust_name}: size {byte_size} bytes is more than Vulkan 128-byte limit")
+
+    return errors
+
+
+def parse_simd_api(src: str) -> tuple[set[str], dict[str, dict[str, int]]]:
+    """Parse public structs and method parameter counts from `simd_ops` source."""
+    cleaned = strip_rust_comments_and_strings(src)
+    structs = set(re.findall(r"\bpub\s+struct\s+(\w+)", cleaned))
+    methods: dict[str, dict[str, int]] = {}
+    for m in re.finditer(r"\bimpl\s+(\w+)\s*\{", cleaned):
+        sname = m.group(1)
+        pos = m.end()
+        depth = 1
+        while pos < len(cleaned) and depth > 0:
+            if cleaned[pos] == "{":
+                depth += 1
+            elif cleaned[pos] == "}":
+                depth -= 1
+            pos += 1
+        body = cleaned[m.end() : pos - 1]
+        bucket = methods.setdefault(sname, {})
+        for fm in re.finditer(r"\bpub\s+fn\s+(\w+)\s*\(([^)]*)\)", body, re.S):
+            fname = fm.group(1)
+            params = [p.strip() for p in fm.group(2).split(",") if p.strip()]
+            bucket[fname] = len(params)
+    return structs, methods
+
+
+def check_simd_shim_parity() -> list[str]:
+    """Make sure `md/src/simd_ops.rt` and `AVX2_SIMD_OPS_SHIM` have the same public API."""
+    errors: list[str] = []
+    real_src = open(os.path.join(ROOT, "md", "src", "simd_ops.rt"), encoding="utf-8").read()
+    from bench_supercritical_4000 import AVX2_SIMD_OPS_SHIM
+
+    s_real, m_real = parse_simd_api(real_src)
+    s_shim, m_shim = parse_simd_api(AVX2_SIMD_OPS_SHIM)
+    if s_real != s_shim:
+        errors.append(f"SIMD struct mismatch: simd_ops.rt={sorted(s_real)} vs shim={sorted(s_shim)}")
+    for sname in sorted(s_real | s_shim):
+        mr = m_real.get(sname, {})
+        ms = m_shim.get(sname, {})
+        if mr != ms:
+            only_r = sorted(set(mr) - set(ms))
+            only_s = sorted(set(ms) - set(mr))
+            arity_diff = sorted(k for k in (set(mr) & set(ms)) if mr[k] != ms[k])
+            errors.append(
+                f"SIMD `{sname}` API mismatch: only_real={only_r}, only_shim={only_s}, arity_diff={arity_diff}"
+            )
+    return errors
+
+
+def check_modules_docs_and_cli() -> list[str]:
+    """Make sure `md/src` modules, `README.md` links, CLI flags, and `strip_rattle` regexes agree."""
+    errors: list[str] = []
+
+    # 1. Make sure `md/src/*.rt` files agree with `md/src/lib.rt` and contain `#![dialect(Rust)]`.
+    lib_rt = open(os.path.join(ROOT, "md", "src", "lib.rt"), encoding="utf-8").read()
+    declared = set(re.findall(r"^\s*pub\s+mod\s+(\w+)\s*;", lib_rt, re.M))
+    on_disk = {
+        os.path.splitext(os.path.basename(p))[0]
+        for p in glob.glob(os.path.join(ROOT, "md", "src", "*.rt"))
+        if os.path.basename(p) != "lib.rt"
+    }
+    if declared != on_disk:
+        errors.append(f"md/src/lib.rt modules {sorted(declared)} != files on disk {sorted(on_disk)}")
+
+    for p in sorted(glob.glob(os.path.join(ROOT, "md", "src", "*.rt")) + glob.glob(os.path.join(ROOT, "sim", "src", "*.rt"))):
+        txt = open(p, encoding="utf-8").read()
+        if "#![dialect(Rust)]" not in txt:
+            errors.append(f"{os.path.relpath(p, ROOT)}: missing `#![dialect(Rust)]`")
+
+    # 2. Examine relative links and CLI flags in `README.md`.
+    readme_path = os.path.join(ROOT, "README.md")
+    readme = open(readme_path, encoding="utf-8").read()
+    for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", readme):
+        target = m.group(1).strip()
+        if target.startswith(("http://", "https://", "#", "mailto:")):
+            continue
+        target_path = target.split("#", 1)[0]
+        if not os.path.exists(os.path.join(ROOT, target_path)):
+            errors.append(f"README.md: broken relative link `{target}`")
+
+    sim_src = open(os.path.join(ROOT, "sim", "src", "main.rt"), encoding="utf-8").read()
+    gpu_src = open(os.path.join(ROOT, "gpu", "src", "main.rs"), encoding="utf-8").read()
+    sim_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', sim_src))
+    gpu_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', gpu_src))
+    for line in readme.splitlines():
+        s = line.strip()
+        if s.startswith("md_sim "):
+            for flag in re.findall(r"--[a-z][a-z0-9-]*", s):
+                if flag not in sim_flags:
+                    errors.append(f"README.md: `md_sim` uses unknown flag `{flag}`")
+        elif s.startswith("md_gpu "):
+            for flag in re.findall(r"--[a-z][a-z0-9-]*", s):
+                if flag not in gpu_flags:
+                    errors.append(f"README.md: `md_gpu` uses unknown flag `{flag}`")
+
+    # Step 3: The checker examines regex parity for `strip_rattle` across benchmark scripts.
+    sample = (
+        '#![' + 'targets("x86_64-linux")]\n'
+        '#![' + 'total(derives)]\n'
+        '#![' + 'dialect(Rust)]\n'
+        '#[' + 'total]\n'
+        '#[' + 'partial]\n'
+        'pub fn f() -> usize\n'
+        '    requires { 1 ≡ 1 }\n'
+        '    ensures ok { result ≡ 0 }\n'
+        '{\n    0\n}\n'
+    )
+    expected = strip_rattle(sample)
+    for rel_py in ["benchmarks/compare_engines.py", "benchmarks/bench_supercritical_4000.py"]:
+        src = open(os.path.join(ROOT, rel_py), encoding="utf-8").read()
+        if r"total(?:\([^)]*\))?" not in src:
+            errors.append(f"{rel_py}: `strip_rattle` does not handle `#![total(derives)]`")
+    if "total" in expected or "dialect" in expected or "ensures" in expected or "requires" in expected:
+        errors.append("scripts/ci_check.py: `strip_rattle` failed to remove all Rattle annotations")
+
+    return errors
+
+
+def check_water_model_parity() -> list[str]:
+    """Make sure water model parameters in `md/src/topology.rt` agree with `benchmarks/bench_water.py`."""
+    errors: list[str] = []
+    topo_src = open(os.path.join(ROOT, "md", "src", "topology.rt"), encoding="utf-8").read()
+    bw_src = open(os.path.join(ROOT, "benchmarks", "bench_water.py"), encoding="utf-8").read()
+
+    # The checker compares the Coulomb parameter in each file.
+    m_ke_rt = re.search(r"pub const KE_KJ_NM_MOL_E2:\s*f64\s*=\s*([0-9.]+);", topo_src)
+    m_ke_py = re.search(r"KE_GMX\s*=\s*([0-9.]+)", bw_src)
+    if not m_ke_rt or not m_ke_py:
+        errors.append("Cannot parse Coulomb constant in topology.rt or bench_water.py")
+    elif abs(float(m_ke_rt.group(1)) - float(m_ke_py.group(1))) > 1e-10:
+        errors.append(f"Coulomb constant mismatch: topology.rt={m_ke_rt.group(1)} vs bench_water.py={m_ke_py.group(1)}")
+
+    # The parser reads `WaterModel::spec` variants from `topology.rt`.
+    rt_specs: dict[str, dict[str, float | bool]] = {}
+    arms = topo_src.split("WaterModel::")[1:]
+    for arm in arms:
+        m_ws = re.search(r"WaterSpec\s*\{([^}]*)\}", arm, re.S)
+        if not m_ws:
+            continue
+        arm_head = arm[: m_ws.start()]
+        body = m_ws.group(1)
+        m_name = re.search(r'name:\s*"([^"]+)"', body)
+        if not m_name:
+            continue
+        name = m_name.group(1)
+        locals_map = {
+            lm.group(1): float(lm.group(2))
+            for lm in re.finditer(r"let\s+(\w+)\s*=\s*(-?[0-9]+(?:\.[0-9]+)?);", arm_head)
+        }
+        rec: dict[str, float | bool] = {}
+        m_rig = re.search(r"rigid:\s*(true|false)", body)
+        if m_rig:
+            rec["rigid"] = m_rig.group(1) == "true"
+        for k in ["m_o", "m_h", "sigma_o", "epsilon_o", "q_o", "q_h", "r_oh", "d_hh", "kb", "ktheta"]:
+            mk = re.search(rf"\b{k}:\s*(-?[0-9]+(?:\.[0-9]+)?)", body)
+            if mk:
+                rec[k] = float(mk.group(1))
+            elif k in locals_map:
+                rec[k] = locals_map[k]
+        rt_specs[name] = rec
+
+    # The checker evaluates the `WATER_SPECS` map from `benchmarks/bench_water.py` without `numpy`.
+    m_ws = re.search(r"WATER_SPECS\s*=\s*\{(.*?)^\}", bw_src, re.S | re.M)
+    if not m_ws:
+        errors.append("Cannot find WATER_SPECS in benchmarks/bench_water.py")
+        return errors
+    ns = {"math": math}
+    exec("WATER_SPECS = {" + m_ws.group(1) + "}", ns)
+    py_specs = ns["WATER_SPECS"]
+
+    if set(rt_specs) != set(py_specs):
+        errors.append(f"Water model keys mismatch: topology.rt={sorted(rt_specs)} vs bench_water.py={sorted(py_specs)}")
+        return errors
+
+    key_map = {
+        "rigid": "rigid",
+        "m_o": "m_o",
+        "m_h": "m_h",
+        "sigma_o": "sig_o",
+        "epsilon_o": "eps_o",
+        "q_o": "q_o",
+        "q_h": "q_h",
+        "r_oh": "r_oh",
+        "kb": "kb",
+        "ktheta": "ktheta",
+    }
+    for model in sorted(rt_specs):
+        for rt_k, py_k in key_map.items():
+            rv = rt_specs[model][rt_k]
+            pv = py_specs[model][py_k]
+            if isinstance(rv, bool):
+                if rv != pv:
+                    errors.append(f"Water `{model}` `{rt_k}` mismatch: topology.rt={rv} vs bench_water.py={pv}")
+            else:
+                denom = max(abs(rv), 1.0)
+                if abs(rv - pv) / denom > 1e-6:
+                    errors.append(f"Water `{model}` `{rt_k}` mismatch: topology.rt={rv} vs bench_water.py={pv}")
+    return errors
+
+
+def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
+    """Do static and simulation parity checks across files."""
+    print("\n=== [CONSISTENCY] Zero-unsafe, Vulkan ABI, SIMD shim, water models, docs & determinism ===", flush=True)
+
+    checks = [
+        ("Zero-unsafe boundary (md/src + sim/src)", check_zero_unsafe_boundary),
+        ("Vulkan shader <-> Rust ABI parity (14 shaders)", check_vulkan_shader_abi),
+        ("simd_ops.rt <-> AVX2 shim API parity", check_simd_shim_parity),
+        ("Modules, README links, CLI flags & strip_rattle", check_modules_docs_and_cli),
+        ("Water model constants parity (6 models)", check_water_model_parity),
+    ]
+    all_errs: list[str] = []
+    for title, fn in checks:
+        errs = fn()
+        if errs:
+            all_errs.extend(errs)
+            print(f"  {title}: FAIL ({len(errs)} issues)")
+        else:
+            print(f"  {title}: OK")
+
+    # Examine deterministic bit parity across two simulations with the same seed.
+    if md_sim is None or not os.path.exists(md_sim):
+        s_dir = os.path.join(build_dir, "stable")
+        md_lib, sim_main = stage_rust_sources(s_dir, use_real_simd=False)
+        lib_md = os.path.join(s_dir, "libmd.rlib")
+        md_sim = os.path.join(s_dir, "md_sim")
+        flags = ["--edition=2024", "-C", "opt-level=3", *rustc_target_flags(), "-A", "warnings"]
+        run(["rustc", *flags, "--crate-type=lib", "--crate-name=md", md_lib, "-o", lib_md])
+        run(["rustc", *flags, "--extern", f"md={lib_md}", sim_main, "-o", md_sim])
+
+    for eng_args in [["--engine", "nlist"], ["--engine", "cluster-f64", "--threads", "1"]]:
+        base_cmd = [
+            md_sim, "--cells", "4", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
+            "--equil", "50", "--steps", "200", "--print-every", "50", "--seed", "42", *eng_args,
+        ]
+        r1 = subprocess.run(base_cmd, capture_output=True, text=True, check=True)
+        r2 = subprocess.run(base_cmd, capture_output=True, text=True, check=True)
+        nve1 = [l for l in r1.stdout.splitlines() if l.startswith("NVE ")]
+        nve2 = [l for l in r2.stdout.splitlines() if l.startswith("NVE ")]
+        if not nve1 or nve1 != nve2:
+            all_errs.append(f"Non-deterministic output for {' '.join(eng_args)}")
+    if not all_errs:
+        print("  Deterministic seed bit-identity (nlist + cluster-f64): OK")
+
+    if all_errs:
+        print("\nCONSISTENCY FAILURES:", file=sys.stderr)
+        for e in all_errs:
+            print(f"  - {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CI checks for rattle-md")
     parser.add_argument(
         "--check",
-        choices=["style", "typecheck", "test", "energy", "all"],
+        choices=["style", "typecheck", "consistency", "test", "energy", "all"],
         default="all",
     )
     args = parser.parse_args()
@@ -543,6 +923,8 @@ def main() -> None:
             do_style(build_dir)
         if args.check in ("typecheck", "all"):
             _, md_sim = do_typecheck(build_dir)
+        if args.check in ("consistency", "all"):
+            do_consistency(build_dir, md_sim=md_sim)
         if args.check in ("test", "all"):
             do_unit_tests(build_dir)
         if args.check in ("energy", "all"):
