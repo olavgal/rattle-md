@@ -12,114 +12,67 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  style:
-    name: Style, Clippy & AnTT Static Audit
+  ci:
+    name: Build, Verify, STE & GROMACS Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Vulkan dev headers (for md_gpu clippy)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan-dev
-
-      - name: Setup Rust stable (rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Run style, clippy, and AnTT static consistency checks
-        run: python3 scripts/ci_check.py --check style
-
-  typecheck:
-    name: Static Typecheck (Stable, Nightly SIMD, Vulkan SPIR-V)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Vulkan SDK tools (glslc, spirv-val, libvulkan-dev)
+      - name: Install Vulkan tools (glslc, spirv-val, libvulkan-dev)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends glslc spirv-tools libvulkan-dev
 
-      - name: Setup Rust nightly (for real core::simd / portable_simd typecheck)
+      - name: Setup Rust nightly (for real core::simd typecheck)
         uses: dtolnay/rust-toolchain@nightly
 
-      - name: Setup Rust stable (default toolchain)
+      - name: Setup Rust stable (default, rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Run static typecheck and shader validation
-        run: python3 scripts/ci_check.py --check typecheck
+      - name: Style, Typecheck, Consistency, Unit Tests & NVE Energy
+        run: python3 scripts/ci_check.py --check all
 
-  unit-tests:
-    name: Unit Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run unit tests
-        run: python3 scripts/ci_check.py --check test
-
-  energy-conservation:
-    name: NVE Energy & Momentum Conservation
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run NVE energy conservation suite
-        run: python3 scripts/ci_check.py --check energy
-
-  consistency:
-    name: Cross-File Consistency & Determinism
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run zero-unsafe, Vulkan ABI, SIMD shim, water model, and determinism checks
-        run: python3 scripts/ci_check.py --check consistency
-
-  ste:
-    name: ASD-STE100 Simplified Technical English
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Python 3.12
+      - name: Setup Python 3.12 (for ASD-STE100)
+        id: setup-py
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install asd-ste100-checker and spaCy model
+      - name: Cache ASD-STE100 virtualenv
+        id: cache-ste
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ste-venv
+          key: ste-v1-py${{ steps.setup-py.outputs.python-version }}-e193ecdd
+
+      - name: Install asd-ste100-checker and spaCy model (on cache miss)
+        if: steps.cache-ste.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "git+https://github.com/EmilioGambaSDB/asd-ste100-checker.git@e193ecdd66b09ce81b7c611f1c841efd8ba84cc7"
-          python -m spacy download en_core_web_sm
+          python -m venv /tmp/ste-venv
+          /tmp/ste-venv/bin/pip install --upgrade pip
+          /tmp/ste-venv/bin/pip install "git+https://github.com/EmilioGambaSDB/asd-ste100-checker.git@e193ecdd66b09ce81b7c611f1c841efd8ba84cc7"
+          /tmp/ste-venv/bin/python -m spacy download en_core_web_sm
 
-      - name: Validate repository prose against ASD-STE100
-        run: python scripts/ste_check.py --fail-on error
+      - name: ASD-STE100 Simplified Technical English check
+        run: /tmp/ste-venv/bin/python scripts/ste_check.py --fail-on error
 
-  gromacs-gate:
-    name: Energy Drift & Speed Gate vs GROMACS
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - name: Cache GROMACS micromamba env
+        id: cache-gmx
+        uses: actions/cache@v4
+        with:
+          path: /tmp/gmx-env
+          key: gmx-v1-conda-forge-2026
 
-      - name: Install GROMACS via micromamba (conda-forge)
+      - name: Install GROMACS via micromamba (on cache miss)
+        if: steps.cache-gmx.outputs.cache-hit != 'true'
         run: |
           curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C /tmp bin/micromamba
           /tmp/bin/micromamba create -y -p /tmp/gmx-env -c conda-forge gromacs
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run GROMACS energy-drift and speed gate
+      - name: Energy drift & speed gate vs GROMACS
         env:
           GMX_BIN: /tmp/gmx-env/bin/gmx
         run: python3 scripts/ci_gromacs_gate.py --reps 3
