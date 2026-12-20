@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-P-core pinned (taskset -c 0) single-core benchmark & accuracy check for
-4,000 supercritical Lennard-Jones atoms (rho*=0.7, T*=2.0, rc=2.5, dt*=0.005, 1000 NVE steps).
+Single-core benchmark and precision check on CPU core 0 (`taskset -c 0`) for 4,000 supercritical Lennard-Jones atoms.
 
-Compares:
-  - Rattle MD `cluster-f32` (Two-level fused NBN 4x8 SIMD)
-  - Rattle MD `cluster-f64` (Two-level fused NBN 4x4 SIMD, pure f64)
-  - Rattle MD `nlist`       (Scalar full Verlet neighbor list, f64)
-  - GROMACS 2026.3          (f32 AVX2_256 NBNxM, -nt 1)
-  - LAMMPS 22 Jul 2025      (f64 half Verlet list, 1 thread)
-  - OpenMM 8.6.1 CPU        (f32 SIMD native NonbondedForce, 1 thread)
+Parameters: `rho* = 0.7`, `T* = 2.0`, `rc = 2.5`, `dt* = 0.005`, and 1,000 NVE steps.
 
-Note: Rattle sources are compiled via `rustc -C opt-level=3 -C target-cpu=native` after stripping
-Rattle-only proof annotations and substituting `simd_ops.rt` (`core::simd`) with an equivalent
-AVX2+FMA shim, because the `rattle` compiler is not bootstrapped locally.
+This benchmark compares six engines:
+  - Rattle MD `cluster-f32` (two-stage NBNxM `4x8` SIMD).
+  - Rattle MD `cluster-f64` (two-stage NBNxM `4x4` SIMD, f64).
+  - Rattle MD `nlist` (scalar full Verlet neighbor list, f64).
+  - GROMACS 2026.3 (`f32` `AVX2_256` NBNxM, `-nt 1`).
+  - LAMMPS 2025 (`f64` half Verlet list, 1 thread).
+  - OpenMM 8.6.1 CPU (`f32` SIMD native `NonbondedForce`, 1 thread).
+
+The script removes Rattle proof annotations and replaces `simd_ops.rt` (`core::simd`) with an
+AVX2 and FMA shim before `rustc -C opt-level=3 -C target-cpu=native` compiles the sources.
 """
 
 import os
@@ -354,7 +354,7 @@ def build_with_simd():
         with open(os.path.join(build_dir, "md", "src", fn.replace(".rt", ".rs")), "w") as f:
             f.write(code)
 
-    # Supply AVX2+FMA shim for simd_ops.rs on stable rustc
+    # Write the AVX2 and FMA shim for `simd_ops.rs` on stable rustc.
     with open(os.path.join(build_dir, "md", "src", "simd_ops.rs"), "w") as f:
         f.write(AVX2_SIMD_OPS_SHIM)
 
@@ -463,7 +463,7 @@ def bench_gromacs_pinned(meta, pos, vel, steps, reps=3):
 
 
 def bench_openmm_pinned(meta, pos, vel, steps, reps=3):
-    # Pin current process for OpenMM? Better: spawn pinned child python!
+    # Spawn a Python executable on CPU core 0 with `taskset` for OpenMM.
     code = f"""
 import sys, time
 sys.path.insert(0, {repr(BENCH_DIR)})

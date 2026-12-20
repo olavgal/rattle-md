@@ -1,4 +1,4 @@
-//! Validated simulation parameters for a 3D Lennard-Jones fluid in periodic boundary conditions.
+//! The `params` module validates simulation parameters for a 3D Lennard-Jones fluid with periodic boundaries.
 
 #![dialect(Rust)]
 
@@ -20,24 +20,25 @@ impl ParamsError {
     #[total]
     pub fn describe(self) -> &'static str {
         match self {
-            ParamsError::InvalidTimestep => "timestep dt must be finite and > 0",
-            ParamsError::InvalidBoxLength => "box_len must be finite and > 0",
+            ParamsError::InvalidTimestep => "timestep must be finite and > 0",
+            ParamsError::InvalidBoxLength => "box length must be finite and > 0",
             ParamsError::InvalidCutoff => "cutoff must be finite and > 0",
-            ParamsError::CutoffExceedsHalfBox => "cutoff must be <= 0.5 * box_len for minimum-image convention",
+            ParamsError::CutoffExceedsHalfBox => "cutoff must be <= 0.5 * box length for the minimum image convention",
             ParamsError::InvalidSigma => "sigma must be finite and > 0",
             ParamsError::InvalidEpsilon => "epsilon must be finite and > 0",
             ParamsError::InvalidMass => "mass must be finite and > 0",
-            ParamsError::InvalidCells => "cells_per_side must be between 1 and 32",
-            ParamsError::InvalidDensity => "reduced density must be finite and > 0",
-            ParamsError::InvalidTemperature => "target temperature must be finite and >= 0",
+            ParamsError::InvalidCells => "cell count for each side must be between 1 and 32",
+            ParamsError::InvalidDensity => "dimensionless density must be finite and > 0",
+            ParamsError::InvalidTemperature => "specified temperature must be finite and >= 0",
         }
     }
 }
 
-/// Physical and numerical parameters for Lennard-Jones 12-6 molecular dynamics.
+/// `SimParams` holds physical and numerical parameters for Lennard-Jones 12-6 molecular dynamics.
 ///
-/// Precomputes `cutoff_sq`, `sigma_sq`, and `energy_shift = V_LJ(cutoff)` so the inner
-/// pair-force loop avoids redundant work and guarantees a continuous potential at `cutoff`.
+/// `SimParams::new` calculates `cutoff_sq`, `sigma_sq`, and `energy_shift = V_LJ(cutoff)`.
+/// These precomputed fields decrease work in the force loop and make the potential zero
+/// at `cutoff`.
 #[derive(Clone, Copy)]
 pub struct SimParams {
     pub dt: f64,
@@ -52,7 +53,7 @@ pub struct SimParams {
 }
 
 impl SimParams {
-    /// Constructs validated simulation parameters.
+    /// `SimParams::new` validates the input values and makes a `SimParams` struct.
     #[total]
     pub fn new(
         dt: f64,
@@ -103,8 +104,8 @@ impl SimParams {
         })
     }
 
-    /// Standard reduced Lennard-Jones units (`sigma = 1`, `epsilon = 1`, `mass = 1`),
-    /// with cutoff `min(2.5, 0.49 * box_len)`.
+    /// `SimParams::lj_reduced` makes `SimParams` in dimensionless Lennard-Jones units (`sigma = 1`,
+    /// `epsilon = 1`, `mass = 1`) with cutoff `min(2.5, 0.49 * box_len)`.
     #[total]
     pub fn lj_reduced(box_len: f64, dt: f64) -> Result<SimParams, ParamsError> {
         if !(box_len.is_finite() && box_len > 0.0) {

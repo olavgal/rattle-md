@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Cross-engine validation and performance benchmark comparing:
-  1. Rattle MD (our Rattle simulator, compiled with rustc -O after stripping proof annotations)
-  2. LAMMPS (units lj, pair_style lj/cut 2.5, pair_modify shift yes, fix nve)
-  3. GROMACS (md-vv Velocity-Verlet, Potential-shift-Verlet, single precision AVX2)
-  4. OpenMM (Reference double-precision & CPU SIMD platforms, shifted LJ CustomNonbondedForce)
+Validation and performance benchmark across four molecular dynamics engines:
+  1. Rattle MD (compiled with `rustc -O` without proof annotations).
+  2. LAMMPS (`units lj`, `pair_style lj/cut 2.5`, `pair_modify shift yes`, `fix nve`).
+  3. GROMACS (`md-vv` Velocity-Verlet, `Potential-shift-Verlet`, single-precision AVX2).
+  4. OpenMM (`Reference` double-precision and CPU SIMD backends with Lennard-Jones `CustomNonbondedForce`).
 
-All four engines run in coherent reduced LJ units (sigma=1, epsilon=1, mass=1, rc=2.5, dt=0.005).
-In GROMACS and OpenMM's native (nm, ps, u, kJ/mol) system, 1 u*(nm/ps)^2 == 1 kJ/mol exactly,
-so setting sigma=1 nm, epsilon=1 kJ/mol, mass=1 u, dt=0.005 ps gives 1:1 numerical identity
-with reduced LJ units for positions, velocities, forces, kinetic energy, and potential energy.
+All four engines operate in dimensionless Lennard-Jones units (`sigma=1`, `epsilon=1`, `mass=1`, `rc=2.5`, `dt=0.005`).
+In the native GROMACS and OpenMM unit system (`nm`, `ps`, `u`, `kJ/mol`), the relation `1 u*(nm/ps)^2 == 1 kJ/mol` is accurate.
+These parameters (`sigma = 1 nm`, `epsilon = 1 kJ/mol`, `mass = 1 u`, `dt = 0.005 ps`) give equal values
+for positions, velocities, forces, kinetic energy, and potential energy.
 """
 
 import math
@@ -31,7 +31,7 @@ WORKDIR = os.environ.get("RATTLE_MD_WORKDIR", os.path.join(tempfile.gettempdir()
 
 
 def build_rattle_md():
-    """Strip Rattle-only proof annotations into a scratch copy and build with rustc -O."""
+    """Remove Rattle proof annotations into a scratch copy and compile with `rustc -O`."""
     if BENCH_DIR not in sys.path:
         sys.path.insert(0, BENCH_DIR)
     from bench_supercritical_4000 import AVX2_SIMD_OPS_SHIM
@@ -115,7 +115,7 @@ def run_rattle(md_sim_bin, state_path, steps, print_every=10, nlist=True):
         if line.startswith("NVE "):
             cols = line.split()
             st = int(cols[1])
-            traj[st] = (float(cols[3]), float(cols[4]), float(cols[5]))  # ke, pe, etot
+            traj[st] = (float(cols[3]), float(cols[4]), float(cols[5]))  # `ke`, `pe`, `etot`.
         elif line.startswith("# NVE summary"):
             m = re.search(r"wall_s=([0-9.eE+-]+)", line)
             if m:
@@ -271,7 +271,7 @@ Reduced LJ Fluid
 Argon  {N}
 """)
 
-    # GROMOS-96 format preserves 9 decimal digits for positions and velocities
+    # The `.g96` format keeps position and velocity precision to `1e-9`.
     with open(g96_path, "w") as f:
         f.write("TITLE\nReduced LJ Fluid\nEND\nPOSITION\n")
         for i in range(N):
@@ -282,7 +282,7 @@ Argon  {N}
         f.write("END\nBOX\n")
         f.write(f"{L:15.9f}{L:15.9f}{L:15.9f}\nEND\n")
 
-    # rlist must be >= rvdw and < L/2
+    # `rlist` must be `>= rvdw` and `< L/2`.
     rlist = min(meta["rc"] + (0.3 if fast_nlist else 0.05), 0.499 * L)
     nstlist = 10 if fast_nlist else 1
     nstxout = steps if save_trr else 0
@@ -339,7 +339,7 @@ def run_gromacs(meta, pos, vel, steps, print_every=10, save_trr=False, fast_nlis
     )
     t_wall_outer = time.perf_counter() - t0
 
-    # Parse GROMACS internal wall time from run.log
+    # Parse the internal GROMACS wall-clock time from `run.log`.
     wall_s = t_wall_outer
     with open(os.path.join(gmx_dir, "run.log")) as f:
         log_txt = f.read()
@@ -347,7 +347,7 @@ def run_gromacs(meta, pos, vel, steps, print_every=10, save_trr=False, fast_nlis
     if m:
         wall_s = float(m.group(1))
 
-    # Extract energies with gmx energy
+    # Read energies with `gmx energy`.
     en_xvg = os.path.join(gmx_dir, "energy.xvg")
     subprocess.run(
         [GMX_BIN, "energy", "-f", os.path.join(gmx_dir, "run.edr"), "-o", en_xvg],
@@ -371,7 +371,7 @@ def run_gromacs(meta, pos, vel, steps, print_every=10, save_trr=False, fast_nlis
             [GMX_BIN, "dump", "-f", os.path.join(gmx_dir, "run.trr")],
             capture_output=True, text=True, check=True, cwd=gmx_dir, env=env,
         )
-        # Parse first and last frame x and f
+        # Parse the first and last frame positions and forces.
         frames = []
         cur = {}
         mode = None
@@ -431,7 +431,7 @@ def run_openmm(meta, pos, vel, steps, print_every=10, platform_name="Reference",
         system.addForce(nb)
         integrator = openmm.VerletIntegrator(dt * unit.picosecond)
     else:
-        # Exact truncated-and-shifted LJ 12-6
+        # Accurate truncated Lennard-Jones `12-6` potential.
         nb = openmm.CustomNonbondedForce(
             f"4*{eps:.17e}*(({sig:.17e}/r)^12 - ({sig:.17e}/r)^6) - ({vshift:.17e})"
         )
@@ -442,7 +442,7 @@ def run_openmm(meta, pos, vel, steps, print_every=10, platform_name="Reference",
             nb.addParticle([])
         system.addForce(nb)
 
-        # Exact Velocity-Verlet via CustomIntegrator so KE/PE/positions match Velocity-Verlet step-for-step!
+        # Accurate Velocity-Verlet through `CustomIntegrator` to make kinetic energy, potential energy, and positions agree at each step.
         integrator = openmm.CustomIntegrator(dt * unit.picosecond)
         integrator.addComputePerDof("v", "v + 0.5*dt*f/m")
         integrator.addComputePerDof("x", "x + dt*v")
@@ -500,7 +500,7 @@ def main():
     print("=== 1. Building Rattle MD binary ===")
     md_sim = build_rattle_md()
 
-    # Generate an equilibrated 108-atom liquid LJ state (rho*=0.8, T*=1.0, dt*=0.005)
+    # Make an equilibrated state of 108 liquid Lennard-Jones atoms (`rho* = 0.8`, `T* = 1.0`, `dt* = 0.005`).
     init_state = os.path.join(WORKDIR, "init_108.state")
     subprocess.run(
         [md_sim, "--cells", "3", "--density", "0.8", "--temp", "1.0", "--dt", "0.005",
@@ -511,9 +511,7 @@ def main():
     print(f"Initial state: N={meta['N']}, L={meta['L']:.6f}, rc={meta['rc']:.6f}, "
           f"KE0={meta['ke']:.10f}, PE0={meta['pe']:.10f}, E0={meta['ke']+meta['pe']:.10f}")
 
-    # ========================================================================
-    # TEST A: Exact Step-0 Forces & Energies + 50-step Trajectory Tracking
-    # ========================================================================
+    # Test A: Accurate step-0 forces and energies with 50-step trajectory validation.
     print("\n=== 2. Step-0 Energy & Per-Atom Force Agreement + 50-step Trajectory (N=108) ===")
     r50 = run_rattle(md_sim, init_state, steps=50, print_every=10, nlist=False)
     r50n = run_rattle(md_sim, init_state, steps=50, print_every=10, nlist=True)
@@ -541,9 +539,7 @@ def main():
               f"{np.max(df):>12.3e} {math.sqrt(np.mean(df**2)):>12.3e} "
               f"{abs(e50 - e50_r):>12.3e} {rmsd50:>12.3e}")
 
-    # ========================================================================
-    # TEST B: 1000-step NVE Production Ensemble (N=108)
-    # ========================================================================
+    # Test B: 1000-step NVE ensemble (`N = 108`).
     print("\n=== 3. 1000-Step NVE Production Comparison (N=108, rho*=0.8, dt*=0.005) ===")
     r1000 = run_rattle(md_sim, init_state, steps=1000, print_every=10, nlist=False)
     r1000n = run_rattle(md_sim, init_state, steps=1000, print_every=10, nlist=True)
@@ -571,10 +567,8 @@ def main():
         print(f"{name:<18} {np.mean(kes):>11.5f} {np.mean(pes):>12.5f} {np.mean(es):>12.5f} "
               f"{np.mean(temps):>9.5f} {rel_drift:>12.3e} {np.std(es):>11.3e}")
 
-    # ========================================================================
-    # TEST C: Single-thread performance scaling. Every engine with a neighbor list uses skin 0.3,
-    # shrunk where the box is too small for it (Rattle) or as each engine requires.
-    # ========================================================================
+    # Test C: Single-thread CPU scaling. Each engine with a neighbor list uses `skin = 0.3`,
+    # or a smaller skin when the box is too small for `0.3`.
     print("\n=== 4. Single-Thread CPU Performance Scaling (1000 NVE steps, no trajectory I/O) ===")
     print("    (Rattle columns: rustc -O3 build of the Rattle sources, annotations stripped)")
     print(f"{'N':>5} {'Rattle all-pairs':>17} {'Rattle nlist':>13} {'LAMMPS':>9} {'GROMACS':>9} {'OMM CPU-NB':>11} {'OMM Ref':>9}  nlist: rebuilds, grid")

@@ -8,7 +8,7 @@ layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 
 layout(push_constant) uniform PC {
     uint n_atoms;
-    uint mode; // 0: kick-drift (optional save old_pos), 1: half-kick only
+    uint mode; // Mode `0`: velocity and position integration (keep `old_pos` if `save_old != 0`). Mode `1`: half-step velocity integration only.
     uint save_old;
     float kick_dt;
     float drift_dt;

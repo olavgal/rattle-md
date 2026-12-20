@@ -8,16 +8,16 @@ layout(std430, set = 0, binding = 15) readonly buffer PmeGTable { vec2 pme_g_tab
 
 layout(push_constant) uniform PC {
     uint k_grid;
-    uint mode; // 0: Z-fwd, 1: Y-fwd(half-Z), 2: X-fwd+G+X-bwd(half-Z), 3: Y-bwd(half-Z), 4: Z-bwd(C2R)
+    uint mode; // Mode `0`: forward Z-axis, `1`: forward Y-axis, `2`: X-axis pass with `G(k)`, `3`: inverse Y-axis, `4`: inverse Z-axis C2R.
     uint n_stages;
     uint compute_energy;
     float inv_q_fixed;
     uint f0;
     uint f1;
-    uint ev_offset; // start index in pme_fft_b for per-workgroup energy/virial tail
+    uint ev_offset; // Initial index in `pme_fft_b` for the energy and virial tail of each workgroup.
 } pc;
 
-// 8-pencil coalesced tiled shared memory (stride 129 avoids bank conflicts; 16.5 KB total)
+// Shared memory tile for 8 coalesced pencils (stride 129 prevents shared memory latency; 16.5 KiB).
 shared vec2 s_tile[2][8][129];
 shared vec2 s_ev[128];
 
@@ -154,8 +154,8 @@ void main() {
     uint nb_tile = min(8u, K - b0);
 
     if (pc.mode == 0u) {
-        // Z-fwd: a = ix (0..K), b = iy (b0..b0+nb_tile)
-        // Coalesced read: q_i32[(ix*K + iy)*K + iz]
+        // Forward Z-axis pass (`a = ix`, `b = iy` from `b0` to `b0 + nb_tile`).
+        // Read `pme_q_i32[(ix*K + iy)*K + iz]` with coalesced access.
         uint total_in = nb_tile * K;
         for (uint idx = tid; idx < total_in; idx += 128u) {
             uint p = idx / K;
@@ -167,7 +167,7 @@ void main() {
         }
         barrier();
         uint cur = run_stockham_tile(tid, K, nb_tile, -1.0, 0u);
-        // Coalesced half-Z write: A[(iz*K + ix)*K + (b0 + p)] for iz in 0..kh
+        // Write `pme_fft_a[(iz*K + ix)*K + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
         uint total_out = kh * nb_tile;
         for (uint idx = tid; idx < total_out; idx += 128u) {
             uint iz = idx / nb_tile;
@@ -175,8 +175,8 @@ void main() {
             pme_fft_a[(iz * K + a) * K + (b0 + p)] = s_tile[cur][p][iz];
         }
     } else if (pc.mode == 1u) {
-        // Y-fwd (half-Z): a = iz (0..kh), b = ix (b0..b0+nb_tile)
-        // Coalesced read: A[(iz*K + ix)*K + iy]
+        // Forward Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
+        // Read `pme_fft_a[(iz*K + ix)*K + iy]` with coalesced access.
         uint total = nb_tile * K;
         for (uint idx = tid; idx < total; idx += 128u) {
             uint p = idx / K;
@@ -185,15 +185,15 @@ void main() {
         }
         barrier();
         uint cur = run_stockham_tile(tid, K, nb_tile, -1.0, 0u);
-        // Coalesced write: B[(iz*K + iy)*K + (b0 + p)]
+        // Write `pme_fft_b[(iz*K + iy)*K + (b0 + p)]` with coalesced access.
         for (uint idx = tid; idx < total; idx += 128u) {
             uint iy = idx / nb_tile;
             uint p = idx - iy * nb_tile;
             pme_fft_b[(a * K + iy) * K + (b0 + p)] = s_tile[cur][p][iy];
         }
     } else if (pc.mode == 2u) {
-        // Fused X-fwd + G(k) + X-bwd (half-Z): a = iz (0..kh), b = iy (b0..b0+nb_tile)
-        // Coalesced read: B[(iz*K + iy)*K + ix]
+        // Forward X-axis pass, `G(k)` multiply, and inverse X-axis pass (`a = iz` in `0..kh`, `b = iy`).
+        // Read `pme_fft_b[(iz*K + iy)*K + ix]` with coalesced access.
         uint total = nb_tile * K;
         for (uint idx = tid; idx < total; idx += 128u) {
             uint p = idx / K;
@@ -234,14 +234,14 @@ void main() {
         }
 
         uint cur2 = run_stockham_tile(tid, K, nb_tile, 1.0, cur);
-        // Coalesced write: A[(iz*K + ix)*K + (b0 + p)]
+        // Write `pme_fft_a[(iz*K + ix)*K + (b0 + p)]` with coalesced access.
         for (uint idx = tid; idx < total; idx += 128u) {
             uint ix = idx / nb_tile;
             uint p = idx - ix * nb_tile;
             pme_fft_a[(a * K + ix) * K + (b0 + p)] = s_tile[cur2][p][ix];
         }
     } else if (pc.mode == 3u) {
-        // Y-bwd (half-Z): a = iz (0..kh), b = ix (b0..b0+nb_tile)
+        // Inverse Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
         uint total = nb_tile * K;
         for (uint idx = tid; idx < total; idx += 128u) {
             uint p = idx / K;
@@ -250,15 +250,15 @@ void main() {
         }
         barrier();
         uint cur = run_stockham_tile(tid, K, nb_tile, 1.0, 0u);
-        // Coalesced write: B[(iy*kh + iz)*K + (b0 + p)]
+        // Write `pme_fft_b[(iy*kh + iz)*K + (b0 + p)]` with coalesced access.
         for (uint idx = tid; idx < total; idx += 128u) {
             uint iy = idx / nb_tile;
             uint p = idx - iy * nb_tile;
             pme_fft_b[(iy * kh + a) * K + (b0 + p)] = s_tile[cur][p][iy];
         }
     } else {
-        // Z-bwd (C2R): a = iy (0..K), b = ix (b0..b0+nb_tile)
-        // Coalesced read: B[(iy*kh + iz)*K + (b0 + p)] for iz in 0..kh
+        // Inverse Z-axis C2R pass (`a = iy` in `0..K`, `b = ix` from `b0` to `b0 + nb_tile`).
+        // Read `pme_fft_b[(iy*kh + iz)*K + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
         uint total_in = kh * nb_tile;
         for (uint idx = tid; idx < total_in; idx += 128u) {
             uint iz = idx / nb_tile;
@@ -271,7 +271,7 @@ void main() {
         }
         barrier();
         uint cur = run_stockham_tile(tid, K, nb_tile, 1.0, 0u);
-        // Coalesced write real phi: A[((b0 + p)*K + iy)*K + iz]
+        // Write scalar `phi` into the `pme_fft_a[((b0 + p)*K + iy)*K + iz]` array with coalesced access.
         uint total_out = nb_tile * K;
         for (uint idx = tid; idx < total_out; idx += 128u) {
             uint p = idx / K;

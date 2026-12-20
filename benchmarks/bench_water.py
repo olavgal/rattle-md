@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Cross-engine validation and single-core (P-core 0) performance benchmark for liquid water:
-  - Rigid 3-site water (SETTLE, dt = 2 fs): SPC/E, TIP3P (plus SPC)
-  - Flexible 3-site water (harmonic bonds + angles, dt = 0.5 fs): SPC/Fw (plus SPC/E-flex, TIP3P-flex)
+Single-core validation and benchmark script on CPU core 0 for liquid water models:
+  - Rigid 3-site water (SETTLE, `dt = 2 fs`): `SPC/E`, TIP3P, and SPC.
+  - Flexible 3-site water (harmonic bonds and angles, `dt = 0.5 fs`): `SPC/Fw`, `SPC/E-flex`, and `TIP3P-flex`.
 
-Compares:
-  1. Rattle MD (`cluster-f32` 4x8 AVX2, `cluster-f64` 4x4 AVX2, `nlist` scalar f64)
-  2. GROMACS 2026.3 (`md-vv`, single-precision AVX2, SETTLE / harmonic, PME K=32)
-  3. OpenMM 8.6.1 (CPU SIMD platform, PME K=32, constraints / harmonic)
-  4. LAMMPS 2025 (`lj/cut/coul/long`, PPPM/PME K=32, `fix shake` / harmonic)
+This benchmark compares four engines:
+  1. Rattle MD (`cluster-f32` `4x8` AVX2, `cluster-f64` `4x4` AVX2, `nlist` scalar f64).
+  2. GROMACS 2026.3 (`md-vv`, single-precision AVX2, SETTLE or harmonic, PME `K = 32`).
+  3. OpenMM 8.6.1 (CPU SIMD backend, PME `K = 32`, constraints or harmonic).
+  4. LAMMPS 2025 (`lj/cut/coul/long`, `pppm` `K = 32`, `fix shake` or harmonic).
 
-All engines start from the EXACT same equilibrated phase-space state (1,000 H2O = 3,000 atoms,
-0.997 g/cm^3, 300 K, rc = 0.9 nm, alpha = 3.470505 nm^-1, PME K = 32, rlist = 1.0 nm).
+All engines operate from the same equilibrated state of 1,000 water molecules (3,000 atoms).
+Parameters: `0.997 g/cm^3`, `300 K`, `rc = 0.9 nm`, `alpha = 3.470505 nm^-1`, PME `K = 32`, and `rlist = 1.0 nm`.
 """
 
 import math
@@ -96,7 +96,7 @@ def load_water_state(path: str):
 
 
 def make_molecules_whole(pos: np.ndarray, L: float) -> np.ndarray:
-    """Unwrap H1 and H2 into the same periodic image as their Oxygen (required by OpenMM/LAMMPS SETTLE/SHAKE)."""
+    """Unwrap `H1` and `H2` into the same periodic image as oxygen for OpenMM and LAMMPS constraints."""
     out = pos.copy()
     n_mol = len(pos) // 3
     for m in range(n_mol):
@@ -159,7 +159,7 @@ def bench_gromacs_water(model, meta, pos, vel, steps, pme_grid, rlist=1.0, reps=
     gmx_dir = os.path.join(ce.WORKDIR, f"gmx_water_{model}")
     os.makedirs(gmx_dir, exist_ok=True)
 
-    # Topology matching exact model parameters
+    # Topology with accurate model parameters.
     if spec["rigid"]:
         mol_section = f"""
 [ settles ]
@@ -211,7 +211,7 @@ SOL {n_mol}
     with open(os.path.join(gmx_dir, "topol.top"), "w") as f:
         f.write(top)
 
-    # Full-precision .g96 coordinate + velocity file (units: nm and nm/ps)
+    # Write the full-precision `.g96` coordinate and velocity file (`nm` and `nm/ps`).
     g96_lines = ["TITLE", f"Water {model}", "END", "POSITION"]
     names = ["OW", "HW1", "HW2"]
     for i in range(N):
@@ -291,7 +291,7 @@ continuation             = yes
         m = re.search(r"Time:\s+[0-9.]+\s+([0-9.]+)", log)
         times.append(float(m.group(1)) * 1000.0)
 
-        # Parse step 0 and final step energies from log (GROMACS uses fixed 15-char columns)
+        # Parse step 0 and last step energies from the log (GROMACS uses 15-character columns).
         pe_vals = []
         etot_vals = []
         lines = log.splitlines()
@@ -335,8 +335,8 @@ def bench_openmm_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
     rc = meta["rc"]
     dt = meta["dt"]
 
-    # Compute exact analytical LJ potential-shift correction on step 0 so we can compare PE0 apples-to-apples
-    # OpenMM NonbondedForce uses unshifted LJ (with dispersion correction disabled), so V_rattle - V_omm = n_oo_pairs * (-vshift)
+    # Calculate the analytical Lennard-Jones cutoff correction at step 0 to compare `PE0` directly.
+    # OpenMM `NonbondedForce` does not subtract `vshift`, which gives `V_rattle - V_omm = n_oo_pairs * (-vshift)`.
     o_pos = pos[0::3]
     diff = o_pos[:, None, :] - o_pos[None, :, :]
     diff -= L * np.round(diff / L)
@@ -398,7 +398,7 @@ def bench_openmm_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
         ctx.setVelocities([mm.Vec3(float(v[0]), float(v[1]), float(v[2])) for v in vel])
         return ctx, integ
 
-    # Validation check (PE0 & force RMS)
+    # Do a validation check of `PE0` and force RMS.
     ctx, integ = build_ctx()
     st0 = ctx.getState(getEnergy=True, getForces=True)
     pe0_raw = st0.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
@@ -406,7 +406,7 @@ def bench_openmm_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
     forces = np.array(st0.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer))
     pe0_shifted = pe0_raw + lj_shift_corr
 
-    # Benchmark pinned to P-core 0 via subprocess? We're already easy to run in-process with taskset on caller or os.sched_setaffinity
+    # Bind this thread to CPU core 0 with `os.sched_setaffinity`.
     old_aff = os.sched_getaffinity(0)
     os.sched_setaffinity(0, {0})
     try:
@@ -414,7 +414,7 @@ def bench_openmm_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
         e_end = None
         for r in range(reps):
             ctx, integ = build_ctx()
-            # Warmup 2 steps
+            # Do 2 initial steps before the benchmark.
             integ.step(2)
             ctx.setPositions([mm.Vec3(float(p[0]), float(p[1]), float(p[2])) for p in pos])
             ctx.setVelocities([mm.Vec3(float(v[0]), float(v[1]), float(v[2])) for v in vel])
@@ -446,12 +446,12 @@ def bench_lammps_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
     spec = WATER_SPECS[model]
     N = meta["N"]
     n_mol = N // 3
-    # LAMMPS units real: Angstrom, fs, kcal/mol, g/mol, e
-    # Conversion: 1 nm = 10 A, 1 nm/ps = 0.01 A/fs, 1 kJ/mol = 1/4.184 kcal/mol
-    # Harmonic bond in LAMMPS: E = K * (r - r0)^2 (NO 1/2!), whereas GROMACS: E = 1/2 * kb * (r - r0)^2
-    #   kb [kJ/(mol*nm^2)] -> K_lmp [kcal/(mol*A^2)] = 0.5 * kb * KJ_TO_KCAL / 100.0
-    # Harmonic angle in LAMMPS: E = K * (th - th0)^2 (NO 1/2!), whereas GROMACS: E = 1/2 * kth * (th - th0)^2
-    #   kth [kJ/(mol*rad^2)] -> K_lmp [kcal/(mol*rad^2)] = 0.5 * kth * KJ_TO_KCAL
+    # LAMMPS `real` units use `Angstrom`, `fs`, `kcal/mol`, `g/mol`, and `e`.
+    # Unit values: `1 nm = 10 A`, `1 nm/ps = 0.01 A/fs`, and `1 kJ/mol = 1/4.184 kcal/mol`.
+    # LAMMPS harmonic bonds use `E = K * (r - r0)^2`, while GROMACS uses `0.5 * kb * (r - r0)^2`.
+    # Bond constant formula: `K_lmp = 0.5 * kb * KJ_TO_KCAL / 100.0`.
+    # LAMMPS harmonic angles use `E = K * (th - th0)^2`, while GROMACS uses `0.5 * kth * (th - th0)^2`.
+    # Angle constant formula: `K_lmp = 0.5 * kth * KJ_TO_KCAL`.
     L_a = meta["L"] * 10.0
     rc_a = meta["rc"] * 10.0
     dt_fs = meta["dt"] * 1000.0
@@ -462,7 +462,7 @@ def bench_lammps_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
     lmp_dir = os.path.join(ce.WORKDIR, f"lmp_water_{model}")
     os.makedirs(lmp_dir, exist_ok=True)
 
-    # Data file (atom_style full)
+    # Write the LAMMPS data file (`atom_style full`).
     data_lines = [
         f"LAMMPS water ({model})",
         "",
@@ -490,7 +490,7 @@ def bench_lammps_water(model, meta, pos, vel, steps, pme_grid, alpha, reps=3):
         mol = i // 3 + 1
         atype = 1 if (i % 3 == 0) else 2
         q = spec["q_o"] if atype == 1 else spec["q_h"]
-        # Wrap into [0, L_a) and emit exact periodic image flags (nx, ny, nz) so molecules stay whole
+        # Wrap into `[0, L_a)` and write accurate periodic image flags `(nx, ny, nz)` to keep molecules complete.
         x_a, y_a, z_a = pos[i, 0] * 10.0, pos[i, 1] * 10.0, pos[i, 2] * 10.0
         nx = int(math.floor(x_a / L_a))
         ny = int(math.floor(y_a / L_a))
@@ -598,7 +598,7 @@ def run_benchmark_case(md_sim, model: str, n_side: int, equil_steps: int, prod_s
     )
     print(f"{'=' * 96}")
 
-    # Generate equilibrated starting state with Rattle MD (nlist, f64)
+    # Make an equilibrated initial state with Rattle MD (`nlist`, f64).
     print(f"Equilibrating {n_mol} {model} waters ({equil_steps} NVT steps at 300 K)...")
     t_eq = time.perf_counter()
     eq_res = subprocess.run(
@@ -615,7 +615,7 @@ def run_benchmark_case(md_sim, model: str, n_side: int, equil_steps: int, prod_s
 
     meta, pos, vel, frc_rattle, q = load_water_state(state_path)
     pos_whole = make_molecules_whole(pos, meta["L"])
-    # Exact alpha solving erfc(alpha * rc) = 1e-5 (matching Rattle PmeParams::auto and GROMACS ewald-rtol=1e-5)
+    # Find the accurate `alpha` root of `erfc(alpha * rc) = 1e-5` (same as `PmeParams::auto` and GROMACS).
     lo, hi = 0.0, 6.0 / meta["rc"]
     for _ in range(80):
         mid = 0.5 * (lo + hi)
@@ -626,7 +626,7 @@ def run_benchmark_case(md_sim, model: str, n_side: int, equil_steps: int, prod_s
     alpha = 0.5 * (lo + hi)
     print(f"  State: L={meta['L']:.6f} nm, rc={meta['rc']:.3f} nm, alpha={alpha:.8f} nm^-1, PE0={meta['pe']:.4f} kJ/mol ({meta['pe']/n_mol:.3f} kJ/mol/H2O)")
 
-    # Run all engines
+    # Operate all engines.
     r_f32 = bench_rattle_water(md_sim, state_path, model, "cluster-f32", prod_steps, pme_grid, reps=reps)
     r_f64 = bench_rattle_water(md_sim, state_path, model, "cluster-f64", prod_steps, pme_grid, reps=reps)
     r_nl  = bench_rattle_water(md_sim, state_path, model, "nlist", prod_steps, pme_grid, reps=1)
@@ -634,12 +634,12 @@ def run_benchmark_case(md_sim, model: str, n_side: int, equil_steps: int, prod_s
     o_res = bench_openmm_water(model, meta, pos_whole, vel, prod_steps, pme_grid, alpha, reps=reps)
     l_res = bench_lammps_water(model, meta, pos_whole, vel, prod_steps, pme_grid, alpha, reps=reps)
 
-    # Compare step-0 forces between Rattle (f64 exact) and OpenMM
+    # Compare step-0 forces between Rattle (`f64`) and OpenMM.
     f_diff_rms = math.sqrt(float(np.mean(np.sum((frc_rattle - o_res["forces"]) ** 2, axis=1))))
     f_ref_rms  = math.sqrt(float(np.mean(np.sum(o_res["forces"] ** 2, axis=1))))
     rel_f_rms  = f_diff_rms / f_ref_rms
 
-    ns_factor = (prod_steps * dt / 1000.0) * 86400.0  # ns/day = ns_factor / (ms / 1000.0)
+    ns_factor = (prod_steps * dt / 1000.0) * 86400.0  # Formula: `ns/day = ns_factor / (ms / 1000.0)`.
     gmx_ms = g_res["ms"]
 
     print(f"\n  Step-0 Validation (PE0 in kJ/mol; OpenMM force rel RMS vs Rattle f64 = {rel_f_rms:.3e}):")
@@ -706,13 +706,13 @@ def main():
     subprocess.run([test_bin], check=True, stdout=subprocess.DEVNULL)
     print("Built rattle-md (18/18 unit tests passed).")
 
-    # Benchmark 1: 1,000 rigid SPC/E waters (3,000 atoms, dt = 2 fs, PME K = 32)
+    # Benchmark 1: 1,000 rigid `SPC/E` water molecules (3,000 atoms, `dt = 2 fs`, PME `K = 32`).
     run_benchmark_case(sim_bin, "spce", n_side=10, equil_steps=400, prod_steps=1000, pme_grid=32, reps=3)
 
-    # Benchmark 2: 1,000 flexible SPC/Fw waters (3,000 atoms, dt = 0.5 fs, PME K = 32)
+    # Benchmark 2: 1,000 flexible `SPC/Fw` water molecules (3,000 atoms, `dt = 0.5 fs`, PME `K = 32`).
     run_benchmark_case(sim_bin, "spcfw", n_side=10, equil_steps=600, prod_steps=1000, pme_grid=32, reps=3)
 
-    # Summary across all 6 water models
+    # Compare all six water models.
     compare_all_water_models(sim_bin)
 
 

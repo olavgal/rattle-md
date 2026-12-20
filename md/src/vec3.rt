@@ -1,4 +1,4 @@
-//! 3D Euclidean vectors with IEEE-754 operator contracts and periodic boundary helpers.
+//! `vec3` gives 3D vectors with IEEE operator contracts and periodic boundary functions.
 
 #![dialect(Rust)]
 
@@ -58,7 +58,7 @@ impl Vec3 {
         self.norm_sq().sqrt()
     }
 
-    /// Wraps coordinates into the primary cubic periodic box `[0, box_len)^3`.
+    /// `wrap_box` wraps coordinates into the primary cubic periodic box `[0, box_len)^3`.
     #[inline]
     #[total]
     pub fn wrap_box(self, box_len: f64) -> Vec3 {
@@ -69,8 +69,8 @@ impl Vec3 {
         }
     }
 
-    /// Applies the minimum-image convention to a displacement vector in a cubic box of side `box_len`,
-    /// mapping each component into `[-box_len / 2, box_len / 2]`.
+    /// `min_image` applies the minimum image convention to a displacement vector in a cubic box
+    /// of side `box_len`. The method maps each component into `[-box_len / 2, box_len / 2]`.
     #[inline]
     #[total]
     pub fn min_image(self, box_len: f64) -> Vec3 {

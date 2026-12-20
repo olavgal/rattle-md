@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Multi-core CPU scaling benchmark comparing:
-  - Rattle MD (`cluster-f32` 4x8 AVX2, zero-unsafe std::thread::scope + dynamic work-stealing)
-  - GROMACS 2026.3 (`-ntmpi 1 -ntomp N -nb cpu -pme cpu`)
-  - OpenMM 8.6.1 CPU (`Threads = N`)
-  - LAMMPS 2025 (`-sf omp -pk omp N`)
+CPU thread-scaling benchmark for four molecular dynamics engines:
+  - Rattle MD (`cluster-f32` `4x8` AVX2 with safe `std::thread::scope` and dynamic work queues).
+  - GROMACS 2026.3 (`-ntmpi 1 -ntomp N -nb cpu -pme cpu`).
+  - OpenMM 8.6.1 CPU (`Threads = N`).
+  - LAMMPS 2025 (`-sf omp -pk omp N`).
 
-Tested on 1 P-core (`taskset -c 0`), 4 P-cores (`taskset -c 0-3`), and all 8 hybrid P+E cores
-(`taskset -c 0-7`) on Intel Core Ultra 7 258V (4 Lion Cove P-cores + 4 Skymont LP-E-cores).
+Each benchmark operates on 1 core (`taskset -c 0`), 4 cores (`taskset -c 0-3`),
+and all 8 hybrid cores (`taskset -c 0-7`). The test CPU has 4 Lion Cove cores and 4 Skymont cores.
 """
 
 import os
@@ -234,7 +234,7 @@ def main():
     work = "/tmp/rattle-md-bench"
     os.makedirs(work, exist_ok=True)
 
-    # 1. Ensure 4,000 neutral LJ state + GROMACS/LAMMPS inputs exist
+    # 1. Make sure the 4,000-atom Lennard-Jones state and GROMACS and LAMMPS inputs are available.
     lj_state = os.path.join(work, "mc_lj4000.state")
     if not os.path.exists(lj_state):
         run_pinned(
@@ -244,7 +244,7 @@ def main():
         )
     lj_meta, lj_pos, lj_vel, _ = ce.load_state(lj_state)
 
-    # Build GROMACS + LAMMPS 4k LJ dirs
+    # Make GROMACS and LAMMPS input directories for 4,000 Lennard-Jones atoms.
     gmx_lj_dir = os.path.join(work, "mc_gmx_lj4000")
     os.makedirs(gmx_lj_dir, exist_ok=True)
     if not os.path.exists(os.path.join(gmx_lj_dir, "topol.tpr")):
@@ -276,7 +276,7 @@ def main():
                 "run 1000",
             ]) + "\n")
 
-    # Benchmark 4,000 neutral LJ
+    # Benchmark 4,000 neutral Lennard-Jones atoms.
     lj_rows = []
     for label, fn in [
         ("Rattle cluster-f32", lambda nt, c: bench_rattle(sim_bin, ["--load-state", lj_state, "--equil", "0", "--steps", "1000", "--print-every", "1000", "--engine", "cluster-f32"], nt, c)),
@@ -288,7 +288,7 @@ def main():
         lj_rows.append((label, *res))
     print_table("1. 4,000 Supercritical LJ (rho*=0.7, T*=2.0, rc=2.5, 1,000 NVE steps)", lj_rows)
 
-    # 2. 1,000 Rigid SPC/E Water (3,000 atoms, dt=2 fs, PME K=32, 1,000 steps)
+    # 2. Benchmark 1,000 rigid `SPC/E` water molecules (3,000 atoms, `dt = 2 fs`, PME `K = 32`, 1,000 steps).
     spce_state = os.path.join(work, "water_spce_1000.state")
     gmx_spce_dir = os.path.join(work, "gmx_water_spce")
     lmp_spce_dir = os.path.join(work, "lmp_water_spce")
@@ -304,7 +304,7 @@ def main():
         spce_rows.append((label, *res))
     print_table("2. 1,000 Rigid SPC/E Water (3,000 atoms, SETTLE, PME K=32, dt=2 fs, 1,000 steps)", spce_rows, dt_ps=0.002, steps=1000)
 
-    # 3. 1,000 Flexible SPC/Fw Water (3,000 atoms, dt=0.5 fs, PME K=32, 1,000 steps)
+    # 3. Benchmark 1,000 flexible `SPC/Fw` water molecules (3,000 atoms, `dt = 0.5 fs`, PME `K = 32`, 1,000 steps).
     spcfw_state = os.path.join(work, "water_spcfw_1000.state")
     gmx_spcfw_dir = os.path.join(work, "gmx_water_spcfw")
     lmp_spcfw_dir = os.path.join(work, "lmp_water_spcfw")

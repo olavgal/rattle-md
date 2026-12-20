@@ -1,6 +1,7 @@
-//! Molecular topology: multi-species LJ types, harmonic bonds, harmonic angles,
-//! intramolecular PME exclusions, analytical SETTLE constraints, and 3-site water models
-//! in GROMACS/OpenMM native units (`nm`, `ps`, `u`, `kJ/mol`, `e`, `K`).
+//! This module contains molecular topology types for multiple atom types, harmonic bonds,
+//! harmonic angles, and intramolecular PME exclusions. It also includes analytical SETTLE
+//! constraints and 3-site water models in native GROMACS and OpenMM units
+//! (`nm`, `ps`, `u`, `kJ/mol`, `e`, `K`).
 
 #![dialect(Rust)]
 
@@ -10,16 +11,16 @@ use crate::rng::Rng;
 use crate::vec3::{Vec3, ZERO};
 use core::f64::consts::PI;
 
-/// Boltzmann constant in `kJ / (mol * K)` (CODATA 2018 / GROMACS `BOLTZ`).
+/// Boltzmann constant in `kJ / (mol * K)` from CODATA 2018 and GROMACS `BOLTZ`.
 pub const KB_KJ_MOL_K: f64 = 0.00831446261815324;
 
-/// Coulomb constant `1 / (4 * pi * eps_0)` in `kJ * nm / (mol * e^2)` (GROMACS `ONE_4PI_EPS0`).
+/// Coulomb constant `1 / (4 * pi * eps_0)` in `kJ * nm / (mol * e^2)` from GROMACS `ONE_4PI_EPS0`.
 pub const KE_KJ_NM_MOL_E2: f64 = 138.93545764438198;
 
-/// Pressure conversion from `kJ / (mol * nm^3)` to `bar`.
+/// Pressure unit constant from `kJ / (mol * nm^3)` to `bar`.
 pub const BAR_PER_KJ_MOL_NM3: f64 = 16.605390671738466;
 
-/// Avogadro's number in `mol^-1`.
+/// Avogadro constant in `mol^-1`.
 const AVOGADRO: f64 = 6.02214076e23;
 
 const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390;
@@ -34,7 +35,7 @@ pub struct AtomType {
     pub label: &'static str,
 }
 
-/// Harmonic bond `V(r) = 0.5 * kb * (r - r0)^2` between atoms `i` and `j`.
+/// Harmonic bond `V(r) = 0.5 * kb * (r - r0)^2` between atom `i` and atom `j`.
 #[derive(Clone, Copy)]
 pub struct Bond {
     pub i: usize,
@@ -43,7 +44,7 @@ pub struct Bond {
     pub kb: f64,
 }
 
-/// Harmonic angle `V(theta) = 0.5 * ktheta * (theta - theta0)^2` for `i - j - k` (apex `j`).
+/// Harmonic angle `V(theta) = 0.5 * ktheta * (theta - theta0)^2` for `i - j - k` with apex `j`.
 #[derive(Clone, Copy)]
 pub struct Angle {
     pub i: usize,
@@ -53,8 +54,8 @@ pub struct Angle {
     pub ktheta: f64,
 }
 
-/// Precomputed Miyamoto-Kollman SETTLE geometry and velocity-constraint inverse matrix
-/// for a rigid symmetric 3-site molecule `O - (H1, H2)` with `m_h1 == m_h2`.
+/// Precomputed parameters for Miyamoto-Kollman SETTLE and inverse matrix for velocity
+/// constraints on a rigid symmetric 3-site molecule `O - (H1, H2)` with `m_h1 == m_h2`.
 #[derive(Clone, Copy)]
 pub struct SettleParams {
     pub d_oh: f64,
@@ -62,12 +63,12 @@ pub struct SettleParams {
     pub m_o: f64,
     pub m_h: f64,
     pub m_tot: f64,
-    /// Canonical triangle coordinates in COM frame:
-    /// `O = (0, ra, 0)`, `H1 = (-rc, -rb, 0)`, `H2 = (+rc, -rb, 0)`.
+    /// Canonical triangle coordinates in the center-of-mass frame:
+    /// `O = (0, ra, 0)`, `H1 = (-rc, -rb, 0)`, and `H2 = (+rc, -rb, 0)`.
     pub ra: f64,
     pub rb: f64,
     pub rc: f64,
-    /// Inverse of the 3x3 symmetric velocity-constraint coupling matrix `M`.
+    /// Inverse of the symmetric 3x3 matrix `M` for velocity constraints.
     pub vel_m_inv: [[f64; 3]; 3],
 }
 
@@ -80,8 +81,8 @@ impl SettleParams {
         let ra = h * (2.0 * m_h / m_tot);
         let rb = h - ra;
 
-        // Angle geometry for velocity projection M * tau = g:
-        //   sin(theta/2) = rc / d_oh, cos(theta) = 1 - 2*sin^2(theta/2)
+        // Calculate angle parameters for the velocity constraint `M * tau = g`:
+        // `sin(theta / 2) = rc / d_oh` and `cos(theta) = 1 - 2 * sin^2(theta / 2)`.
         let sin_half = rc / d_oh;
         let cos_th = 1.0 - 2.0 * sin_half * sin_half;
         let inv_mo = 1.0 / m_o;
@@ -91,7 +92,7 @@ impl SettleParams {
         let b = cos_th * inv_mo;
         let c = sin_half * inv_mh;
         let d = 2.0 * inv_mh;
-        // Matrix M = [[a, b, c], [b, a, c], [c, c, d]]
+        // Symmetric constraint matrix `M = [[a, b, c], [b, a, c], [c, c, d]]`.
         let m = [[a, b, c], [b, a, c], [c, c, d]];
         let vel_m_inv = invert_3x3(m);
 
@@ -109,7 +110,7 @@ impl SettleParams {
     }
 }
 
-/// Rigid 3-site water constraint triplet `(o, h1, h2)` referencing a `SettleParams` index.
+/// Triplet `(o, h1, h2)` of a rigid 3-site water molecule with an index into `SettleParams`.
 #[derive(Clone, Copy)]
 pub struct SettleTriplet {
     pub o: usize,
@@ -138,8 +139,8 @@ fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
-/// Complete molecular topology, pair LJ tables (Lorentz-Berthelot), exclusions, bonded terms,
-/// rigid SETTLE constraints, and unit-system metadata.
+/// Complete molecular topology with Lorentz-Berthelot Lennard-Jones tables, exclusions,
+/// harmonic bonds, harmonic angles, rigid SETTLE constraints, and unit parameters.
 #[derive(Clone)]
 pub struct Topology {
     pub atom_types: Vec<AtomType>,
@@ -149,35 +150,35 @@ pub struct Topology {
     pub angles: Vec<Angle>,
     pub settle_params: Vec<SettleParams>,
     pub settles: Vec<SettleTriplet>,
-    /// Canonical `i < j` excluded pairs (for PME `erf(alpha*r)/r` subtraction).
+    /// Canonical `i < j` exclusion pairs to subtract the PME `erf(alpha * r) / r` energy.
     pub exclusions: Vec<(usize, usize)>,
-    /// Symmetric CSR exclusion adjacency list for O(deg) lookup `is_excluded(i, j)`.
+    /// Symmetric CSR list of exclusions for `O(deg)` checks in `is_excluded(i, j)`.
     pub excl_offsets: Vec<usize>,
     pub excl_neighbors: Vec<usize>,
-    /// Maximum `|i - j|` across all excluded pairs (O(1) register rejection without memory lookup).
+    /// Maximum `|i - j|` across all exclusion pairs for `O(1)` index checks without memory access.
     pub max_excl_span: usize,
-    /// Precomputed `nt * nt` Lorentz-Berthelot pair LJ force/energy tables (cutoff-shifted).
+    /// Precomputed `nt * nt` Lorentz-Berthelot tables for Lennard-Jones force and cutoff energy offset.
     pub c6_tab: Vec<f64>,
     pub c12_tab: Vec<f64>,
     pub e6_tab: Vec<f64>,
     pub e12_tab: Vec<f64>,
     pub vshift_tab: Vec<f64>,
-    /// If exactly one atom type has `epsilon > 0` (e.g. water oxygen), stores that type id
-    /// so cluster kernels can skip LJ arithmetic for zero-LJ atoms (hydrogens).
+    /// Atom type index when only one atom type has `epsilon > 0` (for example, water oxygen).
+    /// Cluster kernels do not calculate Lennard-Jones forces for atoms with zero `epsilon`.
     pub single_lj_type: Option<u8>,
-    /// Boltzmann constant (`1.0` for reduced LJ units, `KB_KJ_MOL_K` for physical units).
+    /// Boltzmann constant (`1.0` for dimensionless Lennard-Jones units, `KB_KJ_MOL_K` for physical units).
     pub kb: f64,
-    /// Pressure unit conversion (`1.0` reduced, `BAR_PER_KJ_MOL_NM3` for bar).
+    /// Pressure unit constant (`1.0` for dimensionless units, `BAR_PER_KJ_MOL_NM3` for `bar`).
     pub pressure_scale: f64,
-    /// Number of active degrees of freedom (`3*N - 3 - 3*settles.len()`).
+    /// Count of active coordinates for temperature (`3 * N - 3 - 3 * settles.len()`).
     pub n_dof: usize,
-    /// Optional human-readable model name (e.g. `"spce"`, `"tip3p"`, `"spcfw"`).
+    /// Name of the molecular model (for example, `"spce"`, `"tip3p"`, or `"spcfw"`).
     pub model_name: &'static str,
 }
 
 impl Topology {
-    /// Builds a `Topology` with precomputed Lorentz-Berthelot pair LJ tables (shifted at `cutoff`)
-    /// and symmetric CSR exclusion lists.
+    /// Makes a `Topology` with precomputed Lorentz-Berthelot tables for Lennard-Jones pairs
+    /// at `cutoff` and symmetric CSR lists of exclusions.
     pub fn new(
         atom_types: Vec<AtomType>,
         atom_type_of: Vec<u8>,
@@ -229,7 +230,7 @@ impl Topology {
         }
         let single_lj_type = if lj_types.len() == 1 { Some(lj_types[0]) } else { None };
 
-        // Deduplicate canonical exclusions (i < j) and build symmetric CSR adjacency list
+        // Sort canonical exclusions (`i < j`), keep one copy of each pair, and make the symmetric CSR list.
         let mut exclusions: Vec<(usize, usize)> = exclusions_in
             .into_iter()
             .filter(|&(a, b)| a != b && a < n && b < n)
@@ -329,7 +330,7 @@ impl Topology {
     }
 }
 
-/// Evaluates shifted Lennard-Jones 12-6 interaction between atom types `ti` and `tj`.
+/// Evaluates the Lennard-Jones `12-6` force and offset energy for atom types `ti` and `tj`.
 #[inline]
 pub fn lj_pair_typed(dr: Vec3, ti: usize, tj: usize, topo: &Topology, cutoff_sq: f64) -> PairEval {
     let idx = ti * topo.atom_types.len() + tj;
@@ -355,7 +356,7 @@ pub fn lj_pair_typed(dr: Vec3, ti: usize, tj: usize, topo: &Topology, cutoff_sq:
     }
 }
 
-/// Evaluates harmonic bond `V(r) = 0.5 * kb * (r - r0)^2` for `dr = r_i - r_j`.
+/// Evaluates the harmonic bond `V(r) = 0.5 * kb * (r - r0)^2` for `dr = r_i - r_j`.
 #[inline]
 #[total]
 pub fn eval_bond(dr: Vec3, r0: f64, kb: f64) -> PairEval {
@@ -372,8 +373,9 @@ pub fn eval_bond(dr: Vec3, r0: f64, kb: f64) -> PairEval {
     }
 }
 
-/// Evaluates harmonic angle `V(theta) = 0.5 * ktheta * (theta - theta0)^2` for `i - j - k`
-/// with `u = r_i - r_j` and `v = r_k - r_j`. Returns `(f_i, f_j, f_k, energy)` (virial is 0).
+/// Evaluates the harmonic angle `V(theta) = 0.5 * ktheta * (theta - theta0)^2` for `i - j - k`
+/// with `u = r_i - r_j` and `v = r_k - r_j`. This function gives `(f_i, f_j, f_k, energy)`
+/// with zero virial.
 #[inline]
 #[total]
 pub fn eval_angle(u: Vec3, v: Vec3, theta0: f64, ktheta: f64) -> (Vec3, Vec3, Vec3, f64) {
@@ -401,7 +403,7 @@ pub fn eval_angle(u: Vec3, v: Vec3, theta0: f64, ktheta: f64) -> (Vec3, Vec3, Ve
     (fi, fj, fk, energy)
 }
 
-/// Evaluates the PME reciprocal-space exclusion subtraction for an excluded charged pair `(i, j)`:
+/// Evaluates the k-space exclusion correction in PME for charged pair `(i, j)`:
 /// `V_excl(r) = -k_e * q_i * q_j * erf(alpha * r) / r`.
 #[inline]
 #[total]
@@ -412,7 +414,7 @@ pub fn eval_pme_exclusion(dr: Vec3, qi_qj: f64, pme: &PmeParams) -> PairEval {
     let r2 = dr.norm_sq();
     let q_ke = pme.coulomb_const * qi_qj;
     if r2 < 1.0e-14 {
-        // Limit r -> 0: erf(alpha*r)/r -> 2*alpha/sqrt(pi), force -> 0
+        // In the limit `r -> 0`, `erf(alpha * r) / r -> 2 * alpha / sqrt(pi)` and the force is zero.
         let energy = -q_ke * TWO_OVER_SQRT_PI * pme.alpha;
         return PairEval { force: ZERO, energy, virial: 0.0 };
     }
@@ -432,8 +434,8 @@ pub fn eval_pme_exclusion(dr: Vec3, qi_qj: f64, pme: &PmeParams) -> PairEval {
     }
 }
 
-/// Evaluates all harmonic bonds, harmonic angles, and PME exclusion subtractions for `Vec3` arrays,
-/// adding forces into `forces` and returning `(energy, virial)`.
+/// Evaluates all harmonic bonds, harmonic angles, and PME exclusion corrections for `Vec3` arrays.
+/// This function adds forces into `forces` and gives `(energy, virial)`.
 pub fn eval_bonded_and_exclusions_vec3(
     positions: &[Vec3],
     charges: &[f64],
@@ -481,11 +483,12 @@ pub fn eval_bonded_and_exclusions_vec3(
     (energy, virial)
 }
 
-/// Analytical Miyamoto-Kollman (1992) SETTLE position constraint for one rigid water molecule.
+/// Applies the analytical Miyamoto-Kollman SETTLE position constraint to one rigid water molecule.
 ///
-/// Unwraps `H1, H2` relative to `O` using `box_len`, applies exact rigid-triangle constraints
-/// conserving COM and obeying the old-bond Lagrange multipliers, shifts back to the original
-/// periodic images of `H1, H2`, and returns `(rO_new, rH1_new, rH2_new, virial_times_dt2)`.
+/// The solver unwraps `H1` and `H2` relative to atom `O` with `box_len`.
+/// The constraint step keeps the same center of mass on the rigid triangle.
+/// The solver then moves `H1` and `H2` back to the initial periodic images and gives
+/// `(rO_new, rH1_new, rH2_new, virial_times_dt2)`.
 #[inline]
 #[total]
 pub fn settle_positions_one(
@@ -498,8 +501,8 @@ pub fn settle_positions_one(
     r_h21_raw: Vec3,
     box_len: f64,
 ) -> (Vec3, Vec3, Vec3, f64) {
-    // Unwrap H1, H2 relative to O at t0, keeping track of periodic image shifts so we preserve
-    // continuous coordinates for cluster neighbor-list displacement tracking.
+    // Unwrap the `H1` and `H2` positions relative to atom `O` at `t0` and keep the periodic image offsets.
+    // The offsets keep coordinates smooth for neighbor-list displacement checks.
     let d10 = (r_h10_raw - r_o0).min_image(box_len);
     let d20 = (r_h20_raw - r_o0).min_image(box_len);
     let r_h10 = r_o0 + d10;
@@ -517,7 +520,7 @@ pub fn settle_positions_one(
     let b1 = r_h11 - com1;
     let c1 = r_h21 - com1;
 
-    // Local orthonormal frame (xp, yp, zp) where zp = normal to old triangle, a1 in (yp, zp) plane
+    // Make local unit frame `(xp, yp, zp)` with `zp` perpendicular to the previous triangle and `a1` in the `(yp, zp)` plane.
     let zp_raw = d10.cross(d20);
     let zp = zp_raw * (1.0 / zp_raw.norm());
     let xp_raw = a1.cross(zp);
@@ -530,7 +533,7 @@ pub fn settle_positions_one(
     };
     let yp = zp.cross(xp);
 
-    // Project old vectors (relative to O0) and new vectors (relative to COM1) into local frame
+    // Project previous vectors (relative to `O0`) and new vectors (relative to `COM1`) into the local frame.
     let xb0 = xp.dot(d10);
     let yb0 = yp.dot(d10);
     let xc0 = xp.dot(d20);
@@ -544,7 +547,7 @@ pub fn settle_positions_one(
     let yc1 = yp.dot(c1);
     let zc1 = zp.dot(c1);
 
-    // Tilt canonical triangle by psi (around Y') and phi (around X') to match z coordinates
+    // Tilt the canonical triangle by `psi` around `Y'` and `phi` around `X'` to agree with `z` coordinates.
     let sin_phi = (za1 / p.ra).clamp(-1.0, 1.0);
     let cos_phi = (1.0 - sin_phi * sin_phi).max(1.0e-18).sqrt();
     let sin_psi = ((zb1 - zc1) / (2.0 * p.rc * cos_phi)).clamp(-1.0, 1.0);
@@ -555,7 +558,7 @@ pub fn settle_positions_one(
     let yb2 = -p.rb * cos_phi - p.rc * sin_psi * sin_phi;
     let yc2 = -p.rb * cos_phi + p.rc * sin_psi * sin_phi;
 
-    // Rotate around Z' by theta to satisfy zero torque along old bond directions
+    // Calculate the angle `theta` around `Z'` to obey the previous bond constraint directions.
     let al = xb2 * (xb0 - xc0) + yb0 * yb2 + yc0 * yc2;
     let be = xb2 * (yc0 - yb0) + xb0 * yb2 + xc0 * yc2;
     let ga = xb0 * yb1 - yb0 * xb1 + xc0 * yc1 - yc0 * xc1;
@@ -571,7 +574,7 @@ pub fn settle_positions_one(
     let xc3 = -xb2 * cos_th - yc2 * sin_th;
     let yc3 = -xb2 * sin_th + yc2 * cos_th;
 
-    // Transform back to lab frame
+    // Project coordinates back into the global frame.
     let a3 = xp * xa3 + yp * ya3 + zp * za1;
     let b3 = xp * xb3 + yp * yb3 + zp * zb1;
     let c3 = xp * xc3 + yp * yc3 + zp * zc1;
@@ -580,7 +583,7 @@ pub fn settle_positions_one(
     let r_h1_new_u = com1 + b3;
     let r_h2_new_u = com1 + c3;
 
-    // Periodic-invariant constraint virial * dt^2 = sum_a m_a * (r_a0 - com0) . (r_a_new - r_a1)
+    // Periodic-invariant constraint virial formula: `virial * dt^2 = sum_a m_a * (r_a0 - com0) . (r_a_new - r_a1)`.
     let dr_o = r_o_new - r_o1;
     let dr_h1 = r_h1_new_u - r_h11;
     let dr_h2 = r_h2_new_u - r_h21;
@@ -590,10 +593,10 @@ pub fn settle_positions_one(
     (r_o_new, r_h1_new_u + shift1, r_h2_new_u + shift2, w_dt2)
 }
 
-/// Analytical RATTLE / SETTLE velocity constraint for one rigid water molecule.
-/// Projects `(v_o, v_h1, v_h2)` so relative velocities along all 3 bonds vanish.
-/// Returns `(v_o_new, v_h1_new, v_h2_new, w_dt)` where `w_dt / dt` is the exact
-/// periodic-invariant second half-step RATTLE constraint virial.
+/// Applies the analytical RATTLE and SETTLE velocity constraint to one rigid water molecule.
+/// This function projects `(v_o, v_h1, v_h2)` to give zero relative velocity along all 3 bonds.
+/// It gives `(v_o_new, v_h1_new, v_h2_new, w_dt)`, where `w_dt / dt` is the accurate
+/// periodic-invariant constraint virial for the last half-step.
 #[inline]
 #[total]
 pub fn settle_velocities_one(
@@ -632,22 +635,22 @@ pub fn settle_velocities_one(
 }
 
 // =================================================================================================
-// Standard 3-Site Water Models (Rigid SETTLE & Flexible Harmonic)
+// Standard 3-site water models with rigid SETTLE and flexible harmonic parameters
 // =================================================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WaterModel {
-    /// Rigid SPC/E (Berendsen et al. 1987; GROMACS `spce.itp`).
+    /// This variant selects the rigid `SPC/E` water model (Berendsen 1987, GROMACS `spce.itp`).
     Spce,
-    /// Rigid SPC (Berendsen et al. 1981; GROMACS `spc.itp`).
+    /// This variant selects the rigid `SPC` water model (Berendsen 1981, GROMACS `spc.itp`).
     Spc,
-    /// Rigid TIP3P (Jorgensen et al. 1983; GROMACS `tip3p.itp`).
+    /// This variant selects the rigid `TIP3P` water model (1983, GROMACS `tip3p.itp`).
     Tip3p,
-    /// Flexible SPC/Fw (Wu, Tepper, Voth, JCP 2006).
+    /// This variant selects the flexible `SPC/Fw` water model (2006 harmonic parameters).
     Spcfw,
-    /// Flexible SPC/E (GROMACS `spce.itp -DFLEXIBLE`).
+    /// This variant selects the flexible `SPC/E` water model (GROMACS `spce.itp -DFLEXIBLE`).
     SpceFlex,
-    /// Flexible TIP3P (GROMACS `tip3p.itp -DFLEXIBLE`).
+    /// This variant selects the flexible `TIP3P` water model (GROMACS `tip3p.itp -DFLEXIBLE`).
     Tip3pFlex,
 }
 
@@ -662,7 +665,7 @@ pub struct WaterSpec {
     pub q_o: f64,
     pub q_h: f64,
     pub r_oh: f64,
-    /// Exact H-H distance for rigid SETTLE, or derived from `theta_deg` for flexible models.
+    /// Accurate `H-H` distance for rigid SETTLE, or the distance calculated from `theta_deg` for flexible models.
     pub d_hh: f64,
     pub theta_deg: f64,
     pub kb: f64,
@@ -794,7 +797,7 @@ impl WaterModel {
         }
     }
 
-    /// Builds a `Topology` and charge vector for `n_mol` molecules of `self` with atom ordering
+    /// Makes a `Topology` and charge vector for `n_mol` molecules of `self` in the atom sequence
     /// `[O_0, H1_0, H2_0, O_1, H1_1, H2_1, ...]`.
     pub fn build_topology(self, n_mol: usize, cutoff: f64) -> (Topology, Vec<f64>) {
         let s = self.spec();
@@ -857,9 +860,9 @@ impl WaterModel {
     }
 }
 
-/// Generates a randomly oriented cubic lattice of `n_side^3` water molecules at mass density
-/// `density_g_cm3` (e.g. `0.997` g/cm^3), with Maxwell-Boltzmann velocities at `temp_k` (K).
-/// Returns `(box_len_nm, positions, velocities, charges, topology)`.
+/// Makes a cubic lattice of `n_side^3` water molecules with random orientations at density
+/// `density_g_cm3` (for example, `0.997 g/cm^3`). This function sets thermal Boltzmann
+/// velocities at `temp_k` kelvin and gives `(box_len_nm, positions, velocities, charges, topology)`.
 pub fn build_water_lattice(
     model: WaterModel,
     n_side: usize,
@@ -872,7 +875,7 @@ pub fn build_water_lattice(
     let n_mol = n_side * n_side * n_side;
     let mol_mass_g = (s.m_o + 2.0 * s.m_h) / AVOGADRO;
     let vol_cm3 = (n_mol as f64) * mol_mass_g / density_g_cm3;
-    // 1 cm = 1e7 nm => 1 cm^3 = 1e21 nm^3
+    // Calculate the cubic box length from volume in `cm^3` (`1 cm = 1e7 nm`, `1 cm^3 = 1e21 nm^3`).
     let box_len = (vol_cm3 * 1.0e21).cbrt();
     let spacing = box_len / (n_side as f64);
 
@@ -894,7 +897,7 @@ pub fn build_water_lattice(
                     ((iy as f64) + 0.5) * spacing,
                     ((iz as f64) + 0.5) * spacing,
                 );
-                // Random orthonormal pair (e_alt, e_hh) for isotropic molecular orientation
+                // Make perpendicular unit vectors `(e_alt, e_hh)` for a random molecular orientation.
                 let g1 = Vec3::new(rng.next_normal(), rng.next_normal(), rng.next_normal());
                 let e1 = g1 * (1.0 / g1.norm().max(1.0e-12));
                 let g2 = Vec3::new(rng.next_normal(), rng.next_normal(), rng.next_normal());
@@ -926,7 +929,7 @@ pub fn build_water_lattice(
         }
     }
 
-    // Remove COM velocity
+    // Remove center-of-mass velocity.
     let mut sum_p = ZERO;
     let mut sum_m = 0.0;
     for i in 0..velocities.len() {
@@ -939,7 +942,7 @@ pub fn build_water_lattice(
         *v -= v_cm;
     }
 
-    // If rigid, project velocities onto SETTLE constraints
+    // Project velocities onto the SETTLE constraints for rigid models.
     if topo.has_settle() {
         for t in &topo.settles {
             let sp = &topo.settle_params[t.param_idx];
@@ -959,7 +962,7 @@ pub fn build_water_lattice(
         }
     }
 
-    // Rescale velocities to exact target temperature using active DOF
+    // Rescale velocities to the accurate specified temperature with the active coordinate count.
     let mut ke2 = 0.0;
     for i in 0..velocities.len() {
         ke2 += topo.masses[i] * velocities[i].norm_sq();
@@ -991,7 +994,7 @@ mod tests {
         let bond = Bond { i: 0, j: 1, r0: 0.1012, kb: 443153.38 };
         let angle = Angle { i: 1, j: 0, k: 2, theta0: 1.9764, ktheta: 317.5656 };
 
-        // Bond FD check
+        // Do a finite-difference check of the harmonic bond force.
         let dr = (pos[0] - pos[1]).min_image(box_len);
         let ev = eval_bond(dr, bond.r0, bond.kb);
         for axis in 0..3 {
@@ -1009,13 +1012,13 @@ mod tests {
             assert!((an - fd).abs() < 1.0e-5 * an.abs().max(1.0), "bond FD axis={axis}: an={an} fd={fd}");
         }
 
-        // Angle FD check for all 3 atoms
+        // Do a finite-difference check of the harmonic angle force for all 3 atoms.
         let u = (pos[1] - pos[0]).min_image(box_len);
         let v = (pos[2] - pos[0]).min_image(box_len);
         let (fi, fj, fk, _) = eval_angle(u, v, angle.theta0, angle.ktheta);
         assert!((fi + fj + fk).norm() < 1.0e-12, "angle forces must sum to zero");
         assert!((u.dot(fi) + v.dot(fk)).abs() < 1.0e-12, "angle virial must vanish");
-        let fs = [fj, fi, fk]; // indexed by atom id [0=j, 1=i, 2=k]
+        let fs = [fj, fi, fk]; // Index by atom number: `[0=j, 1=i, 2=k]`.
         for atom in 0..3 {
             for axis in 0..3 {
                 let mut pp = pos.clone();
@@ -1033,7 +1036,7 @@ mod tests {
             }
         }
 
-        // PME exclusion FD check
+        // Do a finite-difference check of the PME exclusion force.
         let pme = PmeParams::new(3.47, 32, KE_KJ_NM_MOL_E2);
         let qij = -0.8476 * 0.4238;
         let ev_ex = eval_pme_exclusion(dr, qij, &pme);
@@ -1069,7 +1072,7 @@ mod tests {
             let p2 = g2 - e1 * g2.dot(e1);
             let e2 = p2 * (1.0 / p2.norm());
 
-            // Put O near box edge so H1/H2 straddle periodic boundaries!
+            // Put `O` near a box boundary to move `H1` and `H2` across periodic boundaries.
             let ro0 = Vec3::new(
                 rng.next_unit_open_zero() * box_len,
                 rng.next_unit_open_zero() * box_len,
@@ -1101,7 +1104,7 @@ mod tests {
             assert!(b1.dot(vh1_n - vo_n).abs() < 1.0e-13);
             assert!(b2.dot(vh2_n - vo_n).abs() < 1.0e-13);
             assert!(b3.dot(vh2_n - vh1_n).abs() < 1.0e-13);
-            // Total linear momentum of molecule conserved
+            // Make sure the total linear momentum of the molecule stays constant.
             let p_before = vo * s.m_o + (vh1 + vh2) * s.m_h;
             let p_after = vo_n * s.m_o + (vh1_n + vh2_n) * s.m_h;
             assert!((p_after - p_before).norm() < 1.0e-13);

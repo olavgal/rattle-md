@@ -1,8 +1,8 @@
-//! Command-line driver for the Rattle 3D Lennard-Jones molecular dynamics simulator.
+//! The `md_sim` binary is the CLI runner for the Rattle 3D molecular dynamics simulator.
 //!
-//! Runs optional Berendsen NVT equilibration followed by NVE Velocity-Verlet production,
-//! prints thermodynamic observables, supports full-precision state I/O for cross-engine
-//! validation, and optionally exports an `.xyz` trajectory file.
+//! The runner operates optional Berendsen NVT equilibration and NVE Velocity-Verlet
+//! integration. The runner writes system metrics, reads and writes full-precision state files
+//! for validation across engines, and writes an optional `.xyz` trajectory file.
 
 #![dialect(Rust)]
 
@@ -378,7 +378,7 @@ fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics
     let n = system.len();
     writeln!(file, "{n}")?;
     let is_water = system.topology().is_some();
-    let coord_scale = if is_water { 10.0 } else { 1.0 }; // nm -> Angstrom for standard XYZ viewers
+    let coord_scale = if is_water { 10.0 } else { 1.0 }; // Standard XYZ tools use `0.1 nm` units (`10 * nm`) for water.
     writeln!(
         file,
         "step={step} E={:.6} T={:.6} P={:.6} L={:.6}{}",
@@ -465,14 +465,14 @@ fn main() {
         },
     };
 
-    // Builds a fresh list, or none, at the next force evaluation.
+    // The system assembles a new neighbor list on the next force pass, or evaluates all pairs when `use_all_pairs` is `true`.
     let use_all_pairs = match cfg.engine {
         EngineKind::AllPairs => true,
         _ => false,
     };
     system.set_neighbor_list(if use_all_pairs { None } else { Some(cfg.skin) });
 
-    // Configure topology + charges + PME.
+    // Initialize molecular topology, atom charges, and PME electrostatics.
     if let Some(model) = cfg.water {
         let p = *system.params();
         let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
@@ -580,7 +580,7 @@ fn main() {
         );
     }
 
-    // Phase 1: Optional Berendsen NVT equilibration (skipped if loaded from state and --equil 0)
+    // Phase 1 operates optional Berendsen NVT equilibration (not active when `--equil` is `0`).
     let mut step = 1;
     while step <= cfg.equil_steps {
         let m = system.step_velocity_verlet();
@@ -603,7 +603,7 @@ fn main() {
         }
     }
 
-    // Phase 2: Symplectic NVE Velocity-Verlet production
+    // Phase 2 operates symplectic NVE Velocity-Verlet integration.
     match cfg.engine {
         EngineKind::ClusterF32 => {
             let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
@@ -690,7 +690,7 @@ fn main() {
         _ => {}
     }
 
-    // Print step 0 before NVE production (nlist / all-pairs)
+    // Write step 0 metrics before NVE integration for neighbor list or all-pair engines.
     let (pe0, vir0) = system.compute_forces();
     let ke0 = system.kinetic_energy();
     let t0 = system.instantaneous_temperature();

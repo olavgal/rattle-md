@@ -1,4 +1,4 @@
--- Loop invariants and termination measures for `md::system`.
+-- Loop invariants and termination functions apply to `md::system` loops.
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where

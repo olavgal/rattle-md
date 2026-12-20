@@ -9,7 +9,7 @@ layout(std430, set = 0, binding = 9) readonly buffer AtomCellSlot { uvec2 atom_c
 
 layout(push_constant) uniform PC {
     uint n_mol;
-    uint mode; // 0: scatter after cell_prefix, 1: sync sorted positions in-place
+    uint mode; // Mode `0`: scatter after `cell_prefix`. Mode `1`: sync sorted positions directly.
     float box_len;
     float inv_box_len;
 } pc;
@@ -35,7 +35,7 @@ void main() {
     vec4 p1 = pos_q[io + 1u];
     vec4 p2 = pos_q[io + 2u];
 
-    // Wrap O into [0, L) and keep H1, H2 in O's exact periodic image!
+    // Wrap oxygen into `[0, L)` and keep `H1` and `H2` in the same periodic image as oxygen.
     vec3 f = po.xyz * pc.inv_box_len;
     vec3 ow = (f - floor(f)) * pc.box_len;
     vec3 d1 = p1.xyz - po.xyz;

@@ -1,3 +1,3 @@
--- Specifications for the `md` molecular dynamics crate.
+-- Specifications for the `md` molecular dynamics crate are in this module.
 
 pub mod Operators

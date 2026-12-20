@@ -6,9 +6,9 @@ layout(std430, set = 0, binding = 7) buffer CellCounts { uint cell_counts[]; };
 layout(std430, set = 0, binding = 9) writeonly buffer AtomCellSlot { uvec2 atom_cell_slot[]; };
 
 layout(push_constant) uniform PC {
-    uint n_items;   // n_atoms (stride=1) or n_mol (stride=3)
+    uint n_items;   // `n_atoms` (`stride=1`) or `n_mol` (`stride=3`).
     uint nc;
-    uint stride;    // 1 or 3
+    uint stride;    // 1 or 3.
     float box_len;
     float inv_box_len;
 } pc;

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Cross-engine accuracy validation and P-core pinned (taskset -c 0) single-core benchmark
-for 4,000 charged Lennard-Jones ions (molten salt / supercritical ionic fluid) with PME:
-  N = 4000 (+1/-1 alternating charges, k_e = 1.0), rho* = 0.7, T* = 2.0,
-  L = 17.8781, rc = 2.5, dt* = 0.005, PME order=4, grid=40x40x40, alpha=1.24936 (rtol=1e-5),
-  1,000 NVE steps.
+Single-core validation and benchmark script for 4,000 charged Lennard-Jones particles with PME.
 
-Compares:
-  - Rattle MD `cluster-f32` (Two-level fused NBN 4x8 + SIMD 3D R2C/C2R PME)
-  - Rattle MD `cluster-f64` (Two-level fused NBN 4x4 + f64 3D R2C/C2R PME)
-  - GROMACS 2026.3          (f32 AVX2_256 NBNxM + PME 40x40x40, -nt 1)
-  - LAMMPS 22 Jul 2025      (f64 lj/cut/coul/long + pppm 40x40x40 order 4, 1 thread)
-  - OpenMM 8.6.1 CPU        (f32 SIMD NonbondedForce PME 40x40x40, 1 thread)
+The workload uses `taskset -c 0` on one CPU core for 1,000 NVE steps.
+Parameters: `N = 4000` (`+1/-1` charges, `k_e = 1.0`), `rho* = 0.7`, `T* = 2.0`,
+`L = 17.8781`, `rc = 2.5`, `dt* = 0.005`, 4-point PME, `40x40x40` grid, and `alpha = 1.24936`.
+
+This benchmark compares five engines:
+  - Rattle MD `cluster-f32` (two-stage NBNxM `4x8` with SIMD 3D R2C/C2R PME).
+  - Rattle MD `cluster-f64` (two-stage NBNxM `4x4` with f64 3D R2C/C2R PME).
+  - GROMACS 2026.3 (`f32` `AVX2_256` NBNxM with `40x40x40` PME on 1 thread).
+  - LAMMPS 2025 (`f64` `lj/cut/coul/long` with `40x40x40` `pppm` on 1 thread).
+  - OpenMM 8.6.1 CPU (`f32` SIMD `NonbondedForce` with `40x40x40` PME on 1 thread).
 """
 
 import math
@@ -32,7 +32,7 @@ import bench_supercritical_4000 as b4k
 GMX_KE = 138.93545764438198
 OMM_KE = 138.935456
 PME_GRID = 40
-PME_ALPHA = 1.249360341391378  # exact solution of erfc(alpha * 2.5) = 1e-5
+PME_ALPHA = 1.249360341391378  # Accurate root of `erfc(alpha * 2.5) = 1e-5`.
 
 
 def load_charged_state(path: str):

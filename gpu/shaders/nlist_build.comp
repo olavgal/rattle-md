@@ -8,11 +8,11 @@ layout(std430, set = 0, binding = 10) writeonly buffer NlistCount { uint nlist_c
 layout(std430, set = 0, binding = 11) writeonly buffer NlistIdx { uint nlist_idx[]; };
 
 layout(push_constant) uniform PC {
-    uint n_items;   // n_atoms (stride=1) or n_mol (stride=3)
+    uint n_items;   // `n_atoms` (`stride=1`) or `n_mol` (`stride=3`).
     uint n_pad;
     uint nc;
     uint max_nbr;
-    uint stride;    // 1 or 3
+    uint stride;    // 1 or 3.
     float box_len;
     float inv_box_len;
     float rlist_sq;

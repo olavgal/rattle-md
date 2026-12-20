@@ -1,22 +1,23 @@
-//! Truncated-and-shifted Lennard-Jones 12-6 pair potential and force evaluation.
+//! The `potential` module calculates the truncated Lennard-Jones 12-6 pair potential and force.
 
 #![dialect(Rust)]
 
 use crate::params::SimParams;
 use crate::vec3::{Vec3, ZERO};
 
-/// Lower clamp on squared pair distance to prevent division by zero or overflow
-/// if two particles are initialized arbitrarily close.
+/// `MIN_R2` sets the minimum square distance for a pair. This limit prevents `1.0 / 0.0` or
+/// overflow when two particles are close.
 const MIN_R2: f64 = 1.0e-12;
 
-/// Result of evaluating a single interacting particle pair `(i, j)` with `dr = r_i - r_j`.
+/// `PairEval` holds the result for one particle pair `(i, j)` with `dr = r_i - r_j`.
 #[derive(Clone, Copy)]
 pub struct PairEval {
-    /// Force acting on particle `i` due to particle `j`. By Newton's 3rd law, particle `j` receives `-force`.
+    /// `force` holds the force on particle `i` from particle `j`. Particle `j` gets `-force`
+    /// because pair forces are equal and opposite.
     pub force: Vec3,
-    /// Shifted Lennard-Jones potential energy `V(r) - V(r_c)`.
+    /// `energy` holds the offset Lennard-Jones potential energy `V(r) - V(r_c)`.
     pub energy: f64,
-    /// Pair virial contribution `dr · F_ij`.
+    /// `virial` holds the pair virial `dr · F_ij`.
     pub virial: f64,
 }
 
@@ -26,14 +27,14 @@ pub const ZERO_PAIR: PairEval = PairEval {
     virial: 0.0,
 };
 
-/// Evaluates the truncated-and-shifted Lennard-Jones 12-6 interaction for minimum-image
+/// `lj_pair` evaluates the Lennard-Jones 12-6 pair force and potential for minimum image
 /// displacement `dr = r_i - r_j`:
 ///
-/// - `V(r) = 4 * epsilon * ((sigma/r)^12 - (sigma/r)^6) - V(r_c)` for `r < r_c`, else `0`
-/// - `F_i = (24 * epsilon / r^2) * (2 * (sigma/r)^12 - (sigma/r)^6) * dr`
-/// - `W_ij = dr · F_i = 24 * epsilon * (2 * (sigma/r)^12 - (sigma/r)^6)`
+/// - Potential energy is `V(r) = 4 * epsilon * ((sigma/r)^12 - (sigma/r)^6) - V(r_c)` for `r < r_c`, or `0`.
+/// - Force is `F_i = (24 * epsilon / r^2) * (2 * (sigma/r)^12 - (sigma/r)^6) * dr`.
+/// - Virial is `W_ij = dr · F_i = 24 * epsilon * (2 * (sigma/r)^12 - (sigma/r)^6)`.
 ///
-/// Requires no `sqrt` call in the hot `O(N^2)` force loop.
+/// `lj_pair` does not use a `sqrt` operation in the `O(N^2)` force loop.
 #[inline]
 #[total]
 pub fn lj_pair(dr: Vec3, params: &SimParams) -> PairEval {

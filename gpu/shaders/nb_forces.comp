@@ -1,7 +1,7 @@
 #version 450
-// 4 subgroups of 32 consecutive sorted atoms per workgroup (128 threads):
-// - 32 consecutive sorted atoms along X -> 100% coalesced nlist_idx reads
-// - 4 parallel neighbor-strided lanes along Y -> full Xe2 occupancy even at N = 4,000
+// Each workgroup has 4 subgroups of 32 adjacent sorted atoms (128 threads):
+// - 32 adjacent sorted atoms on the X-axis give fully coalesced access to `nlist_idx`.
+// - 4 parallel lanes with neighbor stride on the Y-axis keep the GPU full at `N = 4,000`.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
@@ -14,7 +14,7 @@ layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint nlist_idx[
 layout(push_constant) uniform PC {
     uint n_atoms;
     uint n_pad;
-    uint flags; // bit0: has_coul, bit1: water_lj, bit2: compute_energy, bit3: add_vir
+    uint flags; // Bit 0: `has_coul`, bit 1: `water_lj`, bit 2: `compute_energy`, bit 3: `add_vir`.
     float box_len;
     float inv_box_len;
     float rc2;
@@ -30,7 +30,7 @@ layout(push_constant) uniform PC {
     uint pad0;
 } pc;
 
-shared vec4 s_fp[4][32]; // xyz = fi, w = pe
+shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe`.
 shared float s_vir[4][32];
 
 float ewald_fcorr(float v) {

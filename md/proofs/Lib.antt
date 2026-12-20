@@ -1,7 +1,7 @@
--- Proofs for the `md` crate.
+-- Proof modules for the `md` crate use the default tactic below.
 --
--- `with_elements` includes `with_lists`, `auto`, `integers`, and `lengths` (including `length-set`),
--- discharging bounds checks, ghost structural invariants, termination measures, and simple contracts.
+-- The `with_elements` tactic includes `with_lists`, `auto`, `integers`, and `lengths` (with `length-set`).
+-- The tactic proves index limits, ghost struct invariants, termination functions, and simple contracts.
 
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where

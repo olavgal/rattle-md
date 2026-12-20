@@ -1,7 +1,7 @@
-//! Minimal zero-dependency Vulkan 1.1 Compute FFI bindings (linking directly to `libvulkan.so.1`).
+//! Vulkan 1.1 FFI bindings link to the `libvulkan.so.1` library with zero external crates.
 //!
-//! All `unsafe` Vulkan FFI is isolated inside the `gpu/` crate so the core `md` library
-//! (`md/src/*.rt`) remains 100% safe, zero-`unsafe` Rattle/Rust code.
+//! The `gpu/` crate isolates all `unsafe` code for Vulkan FFI. The core `md` library
+//! (`md/src/*.rt`) stays 100% safe Rattle and Rust code with zero `unsafe` syntax.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -12,14 +12,14 @@ pub type VkFlags = u32;
 pub type VkBool32 = u32;
 pub type VkDeviceSize = u64;
 
-// Dispatchable handles (pointers on 64-bit)
+// Vulkan handles that use 64-bit pointers.
 pub type VkInstance = *mut c_void;
 pub type VkPhysicalDevice = *mut c_void;
 pub type VkDevice = *mut c_void;
 pub type VkQueue = *mut c_void;
 pub type VkCommandBuffer = *mut c_void;
 
-// Non-dispatchable handles (always u64 on 64-bit Linux)
+// Vulkan handles that always use `u64` on 64-bit Linux.
 pub type VkDeviceMemory = u64;
 pub type VkBuffer = u64;
 pub type VkShaderModule = u64;
@@ -42,7 +42,7 @@ pub const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u3
     (variant << 29) | (major << 22) | (minor << 12) | patch
 }
 
-// VkStructureType (ABI-frozen Vulkan 1.0 values)
+// Standard Vulkan 1.0 ABI values for `VkStructureType`.
 pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
 pub const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
@@ -144,7 +144,7 @@ impl VkPhysicalDeviceFeatures {
     pub fn empty() -> Self {
         Self { features: [0; 55] }
     }
-    /// Index 45 in `VkPhysicalDeviceFeatures` is `shaderFloat64` (ABI-frozen Vulkan 1.0 layout).
+    /// Index 45 in `VkPhysicalDeviceFeatures` is `shaderFloat64` in the standard Vulkan 1.0 ABI layout.
     pub fn has_shader_float64(&self) -> bool {
         self.features[45] != 0
     }
@@ -163,7 +163,7 @@ pub struct VkPhysicalDeviceProperties {
     pub deviceType: u32,
     pub deviceName: [c_char; 256],
     pub pipelineCacheUUID: [u8; 16],
-    pub _limits_and_sparse: [u8; 640], // oversized safe padding (> 504 + 20 bytes)
+    pub _limits_and_sparse: [u8; 640], // Safe padding that is more than 524 bytes.
 }
 
 #[repr(C)]

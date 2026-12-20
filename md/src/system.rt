@@ -1,4 +1,5 @@
-//! Molecular dynamics system state, FCC initialization, Velocity-Verlet integrator, and thermostat.
+//! `system` holds molecular dynamics state, initial FCC lattices, the Velocity-Verlet integrator,
+//! and the thermostat.
 
 #![dialect(Rust)]
 
@@ -13,7 +14,7 @@ use crate::topology::{
 };
 use crate::vec3::{Vec3, ZERO};
 
-/// Generates a neutral alternating `+q_mag / -q_mag` charge vector of length `n`.
+/// `alternating_charges` makes a charge vector of length `n` with `+q_mag` and `-q_mag` values.
 #[total]
 pub fn alternating_charges(n: usize, q_mag: f64) -> Vec<f64>
     ensures { length result ≡ n }
@@ -27,8 +28,8 @@ pub fn alternating_charges(n: usize, q_mag: f64) -> Vec<f64>
     q
 }
 
-/// Instantaneous thermodynamic observables computed after an integration step
-/// (in reduced Lennard-Jones units with `k_B = 1`).
+/// `StepMetrics` holds system metrics calculated after an integration step (in dimensionless
+/// Lennard-Jones units with `k_B = 1`).
 #[derive(Clone, Copy)]
 pub struct StepMetrics {
     pub kinetic_energy: f64,
@@ -39,29 +40,31 @@ pub struct StepMetrics {
     pub virial: f64,
 }
 
-/// Complete phase-space state of an `N`-particle 3D molecular dynamics system.
+/// `System` holds the full state of a 3D molecular dynamics system with `N` particles.
 ///
-/// The `ghost` fields state that the per-atom arrays all have one length. Once the crate is
-/// proved, every verified operation keeps them so; no proof has been checked yet.
+/// The `ghost` fields state that all atom arrays have one length. Each proved operation keeps
+/// this length invariant.
 pub struct System {
     positions: Vec<Vec3>,
     velocities: Vec<Vec3>,
     forces: Vec<Vec3>,
     charges: Vec<f64>,
-    /// Each atom's share of the potential energy and of the virial, from the last neighbor-list
-    /// force evaluation. Summing these in atom order gives totals that don't depend on how the
-    /// atoms were split between threads.
+    /// `atom_energy` and `atom_virial` hold the potential energy and virial of each atom from
+    /// the previous neighbor list pass. A sum in atom index sequence gives the same total value
+    /// across all thread chunks.
     atom_energy: Vec<f64>,
     atom_virial: Vec<f64>,
     params: SimParams,
-    /// `None` evaluates all `O(N^2)` pairs, which is kept as a reference.
+    /// `nlist` holds an optional neighbor list. When `nlist` is `None`, the system evaluates all
+    /// atom pairs (`O(N^2)`) for validation.
     nlist: Option<NeighborList>,
-    /// Optional PME electrostatics parameters and reciprocal-space solver.
+    /// `pme` and `pme_grid` hold optional PME electrostatics parameters and the reciprocal solver.
     pme: Option<PmeParams>,
     pme_grid: Option<PmeGridF64>,
-    /// Optional molecular topology (per-type LJ, masses, bonds, angles, exclusions, SETTLE).
+    /// `topology` holds an optional molecular topology with atom types, masses, bonds, angles,
+    /// exclusions, and SETTLE.
     topology: Option<Topology>,
-    /// Scratch buffer for saving pre-drift positions during SETTLE position constraints.
+    /// `old_positions` is a scratch buffer that keeps positions before drift during SETTLE constraints.
     old_positions: Vec<Vec3>,
     ghost same_vel_len: { length velocities ≡ length positions },
     ghost same_force_len: { length forces ≡ length positions },
@@ -71,7 +74,7 @@ pub struct System {
 }
 
 impl System {
-    /// Number of particles in the simulation box.
+    /// `len` gives the number of particles in the simulation box.
     #[inline]
     #[total]
     pub fn len(&self) -> usize
@@ -180,7 +183,8 @@ impl System {
         }
     }
 
-    /// Assigns molecular topology, per-atom charges, and PME parameters, re-evaluating initial forces.
+    /// `set_topology_and_pme` installs the molecular topology, atom charges, and PME parameters,
+    /// and evaluates initial forces.
     pub fn set_topology_and_pme(&mut self, topo: Topology, charges: Vec<f64>, pme: PmeParams)
         requires { length charges ≡ length self.old.positions }
         ensures same_len { length self.new.positions ≡ length self.old.positions }
@@ -192,7 +196,7 @@ impl System {
         let _ = self.compute_forces();
     }
 
-    /// Assigns per-atom charges and enables Smooth PME electrostatics, re-evaluating initial forces.
+    /// `set_charges_and_pme` installs atom charges and PME electrostatics, and evaluates initial forces.
     pub fn set_charges_and_pme(&mut self, charges: Vec<f64>, pme: PmeParams)
         requires { length charges ≡ length self.old.positions }
         ensures same_len { length self.new.positions ≡ length self.old.positions }
@@ -203,15 +207,15 @@ impl System {
         let _ = self.compute_forces();
     }
 
-    /// The neighbor list, or `None` if forces are computed over all pairs.
+    /// `neighbor_list` gives the active neighbor list, or `None` when the system evaluates all pairs.
     #[inline]
     #[total]
     pub fn neighbor_list(&self) -> Option<&NeighborList> {
         self.nlist.as_ref()
     }
 
-    /// Switches to a neighbor list with this skin, or with `None` to all-pairs evaluation.
-    /// A new list is built at the next force evaluation.
+    /// `set_neighbor_list` selects a neighbor list with the specified skin, or `None` for all-pair
+    /// force loops. The next force pass assembles the new list.
     #[total]
     pub fn set_neighbor_list(&mut self, skin: Option<f64>)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
@@ -224,9 +228,8 @@ impl System {
         };
     }
 
-    /// Constructs a `System` from explicit `positions`, `velocities`, and validated `params`,
-    /// with a neighbor list of skin `DEFAULT_SKIN`, and evaluates the initial forces so it is
-    /// ready for Velocity-Verlet integration.
+    /// `from_state` makes a `System` from `positions`, `velocities`, and validated `params` with
+    /// skin `DEFAULT_SKIN`. The function evaluates initial forces for Velocity-Verlet integration.
     pub fn from_state(
         positions: Vec<Vec3>,
         velocities: Vec<Vec3>,
@@ -266,8 +269,9 @@ impl System {
         system
     }
 
-    /// Initializes a cubic liquid-water box (`n_side^3` molecules, `3 * n_side^3` atoms) in
-    /// GROMACS/OpenMM native units (`nm`, `ps`, `u`, `kJ/mol`, `e`, `K`) with PME electrostatics.
+    /// `water_box` initializes a cubic liquid water box (`n_side^3` molecules and `3 * n_side^3`
+    /// atoms) with PME electrostatics. The system uses GROMACS and OpenMM native units (`nm`,
+    /// `ps`, `u`, `kJ/mol`, `e`, `K`).
     pub fn water_box(
         model: WaterModel,
         n_side: usize,
@@ -315,11 +319,11 @@ impl System {
         Ok(system)
     }
 
-    /// Initializes an `N = 4 * cells_per_side^3` Lennard-Jones fluid on a face-centered cubic
-    /// (FCC) lattice at reduced number density `density` and target kinetic temperature `temperature`.
+    /// `fcc_lattice` initializes a Lennard-Jones fluid of `N = 4 * cells_per_side^3` atoms on an
+    /// FCC lattice at dimensionless density `density` and kinetic temperature `temperature`.
     ///
-    /// Center-of-mass momentum is zeroed, velocities are rescaled to `temperature`, and initial
-    /// pair forces are evaluated so the system is immediately ready for Velocity-Verlet stepping.
+    /// `fcc_lattice` removes total momentum, rescales velocities to `temperature`, and evaluates
+    /// initial pair forces for Velocity-Verlet integration.
     pub fn fcc_lattice(
         cells_per_side: usize,
         density: f64,
@@ -389,14 +393,14 @@ impl System {
             ix += 1;
         }
 
-        // Forces don't depend on velocities, so the ones that `from_state` computes stay valid.
+        // Forces use only positions, and the forces from `from_state` stay correct.
         let mut system = System::from_state(positions, velocities, params);
         system.zero_momentum();
         system.rescale_temperature(temperature);
         Ok(system)
     }
 
-    /// Computes total linear momentum `P = sum_i m_i * v_i`.
+    /// `total_momentum` calculates the total momentum `P = sum_i m_i * v_i`.
     #[total]
     pub fn total_momentum(&self) -> Vec3 {
         let n = self.velocities.len();
@@ -409,7 +413,7 @@ impl System {
         p
     }
 
-    /// Removes center-of-mass drift velocity so total momentum is zero.
+    /// `zero_momentum` removes velocity drift of the center of mass to make total momentum zero.
     #[total]
     pub fn zero_momentum(&mut self)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
@@ -436,7 +440,7 @@ impl System {
         }
     }
 
-    /// Computes total kinetic energy `K = 0.5 * sum_i m_i * ||v_i||^2`.
+    /// `kinetic_energy` calculates the total kinetic energy `K = 0.5 * sum_i m_i * ||v_i||^2`.
     #[total]
     pub fn kinetic_energy(&self) -> f64 {
         let n = self.velocities.len();
@@ -449,7 +453,7 @@ impl System {
         0.5 * sum_mv2
     }
 
-    /// Computes instantaneous kinetic temperature `T = 2K / (k_B * N_dof)`.
+    /// `instantaneous_temperature` calculates the kinetic temperature `T = 2K / (k_B * N_dof)`.
     #[total]
     pub fn instantaneous_temperature(&self) -> f64 {
         let n = self.velocities.len();
@@ -459,7 +463,8 @@ impl System {
         (2.0 * self.kinetic_energy()) / (self.kb() * (self.n_dof() as f64))
     }
 
-    /// Rescales all velocities uniformly to match `target_temp` exactly (when `N > 1` and `T > 0`).
+    /// `rescale_temperature` rescales all velocities equally to agree with `target_temp` when
+    /// `N > 1` and `T > 0`.
     #[total]
     pub fn rescale_temperature(&mut self, target_temp: f64)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
@@ -482,10 +487,12 @@ impl System {
         }
     }
 
-    /// Evaluates all Lennard-Jones forces, from the neighbor list if there is one, which it first
-    /// rebuilds if atoms have moved too far, and otherwise over all pairs.
+    /// `compute_forces` evaluates all forces with the neighbor list, or across all pairs when
+    /// `nlist` is `None`. When atoms move more than `skin / 2`, the method assembles the list
+    /// first.
     ///
-    /// Returns `(potential_energy, virial)` while leaving `positions` and `velocities` unchanged.
+    /// `compute_forces` gives `(potential_energy, virial)` and does not write to `positions` or
+    /// `velocities`.
     pub fn compute_forces(&mut self) -> (f64, f64)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
         ensures keep_pos { self.new.positions ≡ self.old.positions }
@@ -513,8 +520,8 @@ impl System {
             }
         }
 
-        // One call over all atoms. A parallel version splits `forces`, `atom_energy` and
-        // `atom_virial` into disjoint chunks and passes each to its own thread with its `first`.
+        // One pass evaluates all atoms. Parallel threads can divide `forces`, `atom_energy`, and
+        // `atom_virial` into isolated chunks with different `first` offsets.
         if let Some(nl) = self.nlist.as_ref() {
             if let Some(topo) = self.topology.as_ref() {
                 forces_for_atoms_topology(
@@ -554,7 +561,8 @@ impl System {
             }
         }
 
-        // Summing per-atom values in atom order gives the same totals for any split of the atoms.
+        // A sum of atom values in index sequence gives the same total energy and virial for each
+        // chunk layout.
         let mut total_potential = 0.0;
         let mut total_virial = 0.0;
         let mut i = 0;
@@ -583,11 +591,12 @@ impl System {
         (total_potential, total_virial)
     }
 
-    /// Evaluates all `O(N^2)` Lennard-Jones pair interactions using the minimum-image convention
-    /// and Newton's 3rd law (`F_ji = -F_ij`). It is serial, and is kept as a reference for the
-    /// neighbor list.
+    /// `compute_forces_all_pairs` evaluates all atom pairs (`O(N^2)`) with the minimum image
+    /// convention and equal opposite forces (`F_ji = -F_ij`). This serial method is for neighbor
+    /// list validation.
     ///
-    /// Returns `(potential_energy, virial)` while leaving `positions` and `velocities` unchanged.
+    /// `compute_forces_all_pairs` gives `(potential_energy, virial)` and does not write to
+    /// `positions` or `velocities`.
     pub fn compute_forces_all_pairs(&mut self) -> (f64, f64)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
         ensures keep_pos { self.new.positions ≡ self.old.positions }
@@ -675,8 +684,9 @@ impl System {
         (total_potential, total_virial)
     }
 
-    /// Advances the system by one timestep `dt` using the symplectic Velocity-Verlet integrator
-    /// (with analytical SETTLE position + RATTLE velocity constraints when rigid water is active).
+    /// `step_velocity_verlet` integrates the system by one timestep `dt` with the symplectic
+    /// Velocity-Verlet integrator. When rigid water is active, the method applies analytical
+    /// SETTLE position constraints and RATTLE velocity constraints.
     pub fn step_velocity_verlet(&mut self) -> StepMetrics
         ensures same_len { length self.new.positions ≡ length self.old.positions }
     {
@@ -789,7 +799,8 @@ impl System {
         }
     }
 
-    /// Applies a single step of the Berendsen weak-coupling thermostat with relaxation time `tau`.
+    /// `apply_berendsen_thermostat` applies one step of the Berendsen thermostat with time
+    /// constant `tau`.
     #[total]
     pub fn apply_berendsen_thermostat(&mut self, target_temp: f64, tau: f64)
         ensures same_len { length self.new.positions ≡ length self.old.positions }
@@ -819,12 +830,13 @@ impl System {
     }
 }
 
-/// Computes the force, energy, and virial of atoms `first .. first + forces.len()` from a full
-/// neighbor list, writing atom `first + k`'s values at index `k` of each output.
+/// `forces_for_atoms` calculates force, energy, and virial for atoms
+/// `first .. first + forces.len()` from a full neighbor list. The function writes the values
+/// of atom `first + k` at index `k` of each output slice.
 ///
-/// Each pair is seen from both of its atoms, so each keeps half of the pair's energy and virial.
-/// It reads only shared data and writes only its own outputs, so disjoint ranges of atoms can run
-/// on separate CPU threads, or map one atom to one GPU thread, with no atomics or locks.
+/// The two atoms of each pair evaluate the pair, and each atom keeps half of the energy and
+/// virial. The function reads shared data and writes only its outputs. Isolated atom ranges can
+/// operate on CPU threads or GPU threads without atomics or locks.
 pub fn forces_for_atoms(
     positions: &[Vec3],
     nlist: &NeighborList,
@@ -867,7 +879,8 @@ pub fn forces_for_atoms(
     }
 }
 
-/// Real-space Lennard-Jones + Ewald Coulomb counterpart of [`forces_for_atoms`].
+/// `forces_for_atoms_charged` calculates real-space Lennard-Jones and Ewald Coulomb forces for
+/// an atom range.
 pub fn forces_for_atoms_charged(
     positions: &[Vec3],
     charges: &[f64],
@@ -917,7 +930,8 @@ pub fn forces_for_atoms_charged(
     }
 }
 
-/// Real-space multi-species LJ + Ewald Coulomb + exclusion-aware counterpart of [`forces_for_atoms`].
+/// `forces_for_atoms_topology` calculates real-space Lennard-Jones and Ewald Coulomb forces
+/// with topology exclusions.
 pub fn forces_for_atoms_topology(
     positions: &[Vec3],
     charges: &[f64],
@@ -1000,7 +1014,7 @@ mod tests {
         assert!(sys.total_momentum().norm() < 1.0e-10);
     }
 
-    /// The neighbors of each atom by brute force, sorted.
+    /// `brute_neighbors` finds the sorted neighbors of each atom across all pairs.
     fn brute_neighbors(positions: &[Vec3], box_len: f64, r_list: f64) -> Vec<Vec<usize>> {
         let mut all = Vec::new();
         for i in 0..positions.len() {
@@ -1026,8 +1040,8 @@ mod tests {
         }
     }
 
-    /// Between rebuilds the list is stale by design. What it must still hold is every pair that
-    /// interacts, that is every pair within the cutoff.
+    /// `assert_list_covers_cutoff` makes sure that the list includes each pair with distance less
+    /// than `cutoff` between assemblies.
     fn assert_list_covers_cutoff(sys: &System) {
         let nl = sys.neighbor_list().unwrap();
         let p = sys.params();
@@ -1043,7 +1057,8 @@ mod tests {
     #[test]
     #[partial]
     fn neighbor_list_is_exact_on_both_build_paths() {
-        // 3 cells: L/r_list < 3, so builds scan all atoms. 5 cells: builds use a 3^3 cell grid.
+        // With 3 cells, `L / r_list < 3` and assembly examines all atoms. With 5 cells, assembly
+        // uses a `3^3` cell grid.
         for &(cells, grid) in &[(3usize, 0usize), (5, 3)] {
             let sys = System::fcc_lattice(cells, 0.8, 1.0, 0.005, 3).ok().unwrap();
             assert_eq!(sys.neighbor_list().unwrap().cells_per_side(), grid);
@@ -1075,7 +1090,8 @@ mod tests {
                 assert!(d < 1.0e-10, "atom {i}: force differs by {d}");
             }
 
-            // Over 300 steps the list must be rebuilt, yet less often than every step.
+            // During 300 steps, the list must assemble more than one time and less frequently than
+            // each step.
             for step in 0..300 {
                 let a = listed.step_velocity_verlet();
                 let b = reference.step_velocity_verlet();
@@ -1102,7 +1118,7 @@ mod tests {
         let mut w_whole = vec![0.0; n];
         forces_for_atoms(sys.positions(), nl, p, 0, &mut f_whole, &mut e_whole, &mut w_whole);
 
-        // Chunk sizes like those of 3, 7 or 64 threads, done in a scrambled order.
+        // The loop divides atoms into chunks of 1, 7, 37, 64, 167, or `n` in opposite sequence.
         for &chunk in &[1usize, 7, 37, 64, 167, n] {
             let mut f = vec![ZERO; n];
             let mut e = vec![0.0; n];
@@ -1126,8 +1142,8 @@ mod tests {
     #[test]
     #[partial]
     fn slots_grow_when_atoms_crowd_together() {
-        // Squeeze 500 atoms into a corner an eighth of the box's volume, so the local density is
-        // 8 times the mean that the first guess at slots per atom is based on.
+        // Move 500 atoms into one corner with `1/8` of the box volume. Local density is 8 times
+        // the mean density used for the initial stride.
         let base = System::fcc_lattice(5, 0.8, 1.0, 0.005, 9).ok().unwrap();
         let params = *base.params();
         let positions: Vec<Vec3> = base.positions().iter().map(|p| *p * 0.5).collect();

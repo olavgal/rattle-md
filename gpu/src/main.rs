@@ -1,4 +1,4 @@
-//! Command-line driver for the Vulkan 1.1+ Compute GPU Molecular Dynamics engine (`md_gpu`).
+//! The `md_gpu` CLI executable operates the molecular dynamics engine on a Vulkan GPU.
 
 use md::{
     DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics, System, Vec3, WaterModel,

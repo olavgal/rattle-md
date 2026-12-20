@@ -9,7 +9,7 @@ layout(push_constant) uniform PC {
     uint n_atoms;
     uint k_grid;
     float inv_box_len;
-    float scale; // K / L
+    float scale; // `K / L`.
 } pc;
 
 void bspline4_wd(float f, out float w[4], out float dw[4]) {

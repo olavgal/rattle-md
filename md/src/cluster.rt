@@ -1,16 +1,16 @@
-//! High-performance NBNxM two-level SIMD cluster engines (4x8 `f32` and 4x4 `f64`).
+//! High-speed two-stage NBNxM SIMD cluster engines (4x8 `f32` and 4x4 `f64`).
 //!
-//! Architecture (following GROMACS's NBNxM cluster pair list):
-//! - Atoms are spatially sorted into 2D X-Y columns and ordered by Z within each column, then
-//!   packed into contiguous SoA clusters (`F32x8` for 4x8 `f32`, `F64x4` for 4x4 `f64`).
-//! - Pair lists are grouped into `(i_cluster, shift_idx)` slabs over 27 periodic image shifts,
-//!   eliminating `min_image()` from the inner force kernel. Positions are only wrapped on outer
-//!   rebuilds, so shifts remain exact between rebuilds.
-//! - Two-level dynamic pruning:
-//!   1. Outer list (`r_outer = rc + skin_outer`) is built infrequently via SIMD column-AABB tests.
-//!   2. Inner list (`r_inner = rc + skin_inner`) is pruned directly from the outer list in a fused
-//!      prune-and-force pass whenever the two largest atomic displacements exceed `skin_inner`.
-//! - All SIMD math flows through `crate::simd_ops::{V8, V4}` with no `unsafe` code.
+//! The cluster engines use the GROMACS NBNxM method for pair lists:
+//! - The engine sorts atoms into 2D columns along `X` and `Y` and sorts by `Z` in each column.
+//!   Then it packs atoms into adjacent SoA clusters (`F32x8` for 4x8 `f32`, `F64x4` for 4x4 `f64`).
+//! - Pair lists use `(i_cluster, shift_idx)` slabs across 27 periodic image offsets, which removes
+//!   `min_image()` from the inner force kernel. The engine wraps positions only during outer list
+//!   assembly, and periodic offsets stay accurate between outer assemblies.
+//! - Two-stage dynamic list prune:
+//!   1. The engine makes the outer list (`r_outer = rc + skin_outer`) on a small number of steps with SIMD AABB tests on columns.
+//!   2. The engine prunes the inner list (`r_inner = rc + skin_inner`) from the outer list in a fused
+//!      prune-and-force pass. It does this when the sum of the two largest displacements is more than `skin_inner`.
+//! - All SIMD arithmetic uses `crate::simd_ops::{V8, V4}` with zero `unsafe` code.
 
 #![dialect(Rust)]
 
@@ -29,7 +29,7 @@ use crate::vec3::{Vec3, ZERO};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 
-/// Low-latency (~0.4 us) zero-`unsafe` sense-reversing spin-barrier for multi-core MD steps.
+/// Low-latency (`~0.4 us`) spin barrier with zero `unsafe` code for MD steps on multiple CPU cores.
 struct SpinBarrier {
     n: usize,
     count: AtomicUsize,
@@ -120,7 +120,7 @@ fn clamp_skins(rc: f64, box_len: f64, req_outer: f64, req_inner: f64) -> (f64, f
 }
 
 // =========================================================================
-// ENGINE 1: NBN 4x8 (`f32` 8-wide SIMD, two-level fused prune-and-force)
+// Engine 1: NBN 4x8 (`f32` 8-wide SIMD with two-stage fused prune and force)
 // =========================================================================
 
 pub struct ClusterSystemF32 {
@@ -169,7 +169,7 @@ pub struct ClusterSystemF32 {
     water_lj: bool,
     lj_type_id: u8,
     self_mask: Vec<[u8; 4]>,
-    /// Inter-cluster tiles with at least one excluded pair: `(ci, shift, jc, mask32)`.
+    /// Tiles between clusters that have one or more exclusion pairs: `(ci, shift, jc, mask32)`.
     excl_tiles: Vec<(u32, u8, u32, u32)>,
     old_x: Vec<F32x8>,
     old_y: Vec<F32x8>,
@@ -187,7 +187,7 @@ pub struct ClusterSystemF32 {
     i_max_y: Vec<f32>,
     i_min_z: Vec<f32>,
     i_max_z: Vec<f32>,
-    /// Number of LJ-active atoms packed into lanes `0..n_lj` of each 4-atom `i`-cluster.
+    /// Count of LJ-active atoms packed into lanes `0..n_lj` of each 4-atom `i`-cluster.
     i_n_lj: Vec<u8>,
 
     outer_slabs: Vec<(u32, u8, u32, u32)>,
@@ -485,8 +485,8 @@ impl ClusterSystemF32 {
         out
     }
 
-    /// Unpacks wrapped atoms into `tmp_*`, sorts columns, builds 8-wide clusters/AABBs/`self_mask`,
-    /// and returns `(ncx, ncy, d_col, multi_z_shift)` ready for parallel column-pair AABB scanning.
+    /// This method unpacks atoms into `tmp_*`, sorts columns, and makes 8-wide clusters, AABBs,
+    /// and `self_mask`. It gives `(ncx, ncy, d_col, multi_z_shift)` for parallel column-pair AABB checks.
     fn rebuild_clusters_only(&mut self) -> (usize, usize, isize, bool) {
         let l = self.params.box_len as f32;
         let inv_l = 1.0_f32 / l;
@@ -648,7 +648,7 @@ impl ClusterSystemF32 {
                     let mut iminx = 1e30f32; let mut imaxx = -1e30f32;
                     let mut iminy = 1e30f32; let mut imaxy = -1e30f32;
                     let mut iminz = 1e30f32; let mut imaxz = -1e30f32;
-                    // Pack LJ-active atoms (water O) into lanes 0..n_lj so force kernels are branch-free.
+                    // Pack LJ-active atoms (water `O`) into lanes `0..n_lj` to keep force kernels branchless.
                     let mut half_atoms = [usize::MAX; 4];
                     let mut n_real = 0usize;
                     let mut n_lj = 0usize;
@@ -748,7 +748,7 @@ impl ClusterSystemF32 {
         self.col_jc_start.push(self.x.len());
         self.n_jclusters = self.x.len();
 
-        // Precompute self-cluster exclusion rotation masks when topology has exclusions.
+        // Calculate exclusion masks for pairs in one cluster when the topology has exclusions.
         let has_excl = match self.topology.as_ref() {
             Some(t) => t.has_exclusions(),
             None => false,
@@ -777,7 +777,7 @@ impl ClusterSystemF32 {
             }
         }
 
-        // Pad SoA AABBs by +8 for safe unmasked 8-wide SIMD loads.
+        // Pad SoA AABBs by `+8` for safe 8-wide SIMD reads without masks.
         for _ in 0..8 {
             self.j_min_x.push(1e20); self.j_max_x.push(1e20);
             self.j_min_y.push(1e20); self.j_max_y.push(1e20);
@@ -791,7 +791,7 @@ impl ClusterSystemF32 {
         self.fy.resize(self.n_jclusters, F32x8([0.0; 8]));
         self.fz.resize(self.n_jclusters, F32x8([0.0; 8]));
 
-        // Compute column-search parameters for outer list building.
+        // Calculate column parameters for outer list assembly.
         let r_outer = (self.params.cutoff + self.skin_outer) as f32;
         let col_w = l / (ncx as f32);
         let mut d_col = (r_outer / col_w).ceil() as isize;
@@ -931,7 +931,7 @@ impl ClusterSystemF32 {
                             let d2_xy = dy.fmadd(dy, dx.mul(dx));
 
                             if multi_z_shift {
-                                // Small box: a cluster pair can be within r_outer in multiple Z images.
+                                // Small box: a cluster pair can be less than `r_outer` apart in multiple `Z` images.
                                 for sz_i in -1_isize..=1_isize {
                                     let sz = (sz_i as f32) * l;
                                     let sz_v = V8::splat(sz);
@@ -1136,8 +1136,7 @@ impl ClusterSystemF32 {
         self.outer_tiles = self.outer_j.len() as u64;
     }
 
-    /// 4-rotation SIMD self-cluster kernel (all 28 pairs of an 8-atom cluster in 4 vector passes,
-    /// with zero horizontal reductions).
+    /// The kernel evaluates all 28 atom pairs in each 8-atom cluster in 4 SIMD passes with zero lane sums.
     fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self) {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
@@ -1204,7 +1203,7 @@ impl ClusterSystemF32 {
             self_rot!(1, 0);
             self_rot!(2, 1);
             self_rot!(3, 2);
-            // Rotation by 4 is its own inverse: pairs (0,4)..(3,7) appear in both directions.
+            // A lane offset of 4 is its inverse: pairs `(0, 4)..(3, 7)` occur in the two directions.
             {
                 let dx = x.sub(x.rotate_left::<4>());
                 let dy = y.sub(y.rotate_left::<4>());
@@ -1245,7 +1244,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Fused prune-and-force pass over exclusion-free `outer_slabs`.
+    /// Does a fused prune-and-force pass across `outer_slabs` without exclusions.
     fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool) {
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
@@ -1438,9 +1437,9 @@ impl ClusterSystemF32 {
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
-    /// Hot-path 4x8 SIMD force kernel over exclusion-free pruned `inner_slabs`.
-    /// When `WATER_LJ = true`, Oxygen atoms are packed into lanes `0..n_lj` of each `i`-cluster,
-    /// allowing branch-free const-dispatched inner loops that skip LJ completely on Hydrogens.
+    /// The kernel evaluates the SIMD force kernel for `4x8` clusters on pruned `inner_slabs` without exclusions.
+    /// When `WATER_LJ = true`, oxygen atoms pack into lanes `0..n_lj` of each `i`-cluster.
+    /// Branchless inner loops then do not calculate Lennard-Jones forces on hydrogen atoms.
     fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self) {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
@@ -1632,7 +1631,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Evaluates the small list of inter-cluster tiles that contain at least one excluded pair.
+    /// Evaluates the small list of tiles between clusters that contain one or more exclusion pairs.
     fn kernel_excl_tiles_no_energy(&mut self) {
         if self.excl_tiles.is_empty() {
             return;
@@ -1711,8 +1710,8 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Evaluates harmonic bonds, harmonic angles, and PME exclusion subtractions directly on
-    /// cluster arrays via `atom_slot` (in `f64` for stiff-bond precision).
+    /// Evaluates harmonic bonds, harmonic angles, and PME exclusion corrections directly on
+    /// cluster arrays through `atom_slot` in `f64` for bond precision.
     fn eval_bonded_and_exclusions(&mut self) -> (f64, f64) {
         let mut pe = 0.0_f64;
         let mut vir = 0.0_f64;
@@ -1795,8 +1794,8 @@ impl ClusterSystemF32 {
         (pe, vir)
     }
 
-    /// Hot-path bonded + PME exclusion force kernel (no energy/virial).
-    /// Evaluates PME exclusions 8 pairs at a time in `V8` using `ewald_fcorr_v8` (no `erfc`/`exp`).
+    /// Evaluates bonded forces and PME exclusion forces without energy or virial.
+    /// This method evaluates PME exclusions 8 pairs at a time in `V8` with `ewald_fcorr_v8` (no `erfc` or `exp`).
     fn eval_bonded_and_exclusions_no_energy(&mut self) {
         let box_len = self.params.box_len;
         let l_f32 = box_len as f32;
@@ -1885,7 +1884,7 @@ impl ClusterSystemF32 {
                     let dz = dz0.sub(l_v.mul(dz0.mul(inv_l_v).add(half_v).floor()));
                     let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
                     let v = r2.mul(a2_16_v).min(one_v);
-                    // Subtract reciprocal part: F_excl = -k_e * q_i * q_j * alpha^3 * g(alpha^2 r^2) * dr
+                    // Subtract the reciprocal force: `F_excl = -k_e * q_i * q_j * alpha^3 * g(alpha^2 * r^2) * dr`.
                     let fs = neg_ke_a3_v.mul(V8::from_array(qija)).mul(ewald_fcorr_v8(v));
                     let fxa = dx.mul(fs).to_array();
                     let fya = dy.mul(fs).to_array();
@@ -1949,7 +1948,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Evaluates forces, potential energy, and virial (called only on observable/logging steps).
+    /// Evaluates forces, potential energy, and virial on output steps.
     pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
         for jc in 0..self.n_jclusters {
             self.fx[jc] = F32x8([0.0; 8]);
@@ -2070,7 +2069,7 @@ impl ClusterSystemF32 {
                 }
             }
         }
-        // Excluded inter-cluster tiles (masked non-excluded pairs)
+        // Evaluate tiles between clusters that contain exclusion pairs with bitmasks.
         for idx in 0..self.excl_tiles.len() {
             let (ci_u, sh_u, jc_u, m32) = self.excl_tiles[idx];
             let ci = ci_u as usize;
@@ -2425,7 +2424,7 @@ impl ClusterSystemF32 {
                         continue;
                     }
                 }
-                // Scalar fallback for degenerate orientation or mixed param_idx
+                // Scalar path for a flat triangle or mixed `param_idx`.
                 for b in 0..4 {
                     let t = topo.settles[idx + b];
                     let sp = &topo.settle_params[t.param_idx];
@@ -2660,9 +2659,9 @@ impl ClusterSystemF32 {
         self.check_displacement()
     }
 
-    /// Runs `steps` Velocity-Verlet NVE steps (with fused interior kicks for unconstrained systems,
-    /// or exact SETTLE position + RATTLE velocity constraints for rigid water), returning
-    /// `StepMetrics` at the final step.
+    /// This method operates `steps` NVE steps with the Velocity-Verlet integrator.
+    /// It fuses internal velocity steps for free systems or applies accurate SETTLE and RATTLE
+    /// constraints for rigid water, and gives `StepMetrics` at the last step.
     pub fn run_nve(&mut self, steps: usize) -> StepMetrics {
         if steps == 0 {
             return self.metrics();
@@ -2777,7 +2776,7 @@ impl ClusterSystemF32 {
     }
 
     // -------------------------------------------------------------------------
-    // Multi-Core Parallel Execution (`std::thread::scope` + SpinBarrier, zero unsafe)
+    // Parallel simulation across multiple CPU cores (`std::thread::scope` and `SpinBarrier`, zero `unsafe`)
     // -------------------------------------------------------------------------
 
     fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool>(
@@ -3419,7 +3418,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Pure `&self` parallel column-AABB outer list + exclusion-tile builder over `col_start..col_end`.
+    /// Assemble the outer AABB list and exclusion tiles across `col_start..col_end` from shared `&self` state.
     fn rebuild_outer_cols_range_into(
         &self,
         col_start: usize,
@@ -3745,7 +3744,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Pure `&self` parallel 4-wide SIMD SETTLE position solver over molecules `m_start..m_end`.
+    /// Shared `&self` parallel 4-wide SIMD SETTLE position solver for molecules `m_start..m_end`.
     fn settle_positions_range_into(
         &self,
         m_start: usize,
@@ -3957,7 +3956,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Pure `&self` parallel 4-wide SIMD SETTLE velocity solver over molecules `m_start..m_end`.
+    /// Shared `&self` parallel 4-wide SIMD SETTLE velocity solver for molecules `m_start..m_end`.
     fn settle_velocities_range_into(
         &self,
         m_start: usize,
@@ -4096,10 +4095,9 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Runs `steps` Velocity-Verlet NVE steps in parallel across `n_threads` CPU cores using
-    /// persistent scoped workers, dynamic work-stealing (optimal on hybrid P/E-core CPUs),
-    /// parallel outer rebuilds, parallel SETTLE, parallel force reduction, and sparse slab-parallel
-    /// 3D PME FFT (zero `unsafe`).
+    /// The parallel NVE engine operates `steps` steps with the Velocity-Verlet integrator across `n_threads` CPU cores.
+    /// The engine uses a static thread pool and dynamic work queues for hybrid CPU cores.
+    /// The engine also does outer list assembly, SETTLE, force sums, and PME FFT in 3D across parallel slabs without `unsafe` code.
     pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
         if steps == 0 || n_threads <= 1 {
             return self.run_nve(steps);
@@ -4196,7 +4194,7 @@ impl ClusterSystemF32 {
             let dt_v = V8::splat(dt);
 
             for step in 1..=steps {
-                // Phase 0: Advance positions (kick+drift); parallel SETTLE positions if rigid water.
+                // Phase 0: Calculate new velocities and positions, and apply parallel SETTLE positions for rigid water.
                 if has_settle && step < steps {
                     if tid == 0 {
                         let mut sim_guard = sim_lock.write().unwrap();
@@ -4353,7 +4351,7 @@ impl ClusterSystemF32 {
                     break;
                 }
 
-                // Parallel outer column-AABB search when action == 2 (only ~1 in 20 steps!)
+                // Examine outer column AABBs with parallel threads when `act == 2` (approximately 1 in 20 steps).
                 if act == 2 {
                     {
                         let sim = sim_lock.read().unwrap();
@@ -4396,7 +4394,7 @@ impl ClusterSystemF32 {
                     barrier.wait();
                 }
 
-                // Phase 1: Parallel nonbonded (self + inter/prune + excl_tiles) + bonded + PME
+                // Phase 1: Parallel nonbonded forces (one-cluster, pair slabs, `excl_tiles`), bonded forces, and PME.
                 {
                     let sim = sim_lock.read().unwrap();
                     let nc = sim.n_jclusters;
@@ -4412,7 +4410,7 @@ impl ClusterSystemF32 {
                         w.fy.fill(F32x8([0.0; 8]));
                         w.fz.fill(F32x8([0.0; 8]));
 
-                        // (1a) Self clusters
+                        // Phase 1a: Evaluate pairs in each cluster.
                         loop {
                             let s = next_self.fetch_add(16, Ordering::Relaxed);
                             if s >= nc { break; }
@@ -4426,7 +4424,7 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        // (1b) Inter-cluster slabs or fused prune-and-force
+                        // Phase 1b: Pair slabs between clusters or fused prune-and-force.
                         if act == 0 {
                             let n_slabs = sim.inner_slabs.len();
                             loop {
@@ -4464,7 +4462,7 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        // (1c) Excluded tiles
+                        // Phase 1c: Tiles with exclusion pairs.
                         let n_et = sim.excl_tiles.len();
                         if n_et > 0 {
                             loop {
@@ -4475,11 +4473,11 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        // (1d) Bonded + PME exclusions
+                        // Phase 1d: Bonded forces and PME exclusions.
                         sim.eval_bonded_exclusions_slice_into(tid, nt, &mut w.fx, &mut w.fy, &mut w.fz);
                     }
 
-                    // (1e) Parallel Sparse X-Slab PME Charge Spread
+                    // Phase 1e: Parallel PME charge spread into active X-slabs.
                     if has_coul {
                         let pme = sim.pme_grid.as_ref().unwrap();
                         let sp_chunk = ((nc + 2 * nt - 1) / (2 * nt)).max(16);
@@ -4501,7 +4499,7 @@ impl ClusterSystemF32 {
 
                         barrier.wait();
 
-                        // Phase 2a: Parallel PME Pass 1 (grouped slabs, sparse grid sum)
+                        // Phase 2a: Do PME Pass 1 on parallel slab groups with active grid sums.
                         {
                             let g_guards: Vec<_> = spread_grids.iter().map(|g| g.read().unwrap()).collect();
                             let g_slices: Vec<&[f32]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
@@ -4527,7 +4525,7 @@ impl ClusterSystemF32 {
 
                         barrier.wait();
 
-                        // Phase 2b: Parallel PME Pass 2 (grouped iy pencils)
+                        // Phase 2b: Do PME Pass 2 on parallel `iy` pencil groups.
                         {
                             let p1_guards: Vec<_> = pme_pass1.iter().map(|p| p.read().unwrap()).collect();
                             let mut p1_re: Vec<&[f32]> = Vec::with_capacity(pme_k);
@@ -4561,7 +4559,7 @@ impl ClusterSystemF32 {
 
                         barrier.wait();
 
-                        // Phase 2c: Parallel PME Pass 3 (grouped ix slabs -> real potential slabs)
+                        // Phase 2c: Do PME Pass 3 on parallel `ix` slab groups into potential slabs.
                         {
                             let p2_guards: Vec<_> = pme_pass2.iter().map(|p| p.read().unwrap()).collect();
                             let mut p2_re: Vec<&[f32]> = Vec::with_capacity(pme_k);
@@ -4593,7 +4591,7 @@ impl ClusterSystemF32 {
 
                         barrier.wait();
 
-                        // Phase 2d: Parallel PME Force Gather into workers[tid]
+                        // Phase 2d: Parallel PME force gather into `workers[tid]`.
                         {
                             let r_guards: Vec<_> = pme_real.iter().map(|r| r.read().unwrap()).collect();
                             let mut r_slices: Vec<&[f32]> = Vec::with_capacity(pme_k);
@@ -4619,11 +4617,11 @@ impl ClusterSystemF32 {
                             }
                         }
                     }
-                } // drops `sim` read lock on every thread!
+                } // Release the `sim` read lock on each thread.
 
                 barrier.wait();
 
-                // Phase 3a: Parallel force reduction across all nt threads into reduced_f[tid]
+                // Phase 3a: Sum forces across all `nt` parallel threads into `reduced_f[tid]`.
                 {
                     let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
                     let nc = w_reads[0].fx.len();
@@ -4653,7 +4651,7 @@ impl ClusterSystemF32 {
 
                 barrier.wait();
 
-                // Phase 3b: Thread 0 copies reduced forces + merges pruned slabs (+ kicks vel if SETTLE)
+                // Phase 3b: Thread 0 writes total forces, puts together pruned slabs, and calculates new velocities for SETTLE.
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write().unwrap();
                     let sim: &mut Self = &mut *sim_guard;
@@ -4710,7 +4708,7 @@ impl ClusterSystemF32 {
                     }
                 }
 
-                // Parallel SETTLE velocity constraints
+                // Apply parallel SETTLE velocity constraints.
                 if has_settle {
                     barrier.wait();
                     {
@@ -4758,7 +4756,7 @@ impl ClusterSystemF32 {
 }
 
 // =========================================================================
-// ENGINE 2: Pure Double-Precision NBN 4x4 (`f64` 4-wide SIMD, two-level)
+// Engine 2: Double-precision NBN 4x4 (`f64` 4-wide SIMD with two stages)
 // =========================================================================
 
 pub struct ClusterSystemF64 {
@@ -4806,7 +4804,7 @@ pub struct ClusterSystemF64 {
     topology: Option<Topology>,
     water_lj: bool,
     lj_type_id: u8,
-    /// Inter-cluster 4x4 tiles containing at least one excluded pair: `(ci, shift, cj, mask16)`.
+    /// 4x4 tiles between clusters that contain one or more exclusion pairs: `(ci, shift, cj, mask16)`.
     excl_tiles: Vec<(u32, u8, u32, u16)>,
     old_x: Vec<F64x4>,
     old_y: Vec<F64x4>,
@@ -6395,8 +6393,8 @@ impl ClusterSystemF64 {
         self.metrics()
     }
 
-    /// Runs `steps` double-precision Velocity-Verlet NVE steps in parallel across `n_threads`
-    /// CPU cores (dynamic work-stealing over cluster slabs, zero `unsafe`).
+    /// The parallel double-precision engine operates `steps` NVE steps with the Velocity-Verlet integrator across `n_threads` CPU cores.
+    /// It uses dynamic work queues across cluster slabs with zero `unsafe` code.
     pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
         if steps == 0 || n_threads <= 1 {
             return self.run_nve(steps);
@@ -6513,7 +6511,7 @@ impl ClusterSystemF64 {
                     break;
                 }
 
-                // Parallel inter-cluster force / prune across workers
+                // Evaluate pair forces and prune slabs between clusters across workers.
                 {
                     let sim = sim_lock.read().unwrap();
                     let nc = sim.n_clusters;
@@ -6840,7 +6838,7 @@ mod tests {
     #[partial]
     fn cluster_f64_matches_all_pairs_to_machine_precision() {
         let mut ref_sys = System::fcc_lattice(6, 0.7, 2.0, 0.005, 19).ok().unwrap();
-        // Equilibrate briefly so atoms are disordered
+        // Equilibrate for 30 steps to move atoms off the initial lattice.
         for _ in 0..30 {
             let _ = ref_sys.step_velocity_verlet();
         }
@@ -6858,7 +6856,7 @@ mod tests {
             assert!(d < 1.0e-10, "atom {i}: force diff {d}");
         }
 
-        // Track 100 NVE steps
+        // Operate 100 NVE steps and compare the energy.
         let mut m_ref = m0;
         for _ in 0..100 {
             m_ref = ref_sys.step_velocity_verlet();
@@ -6905,7 +6903,7 @@ mod tests {
         ref_sys.set_neighbor_list(None);
         let (pe_ref, vir_ref) = ref_sys.compute_forces();
 
-        // 1. ClusterSystemF64 PME exact force/energy match + 60-step trajectory match
+        // Test 1: Make sure `ClusterSystemF64` PME agrees on force, energy, and a 60-step trajectory.
         let mut c64 = ClusterSystemF64::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
         let m64_0 = c64.metrics();
         assert!((m64_0.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs());
@@ -6916,7 +6914,7 @@ mod tests {
             assert!(d < 1.0e-9, "cluster-f64 PME atom {i}: diff {d}");
         }
 
-        // 2. ClusterSystemF32 PME force/energy match + 150-step NVE energy conservation
+        // Test 2: Make sure `ClusterSystemF32` PME agrees on force and energy, and keeps constant NVE energy for 150 steps.
         let mut c32 = ClusterSystemF32::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
         let m32_0 = c32.metrics();
         assert!((m32_0.potential_energy - pe_ref).abs() < 2.0e-5 * pe_ref.abs());
@@ -6946,9 +6944,9 @@ mod tests {
 
         for &model in &[WaterModel::Spce, WaterModel::Tip3p] {
             let spec = model.spec();
-            // 6^3 = 216 waters (648 atoms) in L = 1.863 nm, rc = 0.75 nm
+            // Make `6^3 = 216` water molecules (648 atoms) in `L = 1.863 nm` with `rc = 0.75 nm`.
             let mut ref_sys = System::water_box(model, 6, 0.997, 300.0, 0.002, 0.75, 42).ok().unwrap();
-            // Equilibrate briefly so hydrogen-bond network forms and temperature settles near 300 K
+            // Equilibrate for 100 steps to let water molecules move to `300 K`.
             for _ in 0..100 {
                 let _ = ref_sys.step_velocity_verlet();
                 ref_sys.apply_berendsen_thermostat(300.0, 0.02);
@@ -6981,7 +6979,7 @@ mod tests {
                 "{}: c32 PE diff {} vs {}", spec.name, m32_0.potential_energy, pe_ref
             );
 
-            // Track 50 NVE steps at dt = 2 fs: cluster-f64 matches all-pairs, bond lengths stay exact
+            // Operate 50 NVE steps at `dt = 2 fs`; `cluster-f64` agrees with `all-pairs` and bond lengths stay accurate.
             let mut m_ref = m64_0;
             for _ in 0..50 {
                 m_ref = ref_sys.step_velocity_verlet();
@@ -6996,7 +6994,7 @@ mod tests {
             let drift32 = (m32_end.total_energy - m32_0.total_energy).abs() / m32_0.total_energy.abs();
             assert!(drift32 < 1.0e-3, "{} c32 NVE drift = {drift32}", spec.name);
 
-            // Verify SETTLE geometry invariant on all molecules
+            // Make sure the SETTLE triangle distances stay accurate on all molecules.
             let d_oh = spec.r_oh;
             let d_hh = spec.d_hh;
             let p64 = c64.positions_by_original_id();
@@ -7063,7 +7061,7 @@ mod tests {
         use crate::pme::{PmeParams, DEFAULT_PME_RTOL};
         use crate::topology::WaterModel;
 
-        // 1. Neutral supercritical LJ (500 atoms, 80 steps)
+        // Test 1: Neutral supercritical Lennard-Jones fluid (500 atoms, 80 steps).
         {
             let mut sys = System::fcc_lattice(5, 0.7, 2.0, 0.005, 11).ok().unwrap();
             for _ in 0..40 {
@@ -7086,7 +7084,7 @@ mod tests {
             assert!(rel64 < 1.0e-11, "LJ f64 parallel vs single E rel diff = {rel64}");
         }
 
-        // 2. Charged LJ + Smooth PME (500 atoms, 50 steps)
+        // Test 2: Charged Lennard-Jones fluid with SPME (500 atoms, 50 steps).
         {
             let mut sys = System::fcc_lattice(5, 0.7, 2.0, 0.004, 17).ok().unwrap();
             let q = alternating_charges(sys.len(), 0.7);
@@ -7112,7 +7110,7 @@ mod tests {
             assert!(rel64 < 1.0e-11, "PME f64 parallel vs single E rel diff = {rel64}");
         }
 
-        // 3. Rigid SPC/E water (216 waters = 648 atoms, SETTLE + PME, 50 steps)
+        // Test 3: Rigid `SPC/E` water with SETTLE and PME (216 molecules, 648 atoms, 50 steps).
         {
             let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 29).ok().unwrap();
             for _ in 0..40 {
@@ -7151,7 +7149,7 @@ mod tests {
             assert!(rel64 < 1.0e-11, "SPCE f64 parallel vs single E rel diff = {rel64}");
         }
 
-        // 4. Flexible SPC/Fw water (216 waters = 648 atoms, bonds + angles + PME, 50 steps)
+        // Test 4: Flexible `SPC/Fw` water with bonds, angles, and PME (216 molecules, 648 atoms, 50 steps).
         {
             let mut sys = System::water_box(WaterModel::Spcfw, 6, 0.997, 300.0, 0.0005, 0.75, 43).ok().unwrap();
             for _ in 0..60 {

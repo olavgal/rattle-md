@@ -26,5 +26,5 @@ void main() {
     vec3 w = (s - floor(s)) * pc.box_len;
     sorted_pos_q[dst] = vec4(w, pq.w);
     uvec4 m = atom_meta[i];
-    sorted_meta[dst] = uvec4(i, m.x, m.y, cs.x); // (orig_id, atype, mol_id, cell_id)
+    sorted_meta[dst] = uvec4(i, m.x, m.y, cs.x); // Fields: `(orig_id, atype, mol_id, cell_id)`.
 }

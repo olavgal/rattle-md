@@ -1,7 +1,7 @@
 #version 450
-// 4 subgroups of 32 consecutive molecules per workgroup (128 threads total):
-// - 32 consecutive molecules along X -> 100% stride-1 coalesced nlist_idx reads!
-// - 4 parallel neighbor-strided lanes along Y -> 4x occupancy on 1k-8k waters!
+// Each workgroup has 4 subgroups of 32 adjacent molecules (128 threads):
+// - 32 adjacent molecules on the X-axis give coalesced access to `nlist_idx` with stride 1.
+// - 4 parallel lanes with neighbor stride on the Y-axis keep 4x GPU threads active on 1,000 to 8,000 water molecules.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
@@ -14,7 +14,7 @@ layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint nlist_idx[
 layout(push_constant) uniform PC {
     uint n_mol;
     uint n_mol_pad;
-    uint flags; // bit2: compute_energy, bit3: add_vir
+    uint flags; // Bit 2: `compute_energy`, bit 3: `add_vir`.
     float box_len;
     float inv_box_len;
     float rc2;
@@ -32,8 +32,8 @@ layout(push_constant) uniform PC {
     float alpha3;
 } pc;
 
-shared vec4 s_fo[4][32];  // xyz = fo, w = pe
-shared vec4 s_fh1[4][32]; // xyz = fh1, w = vir
+shared vec4 s_fo[4][32];  // `xyz = fo`, `w = pe`.
+shared vec4 s_fh1[4][32]; // `xyz = fh1`, `w = vir`.
 shared vec3 s_fh2[4][32];
 
 float ewald_fcorr(float v) {

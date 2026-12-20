@@ -1,11 +1,11 @@
-//! Native Vulkan 1.1+ GPU-resident Molecular Dynamics engine (`VulkanMdSystem`).
+//! `VulkanMdSystem` is the native Vulkan 1.1+ molecular dynamics engine on the GPU.
 //!
-//! Runs the entire Velocity-Verlet NVE loop 100% on the GPU with zero per-step CPU↔GPU copies:
-//!   - GPU cell-list builder + spatially sorted transposed-SoA Verlet neighbor list
-//!   - Coalesced full-list nonbonded forces (LJ, Charged LJ + Ewald P5/Q5, Water O-only LJ)
-//!   - GPU Smooth PME (4th-order B-spline fixed-point spread -> fused mixed-radix Stockham 3D FFT -> gather)
-//!   - GPU harmonic bonds, harmonic angles, PME exclusions, and double-precision analytical SETTLE/RATTLE
-//!   - Multi-step command buffer batching to eliminate per-step Vulkan submission latency.
+//! The engine operates the full Velocity-Verlet NVE loop on the GPU with zero CPU-to-GPU copies for each step:
+//!   - A GPU cell-list builder and a sorted Verlet neighbor list in transposed SoA layout.
+//!   - Coalesced nonbonded forces for Lennard-Jones, charged Ewald P5/Q5, and oxygen-only water Lennard-Jones.
+//!   - Smooth GPU PME with 4-point B-spline fixed-point spread, Stockham 3D FFT, and force gather.
+//!   - Harmonic bonds, harmonic angles, PME exclusions, and double-precision analytical SETTLE and RATTLE on the GPU.
+//!   - Command buffer batches across multiple steps to remove Vulkan submission latency for each step.
 
 use crate::vulkan_sys::*;
 use md::{PmeParams, StepMetrics, System, Vec3};
@@ -14,7 +14,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
 use std::ptr;
 
-const Q_FIXED_SCALE: f32 = 4_194_304.0; // 2^22 (~2.4e-7 e resolution, overflow-safe)
+const Q_FIXED_SCALE: f32 = 4_194_304.0; // Fixed-point value `2^22` (`~2.4e-7 e` precision, safe from overflow).
 const INV_Q_FIXED_SCALE: f32 = 1.0 / Q_FIXED_SCALE;
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
 
@@ -36,7 +36,7 @@ fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
     b2
 }
 
-/// Factorizes a smooth grid size `k <= 128` into radices from `{4, 3, 5, 2}` for `pme_fft.comp`.
+/// Factorizes a smooth grid dimension `k <= 128` into radix values from `{4, 3, 5, 2}` for `pme_fft.comp`.
 fn factorize_fft(mut k: usize) -> Result<Vec<u8>, String> {
     if k == 0 || k > 128 {
         return Err(format!("GPU PME FFT requires 1 <= K <= 128, got {k}"));
@@ -261,7 +261,7 @@ struct PcSettle {
 }
 
 pub struct VulkanMdSystem {
-    // Vulkan core objects
+    // Core Vulkan handles.
     instance: VkInstance,
     device: VkDevice,
     queue: VkQueue,
@@ -273,12 +273,12 @@ pub struct VulkanMdSystem {
     desc_set: VkDescriptorSet,
     device_name: String,
 
-    // 16 SSBOs + optional host staging buffer for discrete GPUs (pure DEVICE_LOCAL VRAM)
+    // Sixteen SSBO buffers and an optional host staging buffer for `DEVICE_LOCAL` VRAM on discrete GPUs.
     bufs: Vec<GpuBuffer>,
     staging: Option<GpuBuffer>,
     is_discrete: bool,
 
-    // 14 compute pipelines
+    // Fourteen GPU shader pipelines.
     p_cell_count: ComputePipe,
     p_cell_prefix: ComputePipe,
     p_cell_scatter: ComputePipe,
@@ -506,7 +506,7 @@ impl VulkanMdSystem {
         let pme_ev_offset = pme_kh * pme_k * pme_k;
         let pme_ev_count = pme_kh * pme_gy;
 
-        // Cell grid & Verlet neighbor list sizing (molecule-level for 3-site water, atom-level otherwise)
+        // Calculate dimensions of the cell grid and the Verlet neighbor list (by molecule for 3-site water; if not, by atom).
         let n_items = if use_water_mol { n_mol } else { n_atoms };
         let n_items_pad = ((n_items + 127) / 128) * 128;
         let rlist = if use_water_mol {
@@ -534,7 +534,7 @@ impl VulkanMdSystem {
             (1.0, 1.0, 3 * n_atoms - 3)
         };
 
-        // Initialize Vulkan instance, physical device, logical device, queue
+        // Initialize the Vulkan handle, physical GPU device, device handle, and queue.
         unsafe {
             let app_name = CString::new("rattle-md-gpu").unwrap();
             let app_info = VkApplicationInfo {
@@ -576,7 +576,7 @@ impl VulkanMdSystem {
                 "vkEnumeratePhysicalDevices",
             )?;
 
-            // Pick GPU: explicit --gpu-index if given, else prefer discrete GPU (deviceType == 2)
+            // Select the GPU: use `--gpu-index` if given, or select a discrete GPU (`deviceType == 2`).
             let mut chosen_phys = phys_devs[0];
             let mut chosen_name = String::new();
             let mut chosen_fp64 = false;
@@ -625,7 +625,7 @@ impl VulkanMdSystem {
                 ));
             }
 
-            // Pick compute queue family (prefer dedicated compute queue if available)
+            // Select a Vulkan shader queue (select a shader-only queue if available).
             let mut qf_count = 0u32;
             vkGetPhysicalDeviceQueueFamilyProperties(chosen_phys, &mut qf_count, ptr::null_mut());
             let mut qfs = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); qf_count as usize];
@@ -634,7 +634,7 @@ impl VulkanMdSystem {
             for (idx, qf) in qfs.iter().enumerate() {
                 if (qf.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 {
                     qf_idx = Some(idx as u32);
-                    // Prefer dedicated compute (no graphics bit = 1)
+                    // Select a queue where bit `1` (`VK_QUEUE_GRAPHICS_BIT`) is zero.
                     if (qf.queueFlags & 1) == 0 {
                         break;
                     }
@@ -707,7 +707,7 @@ impl VulkanMdSystem {
                 };
 
             let create_buf = |byte_size: usize, device_only: bool| -> Result<GpuBuffer, String> {
-                // Round up to 4-byte multiple so vkCmdFillBuffer is always valid.
+                // Align up to a 4-byte multiple for `vkCmdFillBuffer`.
                 let sz = (((byte_size.max(64)) + 3) & !3) as VkDeviceSize;
                 let bci = VkBufferCreateInfo {
                     sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -729,13 +729,13 @@ impl VulkanMdSystem {
                 let mut reqs: VkMemoryRequirements = std::mem::zeroed();
                 vkGetBufferMemoryRequirements(device, buffer, &mut reqs);
                 let (mt, do_map) = if device_only {
-                    // Pure DEVICE_LOCAL VRAM (full GDDR7 bandwidth on discrete NVIDIA/AMD GPUs; avoids 256 MB BAR)
+                    // Use `DEVICE_LOCAL` VRAM on discrete GPUs for full memory throughput and to prevent 256 MB BAR limits.
                     (
                         find_mem_type(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?,
                         false,
                     )
                 } else {
-                    // Integrated / unified memory or host staging buffer
+                    // Use unified memory or a host staging buffer.
                     let host_req =
                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
                     let pref = if is_discrete {
@@ -776,26 +776,26 @@ impl VulkanMdSystem {
                 })
             };
 
-            // Allocate all 16 SSBOs (pure DEVICE_LOCAL VRAM on discrete GPUs, zero-copy unified on iGPUs)
+            // Allocate all 16 SSBO buffers (`DEVICE_LOCAL` VRAM on discrete GPUs, unified memory on shared-memory GPUs).
             let k3 = pme_k * pme_k * pme_k;
             let k_half3 = pme_kh * pme_k * pme_k;
             let buf_sizes = [
-                n_pad * 16,                         // 0: pos_q
-                n_pad * 16,                         // 1: vel_im
-                n_pad * 16,                         // 2: force_pe
-                n_pad * 16,                         // 3: old_pos_vir
-                n_pad * 16,                         // 4: atom_meta
-                n_pad * 16,                         // 5: sorted_pos_q
-                n_pad * 16,                         // 6: sorted_meta
-                (n_cells + 4) * 4,                  // 7: cell_counts
-                (block_base + n_blocks + 4) * 4,    // 8: cell_offsets (+ block sums tail)
-                n_items_pad * 8,                    // 9: atom_cell_slot
-                n_items_pad * 4,                    // 10: nlist_count
-                n_items_pad * max_nbr * 4,          // 11: nlist_idx (transposed SoA)
-                k3 * 4,                             // 12: pme_q_i32
-                k3 * 8,                             // 13: pme_fft_a
-                (pme_ev_offset + pme_ev_count) * 8, // 14: pme_fft_b (+ ev tail)
-                k_half3 * 8,                        // 15: pme_g_table (half-Z)
+                n_pad * 16,                         // 0: `pos_q`.
+                n_pad * 16,                         // 1: `vel_im`.
+                n_pad * 16,                         // 2: `force_pe`.
+                n_pad * 16,                         // 3: `old_pos_vir`.
+                n_pad * 16,                         // 4: `atom_meta`.
+                n_pad * 16,                         // 5: `sorted_pos_q`.
+                n_pad * 16,                         // 6: `sorted_meta`.
+                (n_cells + 4) * 4,                  // 7: `cell_counts`.
+                (block_base + n_blocks + 4) * 4,    // 8: `cell_offsets` and chunk sum tail.
+                n_items_pad * 8,                    // 9: `atom_cell_slot`.
+                n_items_pad * 4,                    // 10: `nlist_count`.
+                n_items_pad * max_nbr * 4,          // 11: `nlist_idx` (transposed SoA).
+                k3 * 4,                             // 12: `pme_q_i32`.
+                k3 * 8,                             // 13: `pme_fft_a`.
+                (pme_ev_offset + pme_ev_count) * 8, // 14: `pme_fft_b` and energy-virial tail.
+                k_half3 * 8,                        // 15: `pme_g_table` (half of Z-axis).
             ];
             let use_staging = is_discrete || std::env::var("RATTLE_GPU_FORCE_STAGING").is_ok();
             let mut bufs = Vec::with_capacity(16);
@@ -809,7 +809,7 @@ impl VulkanMdSystem {
                 None
             };
 
-            // Build initial host-side arrays for buffers 0, 1, 4, and 15 (uploaded below)
+            // Prepare initial host arrays for buffers 0, 1, 4, and 15.
             let mut init_pos_q = vec![[0.0_f32; 4]; n_pad];
             let mut init_vel_im = vec![[0.0_f32; 4]; n_pad];
             let mut init_meta = vec![[0u32; 4]; n_pad];
@@ -832,7 +832,7 @@ impl VulkanMdSystem {
                 }
             }
 
-            // Build PME G(k) & virial_factor(k) table in half-Z (iz, iy, ix) layout matching pme_fft Mode 2
+            // Calculate the PME `G(k)` and `virial_factor(k)` table in `(iz, iy, ix)` layout for `pme_fft` Mode 2.
             let mut init_gtab = vec![[0.0_f32; 2]; k_half3];
             if let Some(pme) = pme_opt {
                 let k = pme_k;
@@ -873,7 +873,7 @@ impl VulkanMdSystem {
                 }
             }
 
-            // Create unified descriptor set layout (16 storage buffers)
+            // Make a unified descriptor layout for all 16 SSBO buffers.
             let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..16u32)
                 .map(|b| VkDescriptorSetLayoutBinding {
                     binding: b,
@@ -951,7 +951,7 @@ impl VulkanMdSystem {
                 .collect();
             vkUpdateDescriptorSets(device, 16, writes.as_ptr(), 0, ptr::null());
 
-            // Helper to load a SPIR-V shader and create compute pipeline
+            // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
             let load_pipe = |name: &str, pc_size: u32| -> Result<ComputePipe, String> {
                 let path = spv_dir.join(format!("{name}.spv"));
@@ -1164,7 +1164,7 @@ impl VulkanMdSystem {
                 pressure_scale,
                 n_dof,
             };
-            // Zero all device-only buffers and upload initial state + PME G-table
+            // Clear all device buffers and send the initial state and PME `G` table.
             if use_staging {
                 gpu.zero_all_device_bufs()?;
             }
@@ -1174,7 +1174,7 @@ impl VulkanMdSystem {
             if pme_opt.is_some() {
                 gpu.upload_buf(15, &init_gtab)?;
             }
-            // Build initial cell list + neighbor list + initial forces
+            // Make the initial cell list, neighbor list, and initial forces.
             let _ = gpu.evaluate_forces_and_metrics(true, false)?;
             Ok(gpu)
         }
@@ -1315,7 +1315,7 @@ impl VulkanMdSystem {
             );
             self.barrier_compute();
 
-            // 2-level Blelloch exclusive prefix sum on GPU
+            // Two-stage prefix sum on the GPU.
             self.dispatch(
                 &self.p_cell_prefix,
                 &PcCellPrefix {
@@ -1404,8 +1404,8 @@ impl VulkanMdSystem {
         let inv_l = (1.0 / self.box_len) as f32;
 
         unsafe {
-            // Stage A: rebuild/sync sorted positions CONCURRENTLY with PME charge spread!
-            // (Both only read pos_q; pme_q_i32 was already zeroed on-read by prior PME Mode 0.)
+            // Stage A: sync sorted positions while PME charge spread operates at the same time.
+            // The two shaders only read `pos_q`; previous PME Mode 0 cleared `pme_q_i32`.
             if rebuild_nl {
                 self.record_rebuild_nlist();
                 if self.has_coul {
@@ -1486,7 +1486,7 @@ impl VulkanMdSystem {
             let gy = ((self.pme_k + 7) / 8) as u32;
             let gx_modes = [k, kh, kh, kh, k];
 
-            // Stage B: nonbonded forces CONCURRENTLY with PME FFT Mode 0 (Z-fwd + zero-on-read)!
+            // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
                 let r_oo_max = (self.cutoff + 0.25) as f32;
                 let wg_water_nb = ((self.n_mol + 31) / 32) as u32;
@@ -1558,7 +1558,7 @@ impl VulkanMdSystem {
             }
             self.barrier_compute();
 
-            // Stage C: bonded + PME exclusions CONCURRENTLY with PME FFT Mode 1 (Y-fwd)!
+            // Stage C: calculate bonds and PME exclusions at the same time as PME FFT Mode 1 (forward Y-axis pass).
             let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
             if run_bonded {
                 let mut bflags = 0u32;
@@ -1875,7 +1875,7 @@ impl VulkanMdSystem {
             .collect()
     }
 
-    /// Runs `steps` Velocity-Verlet NVE steps 100% on the GPU, batching `batch_steps` per Vulkan submit.
+    /// Operates the Velocity-Verlet NVE loop for `steps` steps on the GPU, with `batch_steps` steps in each Vulkan submission.
     pub fn run_nve(&mut self, steps: usize) -> Result<StepMetrics, String> {
         if steps == 0 {
             return Ok(self.read_metrics());

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Vulkan 1.1+ Compute GPU validation & performance benchmark (`md_gpu`) vs CPU (1 / 4 / 8 cores)
-and GROMACS 2026.3 CPU on Intel Core Ultra 7 258V + Intel Arc Graphics 140V (Lunar Lake Xe2).
+Vulkan 1.1+ GPU validation and benchmark script (`md_gpu`) against Rattle CPU and GROMACS 2026.3.
 
-Builds all 14 GLSL 450 compute shaders (`gpu/shaders/*.comp`) to SPIR-V with `glslc -O`,
-validates them with `spirv-val`, compiles `libmd.rlib`, `md_sim`, `libmd_gpu.rlib`, and `md_gpu`,
-verifies GPU accuracy vs CPU double-precision reference, and measures median-of-3 wall times.
+The script compiles all 14 GLSL 450 shaders (`gpu/shaders/*.comp`) to SPIR-V with `glslc -O`
+and validates each shader with `spirv-val`. The script then compiles `libmd.rlib`, `md_sim`,
+`libmd_gpu.rlib`, and `md_gpu`. It compares GPU precision against the double-precision CPU
+engine and measures median wall-clock time across 3 tests on an Intel GPU on Lunar Lake.
 """
 
 import glob
@@ -83,7 +83,7 @@ def bench_cpu(md_sim, args, nt, cpus, reps=3):
 
 
 def bench_gpu_run(md_gpu, args, reps=3):
-    # Warmup 1 run to bring GPU clocks out of idle
+    # Do one initial test to increase GPU clock frequency.
     _ = run_cmd([md_gpu, "--spv-dir", SPV_DIR, *args])
     ts = []
     drift = 0.0
@@ -118,7 +118,7 @@ def main():
     md_sim, md_gpu = build_gpu()
     os.makedirs(WORK, exist_ok=True)
 
-    # 1. Validation summary across all 4 physics regimes
+    # 1. Validation summary across all four physics models.
     print("=" * 104)
     print("  PART 1: VULKAN GPU ACCURACY VALIDATION vs CPU f64 REFERENCE")
     print("=" * 104)
@@ -142,7 +142,7 @@ def main():
         extra = f" | SETTLE dOH={m_set.group(1)} dHH={m_set.group(2)} nm" if m_set else ""
         print(f"  {label:<20} | PE_rel={m_val.group(3)} | vir_rel={m_val.group(4)} | F_rms={m_val.group(5)} | |dE/E0|={drift:.2e}{extra}", flush=True)
 
-    # Prepare equilibrated 32k LJ, 4k Water (12,288 atoms), 8k Water (24,000 atoms), 108k LJ states
+    # Make equilibrated states for 32,000 Lennard-Jones atoms, 108,000 Lennard-Jones atoms, 4,096 water molecules, and 8,000 water molecules.
     st_lj32 = os.path.join(WORK, "gpu_lj32000.state")
     ensure_state(md_sim, st_lj32, ["--cells", "20", "--density", "0.7", "--temp", "2.0", "--dt", "0.005", "--equil", "20"])
     st_lj108 = os.path.join(WORK, "gpu_lj108000.state")
@@ -154,7 +154,7 @@ def main():
     st_c4k = os.path.join(WORK, "gpu_coul4000.state")
     ensure_state(md_sim, st_c4k, ["--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--charge", "0.7", "--equil", "50"])
 
-    # 2. Performance comparison table
+    # 2. Show the GPU and CPU throughput table.
     print("\n" + "=" * 116)
     print(f"  PART 2: VULKAN GPU ({gpu_name}) vs RATTLE CPU (1 / 4 / 8 cores) — MEDIAN OF 3 RUNS")
     print("=" * 116)

@@ -1,4 +1,4 @@
--- IEEE-754 binary64 operator specifications for 3D Euclidean vectors (`vec3::Vec3`).
+-- Operator specifications give `IEEE-754` `binary64` arithmetic for 3D vectors (`vec3::Vec3`).
 
 from Rattle.core.specs.Numbers.F64.Operators use
     IsDifference, IsNegation, IsProduct, IsQuotient, IsSum

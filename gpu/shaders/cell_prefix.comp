@@ -7,14 +7,14 @@ layout(std430, set = 0, binding = 8) buffer CellOffsets { uint cell_offsets[]; }
 layout(push_constant) uniform PC {
     uint n_cells;
     uint n_blocks;
-    uint mode; // 0 = block scan, 1 = scan block sums, 2 = add block sums
+    uint mode; // Mode `0`: chunk prefix sum; `1`: chunk sum prefix; `2`: add chunk sums.
     uint block_base;
 } pc;
 
 shared uint s_data[256];
 
 void scan256(uint lid) {
-    // Up-sweep
+    // Pass 1 of the tree sum.
     for (uint stride = 1u; stride < 256u; stride <<= 1u) {
         uint idx = (lid + 1u) * (stride << 1u) - 1u;
         if (idx < 256u) {
@@ -26,7 +26,7 @@ void scan256(uint lid) {
         s_data[255u] = 0u;
     }
     barrier();
-    // Down-sweep
+    // Pass 2 of the tree sum.
     for (uint stride = 128u; stride >= 1u; stride >>= 1u) {
         uint idx = (lid + 1u) * (stride << 1u) - 1u;
         if (idx < 256u) {

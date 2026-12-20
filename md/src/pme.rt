@@ -1,15 +1,14 @@
-//! Smooth Particle Mesh Ewald (SPME) electrostatics with mixed-radix 3D R2C/C2R FFT.
+//! This module calculates SPME electrostatics with a 3D `R2C` and `C2R` FFT.
 //!
-//! Provides:
-//! - Exact scalar `erfc_f64` (Cody rational approximation, ~1e-15 accuracy) and `ewald_real_pair`
-//!   for `all-pairs` and `nlist` reference engines.
-//! - Branchless SIMD rational Ewald force/energy corrections (`P5/Q5` in `V8`, `P8/Q8` in `V4`)
-//!   for the 4x8 `f32` and 4x4 `f64` NBNxM cluster kernels.
-//! - Zero-dependency mixed-radix (2, 3, 4, 5) Stockham 3D Real-to-Complex / Complex-to-Real FFT.
-//! - Order-4 Cardinal B-spline charge spreading and force gathering with periodic halo padding:
-//!   - `PmeGridF64`: double-precision solver for `System` and `ClusterSystemF64`.
-//!   - `PmeGridF32`: SIMD-accelerated single-precision solver operating directly on 8-wide cluster
-//!     arrays for `ClusterSystemF32`.
+//! This module gives:
+//! - Accurate scalar `erfc_f64` (rational approximation with `~1e-15` precision) and `ewald_real_pair`
+//!   for the `all-pairs` and `nlist` engines.
+//! - Branchless SIMD rational corrections for Ewald force and energy (`P5/Q5` in `V8`, `P8/Q8` in
+//!   `V4`) in the 4x8 `f32` and 4x4 `f64` NBNxM cluster kernels.
+//! - Native Stockham 3D `R2C` and `C2R` FFT with radix values `2`, `3`, `4`, and `5`.
+//! - Charge spread and force gather with the order-4 Cardinal B-spline and periodic halo padding:
+//!   - `PmeGridF64` is a double-precision solver for `System` and `ClusterSystemF64`.
+//!   - `PmeGridF32` is a SIMD single-precision solver for 8-wide cluster arrays in `ClusterSystemF32`.
 
 #![dialect(Rust)]
 
@@ -19,12 +18,12 @@ use crate::simd_ops::{F4, V4, V8};
 use crate::vec3::Vec3;
 use core::f64::consts::PI;
 
-/// 32-byte aligned 8-lane `f32` cluster lane array shared between `cluster` and `pme`.
+/// 32-byte aligned array of 8 `f32` lanes shared between `cluster` and `pme`.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct F32x8(pub [f32; 8]);
 
-/// 32-byte aligned 4-lane `f64` cluster lane array shared between `cluster` and `pme`.
+/// 32-byte aligned array of 4 `f64` lanes shared between `cluster` and `pme`.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct F64x4(pub [f64; 4]);
@@ -33,22 +32,22 @@ const MIN_R2: f64 = 1.0e-12;
 const INV_SQRT_PI: f64 = 0.56418958354775628695;
 const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390;
 
-/// Default real-space Ewald relative tolerance (`erfc(alpha * rc) = 1e-5`, matching GROMACS).
+/// Default real-space Ewald relative tolerance (`erfc(alpha * rc) = 1e-5`, which agrees with GROMACS).
 pub const DEFAULT_PME_RTOL: f64 = 1.0e-5;
 
-/// Parameters for Smooth Particle Mesh Ewald (order-4 B-spline) electrostatics.
+/// Parameters for SPME electrostatics with the order-4 B-spline.
 #[derive(Clone, Copy)]
 pub struct PmeParams {
-    /// Ewald splitting parameter `alpha` (inverse length).
+    /// Ewald parameter `alpha` (inverse length).
     pub alpha: f64,
-    /// Cubic PME grid points per side `K` (must be even and 5-smooth: `2^a * 3^b * 5^c`, `K >= 8`).
+    /// Count `K` of cubic PME grid cells for each side (`K >= 8`, multiple of 2, `2^a * 3^b * 5^c`).
     pub grid_n: usize,
-    /// Coulomb prefactor `k_e` (`1.0` in reduced LJ units; `138.93545764438198` in GROMACS units).
+    /// Coulomb constant `k_e` (`1.0` in dimensionless Lennard-Jones units, `138.93545764438198` in GROMACS units).
     pub coulomb_const: f64,
 }
 
 impl PmeParams {
-    /// Constructs explicit PME parameters, rounding `grid_n` up to an even 5-smooth integer >= 8.
+    /// This method assembles PME parameters and increases `grid_n` to the next 5-smooth multiple of 2 (`>= 8`).
     pub fn new(alpha: f64, grid_n: usize, coulomb_const: f64) -> PmeParams {
         let k = next_smooth_even(if grid_n < 8 { 8 } else { grid_n });
         PmeParams {
@@ -58,9 +57,9 @@ impl PmeParams {
         }
     }
 
-    /// Chooses `alpha` from `erfc(alpha * cutoff) = rtol` and picks a smooth even grid size `K`
-    /// giving reciprocal spacing `alpha * (L / K) <= 0.42` (matching GROMACS's default 0.12 nm
-    /// Fourier spacing for `rc = 0.9 nm`, `rtol = 1e-5`).
+    /// This method selects `alpha` from `erfc(alpha * cutoff) = rtol` and a 5-smooth grid count `K`
+    /// (multiple of 2). The grid obeys `alpha * (L / K) <= 0.42`, which agrees with the GROMACS
+    /// default interval of `0.12 nm` for `rc = 0.9 nm` and `rtol = 1e-5`.
     pub fn auto(box_len: f64, cutoff: f64, rtol: f64, coulomb_const: f64) -> PmeParams {
         let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
         let alpha = solve_alpha_from_rtol(cutoff, tol);
@@ -74,7 +73,7 @@ impl PmeParams {
     }
 }
 
-/// Returns the smallest even 5-smooth integer (`2^a * 3^b * 5^c`, `a >= 1`) `>= n`.
+/// Gives the smallest 5-smooth multiple of 2 (`2^a * 3^b * 5^c`, `a >= 1`) that is `>= n`.
 pub fn next_smooth_even(n: usize) -> usize {
     let mut k = if n < 4 { 4 } else { n };
     if k % 2 != 0 {
@@ -98,7 +97,7 @@ pub fn next_smooth_even(n: usize) -> usize {
     }
 }
 
-/// Solves `erfc(alpha * cutoff) = rtol` via bisection.
+/// This function finds `alpha` for `erfc(alpha * cutoff) = rtol` in 80 steps that divide the interval in half.
 fn solve_alpha_from_rtol(cutoff: f64, rtol: f64) -> f64 {
     let mut lo = 0.0_f64;
     let mut hi = 6.0_f64 / cutoff;
@@ -115,8 +114,8 @@ fn solve_alpha_from_rtol(cutoff: f64, rtol: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// Complementary error function `erfc(x)` for `x >= 0` using Cody's rational Chebyshev
-/// approximation (full IEEE-754 `f64` accuracy, `< 1e-15` relative error).
+/// This function calculates `erfc(x)` for `x >= 0` with a rational polynomial approximation.
+/// It gets full IEEE `f64` precision (`< 1e-15` relative error).
 #[inline]
 #[total]
 pub fn erfc_f64(x_in: f64) -> f64 {
@@ -190,11 +189,11 @@ pub fn erfc_f64(x_in: f64) -> f64 {
     if x_in < 0.0 { 2.0 - res } else { res }
 }
 
-/// Evaluates the exact real-space Ewald Coulomb interaction for minimum-image `dr = r_i - r_j`:
+/// Evaluates the accurate real-space Coulomb pair for Ewald with minimum-image `dr = r_i - r_j`:
 ///
-/// - `V_real(r) = k_e * q_i * q_j * erfc(alpha * r) / r` for `r < r_c`, else `0`
-/// - `F_i = k_e * q_i * q_j * (erfc(alpha * r) / r + (2*alpha/sqrt(pi)) * exp(-alpha^2 * r^2)) * dr / r^2`
-/// - `W_ij = dr · F_i`
+/// - `V_real(r) = k_e * q_i * q_j * erfc(alpha * r) / r` for `r < r_c`, or `0` if `r >= r_c`.
+/// - `F_i = k_e * q_i * q_j * (erfc(alpha * r) / r + (2*alpha/sqrt(pi)) * exp(-alpha^2 * r^2)) * dr / r^2`.
+/// - `W_ij = dr . F_i`.
 #[inline]
 #[total]
 pub fn ewald_real_pair(dr: Vec3, qi_qj: f64, params: &SimParams, pme: &PmeParams) -> PairEval {
@@ -224,10 +223,10 @@ pub fn ewald_real_pair(dr: Vec3, qi_qj: f64, params: &SimParams, pme: &PmeParams
     }
 }
 
-/// Fast branchless `f32x8` rational approximation (`P5/Q5`, Estrin form) for the Ewald force
-/// correction `f_corr(u) = (erf(sqrt(u)) - (2/sqrt(pi))*sqrt(u)*exp(-u)) / u^(3/2)`, taking
-/// `v = u / 16` where `u = alpha^2 * r^2` (`v in [0, 1]` covers `alpha * r in [0, 4.0]`).
-/// Max force error `<= 5.2e-7` in `f32`, denominator strictly `>= 1.0` for all `v >= 0`.
+/// Evaluates a fast branchless `f32x8` rational approximation (`P5/Q5`) for the Ewald force
+/// correction, `f_corr(u) = (erf(sqrt(u)) - (2/sqrt(pi))*sqrt(u)*exp(-u)) / u^(3/2)`.
+/// The input is `v = u / 16` where `u = alpha^2 * r^2`, and `v in [0, 1]` includes `alpha * r in [0, 4.0]`.
+/// Maximum force error is `<= 5.2e-7` in `f32`, and `Q5` is always `>= 1.0` for all `v >= 0`.
 #[inline(always)]
 #[total]
 pub fn ewald_fcorr_v8(v: V8) -> V8 {
@@ -244,9 +243,9 @@ pub fn ewald_fcorr_v8(v: V8) -> V8 {
     num.mul(den.rcp())
 }
 
-/// Fast branchless `f32x8` rational approximation (`P5/Q5`) for the Ewald energy correction
-/// `e_corr(u) = erf(sqrt(u)) / sqrt(u)`, taking `v = alpha^2 * r^2 / 16` (`v in [0, 1]`).
-/// Max error `<= 2.8e-7` in `f32`, denominator strictly `>= 1.0`.
+/// Evaluates a fast branchless `f32x8` rational approximation (`P5/Q5`) for the Ewald energy
+/// correction, `e_corr(u) = erf(sqrt(u)) / sqrt(u)`, with `v = alpha^2 * r^2 / 16` (`v in [0, 1]`).
+/// Maximum error is `<= 2.8e-7` in `f32`, and `Q5` is always `>= 1.0`.
 #[inline(always)]
 #[total]
 pub fn ewald_ecorr_v8(v: V8) -> V8 {
@@ -265,8 +264,8 @@ pub fn ewald_ecorr_v8(v: V8) -> V8 {
     num.mul(den.rcp())
 }
 
-/// Fast branchless `f64x4` rational approximation (`P8/Q8`) for `f_corr(u)` taking `v = min(u/16, 1)`.
-/// Max error `<= 3.8e-11` across `alpha * r in [0, 4.0]`.
+/// Evaluates a fast branchless `f64x4` rational approximation (`P8/Q8`) for `f_corr(u)` with
+/// `v = min(u / 16, 1)`. Maximum error is `<= 3.8e-11` across `alpha * r in [0, 4.0]`.
 #[inline(always)]
 #[total]
 pub fn ewald_fcorr_v4(v_in: V4) -> V4 {
@@ -292,8 +291,8 @@ pub fn ewald_fcorr_v4(v_in: V4) -> V4 {
     num.div(den)
 }
 
-/// Fast branchless `f64x4` rational approximation (`P8/Q8`) for `e_corr(u)` taking `v = min(u/16, 1)`.
-/// Max error `<= 3.5e-12` across `alpha * r in [0, 4.0]`.
+/// Evaluates a fast branchless `f64x4` rational approximation (`P8/Q8`) for `e_corr(u)` with
+/// `v = min(u / 16, 1)`. Maximum error is `<= 3.5e-12` across `alpha * r in [0, 4.0]`.
 #[inline(always)]
 #[total]
 pub fn ewald_ecorr_v4(v_in: V4) -> V4 {
@@ -320,7 +319,7 @@ pub fn ewald_ecorr_v4(v_in: V4) -> V4 {
 }
 
 // =================================================================================================
-// Mixed-Radix Stockham 1D FFT (radices 4, 2, 3, 5) — f64 & f32 (scalar + 8-wide SIMD batched)
+// Stockham 1D FFT with radix values 4, 2, 3, and 5 for `f64` scalar and 8-wide SIMD `f32` batches
 // =================================================================================================
 
 #[derive(Clone, Copy)]
@@ -373,8 +372,8 @@ struct StageF64 {
     radix: Radix64,
     m: usize,
     q: usize,
-    /// Precomputed twiddles for `p = 1..radix`, `k = 0..m`: index `(p - 1) * m + k`.
-    /// Stored for forward (`sin_sign = -1`); backward simply negates `tw_im`.
+    /// Precomputed twiddles for `p = 1..radix` and `k = 0..m` at index `(p - 1) * m + k`.
+    /// This table keeps forward twiddles (`sin_sign = -1`); the inverse pass negates `tw_im`.
     tw_re: Vec<f64>,
     tw_im: Vec<f64>,
 }
@@ -408,14 +407,15 @@ impl FftPlanF64 {
         FftPlanF64 { n, stages }
     }
 
-    /// Executes 1D complex DFT in-place on `(re, im)` using scratch `(wre, wim)` of length `n`.
-    /// `dir = -1.0` for forward, `dir = +1.0` for backward (unnormalized).
+    /// This method calculates a 1D complex DFT on `(re, im)` with scratch buffers `(wre, wim)` of
+    /// length `n`. Pass `dir = -1.0` for the forward DFT and `dir = +1.0` for the inverse DFT
+    /// (before you divide by `n`).
     #[inline]
     fn exec(&self, re: &mut [f64], im: &mut [f64], wre: &mut [f64], wim: &mut [f64], dir: f64) {
         if self.n <= 1 {
             return;
         }
-        let s = -dir; // stored twiddles are for forward (-1); multiply tw_im by s (= +1 fwd, -1 bwd)
+        let s = -dir; // Forward twiddles use `s = +1`, and inverse twiddles use `s = -1` on `tw_im`.
         let mut in_main = true;
         for st in &self.stages {
             if in_main {
@@ -507,7 +507,7 @@ impl FftPlanF64 {
                         let t1i = a0i - a2i;
                         let t2r = a1r + a3r;
                         let t2i = a1i + a3i;
-                        // dir * i * (a1 - a3) = (-dir*(a1i-a3i), +dir*(a1r-a3r))
+                        // `dir * i * (a1 - a3) = (-dir * (a1i - a3i), +dir * (a1r - a3r))`
                         let t3r = -dir * (a1i - a3i);
                         let t3i = dir * (a1r - a3r);
 
@@ -525,7 +525,7 @@ impl FftPlanF64 {
             Radix64::R3 => {
                 let rm = 3 * m;
                 let c3 = -0.5_f64;
-                let s3 = dir * 0.86602540378443864676_f64; // dir * sin(2*pi/3)
+                let s3 = dir * 0.86602540378443864676_f64; // `dir * sin(2 * pi / 3)`
                 for j in 0..q {
                     let ib0 = j * m;
                     let ib1 = ib0 + qm;
@@ -569,10 +569,11 @@ impl FftPlanF64 {
             }
             Radix64::R5 => {
                 let rm = 5 * m;
-                let c51 = 0.30901699437494742410_f64; // cos(2*pi/5)
-                let s51 = dir * 0.95105651629515357212_f64; // dir * sin(2*pi/5)
-                let c52 = -0.80901699437494742410_f64; // cos(4*pi/5)
-                let s52 = dir * 0.58778525229247312917_f64; // dir * sin(4*pi/5)
+                // Radix-5 butterfly values: `cos(2*pi/5)`, `dir*sin(2*pi/5)`, `cos(4*pi/5)`, and `dir*sin(4*pi/5)`.
+                let c51 = 0.30901699437494742410_f64;
+                let s51 = dir * 0.95105651629515357212_f64;
+                let c52 = -0.80901699437494742410_f64;
+                let s52 = dir * 0.58778525229247312917_f64;
                 for j in 0..q {
                     let ib0 = j * m;
                     let ib1 = ib0 + qm;
@@ -729,8 +730,9 @@ impl FftPlanF32 {
         FftPlanF32 { n, stages }
     }
 
-    /// Executes 8 simultaneous 1D complex FFTs of length `n` stored as SoA `V8` lanes.
-    /// `FWD = true` for forward (`-1`), `FWD = false` for backward (`+1`, unnormalized).
+    /// This method calculates 8 parallel 1D complex FFTs of length `n` in SoA `V8` lanes.
+    /// Pass `FWD = true` for the forward FFT (`-1`) and `FWD = false` for the inverse FFT (`+1`,
+    /// before you divide by `n`).
     #[inline]
     fn exec_v8<const FWD: bool>(&self, re: &mut [V8], im: &mut [V8], wre: &mut [V8], wim: &mut [V8]) {
         if self.n <= 1 {
@@ -1034,7 +1036,8 @@ impl FftPlanF32 {
     }
 }
 
-/// Order-4 Cardinal B-spline weights `w[0..4]` and derivatives `dw[0..4]` for `f in [0, 1)`.
+/// This function calculates the values `w[0..4]` and derivatives `dw[0..4]` of the order-4
+/// Cardinal B-spline for `f in [0, 1)`.
 #[inline(always)]
 #[total]
 fn bspline4_f64(f: f64) -> ([f64; 4], [f64; 4]) {
@@ -1056,7 +1059,7 @@ fn bspline4_f64(f: f64) -> ([f64; 4], [f64; 4]) {
     (w, dw)
 }
 
-/// Computes `|b(j)|^2` for order-4 Cardinal B-splines on a grid of size `k`.
+/// This function calculates `|b(j)|^2` for the order-4 Cardinal B-spline on a grid of length `k`.
 fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
     let mut b2 = vec![0.0_f64; k];
     for j in 0..k {
@@ -1068,36 +1071,36 @@ fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
 }
 
 // =================================================================================================
-// Double-Precision 3D SPME Solver (used by System all-pairs/nlist and ClusterSystemF64)
+// Double-precision 3D SPME solver for `System` (`all-pairs` and `nlist`) and `ClusterSystemF64`
 // =================================================================================================
 
 pub struct PmeGridF64 {
     pub pme: PmeParams,
     box_len: f64,
     k: usize,
-    kh: usize, // k/2 + 1
-    // Periodic halo-padded real grid: (k + 3) * (k + 3) * (k + 4)
+    kh: usize, // `k / 2 + 1`
+    // Periodic halo-padded grid in spatial coordinates: `(k + 3) * (k + 3) * (k + 4)`.
     stride_y: usize,
     stride_x: usize,
     real_grid: Vec<f64>,
-    // Half-complex reciprocal grid: k * k * kh
+    // Half-complex reciprocal grid of length `k * k * kh`.
     freq_re: Vec<f64>,
     freq_im: Vec<f64>,
-    // Precomputed influence function G(m) and virial factor (1 - k^2/(2*alpha^2))
+    // Precomputed k-space kernel `G(m)` and virial table `1 - k^2 / (2 * alpha^2)`.
     g_table: Vec<f64>,
     vir_factor: Vec<f64>,
-    // R2C/C2R twiddles along Z (length k/2 + 1)
+    // `R2C` and `C2R` twiddles along the Z-axis (length `k / 2 + 1`).
     r2c_cos: Vec<f64>,
     r2c_sin: Vec<f64>,
-    // 1D FFT plans: half-length M = k/2 for Z R2C/C2R, full-length k for X/Y
+    // 1D FFT stages: half-length `M = k / 2` for Z-axis `R2C`/`C2R`, full length `k` for `X` and `Y`.
     plan_half: FftPlanF64,
     plan_full: FftPlanF64,
-    // Reusable scratch buffers
+    // Scratch buffers shared across steps.
     buf_re: Vec<f64>,
     buf_im: Vec<f64>,
     wrk_re: Vec<f64>,
     wrk_im: Vec<f64>,
-    // Cached per-atom B-spline weights & indices during a step
+    // Cached B-spline values and index values for each atom during a step.
     atom_idx: Vec<[usize; 3]>,
     atom_wx: Vec<[f64; 4]>,
     atom_wy: Vec<[f64; 4]>,
@@ -1105,7 +1108,7 @@ pub struct PmeGridF64 {
     atom_dwx: Vec<[f64; 4]>,
     atom_dwy: Vec<[f64; 4]>,
     atom_dwz: Vec<[f64; 4]>,
-    // Precomputed self + background constants (updated when charges change)
+    // Precomputed single-atom and total-charge energy offsets (calculate again when charges have a change).
     e_self: f64,
     e_bg: f64,
 }
@@ -1207,14 +1210,14 @@ impl PmeGridF64 {
             -self.pme.coulomb_const * (PI / (2.0 * self.pme.alpha * self.pme.alpha * vol)) * sum_q * sum_q;
     }
 
-    /// Runs the full 3D R2C FFT -> k-space convolution -> C2R IFFT on `self.real_grid` (after
-    /// charge spreading and halo folding). Returns `(e_recip + e_self + e_bg, w_recip + e_bg)`.
+    /// Calculates the 3D `R2C` FFT, k-space product, and `C2R` inverse FFT on `self.real_grid`
+    /// after charge spread and halo sum. This function gives `(e_recip + e_self + e_bg, w_recip + e_bg)`.
     fn solve_grid(&mut self) -> (f64, f64) {
         let k = self.k;
         let m = k / 2;
         let kh = self.kh;
 
-        // 1. Fold periodic halo [k..k+3] back into [0..3] along Z, Y, X
+        // Step 1: Fold the periodic halo `[k..k+3]` back into `[0..3]` along `Z`, `Y`, and `X`.
         let sy = self.stride_y;
         let sx = self.stride_x;
         for ix in 0..(k + 3) {
@@ -1248,7 +1251,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 2. Forward Z-axis R2C FFT: real_grid[ix, iy, 0..k] -> freq[ix, iy, 0..kh]
+        // Step 2: Calculate the forward Z-axis `R2C` FFT from `real_grid[ix, iy, 0..k]` to `freq[ix, iy, 0..kh]`.
         for ix in 0..k {
             let bx = ix * sx;
             for iy in 0..k {
@@ -1294,7 +1297,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 3. Forward Y-axis complex FFT
+        // Step 3: Calculate the forward Y-axis complex FFT.
         for ix in 0..k {
             let bx = ix * k * kh;
             for iz in 0..kh {
@@ -1318,7 +1321,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 4. Forward X-axis complex FFT
+        // Step 4: Calculate the forward X-axis complex FFT.
         let plane = k * kh;
         for iy in 0..k {
             for iz in 0..kh {
@@ -1343,7 +1346,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 5. k-space influence multiplication + reciprocal energy & virial
+        // Step 5: Multiply by the k-space kernel and accumulate reciprocal energy and virial.
         let mut e_recip = 0.0_f64;
         let mut w_recip = 0.0_f64;
         for ix in 0..k {
@@ -1364,7 +1367,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 6. Backward X-axis complex FFT
+        // Step 6: Calculate the inverse X-axis complex FFT.
         for iy in 0..k {
             for iz in 0..kh {
                 let off = iy * kh + iz;
@@ -1388,7 +1391,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 7. Backward Y-axis complex FFT
+        // Step 7: Calculate the inverse Y-axis complex FFT.
         for ix in 0..k {
             let bx = ix * k * kh;
             for iz in 0..kh {
@@ -1412,7 +1415,7 @@ impl PmeGridF64 {
             }
         }
 
-        // 8. Backward Z-axis C2R FFT: freq[ix, iy, 0..kh] -> real_grid[ix, iy, 0..k]
+        // Step 8: Calculate the inverse Z-axis `C2R` FFT from `freq[ix, iy, 0..kh]` to `real_grid[ix, iy, 0..k]`.
         for ix in 0..k {
             let bx = ix * sx;
             for iy in 0..k {
@@ -1433,11 +1436,11 @@ impl PmeGridF64 {
                     let dr = pr - qr;
                     let di = pi - qi;
                     let wr = self.r2c_cos[j];
-                    let wi = self.r2c_sin[j]; // W* = cos + i*sin
+                    let wi = self.r2c_sin[j]; // `W* = cos + i * sin`
                     let or = dr * wr - di * wi;
                     let oi = dr * wi + di * wr;
-                    // Z'[j] = E + i*O = (er - oi, ei + or)
-                    // Z'[m-j] = (E - i*O)* = (er + oi, -(ei - or))
+                    // `Z'[j] = E + i * O = (er - oi, ei + or)`
+                    // `Z'[m - j] = (E - i * O)* = (er + oi, -(ei - or))`
                     self.buf_re[j] = er - oi;
                     self.buf_im[j] = ei + or;
                     self.buf_re[jp] = er + oi;
@@ -1455,12 +1458,12 @@ impl PmeGridF64 {
                     self.real_grid[dst + 2 * n] = self.buf_re[n];
                     self.real_grid[dst + 2 * n + 1] = self.buf_im[n];
                 }
-                // Copy periodic Z halo [0..3] -> [k..k+3]
+                // Write the periodic Z halo `[0..3]` into `[k..k+3]`.
                 self.real_grid[dst + k] = self.real_grid[dst];
                 self.real_grid[dst + k + 1] = self.real_grid[dst + 1];
                 self.real_grid[dst + k + 2] = self.real_grid[dst + 2];
             }
-            // Copy periodic Y halo [0..3] -> [k..k+3]
+            // Write the periodic Y halo `[0..3]` into `[k..k+3]`.
             for dy in 0..3 {
                 let src = bx + dy * sy;
                 let dst = bx + (k + dy) * sy;
@@ -1469,7 +1472,7 @@ impl PmeGridF64 {
                 }
             }
         }
-        // Copy periodic X halo [0..3] -> [k..k+3]
+        // Write the periodic X halo `[0..3]` into `[k..k+3]`.
         for dx in 0..3 {
             let src_x = dx * sx;
             let dst_x = (k + dx) * sx;
@@ -1485,7 +1488,7 @@ impl PmeGridF64 {
         (e_recip + self.e_self + self.e_bg, w_recip + self.e_bg)
     }
 
-    /// Computes reciprocal-space PME forces (added into `forces`), energy, and virial for `Vec3` arrays.
+    /// This method calculates k-space PME forces (added into `forces`), energy, and virial for `Vec3` arrays.
     pub fn compute_vec3(
         &mut self,
         positions: &[Vec3],
@@ -1601,7 +1604,7 @@ impl PmeGridF64 {
         (energy, virial)
     }
 
-    /// Computes reciprocal-space PME directly on 4-wide `f64` cluster arrays (`ClusterSystemF64`).
+    /// This method calculates k-space PME forces, energy, and virial on 4-wide `f64` cluster arrays (`ClusterSystemF64`).
     pub fn compute_clusters_f64(
         &mut self,
         x: &[F64x4],
@@ -1718,7 +1721,7 @@ impl PmeGridF64 {
 }
 
 // =================================================================================================
-// Single-Precision + AVX2 SIMD 3D SPME Solver (used by ClusterSystemF32)
+// Single-precision SPME solver in 3D with AVX2 SIMD for `ClusterSystemF32`
 // =================================================================================================
 
 pub struct PmeGridF32 {
@@ -1726,22 +1729,22 @@ pub struct PmeGridF32 {
     box_len: f64,
     k: usize,
     kh: usize,
-    kh_pad: usize, // multiple of 8 >= kh for unit-stride V8 batched FFTs along Y and X
+    kh_pad: usize, // Multiple of 8 (`>= kh`) for unit-stride `V8` batched FFTs along `Y` and `X`.
     n_z_blocks: usize,
     stride_y: usize,
     stride_x: usize,
     real_grid: Vec<f32>,
-    // Reciprocal half-grid stored as [ix * k + iy][zb * 8 + lane]
+    // Reciprocal half-grid kept in layout `[ix * k + iy][zb * 8 + lane]`.
     freq_re: Vec<f32>,
     freq_im: Vec<f32>,
-    // Influence & virial tables stored in X-pencil order [iy][zb][ix][8] for fused X-FFT+kspace!
+    // Kernel and virial tables kept in X-pencil sequence `[iy][zb][ix][8]` for the fused X-axis FFT.
     g_table: Vec<f32>,
     vir_factor: Vec<f32>,
     r2c_cos: Vec<f32>,
     r2c_sin: Vec<f32>,
     plan_half: FftPlanF32,
     plan_full: FftPlanF32,
-    // Reusable V8 scratch buffers for 8-wide batched 1D FFTs & L1-hot X-slab transpose
+    // Shared `V8` scratch buffers for 8-wide batched 1D FFTs and L1-hot X-slab transpose.
     v_re: Vec<V8>,
     v_im: Vec<V8>,
     v_wre: Vec<V8>,
@@ -1761,7 +1764,7 @@ impl PmeGridF32 {
         let kh = m + 1;
         let n_z_blocks = (kh + 7) / 8;
         let kh_pad = n_z_blocks * 8;
-        // Pad Z row to k + 8 so 8-wide V8 loads/stores and 4-wide F4 spread/gather are always in bounds.
+        // Pad each Z-row to `k + 8` to keep 8-wide `V8` and 4-wide `F4` memory operations in limits.
         let stride_y = k + 8;
         let stride_x = (k + 3) * stride_y;
         let real_grid = vec![0.0_f32; (k + 3) * stride_x];
@@ -1778,7 +1781,7 @@ impl PmeGridF32 {
         let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
         let pre = 4.0 * PI * pme.coulomb_const / vol;
 
-        // Store g_table / vir_factor in [iy][zb][ix][8] layout for unit-stride fused X+kspace!
+        // Keep `g_table` and `vir_factor` in `[iy][zb][ix][8]` layout for the unit-stride fused X-axis pass.
         for iy in 0..k {
             let my = if iy <= m { iy as f64 } else { (iy as isize - k as isize) as f64 };
             let ky = two_pi_over_l * my;
@@ -1853,10 +1856,10 @@ impl PmeGridF32 {
         }
     }
 
-    /// Runs the L1-fused SIMD 3D R2C FFT -> k-space convolution -> C2R IFFT on `self.real_grid`:
-    ///   Pass 1 (per `ix` slab in L1): Z-axis R2C (`V8::transpose8`) fused with Y-axis forward FFT.
-    ///   Pass 2 (per `(iy, zb)` pencil in L1): X-axis forward FFT + k-space multiply + X-axis backward FFT.
-    ///   Pass 3 (per `ix` slab in L1): Y-axis backward FFT fused with Z-axis C2R (`V8::transpose8`).
+    /// Calculates the L1-fused 3D `R2C` FFT, k-space product, and `C2R` inverse FFT on `self.real_grid`.
+    /// - Pass 1 (for each `ix` slab in L1): Z-axis `R2C` (`V8::transpose8`) fused with the forward Y-axis FFT.
+    /// - Pass 2 (for each `(iy, zb)` pencil in L1): forward X-axis FFT, k-space product, and inverse X-axis FFT.
+    /// - Pass 3 (for each `ix` slab in L1): inverse Y-axis FFT fused with Z-axis `C2R` (`V8::transpose8`).
     fn solve_grid(&mut self, compute_energy: bool) -> (f64, f64) {
         let k = self.k;
         let m = k / 2;
@@ -1869,7 +1872,7 @@ impl PmeGridF32 {
         let zero_v = V8::zero();
         let half_m = m / 2;
 
-        // 1. Fold periodic halo [k..k+3] back into [0..3]
+        // Step 1: Fold the periodic halo `[k..k+3]` back into `[0..3]`.
         for ix in 0..(k + 3) {
             let bx = ix * sx;
             for iy in 0..(k + 3) {
@@ -1901,7 +1904,7 @@ impl PmeGridF32 {
             }
         }
 
-        // 2. Fused Pass 1 (per ix slab in L1): Forward Z-axis R2C + Forward Y-axis FFT
+        // Step 2: Fused Pass 1 for each `ix` slab in L1 (forward Z-axis `R2C` and forward Y-axis FFT).
         for ix in 0..k {
             let bx_real = ix * sx;
             let mut iy0 = 0usize;
@@ -1915,7 +1918,7 @@ impl PmeGridF32 {
                     srcs[b] = srcs[0];
                 }
 
-                // Pack 8 rows of length 2*m real -> m V8 complex via 8x8 in-register transpose!
+                // Pack 8 float rows of length `2 * m` into `m` complex `V8` vectors with an 8x8 transpose.
                 let mut c0 = 0usize;
                 while c0 < m {
                     let o = 2 * c0;
@@ -1947,7 +1950,7 @@ impl PmeGridF32 {
                     &mut self.v_wim[..m],
                 );
 
-                // Unpack R2C into z_tmp_re/im[0..kh], padded with 0 up to kh_pad
+                // Unpack `R2C` output into `z_tmp_re` and `z_tmp_im` (`0..kh`), padded with zero up to `kh_pad`.
                 let z0r = self.v_re[0];
                 let z0i = self.v_im[0];
                 self.z_tmp_re[0] = z0r.add(z0i);
@@ -1978,7 +1981,7 @@ impl PmeGridF32 {
                     self.z_tmp_im[j] = zero_v;
                 }
 
-                // Transpose 8(iy) x 8(iz) blocks straight into L1-hot slab_re/im[iy][iz]
+                // Transpose 8x8 `(iy, iz)` tiles straight into L1-hot `slab_re` and `slab_im`.
                 for zb in 0..self.n_z_blocks {
                     let zo = zb * 8;
                     let tre = V8::transpose8([
@@ -1998,7 +2001,7 @@ impl PmeGridF32 {
                 iy0 += 8;
             }
 
-            // Immediately run Forward Y-axis FFT on L1-resident slab -> write once to freq[ix]
+            // Calculate the forward Y-axis FFT on the L1-hot slab and write the output into `freq[ix]`.
             let bx_freq = ix * plane;
             for zb in 0..self.n_z_blocks {
                 let zoff = zb * 8;
@@ -2021,7 +2024,7 @@ impl PmeGridF32 {
             }
         }
 
-        // 3. Fused Pass 2 (per (iy, zb) X-pencil in L1): X-fwd + k-space multiply + X-bwd!
+        // Step 3: Fused Pass 2 for each `(iy, zb)` X-pencil in L1 (forward X-axis FFT, k-space product, inverse X-axis FFT).
         let mut e_recip = 0.0_f64;
         let mut w_recip = 0.0_f64;
         for iy in 0..k {
@@ -2088,7 +2091,7 @@ impl PmeGridF32 {
             }
         }
 
-        // 4. Fused Pass 3 (per ix slab in L1): Backward Y-axis FFT + Backward Z-axis C2R
+        // Step 4: Fused Pass 3 for each `ix` slab in L1 (inverse Y-axis FFT and inverse Z-axis `C2R`).
         for ix in 0..k {
             let bx_freq = ix * plane;
             for zb in 0..self.n_z_blocks {
@@ -2126,7 +2129,7 @@ impl PmeGridF32 {
                     inps[b] = inps[0];
                 }
 
-                // Transpose 8(iy) x 8(iz) blocks from L1-hot slab_re/im into z_tmp_re/im[0..khp]
+                // Transpose 8x8 `(iy, iz)` tiles from L1-hot `slab_re` and `slab_im` into `z_tmp_re` and `z_tmp_im`.
                 for zb in 0..self.n_z_blocks {
                     let zo = zb * 8;
                     let tre = V8::transpose8([
@@ -2155,7 +2158,7 @@ impl PmeGridF32 {
                     }
                 }
 
-                // Pack C2R input into v_re/v_im[0..m]
+                // Pack `C2R` input into `v_re[0..m]` and `v_im[0..m]`.
                 let x0 = self.z_tmp_re[0];
                 let xm = self.z_tmp_re[m];
                 self.v_re[0] = x0.add(xm);
@@ -2186,7 +2189,7 @@ impl PmeGridF32 {
                     &mut self.v_wre[..m],
                     &mut self.v_wim[..m],
                 );
-                // Zero-pad tail up to multiple of 4 pairs for clean 8x8 transpose store
+                // Pad the tail with zeros to a multiple of 4 pairs before the 8x8 transpose.
                 for p in m..(m + 4) {
                     self.v_re[p] = zero_v;
                     self.v_im[p] = zero_v;
@@ -2206,7 +2209,7 @@ impl PmeGridF32 {
                     }
                     c0 += 4;
                 }
-                // Copy periodic Z halo [0..3] -> [k..k+3] (overwrites any non-multiple-of-8 tail)
+                // Write the periodic Z halo `[0..3]` into `[k..k+3]` to replace padded tail values.
                 for b in 0..batch {
                     let d = dsts[b];
                     self.real_grid[d + k] = self.real_grid[d];
@@ -2216,7 +2219,7 @@ impl PmeGridF32 {
                 iy0 += 8;
             }
 
-            // Copy periodic Y halo [0..3] -> [k..k+3] while ix slab is still hot in L1
+            // Write the periodic Y halo `[0..3]` into `[k..k+3]` while the `ix` slab stays hot in L1.
             for dy in 0..3 {
                 let src = bx_real + dy * sy;
                 let dst = bx_real + (k + dy) * sy;
@@ -2226,7 +2229,7 @@ impl PmeGridF32 {
             }
         }
 
-        // Copy periodic X halo [0..3] -> [k..k+3]
+        // Write the periodic X halo `[0..3]` into `[k..k+3]`.
         for dx in 0..3 {
             let src_x = dx * sx;
             let dst_x = (k + dx) * sx;
@@ -2246,8 +2249,8 @@ impl PmeGridF32 {
         }
     }
 
-    /// Computes order-4 B-spline weights for all 8 lanes of cluster `c` at once in `V8`.
-    /// Returns the flat halo-grid base offset of each lane and `(w, dw)[dim][a][lane]`.
+    /// Calculates order-4 B-spline values for all 8 lanes of cluster `c` in `V8`.
+    /// This function gives the flat halo-grid offset for each lane and `(w, dw)[dim][a][lane]`.
     #[inline(always)]
     fn cluster_splines(
         &self,
@@ -2275,7 +2278,7 @@ impl PmeGridF32 {
         for d in 0..3 {
             let s = coords[d].mul(inv_l_v);
             let u = s.sub(s.floor()).mul(kf_v);
-            // u in [0, K]; u == K (rounding) maps to cell K-1 with f = 1, which is equivalent.
+            // Map rounded `u == K` into cell `K - 1` with `f = 1`, which gives the same spline value.
             let i_f = u.floor().min(kmax_v);
             let f = u.sub(i_f);
             let om = one.sub(f);
@@ -2300,11 +2303,11 @@ impl PmeGridF32 {
         (base, w, dw)
     }
 
-    /// Computes reciprocal-space PME directly on 8-wide `f32` cluster arrays (`ClusterSystemF32`),
-    /// adding reciprocal forces directly into `(fx, fy, fz)`.
+    /// This method calculates k-space PME on 8-wide `f32` cluster arrays (`ClusterSystemF32`) and
+    /// adds reciprocal forces directly into `(fx, fy, fz)`.
     ///
-    /// B-spline weights are evaluated 8 atoms at a time in `V8`, and every 4-point grid row
-    /// is spread / gathered with one 4-wide `F4` FMA.
+    /// This method evaluates B-spline values 8 atoms at a time in `V8`.
+    /// It spreads and gathers each 4-point grid row with one 4-wide `F4` FMA.
     pub fn compute_clusters_f32(
         &mut self,
         x: &[F32x8],
@@ -2323,7 +2326,7 @@ impl PmeGridF32 {
 
         self.real_grid.fill(0.0_f32);
 
-        // Charge spread (spatially sorted clusters give good cache reuse).
+        // Spread charges onto the grid; sorted spatial clusters keep data in cache.
         for c in 0..nc {
             let (base, w, _) = self.cluster_splines(&x[c], &y[c], &z[c]);
             for lane in 0..8 {
@@ -2334,7 +2337,7 @@ impl PmeGridF32 {
                 let wz = F4::from_array([w[2][0][lane], w[2][1][lane], w[2][2][lane], w[2][3][lane]]);
                 let b0 = base[lane];
                 for a in 0..4 {
-                    // (q * wx_a) * wz, then each y-row adds wy_b times it.
+                    // Calculate `qwz = (q * wx_a) * wz`, then add `wy_b * qwz` into each Y-row.
                     let qwz = F4::splat(q * w[0][a][lane]).mul(wz);
                     let ba = b0 + a * sx;
                     for b in 0..4 {
@@ -2348,7 +2351,7 @@ impl PmeGridF32 {
 
         let (energy, virial) = self.solve_grid(compute_energy);
 
-        // Force gather (splines are recomputed: cheaper than storing and reloading them).
+        // Gather forces and calculate splines again to decrease memory operations.
         for c in 0..nc {
             let (base, w, dw) = self.cluster_splines(&x[c], &y[c], &z[c]);
             for lane in 0..8 {
@@ -2367,9 +2370,9 @@ impl PmeGridF32 {
                     F4::splat(dw[1][2][lane]), F4::splat(dw[1][3][lane]),
                 ];
                 let b0 = base[lane];
-                // Factorized gather: for each x-plane `a`, contract the 4 y-rows first
-                //   S_a = sum_b wy_b * P_ab,   D_a = sum_b dwy_b * P_ab   (4-wide over z)
-                // then fx = (sum_a dwx_a S_a)·wz, fy = (sum_a wx_a D_a)·wz, fz = (sum_a wx_a S_a)·dwz.
+                // Factorize the gather for each X-plane `a` across the 4 Y-rows first:
+                // `S_a = sum_b wy_b * P_ab` and `D_a = sum_b dwy_b * P_ab` (4-wide along `Z`).
+                // Then `fx = (sum_a dwx_a * S_a) . wz`, `fy = (sum_a wx_a * D_a) . wz`, and `fz = (sum_a wx_a * S_a) . dwz`.
                 let mut fxv = F4::zero();
                 let mut fyv = F4::zero();
                 let mut fzv = F4::zero();
@@ -2433,7 +2436,7 @@ impl PmeGridF32 {
         }
     }
 
-    /// Zeroes only the X-slabs previously written to in a thread-local `real_grid`.
+    /// Sets only the written X-slabs of a thread-local `real_grid` to zero.
     #[inline]
     pub fn clear_touched_slabs(&self, grid: &mut [f32], touched: &mut [bool]) {
         let sx = self.stride_x;
@@ -2447,8 +2450,8 @@ impl PmeGridF32 {
         }
     }
 
-    /// Spreads charges of a single 8-atom `f32` cluster into a thread-local `real_grid`
-    /// and marks the touched X-slabs in `touched[0..k+3]` for sparse clearing & reduction.
+    /// Spreads charges of one 8-atom `f32` cluster into a thread-local `real_grid`.
+    /// This method records each written X-slab in `touched[0..k+3]` to clear and sum only active slabs.
     #[inline]
     pub fn spread_cluster_into(
         &self,
@@ -2490,8 +2493,9 @@ impl PmeGridF32 {
         }
     }
 
-    /// Parallel PME Pass 1 for a single `ix` slab: sparsely sums only thread-local spread grids
-    /// that touched `ix` (or halo `k + ix`), runs Z-R2C + Y-fwd FFT in L1, and writes `out_re/im`.
+    /// Does parallel PME Pass 1 for one `ix` slab in L1 cache.
+    /// This method sums only active thread-local grids that wrote `ix` (or halo `k + ix`).
+    /// Then it calculates the Z-axis `R2C` FFT and forward Y-axis FFT and writes `out_re` and `out_im`.
     pub fn pass1_ix_from_grids(
         &self,
         ix: usize,
@@ -2513,7 +2517,7 @@ impl PmeGridF32 {
         let has_x_halo = ix < 3;
         let halo_ix = (k + ix) * sx;
 
-        // Collect active slab slices for this ix (typically 1-2 threads instead of all nt!).
+        // Collect active slab slices for this `ix` (usually 1 or 2 threads, not all `nt`).
         let mut active: [&[f32]; 64] = [&[]; 64];
         let mut n_act = 0usize;
         for t in 0..grids.len() {
@@ -2527,7 +2531,7 @@ impl PmeGridF32 {
             }
         }
 
-        // 1. Reduce active slabs into L1-hot scr.real_slab
+        // Step 1: Sum active slabs into L1-hot `scr.real_slab`.
         if n_act == 0 {
             scr.real_slab[..slab_len].fill(0.0_f32);
         } else if n_act == 1 {
@@ -2553,7 +2557,7 @@ impl PmeGridF32 {
             }
         }
 
-        // Fold Z halo and Y halo in L1-hot real_slab
+        // Fold the Z halo and Y halo in L1-hot `real_slab`.
         for iy in 0..(k + 3) {
             let row = iy * sy;
             scr.real_slab[row] += scr.real_slab[row + k];
@@ -2568,7 +2572,7 @@ impl PmeGridF32 {
             }
         }
 
-        // 2. Forward Z-axis R2C + Forward Y-axis FFT
+        // Step 2: Calculate the forward Z-axis `R2C` FFT and forward Y-axis FFT.
         let half_v = V8::splat(0.5_f32);
         let zero_v = V8::zero();
         let mut iy0 = 0usize;
@@ -2659,7 +2663,7 @@ impl PmeGridF32 {
         }
     }
 
-    /// Parallel PME Pass 2 for a single `iy` slice: Forward X-FFT + k-space multiply + Backward X-FFT.
+    /// Does parallel PME Pass 2 for one `iy` slice: forward X-axis FFT, k-space product, and inverse X-axis FFT.
     pub fn pass2_iy_from_planes(
         &self,
         iy: usize,
@@ -2699,7 +2703,7 @@ impl PmeGridF32 {
         }
     }
 
-    /// Parallel PME Pass 3 for a single `ix` slab: Backward Y-FFT + Backward Z-C2R + Z/Y halos.
+    /// Does parallel PME Pass 3 for one `ix` slab: inverse Y-axis FFT, inverse Z-axis `C2R`, and `Z` and `Y` halos.
     pub fn pass3_ix_from_planes(
         &self,
         ix: usize,
@@ -2823,7 +2827,7 @@ impl PmeGridF32 {
         }
     }
 
-    /// Gathers PME reciprocal force for one 8-atom cluster directly from `K` `ix`-slabs.
+    /// Gathers PME reciprocal force for one 8-atom cluster directly from `K` slabs along `X`.
     #[inline]
     pub fn gather_cluster_from_slabs(
         &self,
@@ -2917,7 +2921,7 @@ impl PmeGridF32 {
     }
 }
 
-/// Per-thread scratch buffers for lock-free multi-core `PmeGridF32` evaluation.
+/// Scratch buffers for each thread during lock-free `PmeGridF32` steps on multiple CPU cores.
 pub struct PmeWorkerScratchF32 {
     pub real_grid: Vec<f32>,
     pub real_slab: Vec<f32>,
@@ -2966,7 +2970,7 @@ mod tests {
                 re[i] = rng.next_unit_open_zero() - 0.5;
                 im[i] = rng.next_unit_open_zero() - 0.5;
             }
-            // Naive forward DFT
+            // Calculate the simple forward DFT.
             let mut ref_re = vec![0.0_f64; n];
             let mut ref_im = vec![0.0_f64; n];
             for k in 0..n {
@@ -2993,7 +2997,7 @@ mod tests {
                 assert!((out_re[k] - ref_re[k]).abs() < 1e-12, "n={n} k={k} re mismatch");
                 assert!((out_im[k] - ref_im[k]).abs() < 1e-12, "n={n} k={k} im mismatch");
             }
-            // Round-trip backward DFT
+            // Calculate the inverse DFT and do a check of the input values.
             plan.exec(&mut out_re, &mut out_im, &mut wre, &mut wim, 1.0);
             for j in 0..n {
                 assert!((out_re[j] / (n as f64) - re[j]).abs() < 1e-12, "n={n} roundtrip re");
@@ -3002,7 +3006,7 @@ mod tests {
         }
     }
 
-    /// Reference exact Direct Ewald sum (real + reciprocal + self) for validating PME.
+    /// Calculates the accurate Ewald sum (real-space, reciprocal, and single-atom energy) to validate PME.
     fn direct_ewald(
         positions: &[Vec3],
         charges: &[f64],
@@ -3118,17 +3122,17 @@ mod tests {
         let e_pme = e_real + e_rec;
         let w_pme = w_real + w_rec;
 
-        // 1. PME vs Direct Ewald energy & virial
+        // Step 1: This test compares PME energy and virial against the Ewald sum.
         let e_rel = (e_pme - e_ref).abs() / e_ref.abs();
         let w_rel = (w_pme - w_ref).abs() / w_ref.abs();
         assert!(e_rel < 2e-5, "PME vs Direct Ewald energy rel err = {e_rel} ({e_pme} vs {e_ref})");
         assert!(w_rel < 1e-4, "PME vs Direct Ewald virial rel err = {w_rel} ({w_pme} vs {w_ref})");
 
-        // 2. Virial theorem for neutral 1/r system: W_elec == E_elec!
+        // Step 2: Do a check of the virial theorem `W_elec == E_elec` for a neutral `1/r` system.
         let vir_thm = (w_pme - e_pme).abs() / e_pme.abs();
         assert!(vir_thm < 1e-4, "Virial theorem W==E violated: W={w_pme}, E={e_pme}");
 
-        // 3. PME vs Direct Ewald forces
+        // Step 3: This test compares PME forces against the Ewald sum.
         let mut max_df = 0.0_f64;
         for i in 0..n {
             let d = (f_pme[i] - f_ref[i]).norm_sq().sqrt();
@@ -3136,7 +3140,7 @@ mod tests {
         }
         assert!(max_df < 2e-4, "PME vs Direct Ewald max force err = {max_df}");
 
-        // 4. Analytical reciprocal force vs central finite-difference of E_recip!
+        // Step 4: Compare analytical reciprocal force against the symmetric finite difference of `E_recip`.
         let eps = 1e-6;
         let mut f_rec_only = vec![ZERO; n];
         let _ = grid.compute_vec3(&positions, &charges, &mut f_rec_only);
@@ -3179,7 +3183,7 @@ mod tests {
             ));
             chg.push(if i % 2 == 0 { 1.0 } else { -1.0 });
         }
-        // Pack into 8-atom clusters
+        // Pack atoms into 8-atom clusters.
         let nc = n / 8;
         let mut x = vec![F32x8([0.0_f32; 8]); nc];
         let mut y = vec![F32x8([0.0_f32; 8]); nc];

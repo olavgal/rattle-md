@@ -9,8 +9,8 @@ layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 
 layout(push_constant) uniform PC {
     uint n_mol;
-    uint mode;        // 0: SETTLE positions + vel corr, 1: half-kick + SETTLE velocities
-    uint compute_vir; // 1 on observable steps
+    uint mode;        // Mode `0`: SETTLE positions and velocity correction. Mode `1`: half-step velocity integration and SETTLE constraints.
+    uint compute_vir; // Value `1` on output steps.
     uint pad0;
     double box_len;
     double dt;
@@ -47,7 +47,7 @@ void main() {
     double rb = h - ra;
 
     if (pc.mode == 0u) {
-        // Analytical Miyamoto-Kollman (1992) SETTLE position constraint
+        // Analytical Miyamoto-Kollman (1992) SETTLE position constraint.
         dvec3 ro0 = dvec3(old_pos_vir[io].xyz);
         dvec3 r10 = dvec3(old_pos_vir[i1].xyz);
         dvec3 r20 = dvec3(old_pos_vir[i2].xyz);
@@ -148,7 +148,7 @@ void main() {
             old_pos_vir[io].w += float(w_dt2 * inv_dt * inv_dt);
         }
     } else {
-        // Fused half-step velocity kick + analytical RATTLE SETTLE velocity constraints
+        // Half-step velocity integration with analytical RATTLE and SETTLE velocity constraints.
         double hdt = 0.5 * dt;
         double inv_mo = 1.0 / m_o;
         double inv_mh = 1.0 / m_h;
@@ -178,7 +178,7 @@ void main() {
         double c = sin_half * inv_mh;
         double d = 2.0 * inv_mh;
 
-        // Invert symmetric M = [[a, b, c], [b, a, c], [c, c, d]]
+        // Invert the symmetric matrix `M = [[a, b, c], [b, a, c], [c, c, d]]`.
         double c00 = a * d - c * c;
         double c01 = c * c - b * d;
         double c02 = b * c - a * c;

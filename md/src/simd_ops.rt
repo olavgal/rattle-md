@@ -1,19 +1,19 @@
-//! Portable SIMD vector wrappers over Rattle's `core::simd` (`f32x8` and `f64x4`).
+//! `simd_ops` gives portable SIMD vector types for `core::simd` (`f32x8` and `f64x4`).
 //!
-//! All cluster force kernels and AABB builders call only these operations, keeping `cluster.rt`
-//! free of target-specific intrinsics and `unsafe` blocks while mapping cleanly to 256-bit
-//! AVX2 + FMA instructions on x86-64.
+//! All cluster force kernels and AABB builders use only these operations. As a result,
+//! `cluster.rt` has no CPU assembly or `unsafe` code. The compiler maps these operations
+//! to 256-bit AVX2 and FMA instructions on `x86-64`.
 
 #![dialect(Rust)]
 
 use core::simd::prelude::*;
 use std::simd::StdFloat;
 
-/// 8-lane single-precision SIMD vector (`Simd<f32, 8>`).
+/// `V8` is an 8-lane single-precision SIMD vector (`Simd<f32, 8>`).
 #[derive(Clone, Copy)]
 pub struct V8(f32x8);
 
-/// 8-lane mask for `V8`.
+/// `M8` is an 8-lane mask for `V8`.
 #[derive(Clone, Copy)]
 pub struct M8(mask32x8);
 
@@ -116,35 +116,35 @@ impl V8 {
         V8(self.0 * o.0)
     }
 
-    /// Fused multiply-add: `self * b + c`.
+    /// `fmadd` calculates `self * b + c` in one FMA operation.
     #[inline]
     #[total]
     pub fn fmadd(self, b: V8, c: V8) -> V8 {
         V8(self.0.mul_add(b.0, c.0))
     }
 
-    /// Fused multiply-sub: `self * b - c`.
+    /// `fmsub` calculates `self * b - c` in one FMA operation.
     #[inline]
     #[total]
     pub fn fmsub(self, b: V8, c: V8) -> V8 {
         V8(self.0.mul_add(b.0, -c.0))
     }
 
-    /// Fused negative multiply-add: `c - self * b`.
+    /// `fnmadd` calculates `c - self * b` in one FMA operation.
     #[inline]
     #[total]
     pub fn fnmadd(self, b: V8, c: V8) -> V8 {
         V8((-self.0).mul_add(b.0, c.0))
     }
 
-    /// Reciprocal `1.0 / self` (hardware `vrcpps` + 1 Newton-Raphson FMA in AVX2 backends).
+    /// `rcp` calculates the reciprocal `1.0 / self` (with `vrcpps` and one FMA step on AVX2 backends).
     #[inline]
     #[total]
     pub fn rcp(self) -> V8 {
         V8(f32x8::splat(1.0) / self.0)
     }
 
-    /// Reciprocal square root `1.0 / sqrt(self)` (hardware `vrsqrtps` + 1 Newton-Raphson FMA in AVX2 backends).
+    /// `rsqrt` calculates the reciprocal square root `1.0 / sqrt(self)` (with `vrsqrtps` and one FMA step on AVX2 backends).
     #[inline]
     #[total]
     pub fn rsqrt(self) -> V8 {
@@ -199,14 +199,14 @@ impl V8 {
         self.0.reduce_sum()
     }
 
-    /// Horizontal sums of 4 vectors `[sum(v0), sum(v1), sum(v2), sum(v3)]`.
+    /// `reduce4` calculates the lane sums of 4 vectors `[sum(v0), sum(v1), sum(v2), sum(v3)]`.
     #[inline]
     #[total]
     pub fn reduce4(v0: V8, v1: V8, v2: V8, v3: V8) -> [f32; 4] {
         [v0.reduce_sum(), v1.reduce_sum(), v2.reduce_sum(), v3.reduce_sum()]
     }
 
-    /// In-register 8x8 matrix transpose: `out[j][i] = rows[i][j]`.
+    /// `transpose8` transposes an `8x8` matrix: `out[j][i] = rows[i][j]`.
     #[inline]
     #[total]
     pub fn transpose8(r: [V8; 8]) -> [V8; 8] {
@@ -227,11 +227,11 @@ impl V8 {
     }
 }
 
-/// 4-lane double-precision SIMD vector (`Simd<f64, 4>`).
+/// `V4` is a 4-lane double-precision SIMD vector (`Simd<f64, 4>`).
 #[derive(Clone, Copy)]
 pub struct V4(f64x4);
 
-/// 4-lane single-precision SIMD vector (`Simd<f32, 4>`), used for PME B-spline grid rows.
+/// `F4` is a 4-lane single-precision SIMD vector (`Simd<f32, 4>`) for rows of a PME B-spline grid.
 #[derive(Clone, Copy)]
 pub struct F4(f32x4);
 
@@ -274,7 +274,7 @@ impl F4 {
         F4(self.0 * o.0)
     }
 
-    /// Fused multiply-add: `self * b + c`.
+    /// `fmadd` calculates `self * b + c` in one FMA operation.
     #[inline]
     #[total]
     pub fn fmadd(self, b: F4, c: F4) -> F4 {
@@ -288,7 +288,7 @@ impl F4 {
     }
 }
 
-/// 4-lane mask for `V4`.
+/// `M4` is a 4-lane mask for `V4`.
 #[derive(Clone, Copy)]
 pub struct M4(mask64x4);
 
