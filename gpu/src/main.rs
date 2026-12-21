@@ -4,7 +4,7 @@ use md::{
     DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics, System, Vec3, WaterModel,
     alternating_charges,
 };
-use md_gpu::VulkanMdSystem;
+use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -41,6 +41,7 @@ struct Config {
     pme_rtol: f64,
     gpu_index: Option<usize>,
     validate: bool,
+    profile: bool,
 }
 
 impl Config {
@@ -77,6 +78,7 @@ impl Config {
             pme_rtol: DEFAULT_PME_RTOL,
             gpu_index: None,
             validate: false,
+            profile: false,
         }
     }
 }
@@ -138,6 +140,11 @@ fn parse_args() -> Result<Config, String> {
         let flag = args[i].as_str();
         if flag == "--validate" {
             cfg.validate = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--profile" {
+            cfg.profile = true;
             i += 1;
             continue;
         }
@@ -394,6 +401,12 @@ fn main() {
 
     print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm());
     let e0 = m0.total_energy;
+    if cfg.profile {
+        gpu.enable_profiling().unwrap_or_else(|e| {
+            eprintln!("GPU profile failed: {e}");
+            std::process::exit(1);
+        });
+    }
     let t_start = Instant::now();
     let mut done = 0usize;
     let mut m_last = m0;
@@ -457,4 +470,35 @@ fn main() {
             elapsed_s,
         );
     }
+    if let Some(prof) = gpu.profile() {
+        print_profile(&prof, gpu.timestamp_properties(), elapsed_s, cfg.prod_steps);
+    }
+}
+
+/// Writes the mean GPU time of each part of one step (`--profile`).
+fn print_profile(
+    prof: &GpuProfile,
+    (period_ns, valid_bits): (f64, u32),
+    wall_s: f64,
+    steps: usize,
+) {
+    let gpu_us: f64 = prof.parts.iter().map(|p| p.1).sum();
+    let wall_us = 1.0e6 * wall_s / (steps.max(1) as f64);
+    println!();
+    println!(
+        "# GPU profile ({} steps, timestamp period {period_ns} ns, {valid_bits} valid bits)",
+        prof.steps
+    );
+    println!(
+        "# {:<36} {:>10} {:>7} {:>8}",
+        "part", "us/step", "share", "times"
+    );
+    for &(label, us, n) in &prof.parts {
+        println!(
+            "# {label:<36} {us:>10.2} {:>6.1}% {n:>8}",
+            100.0 * us / gpu_us.max(1e-30)
+        );
+    }
+    println!("# {:<36} {gpu_us:>10.2}", "sum of the GPU parts");
+    println!("# {:<36} {wall_us:>10.2}", "wall time per step (with host)");
 }

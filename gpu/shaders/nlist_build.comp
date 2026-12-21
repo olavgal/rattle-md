@@ -1,4 +1,8 @@
 #version 450
+// Each workgroup has 128 threads: `128 / L` adjacent items with `L` lanes each (`L = 1 << lanes_log2`).
+// - Lane `ly` of an item examines the items `ly`, `ly + L`, `ly + 2L` of each cell range, with a step of `L`.
+// - Pass 1 counts the neighbors of each lane. A prefix sum of the lanes gives the start of each lane in the list.
+// - Pass 2 examines the same items again and writes the neighbors. For one cell list, the list is always the same.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
@@ -16,60 +20,97 @@ layout(push_constant) uniform PC {
     float box_len;
     float inv_box_len;
     float rlist_sq;
+    uint lanes_log2;
 } pc;
 
-void main() {
-    uint s = gl_GlobalInvocationID.x;
-    if (s >= pc.n_items) return;
+shared uint s_cnt[128];
 
-    vec3 pi = sorted_pos_q[s * pc.stride].xyz;
-    uint cid = sorted_meta[s].w;
-
-    uint cnt = 0u;
-    if (pc.nc < 3u) {
-        for (uint j = 0u; j < pc.n_items; j++) {
-            if (j == s) continue;
-            vec3 dr = pi - sorted_pos_q[j * pc.stride].xyz;
-            dr -= pc.box_len * round(dr * pc.inv_box_len);
-            if (dot(dr, dr) < pc.rlist_sq && cnt < pc.max_nbr) {
-                nlist_idx[cnt * pc.n_pad + s] = j;
-                cnt++;
-            }
+// Examines item `j` for item `s`. If `j` is a neighbor, writes it at `pos` (pass 2 only) and increments `pos`.
+uint visit(uint s, vec3 pi, uint j, bool write, uint pos) {
+    if (j == s) return pos;
+    vec3 dr = pi - sorted_pos_q[j * pc.stride].xyz;
+    dr -= pc.box_len * round(dr * pc.inv_box_len);
+    if (dot(dr, dr) < pc.rlist_sq) {
+        if (write && pos < pc.max_nbr) {
+            nlist_idx[pos * pc.n_pad + s] = j;
         }
-    } else {
-        uint nci = pc.nc;
-        int cz = int(cid % nci);
-        uint tmp = cid / nci;
-        int cy = int(tmp % nci);
-        int cx = int(tmp / nci);
-        int nci_i = int(nci);
+        pos++;
+    }
+    return pos;
+}
 
-        for (int dx = -1; dx <= 1; dx++) {
-            int nx = cx + dx;
-            if (nx < 0) nx += nci_i; else if (nx >= nci_i) nx -= nci_i;
-            uint ox = uint(nx) * nci;
-            for (int dy = -1; dy <= 1; dy++) {
-                int ny = cy + dy;
-                if (ny < 0) ny += nci_i; else if (ny >= nci_i) ny -= nci_i;
-                uint oxy = (ox + uint(ny)) * nci;
-                for (int dz = -1; dz <= 1; dz++) {
-                    int nz = cz + dz;
-                    if (nz < 0) nz += nci_i; else if (nz >= nci_i) nz -= nci_i;
-                    uint nc_id = oxy + uint(nz);
-                    uint js = cell_offsets[nc_id];
-                    uint je = cell_offsets[nc_id + 1u];
-                    for (uint j = js; j < je; j++) {
-                        if (j == s) continue;
-                        vec3 dr = pi - sorted_pos_q[j * pc.stride].xyz;
-                        dr -= pc.box_len * round(dr * pc.inv_box_len);
-                        if (dot(dr, dr) < pc.rlist_sq && cnt < pc.max_nbr) {
-                            nlist_idx[cnt * pc.n_pad + s] = j;
-                            cnt++;
-                        }
-                    }
+// Examines all the items of lane `ly` of item `s` and gives `pos` after the last neighbor.
+uint scan(uint s, vec3 pi, uint cid, uint ly, uint lanes, bool write, uint pos) {
+    if (pc.nc < 3u) {
+        for (uint j = ly; j < pc.n_items; j += lanes) {
+            pos = visit(s, pi, j, write, pos);
+        }
+        return pos;
+    }
+    uint nci = pc.nc;
+    int cz = int(cid % nci);
+    uint tmp = cid / nci;
+    int cy = int(tmp % nci);
+    int cx = int(tmp / nci);
+    int nci_i = int(nci);
+
+    for (int dx = -1; dx <= 1; dx++) {
+        int nx = cx + dx;
+        if (nx < 0) nx += nci_i; else if (nx >= nci_i) nx -= nci_i;
+        uint ox = uint(nx) * nci;
+        for (int dy = -1; dy <= 1; dy++) {
+            int ny = cy + dy;
+            if (ny < 0) ny += nci_i; else if (ny >= nci_i) ny -= nci_i;
+            uint oxy = (ox + uint(ny)) * nci;
+            for (int dz = -1; dz <= 1; dz++) {
+                int nz = cz + dz;
+                if (nz < 0) nz += nci_i; else if (nz >= nci_i) nz -= nci_i;
+                uint nc_id = oxy + uint(nz);
+                uint je = cell_offsets[nc_id + 1u];
+                for (uint j = cell_offsets[nc_id] + ly; j < je; j += lanes) {
+                    pos = visit(s, pi, j, write, pos);
                 }
             }
         }
     }
-    nlist_count[s] = cnt;
+    return pos;
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint lanes = 1u << pc.lanes_log2;
+    uint items = 128u >> pc.lanes_log2; // Items in one workgroup.
+    uint lx = id & (items - 1u);
+    uint ly = id >> (7u - pc.lanes_log2);
+    uint s = gl_WorkGroupID.x * items + lx;
+    bool valid = s < pc.n_items;
+
+    vec3 pi = vec3(0.0);
+    uint cid = 0u;
+    if (valid) {
+        pi = sorted_pos_q[s * pc.stride].xyz;
+        cid = sorted_meta[s].w;
+    }
+
+    // Pass 1: the number of neighbors of each lane.
+    s_cnt[id] = valid ? scan(s, pi, cid, ly, lanes, false, 0u) : 0u;
+    barrier();
+
+    // The start of each lane in the list: the sum of the counts of the lanes before it.
+    if (ly == 0u) {
+        uint acc = 0u;
+        for (uint l = 0u; l < lanes; l++) {
+            uint k = l * items + lx;
+            uint c = s_cnt[k];
+            s_cnt[k] = acc;
+            acc += c;
+        }
+        if (valid) nlist_count[s] = min(acc, pc.max_nbr);
+    }
+    barrier();
+
+    // Pass 2: write the neighbors of each lane from the start of the lane.
+    if (valid) {
+        scan(s, pi, cid, ly, lanes, true, s_cnt[id]);
+    }
 }

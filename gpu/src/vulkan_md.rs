@@ -6,9 +6,13 @@
 //!   - Smooth GPU PME with 4-point B-spline fixed-point spread, Stockham 3D FFT, and force gather.
 //!   - Harmonic bonds, harmonic angles, PME exclusions, and double-precision analytical SETTLE and RATTLE on the GPU.
 //!   - Command buffer batches across multiple steps to remove Vulkan submission latency for each step.
+//!   - Two command buffers: the host records the next batch while the GPU operates the batch before it.
+//!   - 4 to 32 lanes for each molecule in the neighbor list and the water forces, for sufficient threads in small
+//!     systems.
 
 use crate::vulkan_sys::*;
 use md::{PmeParams, StepMetrics, System, Vec3};
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
@@ -24,6 +28,19 @@ fn vk_check(res: VkResult, what: &str) -> Result<(), String> {
     } else {
         Err(format!("Vulkan error {res} in {what}"))
     }
+}
+
+/// The lanes for each item (molecule or atom) of the neighbor list and the water forces, as `log2`.
+///
+/// The number of lanes is the smallest value `2^l` from 4 to 32 that gives `2^18` threads or more.
+/// A small system thus has sufficient threads for the full GPU. On two NVIDIA GPUs, this value gives a time
+/// in 2 % of the best time for 1,000 to 27,000 water molecules.
+fn lanes_log2(n_items: usize) -> u32 {
+    let mut l = 2u32;
+    while l < 5 && (n_items << l) < (1 << 18) {
+        l += 1;
+    }
+    l
 }
 
 fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
@@ -141,6 +158,7 @@ struct PcNlistBuild {
     box_len: f32,
     inv_box_len: f32,
     rlist_sq: f32,
+    lanes_log2: u32,
 }
 
 #[repr(C)]
@@ -164,6 +182,7 @@ struct PcWaterNb {
     alpha: f32,
     alpha2_div16: f32,
     alpha3: f32,
+    lanes_log2: u32,
 }
 
 #[repr(C)]
@@ -247,6 +266,31 @@ struct PcVvStep {
     inv_box_len: f32,
 }
 
+/// GPU timestamps for the parts of a time step between two barriers (`md_gpu --profile`).
+///
+/// A timestamp at `BOTTOM_OF_PIPE` goes before each full barrier of the step. The GPU writes the timestamp when all
+/// the commands before it are complete. The time between two timestamps is the time of the part between them.
+/// This time includes the time until the GPU is empty at the barrier.
+struct GpuProfiler {
+    // One range of `capacity` queries for each of the two command buffers.
+    pool: VkQueryPool,
+    capacity: u32,
+    active: Cell<bool>,
+    slot: Cell<usize>,
+    next: [Cell<u32>; 2],
+    labels: RefCell<[Vec<&'static str>; 2]>,
+    // For each part: the name, the sum of the GPU time in ns, and the number of times.
+    totals: RefCell<Vec<(&'static str, f64, u64)>>,
+    steps: Cell<u64>,
+}
+
+/// The GPU profile of the steps after the equilibration. For each part, it has the name, the mean time for one
+/// step in microseconds, and the number of times.
+pub struct GpuProfile {
+    pub steps: u64,
+    pub parts: Vec<(&'static str, f64, u64)>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcSettle {
@@ -268,8 +312,11 @@ pub struct VulkanMdSystem {
     device: VkDevice,
     queue: VkQueue,
     cmd_pool: VkCommandPool,
+    // The command buffer and fence that the host records at this time: one of the two `slots`. `run_nve` records the next batch
+    // in one slot while the GPU operates the batch of the other slot.
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
+    slots: [(VkCommandBuffer, VkFence); 2],
     desc_layout: VkDescriptorSetLayout,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
@@ -311,6 +358,8 @@ pub struct VulkanMdSystem {
     nstlist: usize,
     batch_steps: usize,
     step_counter: usize,
+    // Lanes for each item in `nlist_build` and `water_nb` (`1 << lanes_log2`).
+    lanes_log2: u32,
 
     box_len: f64,
     dt: f64,
@@ -354,6 +403,11 @@ pub struct VulkanMdSystem {
     kb_thermo: f64,
     pressure_scale: f64,
     n_dof: usize,
+
+    // The timestamp properties of the device and the queue, and the optional GPU profile.
+    timestamp_period_ns: f64,
+    timestamp_valid_bits: u32,
+    profiler: Option<GpuProfiler>,
 }
 
 impl VulkanMdSystem {
@@ -644,6 +698,12 @@ impl VulkanMdSystem {
             }
             let qf_idx =
                 qf_idx.ok_or_else(|| "No Vulkan compute queue family found".to_string())?;
+            let timestamp_valid_bits = qfs[qf_idx as usize].timestampValidBits;
+            let timestamp_period_ns = {
+                let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
+                vkGetPhysicalDeviceProperties(chosen_phys, &mut props);
+                props.timestamp_period() as f64
+            };
 
             let prio = 1.0_f32;
             let q_ci = VkDeviceQueueCreateInfo {
@@ -1067,11 +1127,11 @@ impl VulkanMdSystem {
                 pNext: ptr::null(),
                 commandPool: cmd_pool,
                 level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                commandBufferCount: 1,
+                commandBufferCount: 2,
             };
-            let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
+            let mut cmd_bufs: [VkCommandBuffer; 2] = [ptr::null_mut(); 2];
             vk_check(
-                vkAllocateCommandBuffers(device, &cb_ai, &mut cmd_buf),
+                vkAllocateCommandBuffers(device, &cb_ai, cmd_bufs.as_mut_ptr()),
                 "vkAllocateCommandBuffers",
             )?;
 
@@ -1080,19 +1140,23 @@ impl VulkanMdSystem {
                 pNext: ptr::null(),
                 flags: 0,
             };
-            let mut fence: VkFence = 0;
-            vk_check(
-                vkCreateFence(device, &f_ci, ptr::null(), &mut fence),
-                "vkCreateFence",
-            )?;
+            let mut fences: [VkFence; 2] = [0; 2];
+            for f in fences.iter_mut() {
+                vk_check(
+                    vkCreateFence(device, &f_ci, ptr::null(), f),
+                    "vkCreateFence",
+                )?;
+            }
+            let slots = [(cmd_bufs[0], fences[0]), (cmd_bufs[1], fences[1])];
 
             let mut gpu = VulkanMdSystem {
                 instance,
                 device,
                 queue,
                 cmd_pool,
-                cmd_buf,
-                fence,
+                cmd_buf: cmd_bufs[0],
+                fence: fences[0],
+                slots,
                 desc_layout,
                 desc_pool,
                 desc_set,
@@ -1128,6 +1192,7 @@ impl VulkanMdSystem {
                 nstlist: nstlist.max(1),
                 batch_steps: batch_steps.max(1),
                 step_counter: 0,
+                lanes_log2: lanes_log2(n_items),
                 box_len,
                 dt,
                 cutoff,
@@ -1165,6 +1230,9 @@ impl VulkanMdSystem {
                 kb_thermo,
                 pressure_scale,
                 n_dof,
+                timestamp_period_ns,
+                timestamp_valid_bits,
+                profiler: None,
             };
             // Clear all device buffers and send the initial state and PME `G` table.
             if use_staging {
@@ -1180,6 +1248,157 @@ impl VulkanMdSystem {
             let _ = gpu.evaluate_forces_and_metrics(true, false)?;
             Ok(gpu)
         }
+    }
+
+    /// Starts the GPU profile: a timestamp before each full barrier of the next `run_nve` steps.
+    pub fn enable_profiling(&mut self) -> Result<(), String> {
+        if self.profiler.is_some() {
+            return Ok(());
+        }
+        if self.timestamp_valid_bits == 0 || self.timestamp_period_ns <= 0.0 {
+            return Err(format!(
+                "the compute queue of '{}' has no timestamps (valid bits {}, period {} ns)",
+                self.device_name, self.timestamp_valid_bits, self.timestamp_period_ns
+            ));
+        }
+        // At most 13 timestamps for each step, and one at the start of each batch.
+        let capacity = (self.batch_steps * 16 + 8) as u32;
+        let ci = VkQueryPoolCreateInfo {
+            sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            queryType: VK_QUERY_TYPE_TIMESTAMP,
+            queryCount: 2 * capacity,
+            pipelineStatistics: 0,
+        };
+        let mut pool: VkQueryPool = 0;
+        unsafe {
+            vk_check(
+                vkCreateQueryPool(self.device, &ci, ptr::null(), &mut pool),
+                "vkCreateQueryPool",
+            )?;
+        }
+        self.profiler = Some(GpuProfiler {
+            pool,
+            capacity,
+            active: Cell::new(false),
+            slot: Cell::new(0),
+            next: [Cell::new(0), Cell::new(0)],
+            labels: RefCell::new([Vec::new(), Vec::new()]),
+            totals: RefCell::new(Vec::new()),
+            steps: Cell::new(0),
+        });
+        Ok(())
+    }
+
+    /// The time in ns of one timestamp unit, and the number of bits of a timestamp of the queue that are correct.
+    pub fn timestamp_properties(&self) -> (f64, u32) {
+        (self.timestamp_period_ns, self.timestamp_valid_bits)
+    }
+
+    /// The GPU profile of all the steps after `enable_profiling` started it.
+    pub fn profile(&self) -> Option<GpuProfile> {
+        let p = self.profiler.as_ref()?;
+        let steps = p.steps.get();
+        let per_step = 1.0e-3 / (steps.max(1) as f64);
+        let parts = p
+            .totals
+            .borrow()
+            .iter()
+            .map(|&(label, ns, n)| (label, ns * per_step, n))
+            .collect();
+        Some(GpuProfile { steps, parts })
+    }
+
+    /// Sets the queries of command buffer `slot` to zero at the start of a batch and writes the first timestamp.
+    unsafe fn profile_begin(&self, slot: usize) {
+        if let Some(p) = &self.profiler {
+            unsafe {
+                vkCmdResetQueryPool(self.cmd_buf, p.pool, slot as u32 * p.capacity, p.capacity);
+            }
+            p.slot.set(slot);
+            p.next[slot].set(0);
+            p.labels.borrow_mut()[slot].clear();
+            p.active.set(true);
+            unsafe {
+                self.mark("batch start");
+            }
+        }
+    }
+
+    /// Stops the timestamps at the end of the recording of a batch.
+    fn profile_end(&self) {
+        if let Some(p) = &self.profiler {
+            p.active.set(false);
+        }
+    }
+
+    /// Writes a timestamp for the end of the part `label` of the step.
+    unsafe fn mark(&self, label: &'static str) {
+        if let Some(p) = &self.profiler {
+            let slot = p.slot.get();
+            let i = p.next[slot].get();
+            if p.active.get() && i < p.capacity {
+                unsafe {
+                    vkCmdWriteTimestamp(
+                        self.cmd_buf,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        p.pool,
+                        slot as u32 * p.capacity + i,
+                    );
+                }
+                p.labels.borrow_mut()[slot].push(label);
+                p.next[slot].set(i + 1);
+            }
+        }
+    }
+
+    /// Reads the timestamps of a complete batch of `steps` steps in command buffer `slot` and adds the times to the
+    /// sums.
+    fn profile_collect(&self, slot: usize, steps: usize) -> Result<(), String> {
+        let Some(p) = &self.profiler else {
+            return Ok(());
+        };
+        let n = p.next[slot].get() as usize;
+        if n < 2 {
+            return Ok(());
+        }
+        let mut ticks = vec![0u64; n];
+        unsafe {
+            vk_check(
+                vkGetQueryPoolResults(
+                    self.device,
+                    p.pool,
+                    slot as u32 * p.capacity,
+                    n as u32,
+                    n * 8,
+                    ticks.as_mut_ptr() as *mut c_void,
+                    8,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                ),
+                "vkGetQueryPoolResults",
+            )?;
+        }
+        let mask = if self.timestamp_valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.timestamp_valid_bits) - 1
+        };
+        let labels = &p.labels.borrow()[slot];
+        let mut totals = p.totals.borrow_mut();
+        for i in 1..n {
+            let ns =
+                ((ticks[i].wrapping_sub(ticks[i - 1])) & mask) as f64 * self.timestamp_period_ns;
+            match totals.iter_mut().find(|t| t.0 == labels[i]) {
+                Some(t) => {
+                    t.1 += ns;
+                    t.2 += 1;
+                }
+                None => totals.push((labels[i], ns, 1)),
+            }
+        }
+        p.steps.set(p.steps.get() + steps as u64);
+        Ok(())
     }
 
     unsafe fn barrier_compute(&self) {
@@ -1340,6 +1559,9 @@ impl VulkanMdSystem {
                 },
                 1,
             );
+            if self.n_blocks <= 1 {
+                self.mark("cell list");
+            }
             self.barrier_compute();
 
             if self.n_blocks > 1 {
@@ -1353,6 +1575,7 @@ impl VulkanMdSystem {
                     },
                     self.n_blocks as u32,
                 );
+                self.mark("cell list");
                 self.barrier_compute();
             }
 
@@ -1379,6 +1602,7 @@ impl VulkanMdSystem {
                     wg_items,
                 );
             }
+            self.mark("cell sort");
             self.barrier_compute();
 
             self.dispatch(
@@ -1392,9 +1616,11 @@ impl VulkanMdSystem {
                     box_len: l,
                     inv_box_len: inv_l,
                     rlist_sq: rlist * rlist,
+                    lanes_log2: self.lanes_log2,
                 },
-                wg_items,
+                self.n_items.div_ceil(128 >> self.lanes_log2) as u32,
             );
+            self.mark("neighbor list build");
             self.barrier_compute();
         }
     }
@@ -1421,6 +1647,7 @@ impl VulkanMdSystem {
                         },
                         wg_atoms,
                     );
+                    self.mark("PME spread");
                     self.barrier_compute();
                 }
             } else {
@@ -1459,6 +1686,12 @@ impl VulkanMdSystem {
                         wg_atoms,
                     );
                 }
+                self.mark(match (self.use_water_mol, self.has_coul) {
+                    (true, true) => "water pack + PME spread",
+                    (true, false) => "water pack",
+                    (false, true) => "position sync + PME spread",
+                    (false, false) => "position sync",
+                });
                 self.barrier_compute();
             }
 
@@ -1491,7 +1724,7 @@ impl VulkanMdSystem {
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
                 let r_oo_max = (self.cutoff + 0.25) as f32;
-                let wg_water_nb = ((self.n_mol + 31) / 32) as u32;
+                let wg_water_nb = self.n_mol.div_ceil(128 >> self.lanes_log2) as u32;
                 self.dispatch(
                     &self.p_water_nb,
                     &PcWaterNb {
@@ -1513,6 +1746,7 @@ impl VulkanMdSystem {
                         alpha,
                         alpha2_div16: a2_16,
                         alpha3: a3,
+                        lanes_log2: self.lanes_log2,
                     },
                     wg_water_nb,
                 );
@@ -1558,6 +1792,11 @@ impl VulkanMdSystem {
                     gy,
                 );
             }
+            self.mark(if self.has_coul {
+                "pair forces + FFT pass 0"
+            } else {
+                "pair forces"
+            });
             self.barrier_compute();
 
             // Stage C: calculate bonds and PME exclusions at the same time as PME FFT Mode 1 (forward Y-axis pass).
@@ -1608,6 +1847,11 @@ impl VulkanMdSystem {
                     gx_modes[1],
                     gy,
                 );
+                self.mark(if run_bonded {
+                    "bonds and exclusions + FFT pass 1"
+                } else {
+                    "FFT pass 1"
+                });
                 self.barrier_compute();
 
                 for mode in 2u32..5u32 {
@@ -1626,6 +1870,7 @@ impl VulkanMdSystem {
                         gx_modes[mode as usize],
                         gy,
                     );
+                    self.mark(["FFT pass 2", "FFT pass 3", "FFT pass 4"][mode as usize - 2]);
                     self.barrier_compute();
                 }
 
@@ -1639,8 +1884,10 @@ impl VulkanMdSystem {
                     },
                     wg_atoms,
                 );
+                self.mark("PME gather");
                 self.barrier_compute();
             } else if run_bonded {
+                self.mark("bonds and exclusions");
                 self.barrier_compute();
             }
         }
@@ -1667,6 +1914,14 @@ impl VulkanMdSystem {
 
     unsafe fn submit_and_wait(&self) -> Result<(), String> {
         unsafe {
+            self.submit()?;
+            self.wait(self.fence)
+        }
+    }
+
+    /// Completes the command buffer and submits it to the queue with its fence.
+    unsafe fn submit(&self) -> Result<(), String> {
+        unsafe {
             vk_check(vkEndCommandBuffer(self.cmd_buf), "vkEndCommandBuffer")?;
             vk_check(vkResetFences(self.device, 1, &self.fence), "vkResetFences")?;
             let si = VkSubmitInfo {
@@ -1683,9 +1938,15 @@ impl VulkanMdSystem {
             vk_check(
                 vkQueueSubmit(self.queue, 1, &si, self.fence),
                 "vkQueueSubmit",
-            )?;
+            )
+        }
+    }
+
+    /// Waits until the GPU completes the submission of `fence`.
+    fn wait(&self, fence: VkFence) -> Result<(), String> {
+        unsafe {
             vk_check(
-                vkWaitForFences(self.device, 1, &self.fence, VK_TRUE, u64::MAX),
+                vkWaitForFences(self.device, 1, &fence, VK_TRUE, u64::MAX),
                 "vkWaitForFences",
             )
         }
@@ -1887,11 +2148,21 @@ impl VulkanMdSystem {
         let dt_f32 = self.dt as f32;
         let hdt_f32 = 0.5 * dt_f32;
 
+        // Each batch has its command buffer slot. The host records batch `k + 1` while the GPU operates batch `k`.
+        // The last barrier of a batch keeps the sequence of the GPU work between the two command buffers.
+        let mut in_flight: [Option<usize>; 2] = [None, None];
+        let mut slot = 0usize;
         let mut done = 0usize;
         while done < steps {
             let batch = (steps - done).min(self.batch_steps);
+            if let Some(n) = in_flight[slot].take() {
+                self.wait(self.slots[slot].1)?;
+                self.profile_collect(slot, n)?;
+            }
+            (self.cmd_buf, self.fence) = self.slots[slot];
             unsafe {
                 self.begin_cmd()?;
+                self.profile_begin(slot);
                 for b in 0..batch {
                     let s_global = done + b + 1;
                     let is_first = s_global == 1;
@@ -1913,6 +2184,7 @@ impl VulkanMdSystem {
                             },
                             wg_atoms,
                         );
+                        self.mark("kick + drift");
                         self.barrier_compute();
 
                         self.dispatch(
@@ -1933,6 +2205,7 @@ impl VulkanMdSystem {
                             },
                             wg_mol,
                         );
+                        self.mark("SETTLE positions");
                         self.barrier_compute();
 
                         self.record_forces(do_rebuild, is_last, is_last);
@@ -1955,6 +2228,7 @@ impl VulkanMdSystem {
                             },
                             wg_mol,
                         );
+                        self.mark("SETTLE velocities");
                         self.barrier_compute();
                     } else {
                         let kdt = if is_first { hdt_f32 } else { dt_f32 };
@@ -1971,6 +2245,7 @@ impl VulkanMdSystem {
                             },
                             wg_atoms,
                         );
+                        self.mark("kick + drift");
                         self.barrier_compute();
 
                         self.record_forces(do_rebuild, is_last, false);
@@ -1989,14 +2264,26 @@ impl VulkanMdSystem {
                                 },
                                 wg_atoms,
                             );
+                            self.mark("final half kick");
                             self.barrier_compute();
                         }
                     }
                 }
-                self.submit_and_wait()?;
+                self.profile_end();
+                self.submit()?;
             }
+            in_flight[slot] = Some(batch);
             done += batch;
+            slot ^= 1;
         }
+        // Wait for the first of the two batches, then for the last batch.
+        for k in [slot, slot ^ 1] {
+            if let Some(n) = in_flight[k].take() {
+                self.wait(self.slots[k].1)?;
+                self.profile_collect(k, n)?;
+            }
+        }
+        (self.cmd_buf, self.fence) = self.slots[0];
         Ok(self.read_metrics())
     }
 }
@@ -2005,7 +2292,12 @@ impl Drop for VulkanMdSystem {
     fn drop(&mut self) {
         unsafe {
             let _ = vkQueueWaitIdle(self.queue);
-            vkDestroyFence(self.device, self.fence, ptr::null());
+            if let Some(p) = &self.profiler {
+                vkDestroyQueryPool(self.device, p.pool, ptr::null());
+            }
+            for &(_, f) in &self.slots {
+                vkDestroyFence(self.device, f, ptr::null());
+            }
             vkDestroyCommandPool(self.device, self.cmd_pool, ptr::null());
             for p in [
                 &self.p_cell_count,

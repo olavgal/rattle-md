@@ -407,6 +407,8 @@ technical_nouns:
   - push-constant
   - fence
   - semaphore
+  - timestamp
+  - query
   - command
   - submission
   - cluster

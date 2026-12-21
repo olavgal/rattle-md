@@ -32,6 +32,7 @@ pub type VkDescriptorSet = u64;
 pub type VkCommandPool = u64;
 pub type VkFence = u64;
 pub type VkSemaphore = u64;
+pub type VkQueryPool = u64;
 
 pub const VK_SUCCESS: VkResult = 0;
 pub const VK_TRUE: VkBool32 = 1;
@@ -89,6 +90,13 @@ pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
 
 pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
+pub const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
+
+// Timestamp queries (GPU profile of `md_gpu --profile`).
+pub const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+pub const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
+pub const VK_QUERY_RESULT_64_BIT: VkFlags = 0x1;
+pub const VK_QUERY_RESULT_WAIT_BIT: VkFlags = 0x2;
 pub const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 pub const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 pub const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
@@ -164,6 +172,37 @@ pub struct VkPhysicalDeviceProperties {
     pub deviceName: [c_char; 256],
     pub pipelineCacheUUID: [u8; 16],
     pub _limits_and_sparse: [u8; 640], // Safe padding that is more than 524 bytes.
+}
+
+impl VkPhysicalDeviceProperties {
+    // `VkPhysicalDeviceLimits` starts at byte 296 of the struct (alignment 8), which is byte 4 of the padding.
+    const LIMITS: usize = 4;
+    fn limit_u32(&self, offset: usize) -> u32 {
+        let o = Self::LIMITS + offset;
+        u32::from_ne_bytes(self._limits_and_sparse[o..o + 4].try_into().unwrap())
+    }
+    /// `limits.maxComputeSharedMemorySize` (byte 216 of the limits), a check of the offsets.
+    pub fn max_compute_shared_memory_size(&self) -> u32 {
+        self.limit_u32(216)
+    }
+    /// `limits.timestampComputeAndGraphics` (byte 420 of the limits).
+    pub fn timestamp_compute_and_graphics(&self) -> bool {
+        self.limit_u32(420) != 0
+    }
+    /// `limits.timestampPeriod` (byte 424 of the limits): the time in ns of one timestamp unit.
+    pub fn timestamp_period(&self) -> f32 {
+        f32::from_bits(self.limit_u32(424))
+    }
+}
+
+#[repr(C)]
+pub struct VkQueryPoolCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub queryType: u32,
+    pub queryCount: u32,
+    pub pipelineStatistics: VkFlags,
 }
 
 #[repr(C)]
@@ -655,4 +694,33 @@ unsafe extern "C" {
         fence: VkFence,
     ) -> VkResult;
     pub fn vkQueueWaitIdle(queue: VkQueue) -> VkResult;
+    pub fn vkCreateQueryPool(
+        device: VkDevice,
+        pCreateInfo: *const VkQueryPoolCreateInfo,
+        pAllocator: *const c_void,
+        pQueryPool: *mut VkQueryPool,
+    ) -> VkResult;
+    pub fn vkDestroyQueryPool(device: VkDevice, queryPool: VkQueryPool, pAllocator: *const c_void);
+    pub fn vkCmdResetQueryPool(
+        commandBuffer: VkCommandBuffer,
+        queryPool: VkQueryPool,
+        firstQuery: u32,
+        queryCount: u32,
+    );
+    pub fn vkCmdWriteTimestamp(
+        commandBuffer: VkCommandBuffer,
+        pipelineStage: VkFlags,
+        queryPool: VkQueryPool,
+        query: u32,
+    );
+    pub fn vkGetQueryPoolResults(
+        device: VkDevice,
+        queryPool: VkQueryPool,
+        firstQuery: u32,
+        queryCount: u32,
+        dataSize: usize,
+        pData: *mut c_void,
+        stride: VkDeviceSize,
+        flags: VkFlags,
+    ) -> VkResult;
 }
