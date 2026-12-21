@@ -1,0 +1,388 @@
+-- The file is a model of the `Rattle.md.crate.given` module.
+--
+-- The Rattle compiler makes the `Rattle.md.crate.given` module from `md/src/system.rt`. The `antt`
+-- binary cannot make this module. The `antt` check in `scripts/ci_check.py` uses this file as a
+-- replacement.
+--
+-- The model gives one `record` type for each function that has a loop invariant. The `record` type
+-- has one field for each loop name. The type has one `-measure` field for each loop of a
+-- `#[total]` function. A state type gives the values that a loop invariant can read.
+--
+-- The model uses this type map: `usize` is `ℕ`, `f64` is `Float`, `Vec<T>` is `List T`, `&T` is
+-- `RefValue T`, and `&mut T` is `MutValue T`. The model contains only the values that are
+-- numbers, `Vec3` values, or lists.
+--
+-- The check shows that each loop invariant in `md/proofs/Invariants.antt` has a correct type. The
+-- check does not prove the loop invariants. Only the Rattle compiler can prove the loop invariants.
+-- When you make a change to a loop in `md/src/system.rt`, make the same change to this model.
+
+from Prim.Native.Nat use ℕ
+from Rattle.md.types use vec3-Vec3 as Vec3
+from RattleIeee.Float use Float
+from RattleOwnership.References use MutValue, RefValue
+from std.List use List
+
+-- The `System` type gives the six vectors that the loop invariants read.
+pub record System : Type 0 where
+  pub positions : List Vec3
+  pub velocities : List Vec3
+  pub forces : List Vec3
+  pub charges : List Float
+  pub atom_energy : List Float
+  pub atom_virial : List Float
+
+-- `alternating_charges(n: usize, q_mag: f64)` is a `#[total]` function.
+pub record alternating_charges-args : Type 0 where
+  pub n : ℕ
+  pub q_mag : Float
+
+pub record alternating_charges-gen_q : Type 0 where
+  pub args : alternating_charges-args
+  pub n : ℕ
+  pub q_mag : Float
+  pub q : List Float
+  pub i : ℕ
+
+pub record system-alternating_charges-given {𝓁 κ} : Type (κ + 1) where
+  pub gen_q : alternating_charges-gen_q → Type κ
+  pub gen_q-measure : alternating_charges-gen_q → ℕ
+
+-- `System::from_state(positions: Vec<Vec3>, velocities: Vec<Vec3>, params: SimParams)`
+pub record from_state-args : Type 0 where
+  pub positions : List Vec3
+  pub velocities : List Vec3
+
+pub record from_state-init_f : Type 0 where
+  pub args : from_state-args
+  pub positions : List Vec3
+  pub velocities : List Vec3
+  pub n : ℕ
+  pub forces : List Vec3
+  pub charges : List Float
+  pub atom_energy : List Float
+  pub atom_virial : List Float
+  pub i : ℕ
+
+pub record system-impl-System-from_state-given {𝓁 κ} : Type (κ + 1) where
+  pub init_f : from_state-init_f → Type κ
+
+-- `System::fcc_lattice(cells_per_side: usize, density: f64, temperature: f64, dt: f64, seed: u64)`
+pub record fcc_lattice-args : Type 0 where
+  pub cells_per_side : ℕ
+  pub density : Float
+  pub temperature : Float
+  pub dt : Float
+  pub seed : ℕ
+
+pub record fcc_lattice-cell_x : Type 0 where
+  pub args : fcc_lattice-args
+  pub cells_per_side : ℕ
+  pub n_particles : ℕ
+  pub box_len : Float
+  pub cell_len : Float
+  pub positions : List Vec3
+  pub velocities : List Vec3
+  pub basis : List Vec3
+  pub ix : ℕ
+
+pub record fcc_lattice-cell_y : Type 0 where
+  pub args : fcc_lattice-args
+  pub cells_per_side : ℕ
+  pub n_particles : ℕ
+  pub box_len : Float
+  pub cell_len : Float
+  pub positions : List Vec3
+  pub velocities : List Vec3
+  pub basis : List Vec3
+  pub ix : ℕ
+  pub iy : ℕ
+
+pub record fcc_lattice-cell_z : Type 0 where
+  pub args : fcc_lattice-args
+  pub cells_per_side : ℕ
+  pub n_particles : ℕ
+  pub box_len : Float
+  pub cell_len : Float
+  pub positions : List Vec3
+  pub velocities : List Vec3
+  pub basis : List Vec3
+  pub ix : ℕ
+  pub iy : ℕ
+  pub iz : ℕ
+
+pub record fcc_lattice-basis_loop : Type 0 where
+  pub args : fcc_lattice-args
+  pub cells_per_side : ℕ
+  pub n_particles : ℕ
+  pub box_len : Float
+  pub cell_len : Float
+  pub positions : List Vec3
+  pub velocities : List Vec3
+  pub basis : List Vec3
+  pub ix : ℕ
+  pub iy : ℕ
+  pub iz : ℕ
+  pub b : ℕ
+
+pub record system-impl-System-fcc_lattice-given {𝓁 κ} : Type (κ + 1) where
+  pub cell_x : fcc_lattice-cell_x → Type κ
+  pub cell_y : fcc_lattice-cell_y → Type κ
+  pub cell_z : fcc_lattice-cell_z → Type κ
+  pub basis_loop : fcc_lattice-basis_loop → Type κ
+
+-- A loop invariant of a `&self` method uses `self` as a `RefValue`. A `-measure` field uses the
+-- `System` value directly.
+pub record shared-args : Type 0 where
+  pub self : RefValue System
+
+pub record shared-measure-args : Type 0 where
+  pub self : System
+
+-- A loop invariant of a `&mut self` method uses `self` as a `MutValue`.
+pub record unique-args : Type 0 where
+  pub self : MutValue System
+
+pub record unique-measure-args : Type 0 where
+  pub self : System
+
+-- `System::total_momentum(&self)` is a `#[total]` function.
+pub record total_momentum-mom : Type 0 where
+  pub args : shared-args
+  pub self : RefValue System
+  pub n : ℕ
+  pub p : Vec3
+  pub i : ℕ
+
+pub record total_momentum-mom-measure : Type 0 where
+  pub args : shared-measure-args
+  pub self : System
+  pub n : ℕ
+  pub p : Vec3
+  pub i : ℕ
+
+pub record system-impl-System-total_momentum-given {𝓁 κ} : Type (κ + 1) where
+  pub mom : total_momentum-mom → Type κ
+  pub mom-measure : total_momentum-mom-measure → ℕ
+
+-- `System::zero_momentum(&mut self)` is a `#[total]` function.
+pub record zero_momentum-sum_loop : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub sum_p : Vec3
+  pub sum_m : Float
+  pub i : ℕ
+
+pub record zero_momentum-sum_loop-measure : Type 0 where
+  pub args : unique-measure-args
+  pub self : System
+  pub n : ℕ
+  pub sum_p : Vec3
+  pub sum_m : Float
+  pub i : ℕ
+
+pub record zero_momentum-sub_loop : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub sum_p : Vec3
+  pub sum_m : Float
+  pub i : ℕ
+  pub v_cm : Vec3
+  pub j : ℕ
+
+pub record zero_momentum-sub_loop-measure : Type 0 where
+  pub args : unique-measure-args
+  pub self : System
+  pub n : ℕ
+  pub sum_p : Vec3
+  pub sum_m : Float
+  pub i : ℕ
+  pub v_cm : Vec3
+  pub j : ℕ
+
+pub record system-impl-System-zero_momentum-given {𝓁 κ} : Type (κ + 1) where
+  pub sum_loop : zero_momentum-sum_loop → Type κ
+  pub sum_loop-measure : zero_momentum-sum_loop-measure → ℕ
+  pub sub_loop : zero_momentum-sub_loop → Type κ
+  pub sub_loop-measure : zero_momentum-sub_loop-measure → ℕ
+
+-- `System::kinetic_energy(&self)` is a `#[total]` function.
+pub record kinetic_energy-ke_loop : Type 0 where
+  pub args : shared-args
+  pub self : RefValue System
+  pub n : ℕ
+  pub sum_mv2 : Float
+  pub i : ℕ
+
+pub record kinetic_energy-ke_loop-measure : Type 0 where
+  pub args : shared-measure-args
+  pub self : System
+  pub n : ℕ
+  pub sum_mv2 : Float
+  pub i : ℕ
+
+pub record system-impl-System-kinetic_energy-given {𝓁 κ} : Type (κ + 1) where
+  pub ke_loop : kinetic_energy-ke_loop → Type κ
+  pub ke_loop-measure : kinetic_energy-ke_loop-measure → ℕ
+
+-- `System::rescale_temperature(&mut self, target_temp: f64)` is a `#[total]` function.
+pub record rescale_temperature-args : Type 0 where
+  pub self : MutValue System
+  pub target_temp : Float
+
+pub record rescale_temperature-measure-args : Type 0 where
+  pub self : System
+  pub target_temp : Float
+
+pub record rescale_temperature-rescale_loop : Type 0 where
+  pub args : rescale_temperature-args
+  pub self : MutValue System
+  pub target_temp : Float
+  pub n : ℕ
+  pub current_temp : Float
+  pub scale : Float
+  pub i : ℕ
+
+pub record rescale_temperature-rescale_loop-measure : Type 0 where
+  pub args : rescale_temperature-measure-args
+  pub self : System
+  pub target_temp : Float
+  pub n : ℕ
+  pub current_temp : Float
+  pub scale : Float
+  pub i : ℕ
+
+pub record system-impl-System-rescale_temperature-given {𝓁 κ} : Type (κ + 1) where
+  pub rescale_loop : rescale_temperature-rescale_loop → Type κ
+  pub rescale_loop-measure : rescale_temperature-rescale_loop-measure → ℕ
+
+-- `System::compute_forces_neighbor_list(&mut self)`
+pub record compute_forces_neighbor_list-sum_atoms : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub cutoff : Float
+  pub box_len : Float
+  pub total_potential : Float
+  pub total_virial : Float
+  pub i : ℕ
+
+pub record system-impl-System-compute_forces_neighbor_list-given {𝓁 κ} : Type (κ + 1) where
+  pub sum_atoms : compute_forces_neighbor_list-sum_atoms → Type κ
+
+-- `System::compute_forces_all_pairs(&mut self)`
+pub record compute_forces_all_pairs-zero_f : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub box_len : Float
+  pub k : ℕ
+
+pub record compute_forces_all_pairs-pair_outer : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub box_len : Float
+  pub k : ℕ
+  pub total_potential : Float
+  pub total_virial : Float
+  pub i : ℕ
+
+pub record compute_forces_all_pairs-pair_inner : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub box_len : Float
+  pub k : ℕ
+  pub total_potential : Float
+  pub total_virial : Float
+  pub i : ℕ
+  pub ri : Vec3
+  pub qi : Float
+  pub fi : Vec3
+  pub j : ℕ
+
+pub record system-impl-System-compute_forces_all_pairs-given {𝓁 κ} : Type (κ + 1) where
+  pub zero_f : compute_forces_all_pairs-zero_f → Type κ
+  pub pair_outer : compute_forces_all_pairs-pair_outer → Type κ
+  pub pair_inner : compute_forces_all_pairs-pair_inner → Type κ
+
+-- `System::step_velocity_verlet(&mut self)`
+pub record step_velocity_verlet-while : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub dt : Float
+  pub inv_dt : Float
+  pub box_len : Float
+  pub w_constr : Float
+  pub i : ℕ
+
+pub record step_velocity_verlet-for : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub dt : Float
+  pub inv_dt : Float
+  pub box_len : Float
+  pub w_constr : Float
+
+pub record step_velocity_verlet-second_kick : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub n : ℕ
+  pub dt : Float
+  pub inv_dt : Float
+  pub box_len : Float
+  pub w_constr : Float
+  pub potential_energy : Float
+  pub virial_raw : Float
+  pub j : ℕ
+
+pub record system-impl-System-step_velocity_verlet-given {𝓁 κ} : Type (κ + 1) where
+  pub settle_kick_drift : step_velocity_verlet-while → Type κ
+  pub settle_pos : step_velocity_verlet-for → Type κ
+  pub kick_drift : step_velocity_verlet-while → Type κ
+  pub second_kick : step_velocity_verlet-second_kick → Type κ
+  pub settle_vel : step_velocity_verlet-for → Type κ
+
+-- `System::apply_berendsen_thermostat(&mut self, target_temp: f64, tau: f64)` is a `#[total]`
+-- function.
+pub record apply_berendsen_thermostat-args : Type 0 where
+  pub self : MutValue System
+  pub target_temp : Float
+  pub tau : Float
+
+pub record apply_berendsen_thermostat-measure-args : Type 0 where
+  pub self : System
+  pub target_temp : Float
+  pub tau : Float
+
+pub record apply_berendsen_thermostat-thermo_loop : Type 0 where
+  pub args : apply_berendsen_thermostat-args
+  pub self : MutValue System
+  pub target_temp : Float
+  pub tau : Float
+  pub n : ℕ
+  pub current_temp : Float
+  pub ratio : Float
+  pub clamped_ratio : Float
+  pub lambda : Float
+  pub i : ℕ
+
+pub record apply_berendsen_thermostat-thermo_loop-measure : Type 0 where
+  pub args : apply_berendsen_thermostat-measure-args
+  pub self : System
+  pub target_temp : Float
+  pub tau : Float
+  pub n : ℕ
+  pub current_temp : Float
+  pub ratio : Float
+  pub clamped_ratio : Float
+  pub lambda : Float
+  pub i : ℕ
+
+pub record system-impl-System-apply_berendsen_thermostat-given {𝓁 κ} : Type (κ + 1) where
+  pub thermo_loop : apply_berendsen_thermostat-thermo_loop → Type κ
+  pub thermo_loop-measure : apply_berendsen_thermostat-thermo_loop-measure → ℕ

@@ -1,0 +1,12 @@
+-- The file is a model of the `Rattle.md.types` module.
+--
+-- The Rattle compiler makes the `Rattle.md.types` module from `md/src`. The `antt` binary cannot
+-- make this module. The `antt` check in `scripts/ci_check.py` uses this file as a replacement.
+-- The `vec3-Vec3` type agrees with `pub struct Vec3` in `md/src/vec3.rt`.
+
+from RattleIeee.Float use Float
+
+pub record vec3-Vec3 : Type 0 where
+  pub x : Float
+  pub y : Float
+  pub z : Float

@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """The `rattle-md` CI script does static checks, compiles all binaries, and validates physics.
 
-The script does five checks:
+The script does six checks:
 
 1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
-2. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all 14 SPIR-V shaders.
-3. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
-4. `test`: Operate the 19 unit tests in the `md` crate.
-5. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
+2. `antt`: Examine `md/specs` and `md/proofs` with the `antt` binary. The script does not do this check when the `antt` binary or the Rattle toolchain source is not available.
+3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all 14 SPIR-V shaders.
+4. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
+5. `test`: Operate the 19 unit tests in the `md` crate.
+6. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
 """
 
 import argparse
 import glob
 import ast
+import json
 import math
 import os
 import py_compile
@@ -218,6 +220,7 @@ def check_file_hygiene() -> list[str]:
         "sim/src/*.rt",
         "md/specs/*.antt",
         "md/proofs/*.antt",
+        "scripts/antt_models/*.antt",
         "md/BUILD.bazel",
         "sim/BUILD.bazel",
         "gpu/src/*.rs",
@@ -315,6 +318,174 @@ def do_style(build_dir: str) -> None:
             "-o", bin_gpu, "-l", "vulkan",
         ])
     print("  clippy-driver (-D warnings, correctness + suspicious): OK")
+
+
+# The map gives the directory of each AnTT library in the Rattle toolchain source.
+ANTT_MOUNTS = {
+    "RattleAssertions": "rattle/logic/assertions",
+    "RattleDescriptions": "rattle/logic/descriptions",
+    "RattleGenerated": "rattle/logic/generated",
+    "RattleIeee": "rattle/logic/semantics/ieee",
+    "RattleIntegers": "rattle/logic/semantics/integers",
+    "RattleLanguage": "rattle/logic/semantics/language",
+    "RattleOwnership": "rattle/logic/ownership",
+    "RattleSpecs": "rattle/logic/specs",
+    "RattleTriples": "rattle/logic/triples",
+    "RattleTypes": "rattle/logic/types",
+    "native": "antt/lib/native",
+    "std": "antt/lib",
+}
+
+# The Rattle compiler makes these two modules. The `antt` check uses the model files as replacements.
+ANTT_TYPES_MODEL = "scripts/antt_models/types.antt"
+ANTT_GIVEN_MODEL = "scripts/antt_models/given.antt"
+
+
+def find_antt(rattle_src: str | None = None) -> str | None:
+    """Give the `antt` binary from `ANTT_BIN`, from `PATH` or from the toolchain source directory, or `None`.
+
+    The toolchain script `rattle/bootstrap.sh` puts the binary in `rattle/build/cargo/release/antt`
+    in the toolchain source directory.
+    """
+    env_bin = os.environ.get("ANTT_BIN")
+    if env_bin:
+        if not (os.path.isfile(env_bin) and os.access(env_bin, os.X_OK)):
+            raise RuntimeError(f"ANTT_BIN={env_bin} is not an executable file")
+        return os.path.abspath(env_bin)
+    on_path = shutil.which("antt")
+    if on_path or rattle_src is None:
+        return on_path
+    built = os.path.join(rattle_src, "rattle", "build", "cargo", "release", "antt")
+    if os.path.isfile(built) and os.access(built, os.X_OK):
+        return built
+    return None
+
+
+def find_rattle_source() -> str | None:
+    """Give the directory of the Rattle toolchain source from `RATTLE_SRC` or from `../rattle`, or `None`."""
+    env_src = os.environ.get("RATTLE_SRC")
+    cand = env_src or os.path.join(os.path.dirname(ROOT), "rattle")
+    needed = [os.path.join(cand, "rattle", "library", "core", "specs", "Lib.antt")]
+    needed += [os.path.join(cand, rel, "antt-project.json") for rel in ANTT_MOUNTS.values()]
+    if all(os.path.isfile(p) for p in needed):
+        return os.path.abspath(cand)
+    if env_src:
+        raise RuntimeError(f"RATTLE_SRC={env_src} is not a Rattle toolchain source directory")
+    return None
+
+
+def stage_antt_library(lib_dir: str, rattle_src: str) -> dict[str, str]:
+    """Write a scratch AnTT library with the name `Rattle`.
+
+    The function gives a map from each scratch path to the path of the source file in the
+    code tree. The module paths agree with the paths that the Rattle compiler uses:
+    `md/specs` is `Rattle.md.specs`, `md/proofs/Lib.antt` is `Rattle.md.crate.proofs`, and
+    `md/proofs/Invariants.antt` is `Rattle.md.crate.invariants`. The loop invariants use the
+    `Rattle.md.crate.given` module. When the model of this module is not available, the function
+    does not include the loop invariants.
+    """
+    has_given = os.path.isfile(os.path.join(ROOT, ANTT_GIVEN_MODEL))
+    src = os.path.join(lib_dir, "src")
+    os.makedirs(os.path.join(src, "core"))
+
+    project = {
+        "name": "Rattle",
+        "mounts": {name: os.path.join(rattle_src, rel) for name, rel in ANTT_MOUNTS.items()},
+        "native-extensions": ["nat", "char", "string"],
+    }
+    with open(os.path.join(lib_dir, "antt-project.json"), "w", encoding="utf-8") as f:
+        json.dump(project, f, indent=2)
+
+    # The `Rattle.core.specs` modules come from the Rattle toolchain source.
+    shutil.copytree(
+        os.path.join(rattle_src, "rattle", "library", "core", "specs"),
+        os.path.join(src, "core", "specs"),
+    )
+
+    path_map: dict[str, str] = {}
+
+    def place(repo_rel: str, scratch_rel: str) -> None:
+        dst = os.path.join(src, scratch_rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(ROOT, repo_rel), dst)
+        path_map[os.path.join("src", scratch_rel)] = repo_rel
+
+    specs_dir = os.path.join(ROOT, "md", "specs")
+    for path in sorted(glob.glob(os.path.join(specs_dir, "**", "*.antt"), recursive=True)):
+        rel = os.path.relpath(path, specs_dir)
+        place(os.path.join("md", "specs", rel), os.path.join("md", "specs", rel))
+
+    proofs_dir = os.path.join(ROOT, "md", "proofs")
+    for path in sorted(glob.glob(os.path.join(proofs_dir, "**", "*.antt"), recursive=True)):
+        rel = os.path.relpath(path, proofs_dir)
+        if rel != "Invariants.antt":
+            place(os.path.join("md", "proofs", rel), os.path.join("md", "crate", "proofs", rel))
+        elif has_given:
+            place(os.path.join("md", "proofs", rel), os.path.join("md", "crate", "invariants.antt"))
+
+    place(ANTT_TYPES_MODEL, os.path.join("md", "types.antt"))
+    if has_given:
+        place(ANTT_GIVEN_MODEL, os.path.join("md", "crate", "given.antt"))
+
+    # The `Lib.antt` file of a directory is the module of that directory.
+    glue = {
+        "Lib.antt": "pub mod core\npub mod md\n",
+        os.path.join("core", "Lib.antt"): "pub mod specs\n",
+        os.path.join("md", "Lib.antt"): "pub mod specs\npub mod types\npub mod crate\n",
+        os.path.join("md", "crate", "Lib.antt"): "pub mod proofs\n" + ("pub mod invariants\npub mod given\n" if has_given else ""),
+    }
+    for rel, text in glue.items():
+        with open(os.path.join(src, rel), "w", encoding="utf-8") as f:
+            f.write(text)
+    return path_map
+
+
+def do_antt(build_dir: str) -> None:
+    print("\n=== [ANTT] antt check of md/specs and md/proofs with models of the compiler modules ===", flush=True)
+    rattle_src = find_rattle_source()
+    if rattle_src is None:
+        print("  SKIPPED: Rattle toolchain source not found. Set `RATTLE_SRC` (default: `../rattle`).")
+        return
+    antt = find_antt(rattle_src)
+    if antt is None:
+        print("  SKIPPED: `antt` binary not found. Set `ANTT_BIN`, add `antt` to `PATH`, or run `rattle/bootstrap.sh` of the toolchain.")
+        return
+    print(f"  antt: {antt}", flush=True)
+
+    lib_dir = os.path.join(build_dir, "antt_library")
+    path_map = stage_antt_library(lib_dir, rattle_src)
+    if ANTT_GIVEN_MODEL not in path_map.values():
+        print(f"  NOTE: `{ANTT_GIVEN_MODEL}` not found. The check does not include `md/proofs/Invariants.antt`.")
+
+    # The `--no-cache` flag makes `antt` examine all modules again. The result does not use a cache.
+    cmd = [antt, "check", "--no-cache", "-j", "2", os.path.join("src", "md")]
+    print(f"  $ {' '.join(cmd)}", flush=True)
+    res = subprocess.run(
+        cmd,
+        cwd=lib_dir,
+        env=dict(os.environ, TERM="dumb"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    out = res.stdout
+    for scratch in sorted(path_map, key=len, reverse=True):
+        out = out.replace(scratch, path_map[scratch])
+    repo_paths = tuple(path_map.values())
+    # The regex finds the lines for scratch files and toolchain files that have no error.
+    no_error = re.compile(r"src/\S+: (\d+ declaration\(s\) admitted, 0 rejected, 0 with holes$|warning: )")
+    for line in out.splitlines():
+        # When `antt` finds no error, the script shows only the lines for the files of the code tree.
+        if line.startswith(repo_paths) or line.startswith("antt-project.json:"):
+            print(f"    {line}")
+        elif res.returncode != 0 and not no_error.match(line):
+            print(f"    {line}")
+    sys.stdout.flush()
+    if res.returncode != 0:
+        print(f"  ERROR: `antt check` gave exit status {res.returncode}", file=sys.stderr)
+        sys.exit(1)
+    print("  antt check of specs and proofs with models of the compiler modules: OK")
+    print("  NOTE: This check does not prove the contracts. Only the Rattle compiler can prove the contracts.")
 
 
 def do_typecheck(build_dir: str) -> tuple[str, str]:
@@ -923,7 +1094,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="CI checks for rattle-md")
     parser.add_argument(
         "--check",
-        choices=["style", "typecheck", "consistency", "test", "energy", "all"],
+        choices=["style", "antt", "typecheck", "consistency", "test", "energy", "all"],
         default="all",
     )
     args = parser.parse_args()
@@ -933,6 +1104,8 @@ def main() -> None:
         md_sim = None
         if args.check in ("style", "all"):
             do_style(build_dir)
+        if args.check in ("antt", "all"):
+            do_antt(build_dir)
         if args.check in ("typecheck", "all"):
             _, md_sim = do_typecheck(build_dir)
         if args.check in ("consistency", "all"):

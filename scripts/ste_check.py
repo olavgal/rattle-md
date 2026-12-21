@@ -443,7 +443,7 @@ def collect_units(hyphen_map: list[tuple[re.Pattern[str], str]], include_inline:
         for p in sorted(glob.glob(str(ROOT / pat))):
             units.extend(extract_python(Path(p), hyphen_map, include_inline))
 
-    for pat in ["md/specs/*.antt", "md/proofs/*.antt"]:
+    for pat in ["md/specs/*.antt", "md/proofs/*.antt", "scripts/antt_models/*.antt"]:
         for p in sorted(glob.glob(str(ROOT / pat))):
             units.extend(extract_antt_comments(Path(p), hyphen_map, include_inline))
 
