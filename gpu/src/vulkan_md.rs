@@ -553,7 +553,18 @@ impl VulkanMdSystem {
 
         let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
         let (q_o, q_h) = if use_water_mol {
-            (sys.charges()[0] as f32, sys.charges()[1] as f32)
+            // The water kernel uses one oxygen charge and one hydrogen charge for all molecules.
+            // A system with other charges gives an error, not incorrect forces.
+            let q = sys.charges();
+            if let Some(i) = (0..q.len()).find(|&i| q[i] != q[if i % 3 == 0 { 0 } else { 1 }]) {
+                return Err(format!(
+                    "the GPU water kernel needs the same charges in all molecules: atom {i} has {} e, atom {} has {} e",
+                    q[i],
+                    if i % 3 == 0 { 0 } else { 1 },
+                    q[if i % 3 == 0 { 0 } else { 1 }]
+                ));
+            }
+            (q[0] as f32, q[1] as f32)
         } else {
             (0.0, 0.0)
         };

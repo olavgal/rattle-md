@@ -7,7 +7,7 @@ The script does six checks:
 2. `antt`: Examine `md/specs` and `md/proofs` with the `antt` binary. The script does not do this check when the `antt` binary or the Rattle toolchain source is not available.
 3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all 14 SPIR-V shaders.
 4. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
-5. `test`: Operate the 19 unit tests in the `md` crate.
+5. `test`: Operate all unit tests in the `md` crate.
 6. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
 """
 

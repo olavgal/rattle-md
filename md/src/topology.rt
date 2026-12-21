@@ -860,6 +860,44 @@ impl WaterModel {
     }
 }
 
+/// Selects the atom charges of a water simulation. `model_q` has the charges of the water model.
+/// `state_q` has the charges of the state file, or `None` when all of these charges are zero.
+///
+/// - Without `use_state`, the result is `model_q`. If a charge in `state_q` and `model_q` has a
+///   difference of more than `1e-6 e`, the result is an error. Then the state file is for a different model.
+/// - With `use_state`, the result is `state_q`. A state file without charges gives an error.
+///
+/// `md_sim` and `md_gpu` use this function. Thus `md_sim` and `md_gpu` simulate the same system.
+pub fn select_water_charges(model_q: Vec<f64>, state_q: Option<Vec<f64>>, use_state: bool) -> Result<Vec<f64>, String> {
+    match (state_q, use_state) {
+        (Some(q), true) => {
+            if q.len() != model_q.len() {
+                return Err(format!("the state file has {} charges, the model {}", q.len(), model_q.len()));
+            }
+            Ok(q)
+        }
+        (None, true) => Err("--state-charges: the state file has no charges".to_string()),
+        (None, false) => Ok(model_q),
+        (Some(q), false) => {
+            let mut i = 0;
+            while i < q.len().min(model_q.len()) {
+                if (q[i] - model_q[i]).abs() > 1.0e-6 {
+                    return Err(format!(
+                        "atom {i}: the state file gives the charge {} e, the water model {} e. \
+                         Use the correct model, or --state-charges to use the charges of the file",
+                        q[i], model_q[i]
+                    ));
+                }
+                i += 1;
+            }
+            if q.len() != model_q.len() {
+                return Err(format!("the state file has {} charges, the model {}", q.len(), model_q.len()));
+            }
+            Ok(model_q)
+        }
+    }
+}
+
 /// Makes a cubic lattice of `n_side^3` water molecules with random orientations at density
 /// `density_g_cm3` (for example, `0.997 g/cm^3`). This function sets thermal Boltzmann
 /// velocities at `temp_k` kelvin and gives `(box_len_nm, positions, velocities, charges, topology)`.
@@ -1109,5 +1147,19 @@ mod tests {
             let p_after = vo_n * s.m_o + (vh1_n + vh2_n) * s.m_h;
             assert!((p_after - p_before).norm() < 1.0e-13);
         }
+    }
+
+    /// Without `use_state`, the charges of a state file must agree with the water model.
+    #[test]
+    fn water_charges_of_a_state_file_must_agree_with_the_model() {
+        let (_, model_q) = WaterModel::from_name("spce").unwrap().build_topology(2, 0.9);
+        assert_eq!(select_water_charges(model_q.clone(), None, false).unwrap(), model_q);
+        assert_eq!(select_water_charges(model_q.clone(), Some(model_q.clone()), false).unwrap(), model_q);
+        let mut other_q = model_q.clone();
+        other_q[3] *= 1.1;
+        assert!(select_water_charges(model_q.clone(), Some(other_q.clone()), false).is_err());
+        assert_eq!(select_water_charges(model_q.clone(), Some(other_q.clone()), true).unwrap(), other_q);
+        assert!(select_water_charges(model_q.clone(), None, true).is_err());
+        assert!(select_water_charges(model_q.clone(), Some(model_q[..3].to_vec()), false).is_err());
     }
 }

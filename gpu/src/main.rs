@@ -2,7 +2,7 @@
 
 use md::{
     DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics, System, Vec3, WaterModel,
-    alternating_charges,
+    alternating_charges, select_water_charges,
 };
 use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
@@ -42,6 +42,7 @@ struct Config {
     gpu_index: Option<usize>,
     validate: bool,
     profile: bool,
+    state_charges: bool,
 }
 
 impl Config {
@@ -79,11 +80,16 @@ impl Config {
             gpu_index: None,
             validate: false,
             profile: false,
+            state_charges: false,
         }
     }
 }
 
-fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Vec<f64>), String> {
+fn load_state_file(
+    path: &str,
+    dt_override: Option<f64>,
+    scalar_forces: bool,
+) -> Result<(System, Vec<f64>), String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().ok_or("empty state file")?;
@@ -128,7 +134,11 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Vec<
     if pos.len() != n {
         return Err(format!("expected {n} atoms, got {}", pos.len()));
     }
-    let sys = System::from_state(pos, vel, params);
+    let sys = if scalar_forces {
+        System::from_state(pos, vel, params)
+    } else {
+        System::from_state_without_forces(pos, vel, params)
+    };
     Ok((sys, charges))
 }
 
@@ -145,6 +155,11 @@ fn parse_args() -> Result<Config, String> {
         }
         if flag == "--profile" {
             cfg.profile = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--state-charges" {
+            cfg.state_charges = true;
             i += 1;
             continue;
         }
@@ -259,8 +274,12 @@ fn main() {
     };
 
     let dt_override = if cfg.dt_set { Some(cfg.dt) } else { None };
+    // The GPU calculates all forces. The scalar system calculates forces only for the CPU equilibration
+    // (`--equil`). Without equilibration, the scalar system does not calculate forces and does not
+    // assemble its neighbor list. This decreases the maximum memory of `md_gpu`.
+    let scalar_forces = cfg.equil_steps > 0;
     let (mut system, loaded_charges) = match &cfg.load_state {
-        Some(path) => load_state_file(path, dt_override).unwrap_or_else(|e| {
+        Some(path) => load_state_file(path, dt_override, scalar_forces).unwrap_or_else(|e| {
             eprintln!("failed to load state '{path}': {e}");
             std::process::exit(1);
         }),
@@ -305,16 +324,28 @@ fn main() {
         }
         if system.topology().is_none() {
             let (topo, q_def) = model.build_topology(system.len() / 3, p.cutoff);
-            let q = if loaded_charges.iter().any(|&v| v != 0.0) {
-                loaded_charges
+            let q_state = if loaded_charges.iter().any(|&v| v != 0.0) {
+                Some(loaded_charges)
             } else {
-                q_def
+                None
             };
-            system.set_topology_and_pme(topo, q, pme);
+            let q = select_water_charges(q_def, q_state, cfg.state_charges).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if scalar_forces {
+                system.set_topology_and_pme(topo, q, pme);
+            } else {
+                system.install_topology_and_pme(topo, q, pme);
+            }
         } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() {
             let q = system.charges().to_vec();
             let topo = system.topology().unwrap().clone();
-            system.set_topology_and_pme(topo, q, pme);
+            if scalar_forces {
+                system.set_topology_and_pme(topo, q, pme);
+            } else {
+                system.install_topology_and_pme(topo, q, pme);
+            }
         }
     } else {
         let has_loaded_q = loaded_charges.iter().any(|&q| q != 0.0);
@@ -332,7 +363,11 @@ fn main() {
             if let Some(g) = cfg.pme_grid {
                 pme = PmeParams::new(pme.alpha, g, cfg.coulomb_const);
             }
-            system.set_charges_and_pme(q, pme);
+            if scalar_forces {
+                system.set_charges_and_pme(q, pme);
+            } else {
+                system.install_charges_and_pme(q, pme);
+            }
         }
     }
 
@@ -409,15 +444,22 @@ fn main() {
     }
     let t_start = Instant::now();
     let mut done = 0usize;
-    let mut m_last = m0;
     let mut max_abs_de = 0.0_f64;
+    // The GPU gives the metrics at the end of each chunk. The summary gives the means of these samples.
+    let mut sums = [0.0_f64; 4];
+    let mut n_samples = 0_usize;
     while done < cfg.prod_steps {
         let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-        m_last = gpu.run_nve(chunk).unwrap_or_else(|e| {
+        let m_last = gpu.run_nve(chunk).unwrap_or_else(|e| {
             eprintln!("Vulkan GPU run_nve failed: {e}");
             std::process::exit(1);
         });
         done += chunk;
+        sums[0] += m_last.kinetic_energy;
+        sums[1] += m_last.potential_energy;
+        sums[2] += m_last.temperature;
+        sums[3] += m_last.pressure;
+        n_samples += 1;
         let de = (m_last.total_energy - e0).abs();
         if de > max_abs_de {
             max_abs_de = de;
@@ -459,12 +501,13 @@ fn main() {
         let rel_drift = max_abs_de / e0.abs().max(1.0);
         println!();
         println!(
-            "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+            "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
             cfg.prod_steps,
-            m_last.kinetic_energy,
-            m_last.potential_energy,
-            m_last.temperature,
-            m_last.pressure,
+            n_samples,
+            sums[0] / n_samples as f64,
+            sums[1] / n_samples as f64,
+            sums[2] / n_samples as f64,
+            sums[3] / n_samples as f64,
             rel_drift,
             gpu.total_momentum().norm(),
             elapsed_s,

@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use md::{
-    alternating_charges, ClusterSystemF32, ClusterSystemF64, Integrator, WaterModel, DEFAULT_PME_RTOL,
+    alternating_charges, select_water_charges, ClusterSystemF32, ClusterSystemF64, Integrator, WaterModel, DEFAULT_PME_RTOL,
     DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
     System, Vec3, TWO_STAGE_MIN_ERROR_LAMBDA,
 };
@@ -45,6 +45,7 @@ struct Config {
     xyz_every: usize,
     load_state: Option<String>,
     dump_state: Option<String>,
+    state_charges: bool,
     dump_final: Option<String>,
     skin: f64,
     skin_set: bool,
@@ -89,6 +90,7 @@ impl Config {
             xyz_every: 50,
             load_state: None,
             dump_state: None,
+            state_charges: false,
             dump_final: None,
             skin: md::DEFAULT_SKIN,
             skin_set: false,
@@ -130,6 +132,8 @@ fn usage() {
     eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
     eprintln!("  --xyz-every K     Write XYZ frame every K production steps (default: 50)");
     eprintln!("  --load-state PATH Load initial phase-space state instead of building a lattice");
+    eprintln!("  --state-charges   Water: use the charges of the state file (default: the charges of the model;");
+    eprintln!("                    a state file with other charges is an error)");
     eprintln!("  --dump-state PATH Dump state after equilibration (before NVE production)");
     eprintln!("  --dump-final PATH Dump state after NVE production");
     eprintln!("  --engine KIND     Force engine: nlist | all-pairs | cluster-f32 | cluster-f64");
@@ -162,6 +166,11 @@ fn parse_args() -> Result<Config, String> {
         }
         if flag == "--no-nlist" {
             cfg.engine = EngineKind::AllPairs;
+            i += 1;
+            continue;
+        }
+        if flag == "--state-charges" {
+            cfg.state_charges = true;
             i += 1;
             continue;
         }
@@ -536,11 +545,11 @@ fn main() {
                 eprintln!("loaded state has N={} atoms, not divisible by 3 for 3-site water", system.len());
                 std::process::exit(1);
             }
-            let (topo, q_vec) = model.build_topology(system.len() / 3, p.cutoff);
-            if q_vec.len() != system.len() {
-                eprintln!("water topology charge count mismatch");
+            let (topo, q_model) = model.build_topology(system.len() / 3, p.cutoff);
+            let q_vec = select_water_charges(q_model, loaded_charges.clone(), cfg.state_charges).unwrap_or_else(|err| {
+                eprintln!("error: {err}");
                 std::process::exit(1);
-            }
+            });
             if scalar_forces {
                 system.set_topology_and_pme(topo, q_vec, pme);
             } else {
@@ -679,14 +688,21 @@ fn main() {
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
-            let mut m_last = m0_c;
             let mut max_abs_de = 0.0_f64;
+            // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
+            let mut sums = [0.0_f64; 4];
+            let mut n_samples = 0_usize;
             while done < cfg.prod_steps {
                 let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-                m_last = cl.run_nve_parallel(chunk, cfg.threads);
+                let m_last = cl.run_nve_parallel(chunk, cfg.threads);
                 done += chunk;
                 let de = (m_last.total_energy - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
+                sums[0] += m_last.kinetic_energy;
+                sums[1] += m_last.potential_energy;
+                sums[2] += m_last.temperature;
+                sums[3] += m_last.pressure;
+                n_samples += 1;
                 print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm());
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
@@ -695,12 +711,13 @@ fn main() {
                 let rel_drift = max_abs_de / e0.abs().max(1.0);
                 println!();
                 println!(
-                    "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+                    "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
                     cfg.prod_steps,
-                    m_last.kinetic_energy,
-                    m_last.potential_energy,
-                    m_last.temperature,
-                    m_last.pressure,
+                    n_samples,
+                    sums[0] / n_samples as f64,
+                    sums[1] / n_samples as f64,
+                    sums[2] / n_samples as f64,
+                    sums[3] / n_samples as f64,
                     rel_drift,
                     cl.total_momentum().norm(),
                     elapsed_s,
@@ -731,14 +748,21 @@ fn main() {
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
-            let mut m_last = m0_c;
             let mut max_abs_de = 0.0_f64;
+            // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
+            let mut sums = [0.0_f64; 4];
+            let mut n_samples = 0_usize;
             while done < cfg.prod_steps {
                 let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-                m_last = cl.run_nve_parallel(chunk, cfg.threads);
+                let m_last = cl.run_nve_parallel(chunk, cfg.threads);
                 done += chunk;
                 let de = (m_last.total_energy - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
+                sums[0] += m_last.kinetic_energy;
+                sums[1] += m_last.potential_energy;
+                sums[2] += m_last.temperature;
+                sums[3] += m_last.pressure;
+                n_samples += 1;
                 print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm());
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
@@ -747,12 +771,13 @@ fn main() {
                 let rel_drift = max_abs_de / e0.abs().max(1.0);
                 println!();
                 println!(
-                    "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+                    "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
                     cfg.prod_steps,
-                    m_last.kinetic_energy,
-                    m_last.potential_energy,
-                    m_last.temperature,
-                    m_last.pressure,
+                    n_samples,
+                    sums[0] / n_samples as f64,
+                    sums[1] / n_samples as f64,
+                    sums[2] / n_samples as f64,
+                    sums[3] / n_samples as f64,
                     rel_drift,
                     cl.total_momentum().norm(),
                     elapsed_s,
