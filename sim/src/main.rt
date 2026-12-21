@@ -344,7 +344,11 @@ fn dump_state_file(path: &str, system: &mut System) -> Result<(), String> {
     Ok(())
 }
 
-fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Option<Vec<f64>>), String> {
+fn load_state_file(
+    path: &str,
+    dt_override: Option<f64>,
+    scalar_forces: bool,
+) -> Result<(System, Option<Vec<f64>>), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
     let mut lines = text.lines();
     let header = lines.next().ok_or_else(|| "empty state file".to_string())?;
@@ -401,8 +405,13 @@ fn load_state_file(path: &str, dt_override: Option<f64>) -> Result<(System, Opti
     if positions.len() != n || velocities.len() != n {
         return Err(format!("expected {n} atoms, got {}", positions.len()));
     }
+    let system = if scalar_forces {
+        System::from_state(positions, velocities, params)
+    } else {
+        System::from_state_without_forces(positions, velocities, params)
+    };
     Ok((
-        System::from_state(positions, velocities, params),
+        system,
         if any_nonzero_q { Some(charges) } else { None },
     ))
 }
@@ -464,8 +473,15 @@ fn main() {
     };
 
     let dt_override = if cfg.dt_set { Some(cfg.dt) } else { None };
+    // The scalar engine calculates forces only for equilibration, for `--dump-state`, and for the
+    // `nlist` and `all-pairs` engines. In all other simulations a cluster engine calculates all forces.
+    // Then the scalar system does not calculate forces and does not assemble its neighbor list.
+    // This decreases the maximum memory of `md_sim`.
+    let scalar_forces = !matches!(cfg.engine, EngineKind::ClusterF32 | EngineKind::ClusterF64)
+        || cfg.equil_steps > 0
+        || cfg.dump_state.is_some();
     let (mut system, loaded_charges) = match &cfg.load_state {
-        Some(path) => match load_state_file(path, dt_override) {
+        Some(path) => match load_state_file(path, dt_override, scalar_forces) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("failed to load state '{path}': {err}");
@@ -525,7 +541,11 @@ fn main() {
                 eprintln!("water topology charge count mismatch");
                 std::process::exit(1);
             }
-            system.set_topology_and_pme(topo, q_vec, pme);
+            if scalar_forces {
+                system.set_topology_and_pme(topo, q_vec, pme);
+            } else {
+                system.install_topology_and_pme(topo, q_vec, pme);
+            }
         } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() || cfg.coulomb_const_set {
             let topo = system.topology().cloned().unwrap();
             let q_vec = system.charges().to_vec();
@@ -533,8 +553,12 @@ fn main() {
                 eprintln!("charge vector length mismatch");
                 std::process::exit(1);
             }
-            system.set_topology_and_pme(topo, q_vec, pme);
-        } else {
+            if scalar_forces {
+                system.set_topology_and_pme(topo, q_vec, pme);
+            } else {
+                system.install_topology_and_pme(topo, q_vec, pme);
+            }
+        } else if scalar_forces {
             let _ = system.compute_forces();
         }
     } else {
@@ -558,8 +582,12 @@ fn main() {
             if let Some(k) = cfg.pme_grid {
                 pme = PmeParams::new(pme.alpha, k, cfg.coulomb_const);
             }
-            system.set_charges_and_pme(q_vec, pme);
-        } else {
+            if scalar_forces {
+                system.set_charges_and_pme(q_vec, pme);
+            } else {
+                system.install_charges_and_pme(q_vec, pme);
+            }
+        } else if scalar_forces {
             let _ = system.compute_forces();
         }
     }
@@ -592,7 +620,7 @@ fn main() {
             p.cutoff,
             p.dt,
             pme_desc,
-            describe_forces(&system),
+            describe_forces(&system, scalar_forces),
         );
         println!(
             "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
@@ -605,7 +633,7 @@ fn main() {
             p.box_len,
             p.cutoff,
             p.dt,
-            describe_forces(&system),
+            describe_forces(&system, scalar_forces),
         );
         println!(
             "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
@@ -824,7 +852,10 @@ fn main() {
     }
 }
 
-fn describe_forces(system: &System) -> String {
+fn describe_forces(system: &System, scalar_forces: bool) -> String {
+    if !scalar_forces {
+        return "forces from the cluster engine only (no scalar neighbor list)".to_string();
+    }
     match system.neighbor_list() {
         Some(nl) => {
             let grid = if nl.cells_per_side() >= 3 {

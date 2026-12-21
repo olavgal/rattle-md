@@ -7301,6 +7301,44 @@ mod tests {
 
     #[test]
     #[partial]
+    fn cluster_engines_do_not_need_the_scalar_forces_of_the_set_up() {
+        use crate::topology::WaterModel;
+
+        // `md_sim` makes the scalar system without a force pass when only a cluster engine calculates
+        // forces. The cluster engines must then give the same bits as when the scalar system calculates the start forces.
+        let mut full = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 53).ok().unwrap();
+        for _ in 0..20 {
+            let _ = full.step_velocity_verlet();
+        }
+        let mut bare = System::from_state_without_forces(
+            full.positions().to_vec(),
+            full.velocities().to_vec(),
+            *full.params(),
+        );
+        bare.install_topology_and_pme(
+            full.topology().cloned().unwrap(),
+            full.charges().to_vec(),
+            *full.pme_params().unwrap(),
+        );
+        let nl = bare.neighbor_list().unwrap();
+        assert_eq!(nl.rebuilds(), 0, "the scalar neighbor list must not be assembled");
+        assert!(bare.forces().iter().all(|f| f.x == 0.0 && f.y == 0.0 && f.z == 0.0));
+
+        let mut a32 = ClusterSystemF32::from_system(&full, 0.16, 0.06);
+        let mut b32 = ClusterSystemF32::from_system(&bare, 0.16, 0.06);
+        let mut a64 = ClusterSystemF64::from_system(&full, 0.16, 0.06);
+        let mut b64 = ClusterSystemF64::from_system(&bare, 0.16, 0.06);
+        let same = |x: StepMetrics, y: StepMetrics| {
+            x.kinetic_energy.to_bits() == y.kinetic_energy.to_bits()
+                && x.potential_energy.to_bits() == y.potential_energy.to_bits()
+                && x.pressure.to_bits() == y.pressure.to_bits()
+        };
+        assert!(same(a32.metrics(), b32.metrics()) && same(a32.run_nve(20), b32.run_nve(20)), "cluster-f32");
+        assert!(same(a64.metrics(), b64.metrics()) && same(a64.run_nve(20), b64.run_nve(20)), "cluster-f64");
+    }
+
+    #[test]
+    #[partial]
     fn two_stage_rigid_water_energy_fluctuation_is_smaller_than_velocity_verlet_at_same_cost() {
         use crate::topology::WaterModel;
 

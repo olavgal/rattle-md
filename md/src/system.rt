@@ -189,11 +189,21 @@ impl System {
         requires { length charges ≡ length self.old.positions }
         ensures same_len { length self.new.positions ≡ length self.old.positions }
     {
+        self.install_topology_and_pme(topo, charges, pme);
+        let _ = self.compute_forces();
+    }
+
+    /// `install_topology_and_pme` installs the molecular topology, atom charges, and PME parameters.
+    /// This function does not evaluate forces and does not assemble the neighbor list. Use it when a
+    /// cluster engine calculates all forces.
+    pub fn install_topology_and_pme(&mut self, topo: Topology, charges: Vec<f64>, pme: PmeParams)
+        requires { length charges ≡ length self.old.positions }
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
         self.pme_grid = Some(PmeGridF64::new(self.params.box_len, pme, &charges));
         self.charges = charges;
         self.pme = Some(pme);
         self.topology = Some(topo);
-        let _ = self.compute_forces();
     }
 
     /// `set_charges_and_pme` installs atom charges and PME electrostatics, and evaluates initial forces.
@@ -201,10 +211,19 @@ impl System {
         requires { length charges ≡ length self.old.positions }
         ensures same_len { length self.new.positions ≡ length self.old.positions }
     {
+        self.install_charges_and_pme(charges, pme);
+        let _ = self.compute_forces();
+    }
+
+    /// `install_charges_and_pme` installs atom charges and PME electrostatics. This function does not
+    /// evaluate forces and does not assemble the neighbor list.
+    pub fn install_charges_and_pme(&mut self, charges: Vec<f64>, pme: PmeParams)
+        requires { length charges ≡ length self.old.positions }
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
         self.pme_grid = Some(PmeGridF64::new(self.params.box_len, pme, &charges));
         self.charges = charges;
         self.pme = Some(pme);
-        let _ = self.compute_forces();
     }
 
     /// `neighbor_list` gives the active neighbor list, or `None` when the system evaluates all pairs.
@@ -238,6 +257,22 @@ impl System {
         requires { length velocities ≡ length positions }
         ensures { length result.positions ≡ length positions }
     {
+        let mut system = System::from_state_without_forces(positions, velocities, params);
+        let _ = system.compute_forces();
+        system
+    }
+
+    /// `from_state_without_forces` makes a `System` as `from_state` does, but does not evaluate
+    /// forces. All forces stay at zero, and the neighbor list is not assembled. Use it when a
+    /// cluster engine calculates all forces.
+    pub fn from_state_without_forces(
+        positions: Vec<Vec3>,
+        velocities: Vec<Vec3>,
+        params: SimParams,
+    ) -> System
+        requires { length velocities ≡ length positions }
+        ensures { length result.positions ≡ length positions }
+    {
         let n = positions.len();
         let mut forces = Vec::with_capacity(n);
         let mut charges = Vec::with_capacity(n);
@@ -251,7 +286,7 @@ impl System {
             atom_virial.push(0.0);
             i += 1;
         }
-        let mut system = System {
+        System {
             positions,
             velocities,
             forces,
@@ -264,9 +299,7 @@ impl System {
             pme_grid: None,
             topology: None,
             old_positions: Vec::new(),
-        };
-        let _ = system.compute_forces();
-        system
+        }
     }
 
     /// `water_box` initializes a cubic liquid water box (`n_side^3` molecules and `3 * n_side^3`
