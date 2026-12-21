@@ -10,7 +10,7 @@ All numbers are in [`data.json`](data.json). To make the figures again: `python3
 2. **Speed.** On laptop 1, rattle cluster-f32 is the fastest CPU engine for LJ (249 µs per step on 1 thread, GROMACS 305 µs). For water it has the same speed as GROMACS on 1 thread (1282 and 1249 µs) and is faster on 4 threads (490 and 535 µs). It is 4 to 12 times faster than LAMMPS and the OpenMM CPU platform. The pair kernels and the pair list use 80 to 99 % of the step time.
 3. **Energy drift.**
    - rattle `f64` has no measurable drift for SPC/E: +0.02e-6 ± 0.23e-6 kJ/mol/ps per atom in 3 runs of 2 ns.
-   - rattle `f32` at 2 fs: +0.5e-6 per atom (+1.5 kJ/mol per ns for the box of 3000 atoms). This is 80 times smaller than GROMACS mixed precision (−40e-6, from its single-precision constraint solver) and 100 times smaller than LAMMPS with the default PPPM `ik` (+48e-6).
+   - rattle `f32` at 2 fs: +0.5e-6 per atom (+1.5 kJ/mol per ns for the box of 3000 atoms). This is 80 times smaller than GROMACS mixed precision (−40e-6, from its single-precision constraint solver) and 100 times smaller than LAMMPS with the default PPPM `ik` (+48e-6). GROMACS in double precision has no measurable drift (−0.10e-6 ± 0.08e-6 in 3 runs of 2 ns).
    - This small value is the sum of two defects of the CPU `f32` engine with opposite signs. SETTLE uses a time step (+3.4 kJ/mol per ns) and a box length (−1.8 kJ/mol per ns) that are different from those of the rest of the step. With the two patches the drift is +0.06e-6 ± 0.35e-6 per atom (3 runs of 2 ns), the same as the `f64` engine.
    - The GPU engine had a real drift that grows with time (+3.7e-6 per atom in 10 ns). Two defects cause it. With the wrap and time-step patches the drift is −0.03e-6 ± 0.18e-6 per atom (RTX 5090, 10 ns).
    - At small time steps (0.5 fs) the `f32` engines of rattle heat with +6 to +10 kJ/mol per ns. The cause is the rounding of the positions to `f32` in each step. A test that keeps the positions in `f64` removes 90 % of this heating and 99 % of the energy random walk.
@@ -434,8 +434,11 @@ Drift, first results (more runs continue):
 |---|---|---|---|
 | LJ/cut | HOOMD-blue GPU (double) | 2 × 2000 τ | +1.1e-7 ± 2.8e-7 ε/τ |
 | LJ/cut | GROMACS double, `nstlist` 10, `rlist` 2.8 | 2 × 2000 τ | −7.3e-7 ± 3.0e-7 ε/τ |
+| LJ/cut | GROMACS double, `nstlist` 1, `rlist` 2.8 | 2 × 2000 τ | −2.8e-7 ± 3.4e-7 ε/τ |
+| SPC/E | GROMACS double, `md-vv`, `nstlist` 10, `rlist` 1.05 nm | 3 × 2 ns | −0.10e-6 ± 0.08e-6 kJ/mol/ps |
 
-The GROMACS slope is negative in both runs (z = −2.4). GROMACS mixed also gave a negative value (−2.6e-7 ± 3.6e-7). A possible cause: pairs that come into the cut-off between two list updates (fixed list, no displacement check). A test with `nstlist` 1 runs.
+- SPC/E: GROMACS in double precision has no measurable drift. GROMACS mixed precision with the same settings gives −40e-6 (section "Short runs, all engines"). This confirms that the mixed-precision drift comes from the single-precision constraint solver.
+- LJ: with `nstlist` 10 the slope is negative in both runs (z = −2.4). GROMACS mixed also gave a negative value (−2.6e-7 ± 3.6e-7). A possible cause is pairs that come into the cut-off between two list updates (fixed list, no displacement check). With `nstlist` 1 (a new list at each step) the slope is −2.8e-7 ± 3.4e-7, which agrees with zero. But the difference between the two settings is only 1 standard error. Thus the test does not show that missed pairs cause the negative slope. More runs are necessary to decide.
 
 ## Not complete
 
