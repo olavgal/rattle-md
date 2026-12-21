@@ -27,9 +27,9 @@ STAMP = f"rattle-md {COMMIT}, data of {D['meta']['date']}"
 W = 7.0  # figure width in inches: two journal columns (178 mm)
 INK, INK2, GRID = "#1a1a1a", "#5c5c5c", "#e4e4e4"
 # One fixed colour for each engine. The colour follows the engine in all figures.
-C = {"rattle f32": "#257de0", "rattle f64": "#f47230", "rattle GPU": "#00b894",
-     "GROMACS": "#f2a600", "LAMMPS": "#ee7fac", "OpenMM": "#008a17"}
 VIOLET, RED = "#6a4ce2", "#ec4647"  # categorical slots 7 and 8
+C = {"rattle f32": "#257de0", "rattle f64": "#f47230", "rattle GPU": "#00b894",
+     "GROMACS": "#f2a600", "LAMMPS": "#ee7fac", "OpenMM": "#008a17", "HOOMD-blue": VIOLET, "ESPResSo": RED}
 
 _have = {f.name for f in font_manager.fontManager.ttflist}
 SANS = next((f for f in ("Arial", "Helvetica", "Liberation Sans", "Nimbus Sans") if f in _have), "DejaVu Sans")
@@ -57,10 +57,11 @@ SYSTEMS = (("LJ", "LJ, 4000 atoms"), ("SPC/E", "SPC/E, 1000 molecules"), ("SPC/F
 
 def key_of(label):
     low = label.lower()
-    if "gromacs" in low: return "GROMACS"
-    if "lammps" in low: return "LAMMPS"
-    if "openmm" in low: return "OpenMM"
-    if "gpu" in low: return "rattle GPU"
+    for word, key in (("hoomd", "HOOMD-blue"), ("espresso", "ESPResSo"), ("gromacs", "GROMACS"), ("lammps", "LAMMPS"),
+                      ("openmm", "OpenMM")):
+        if word in low:
+            return key
+    if "gpu" in low or "vulkan" in low: return "rattle GPU"
     if "f64" in low: return "rattle f64"
     return "rattle f32"
 
@@ -132,10 +133,11 @@ def off_scale(ax, y, v, lim, color):
             mew=0.5, clip_on=False, zorder=4)
 
 
-# ---- speed of the engines on laptop 1 (numbers of the repository README) ------------------------------------
-S = D["speed_readme_laptop1"]
+# ---- speed of the engines on the Core Ultra 7 258V (numbers of the repository README) ------------------------------
+S = D["speed_core_ultra_7_258v"]
 ENG = [("rattle cluster-f32", "rattle f32", "rattle cluster-f32 (CPU)"), ("rattle Vulkan GPU", "rattle GPU", "rattle Vulkan (Arc 140V GPU)"),
-       ("GROMACS", "GROMACS", "GROMACS 2026.3"), ("LAMMPS", "LAMMPS", "LAMMPS 2025"), ("OpenMM", "OpenMM", "OpenMM 8.6.1 (CPU)")]
+       ("GROMACS", "GROMACS", "GROMACS 2026.3, mixed"), ("LAMMPS", "LAMMPS", "LAMMPS 2025, double"),
+       ("OpenMM", "OpenMM", "OpenMM 8.6.1, CPU")]
 fig, axes = plt.subplots(1, 3, figsize=(W, 1.7), sharey=True, layout="constrained")
 y = list(range(len(ENG)))[::-1]
 for ax, letter, (bench, name) in zip(axes, "abc", SYSTEMS):
@@ -144,33 +146,43 @@ for ax, letter, (bench, name) in zip(axes, "abc", SYSTEMS):
     title(ax, letter, name)
     ax.set_xlabel(US)
 axes[0].set_yticks(y, [lab for _, _, lab in ENG])
-save(fig, "speed_engines_laptop", "Time per MD step of the engines on laptop 1")
+save(fig, "speed_core_ultra_7_258v", "Time per MD step of the engines, Core Ultra 7 258V and Arc 140V")
 
-# ---- rattle speed on laptop 2 and the desktop -------------------------------------------------------------------
-R = D["speed_rattle"]
-MACH = (("laptop-2", "Laptop 2", "RTX 5090"), ("desktop", "Desktop", "RTX 3060 Ti"))
-fig, axes = plt.subplots(1, 3, figsize=(W, 2.45), sharey=True, layout="constrained")
-for ax, letter, (bench, name) in zip(axes, "abc", SYSTEMS):
-    ys, vals, cols, ticks, labels, yy = [], [], [], [], [], 0
-    for mach, head, gpu in MACH:
-        ticks.append(yy); labels.append(head); yy -= 1
-        for cfg, v in R[mach][bench].items():
-            ys.append(yy); vals.append(v); cols.append(C["rattle GPU"] if cfg == "GPU" else C["rattle f32"])
-            ticks.append(yy); labels.append(f"GPU ({gpu})" if cfg == "GPU" else cfg); yy -= 1
-    bars(ax, ys, vals, cols)
-    ax.set_ylim(min(ys) - 0.6, 0.6)
-    title(ax, letter, name)
-    ax.set_xlabel(US)
-axes[0].set_yticks(ticks, labels)
-for t in axes[0].get_yticklabels():
-    if t.get_text() in ("Laptop 2", "Desktop"):
-        t.set_fontweight("bold")
-fig.legend(handles=[Patch(color=C["rattle f32"], label="rattle cluster-f32 (CPU)"), Patch(color=C["rattle GPU"], label="rattle Vulkan (GPU)")],
-           loc="outside upper right", ncols=2, handlelength=1.0)
-save(fig, "speed_rattle_machines", "Time per MD step of rattle on laptop 2 and the desktop")
+# ---- speed of the engines on the Core i5-12600K and the RTX 3060 Ti ---------------------------------------------------
+SP = D.get("speed_core_i5_12600k")
+if SP:
+    U = SP["us_per_step"]
+    ROWS = (("rattle cluster-f32", "rattle cluster-f32", "rattle f32"), ("rattle cluster-f64", "rattle cluster-f64", "rattle f64"),
+            ("GROMACS double", "GROMACS 2026.3, double", "GROMACS"), ("ESPResSo", "ESPResSo 5.0.2", "ESPResSo"),
+            ("HOOMD-blue CPU", "HOOMD-blue 7.2.2, CPU", "HOOMD-blue"), ("rattle Vulkan GPU", "rattle Vulkan, RTX 3060 Ti", "rattle GPU"),
+            ("HOOMD-blue GPU", "HOOMD-blue 7.2.2, RTX 3060 Ti", "HOOMD-blue"))
+    MK = (("1", "o", "1 thread"), ("4", "s", "4 threads"), ("6", "D", "6 threads"), ("0", "^", "GPU"))
+    fig, axes = plt.subplots(1, 3, figsize=(W, 2.35), sharey=True, layout="constrained")
+    y = list(range(len(ROWS)))[::-1]
+    for ax, letter, (bench, name), bk in zip(axes, "abc", SYSTEMS, ("lj", "spce", "spcfw")):
+        for yi, (eng, _, ck) in zip(y, ROWS):
+            pts = U.get(eng, {}).get(bk, {})
+            if len(pts) > 1:
+                ax.plot([min(pts.values()), max(pts.values())], [yi, yi], color=C[ck], lw=0.8, zorder=2)
+            for t, mk, _ in MK:
+                if t in pts:
+                    ax.plot([pts[t]], [yi], marker=mk, ls="none", color=C[ck], mec="white", mew=0.5, ms=4.6, zorder=3)
+        ax.set_xscale("log")
+        ax.set_xlim(15, 3e5)
+        ax.set_xticks([100, 1000, 10000, 100000], ["100", "1000", "10$^4$", "10$^5$"])
+        ax.grid(axis="x", which="major", color=GRID, lw=0.5)
+        ax.set_axisbelow(True)
+        ax.set_ylim(-0.7, len(ROWS) - 0.3)
+        rows_axis(ax)
+        title(ax, letter, name)
+        ax.set_xlabel(US)
+    axes[0].set_yticks(y, [lab for _, lab, _ in ROWS])
+    fig.legend(handles=[plt.Line2D([], [], marker=mk, ls="none", color=INK2, mec="white", mew=0.5, ms=4.6, label=lab)
+                        for _, mk, lab in MK], loc="outside upper center", ncols=4)
+    save(fig, "speed_core_i5_12600k", "Time per MD step of the engines, Core i5-12600K and RTX 3060 Ti")
 
-# ---- thread scaling on laptop 2 ---------------------------------------------------------------------------------------
-T = D["thread_scaling_laptop2"]["rows"]
+# ---- thread scaling on the Core Ultra 9 275HX -------------------------------------------------------------------------
+T = D["thread_scaling_core_ultra_9_275hx"]["rows"]
 fig, axes = plt.subplots(1, 2, figsize=(W, 2.3), sharey=True, layout="constrained")
 y = list(range(len(T)))[::-1]
 for ax, letter, idx, name in zip(axes, "ab", (1, 2), ("LJ, 4000 atoms", "SPC/E, 1000 molecules")):
@@ -178,10 +190,10 @@ for ax, letter, idx, name in zip(axes, "ab", (1, 2), ("LJ, 4000 atoms", "SPC/E, 
     title(ax, letter, name)
     ax.set_xlabel(US)
 axes[0].set_yticks(y, [r[0] for r in T])
-save(fig, "thread_scaling", "Thread scaling of rattle cluster-f32 on laptop 2")
+save(fig, "thread_scaling", "Thread scaling of rattle cluster-f32, Core Ultra 9 275HX")
 
 # ---- where the time goes (profile, 1 thread) ------------------------------------------------------------------------------
-PR = D["profile_laptop2_1thread"]
+PR = D["profile_core_ultra_9_275hx_1thread"]
 PCOL = [C["rattle f32"], C["rattle f64"], C["rattle GPU"], C["GROMACS"], C["LAMMPS"], C["OpenMM"]]
 fig, ax = plt.subplots(figsize=(W, 1.55), layout="constrained")
 y = [2, 1, 0]
@@ -201,7 +213,7 @@ ax.set_xlabel("Part of the step time (%)")
 rows_axis(ax)
 fig.legend(handles=[Patch(color=c, label=p[0].upper() + p[1:]) for c, p in zip(PCOL, PR["parts"])], loc="outside lower center",
            ncols=3, handlelength=1.0)
-save(fig, "profile", "Profile of one step of rattle cluster-f32, 1 thread, laptop 2")
+save(fig, "profile", "Profile of one step of rattle cluster-f32, 1 thread, Core Ultra 9 275HX")
 
 # ---- SPC/E drift, short runs of all engines ------------------------------------------------------------------------------
 rows = D["drift_spce"]["rows"]
@@ -231,7 +243,7 @@ for ax, letter, lim, name in zip(axes, "ab", ((-50, 85), (-1.6, 4.8)), ("All eng
     ax.set_xlim(*lim)
     ax.set_ylim(-0.7, len(L) - 0.3)
     title(ax, letter, name)
-    ax.set_xlabel(rf"Energy drift per atom (10$^{{-6}}$ {PER_PS})")
+fig.supxlabel(rf"Energy drift per atom (10$^{{-6}}$ {PER_PS})", fontsize=7.5)
 axes[0].set_yticks(y, [f"{tidy(r[0])}, {tidy(r[2])}" for r in L])
 save(fig, "drift_long_spce", "SPC/E energy drift in long NVE runs, before and after the patches")
 
@@ -316,7 +328,7 @@ ax.set_xlabel(r"Random-walk coefficient $D$ of the total energy (10$^{-3}$ ε$^{
 save(fig, "drift_lj_random_walk", "Random walk of the total energy, Lennard-Jones")
 
 # ---- LJ force agreement ------------------------------------------------------------------------------------------------------
-F = D["forces_lj"]["rows"]
+F = sorted(D["forces_lj"]["rows"], key=lambda r: r[1])
 fig, ax = plt.subplots(figsize=(W, 1.75), layout="constrained")
 y = list(range(len(F)))[::-1]
 for yi, (lab, v) in zip(y, F):
@@ -337,7 +349,7 @@ ax.set_xlabel("Relative rms difference of the forces to LAMMPS (double precision
 save(fig, "forces_lj", "Lennard-Jones forces against LAMMPS double precision")
 
 # ---- peak memory ------------------------------------------------------------------------------------------------------------
-M = D["memory_laptop1"]["rows"]
+M = D["memory_core_ultra_7_258v"]["rows"]
 fig, axes = plt.subplots(1, 2, figsize=(W, 1.9), sharey=True, layout="constrained")
 y = list(range(len(M)))[::-1]
 for ax, letter, idx, name in zip(axes, "ab", (1, 2), ("LJ, 4000 atoms", "SPC/E, 1000 molecules")):
@@ -345,7 +357,7 @@ for ax, letter, idx, name in zip(axes, "ab", (1, 2), ("LJ, 4000 atoms", "SPC/E, 
     title(ax, letter, name)
     ax.set_xlabel("Peak resident memory (MB)")
 axes[0].set_yticks(y, [r[0] for r in M])
-save(fig, "memory", "Peak memory of the process")
+save(fig, "memory", "Peak memory of the process, Core Ultra 7 258V")
 
 # ---- memory against system size -------------------------------------------------------------------------------------------
 M2 = D["memory_scaling"]
@@ -410,3 +422,87 @@ axes[0, 0].set_ylabel(r"Fluctuation (kJ mol$^{-1}$)")
 axes[1, 0].set_ylabel(r"Bias of $U$ (J mol$^{-1}$ per molecule)")
 fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside upper center", ncols=2)
 save(fig, "integrators_water", "Integrators for water at equal cost")
+
+# ---- two-stage integrator in the f32 engine ---------------------------------------------------------------------------------
+TS = D.get("two_stage_f32")
+if TS:
+    TSCH = (("vv", "Velocity Verlet, step h (1 force calculation per step)", C["rattle f32"], "-"),
+            ("ts", r"Two-stage, $\lambda$ = 0.1932, step 2h (2 force calculations per step)", C["rattle f64"], "-"),
+            ("ts6", r"Two-stage, $\lambda$ = 0.1932, step 3h (SPC/E only)", C["rattle f64"], (0, (3, 1.6))))
+    MODEL = (("spce", "SPC/E", "h = 2 fs"), ("fw", "SPC/Fw", "h = 0.5 fs"))
+    fig, axes = plt.subplots(2, 2, figsize=(W, 4.5), layout="constrained")
+    for col, (mk, name, steps) in enumerate(MODEL):
+        blk, zl = TS["trace_block_ps"][name], TS["zoom_ps"][name]
+        a, b = axes[0, col], axes[1, col]
+        common = set.intersection(*[set(TS["zoom"][f"{mk}:{k}"]) for k, _, _, _ in TSCH if f"{mk}:{k}" in TS["zoom"]])
+        st = sorted(common)[0]
+        for key, lab, c, ls in TSCH:
+            if f"{mk}:{key}" not in TS["traces"]:
+                continue
+            for i, (state, tr) in enumerate(sorted(TS["traces"][f"{mk}:{key}"].items())):
+                a.plot([t / 1000 for t in tr["t_ps"]], tr["dE"], color=c, lw=0.7, ls=ls, label=lab if i == 0 else None, zorder=3)
+            z = TS["zoom"][f"{mk}:{key}"][st]
+            b.plot(z["t_ps"], z["dE"], color=c, lw=0.8, ls=ls, zorder=3)
+        for x in (a, b):
+            x.axhline(0, color=INK2, lw=0.6, zorder=1)
+            x.grid(color=GRID, lw=0.5)
+            x.set_axisbelow(True)
+        a.set_xlabel("Time (ns)")
+        b.set_xlabel("Time (ps)")
+        title(a, "ab"[col], f"{name}, {steps}: means of {blk:g} ps, all runs")
+        title(b, "cd"[col], f"{name}, {steps}: first {zl:g} ps of one run, all outputs")
+    for x in axes[:, 0]:
+        x.set_ylabel(r"$E(t) - E(0)$ (kJ mol$^{-1}$)")
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside upper center", ncols=1)
+    save(fig, "two_stage_f32", "Two-stage integrator against velocity Verlet in the f32 engine")
+
+# ---- LJ/cut with potential shift against LJ/spline -------------------------------------------------------------------
+LS = D.get("lj_spline")
+if LS:
+    cv, pot = LS["curves"], LS["potential"]
+    STY = (("LJ/cut", "u_cut", "f_cut", INK2, (0, (4, 2)), "LJ/cut, 2.5 σ, potential shift"),
+           ("LJ/spline", "u_spline", "f_spline", INK, "-", "LJ/spline (Hafskjold et al. 2019), 1.737 σ"))
+    fig, axes = plt.subplots(2, 2, figsize=(W, 3.7), layout="constrained")
+    (a, b), (c, d) = axes
+    r = cv["r"]
+    for key, uk, fk, col, ls, lab in STY:
+        a.plot(r, cv[uk], color=col, ls=ls, lw=1.0, label=lab, zorder=3)
+        b.plot(r, cv[fk], color=col, ls=ls, lw=1.0, zorder=3)
+        c.plot(r, cv[fk], color=col, ls=ls, lw=1.0, zorder=3)
+    rc_cut, rc_spl, rs = pot["LJ/cut"]["r_c"], pot["LJ/spline"]["r_c"], pot["LJ/spline"]["r_s"]
+    for x in (a, b, c):
+        for v in (rs, rc_spl, rc_cut):
+            x.axvline(v, color=GRID, lw=0.6, zorder=1)
+        x.axhline(0, color=INK2, lw=0.6, zorder=1)
+    for v, txt in ((rs, "$r_s$"), (rc_spl, "$r_c$ (spline)"), (rc_cut, "$r_c$ (cut)")):
+        a.text(v, 0.5, txt, ha="center", va="top", fontsize=6.5, color=INK2,
+               bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.8})
+    a.set_xlim(0.95, 2.8)
+    a.set_ylim(-1.15, 0.55)
+    a.set_ylabel(r"$u(r)$ ($\varepsilon$)")
+    b.set_xlim(0.95, 2.8)
+    b.set_ylim(-2.7, 1.0)
+    b.set_ylabel(r"$F(r) = -u'(r)$ ($\varepsilon/\sigma$)")
+    c.set_xlim(2.2, 2.7)
+    c.set_ylim(-0.085, 0.012)
+    c.set_ylabel(r"$F(r)$ ($\varepsilon/\sigma$)")
+    jump = pot["LJ/cut"]["force_at_r_c"]
+    c.annotate(f"LJ/cut: $F$ jumps by {abs(jump):.3f} ε/σ", (rc_cut, jump / 2), xytext=(-8, 0), textcoords="offset points",
+               ha="right", va="center", fontsize=6.5, color=INK2)
+    b.annotate(f"LJ/spline: $F$ continuous,\nslope of $F$ jumps by {pot['LJ/spline']['slope_jump_at_r_c']:.2f} ε/σ$^2$", (rc_spl, 0.0),
+               xytext=(7, 4), textcoords="offset points", ha="left", va="bottom", fontsize=6.5, color=INK2,
+               arrowprops={"arrowstyle": "-", "color": INK2, "lw": 0.5, "shrinkA": 0, "shrinkB": 2})
+    gc, gs = LS["gr"]["LJ/cut"], LS["gr"]["LJ/spline"]
+    assert gc["r"] == gs["r"]
+    d.plot(gc["r"], [b_ - a_ for a_, b_ in zip(gc["g"], gs["g"])], color=INK, lw=1.0, zorder=3)
+    d.axhline(0, color=INK2, lw=0.6, zorder=1)
+    d.set_xlim(0.85, 3.6)
+    d.set_ylabel(r"$g_{\mathrm{spline}}(r) - g_{\mathrm{cut}}(r)$")
+    for x in (a, b, c, d):
+        x.set_xlabel(r"$r$ ($\sigma$)")
+    title(a, "a", "Pair potential")
+    title(b, "b", "Pair force")
+    title(c, "c", "Pair force near 2.5 σ")
+    title(d, "d", r"Difference of $g(r)$, $\rho^*$ = 0.7, NVE from the same state (LAMMPS)")
+    fig.legend(*a.get_legend_handles_labels(), loc="outside upper center", ncols=2)
+    save(fig, "lj_cut_vs_spline", "LJ/cut with potential shift against LJ/spline")
