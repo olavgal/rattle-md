@@ -1,0 +1,2 @@
+# Tool environments that scripts/setup_env.py makes (thousands of files, no Bazel packages)
+.tools

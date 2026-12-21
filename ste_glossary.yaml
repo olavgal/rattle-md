@@ -299,6 +299,9 @@ technical_nouns:
   - binary
   - executable
   - script
+  - environment
+  - package
+  - version
   - source
   - header
   - docstring

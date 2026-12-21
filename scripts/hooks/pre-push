@@ -1,6 +1,7 @@
 #!/bin/sh
 # The hook operates the local CI suite before `git push`.
 # Install: git config core.hooksPath scripts/hooks
+# The tools come from .tools/: make them one time with python3 scripts/setup_env.py
 # Skip one time: git push --no-verify
 # Omit the GROMACS stage: RATTLE_SKIP_GROMACS=1 git push
 set -e

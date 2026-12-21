@@ -12,3 +12,6 @@ target/
 # Simulation outputs
 *.xyz
 *.state
+
+# Tool environments that scripts/setup_env.py makes from env/
+.tools/

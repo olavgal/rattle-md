@@ -93,10 +93,16 @@ md_sim --water spcfw --molecules-side 10 --equil 200 --steps 1000 --engine clust
 # 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU
 md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
 
+# Make the tool environments in .tools/ one time: STE checker, GROMACS, LAMMPS and OpenMM (versions in env/)
+python3 scripts/setup_env.py
+
+# Run the local CI checks (the pre-push hook in scripts/hooks does this)
+python3 scripts/run_ci_local.py
+
 # Run benchmark suites
-python3 benchmarks/bench_water.py
-python3 benchmarks/bench_multicore.py
-python3 benchmarks/bench_gpu.py
+.tools/md-env/bin/python benchmarks/bench_water.py
+.tools/md-env/bin/python benchmarks/bench_multicore.py
+.tools/md-env/bin/python benchmarks/bench_gpu.py
 ```
 
 ## Rattle Proof Structure

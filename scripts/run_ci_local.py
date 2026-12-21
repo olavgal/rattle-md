@@ -10,7 +10,6 @@ The runner does three stages in sequence:
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import shutil
 import subprocess
@@ -18,14 +17,19 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.join(ROOT, ".tools")
 
 
 def find_ste_python() -> str:
-    """The function finds a Python binary with the `ste100` module."""
+    """The function finds a Python binary with the `ste100` module.
+
+    The function examines these locations in sequence: `STE_PYTHON`, `.tools/ste-env` (from `setup_env.py`),
+    the GitHub CI location and the Python binary of this script.
+    """
     candidates = [
         os.environ.get("STE_PYTHON"),
+        os.path.join(TOOLS, "ste-env", "bin", "python"),
         "/tmp/ste-venv/bin/python",
-        *sorted(glob.glob(os.path.expanduser("~/.gemini/antigravity-cli/brain/*/scratch/ste-env/bin/python"))),
         sys.executable,
     ]
     for cand in candidates:
@@ -34,21 +38,25 @@ def find_ste_python() -> str:
         res = subprocess.run([cand, "-c", "import ste100"], capture_output=True)
         if res.returncode == 0:
             return cand
-    raise RuntimeError("Python environment with ste100 not found; set STE_PYTHON")
+    raise RuntimeError("Python environment with ste100 not found; run scripts/setup_env.py or set STE_PYTHON")
 
 
 def find_gmx_bin() -> str:
-    """The function finds a local GROMACS binary."""
+    """The function finds a local GROMACS binary.
+
+    The function examines these locations in sequence: `GMX_BIN`, `.tools/md-env` (from `setup_env.py`), `PATH`
+    and the GitHub CI location.
+    """
     candidates = [
         os.environ.get("GMX_BIN"),
+        os.path.join(TOOLS, "md-env", "bin", "gmx"),
         shutil.which("gmx"),
         "/tmp/gmx-env/bin/gmx",
-        *sorted(glob.glob(os.path.expanduser("~/.gemini/antigravity-cli/brain/*/scratch/md-env/bin/gmx"))),
     ]
     for cand in candidates:
         if cand and os.path.exists(cand):
             return cand
-    raise RuntimeError("GROMACS binary not found; set GMX_BIN")
+    raise RuntimeError("GROMACS binary not found; run scripts/setup_env.py or set GMX_BIN")
 
 
 def main() -> None:
