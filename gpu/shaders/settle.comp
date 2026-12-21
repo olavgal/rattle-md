@@ -197,6 +197,15 @@ void main() {
         vel_im[i1].xyz = vec3(v1);
         vel_im[i2].xyz = vec3(v2);
 
+        // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
+        // The three atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
+        dvec3 wsh = L * floor(ro / L);
+        if (wsh.x != 0.0 || wsh.y != 0.0 || wsh.z != 0.0) {
+            pos_q[io].xyz = vec3(ro - wsh);
+            pos_q[i1].xyz = vec3(r1 - wsh);
+            pos_q[i2].xyz = vec3(r2 - wsh);
+        }
+
         if (pc.compute_vir != 0u) {
             double w_dt = -(pc.d_oh * (ft0 + ft1) + pc.d_hh * ft2);
             old_pos_vir[io].w += float(w_dt / dt);

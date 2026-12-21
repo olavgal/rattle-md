@@ -226,7 +226,12 @@ pub struct ClusterSystemF32 {
 
 impl ClusterSystemF32 {
     pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF32 {
-        let params = *sys.params();
+        let mut params = *sys.params();
+        // The engine puts the `f32` positions back into the box with the `f32` value of the box length.
+        // All parts of the engine (pair forces, SETTLE, PME) must use this same value. If SETTLE uses the
+        // `f64` value, SETTLE calculates an incorrect bond vector for each molecule that goes across the
+        // box boundary. This error causes an energy drift.
+        params.box_len = (params.box_len as f32) as f64;
         let n = sys.len();
         let (skin_outer, skin_inner) =
             clamp_skins(params.cutoff, params.box_len, req_skin_outer, req_skin_inner);
@@ -290,9 +295,19 @@ impl ClusterSystemF32 {
         let mut tmp_atype = Vec::with_capacity(n);
         let mut tmp_id = Vec::with_capacity(n);
         for i in 0..n {
-            tmp_px.push(pos[i].x as f32);
-            tmp_py.push(pos[i].y as f32);
-            tmp_pz.push(pos[i].z as f32);
+            // Put the start position into `[0, L)` in `f64` before the engine makes the `f32` value.
+            // For a position in the box, `floor` gives 0, and the position stays the same.
+            let lb = params.box_len;
+            let lf = lb as f32;
+            let mut xf = (pos[i].x - lb * (pos[i].x / lb).floor()) as f32;
+            let mut yf = (pos[i].y - lb * (pos[i].y / lb).floor()) as f32;
+            let mut zf = (pos[i].z - lb * (pos[i].z / lb).floor()) as f32;
+            if xf >= lf { xf -= lf; }
+            if yf >= lf { yf -= lf; }
+            if zf >= lf { zf -= lf; }
+            tmp_px.push(xf);
+            tmp_py.push(yf);
+            tmp_pz.push(zf);
             tmp_vx.push(vel[i].x as f32);
             tmp_vy.push(vel[i].y as f32);
             tmp_vz.push(vel[i].z as f32);
@@ -2666,8 +2681,10 @@ impl ClusterSystemF32 {
         if steps == 0 {
             return self.metrics();
         }
-        let dt_f64 = self.params.dt;
-        let dt = dt_f64 as f32;
+        let dt = self.params.dt as f32;
+        // The drift of the positions uses the `f32` time step. SETTLE must use the same value.
+        // A different value gives an energy drift.
+        let dt_f64 = dt as f64;
         let hdt = 0.5 * dt;
         let has_settle = match self.topology.as_ref() {
             Some(t) => t.has_settle(),
@@ -4103,8 +4120,10 @@ impl ClusterSystemF32 {
             return self.run_nve(steps);
         }
         let nt = n_threads.min(64);
-        let dt_f64 = self.params.dt;
-        let dt = dt_f64 as f32;
+        let dt = self.params.dt as f32;
+        // The drift of the positions uses the `f32` time step. SETTLE must use the same value.
+        // A different value gives an energy drift.
+        let dt_f64 = dt as f64;
         let hdt = 0.5 * dt;
         let has_coul = self.has_coulomb;
         let water_lj = self.water_lj;
@@ -4916,9 +4935,17 @@ impl ClusterSystemF64 {
         let mut tmp_atype = Vec::with_capacity(n);
         let mut tmp_id = Vec::with_capacity(n);
         for i in 0..n {
-            tmp_px.push(pos[i].x);
-            tmp_py.push(pos[i].y);
-            tmp_pz.push(pos[i].z);
+            // Put the start position into `[0, L)`. For a position in the box, `floor` gives 0, and the position stays the same.
+            let lb = params.box_len;
+            let mut xw = pos[i].x - lb * (pos[i].x / lb).floor();
+            let mut yw = pos[i].y - lb * (pos[i].y / lb).floor();
+            let mut zw = pos[i].z - lb * (pos[i].z / lb).floor();
+            if xw >= lb { xw -= lb; }
+            if yw >= lb { yw -= lb; }
+            if zw >= lb { zw -= lb; }
+            tmp_px.push(xw);
+            tmp_py.push(yw);
+            tmp_pz.push(zw);
             tmp_vx.push(vel[i].x);
             tmp_vy.push(vel[i].y);
             tmp_vz.push(vel[i].z);

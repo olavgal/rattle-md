@@ -243,6 +243,8 @@ struct PcVvStep {
     save_old: u32,
     kick_dt: f32,
     drift_dt: f32,
+    box_len: f32,
+    inv_box_len: f32,
 }
 
 #[repr(C)]
@@ -1906,6 +1908,8 @@ impl VulkanMdSystem {
                                 save_old: 1,
                                 kick_dt: hdt_f32,
                                 drift_dt: dt_f32,
+                                box_len: 0.0,
+                                inv_box_len: 0.0,
                             },
                             wg_atoms,
                         );
@@ -1919,7 +1923,9 @@ impl VulkanMdSystem {
                                 compute_vir: if is_last { 1 } else { 0 },
                                 pad0: 0,
                                 box_len: self.box_len,
-                                dt: self.dt,
+                                // SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
+                                // A different value gives an energy drift.
+                                dt: dt_f32 as f64,
                                 m_o: self.m_o,
                                 m_h: self.m_h,
                                 d_oh: self.d_oh,
@@ -1939,7 +1945,9 @@ impl VulkanMdSystem {
                                 compute_vir: if is_last { 1 } else { 0 },
                                 pad0: 0,
                                 box_len: self.box_len,
-                                dt: self.dt,
+                                // SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
+                                // A different value gives an energy drift.
+                                dt: dt_f32 as f64,
                                 m_o: self.m_o,
                                 m_h: self.m_h,
                                 d_oh: self.d_oh,
@@ -1958,6 +1966,8 @@ impl VulkanMdSystem {
                                 save_old: 0,
                                 kick_dt: kdt,
                                 drift_dt: dt_f32,
+                                box_len: self.box_len as f32,
+                                inv_box_len: (1.0 / self.box_len) as f32,
                             },
                             wg_atoms,
                         );
@@ -1974,6 +1984,8 @@ impl VulkanMdSystem {
                                     save_old: 0,
                                     kick_dt: hdt_f32,
                                     drift_dt: 0.0,
+                                    box_len: 0.0,
+                                    inv_box_len: 0.0,
                                 },
                                 wg_atoms,
                             );

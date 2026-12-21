@@ -12,6 +12,8 @@ layout(push_constant) uniform PC {
     uint save_old;
     float kick_dt;
     float drift_dt;
+    float box_len;     // Value `0.0` turns off the wrap (rigid water: `settle.comp` wraps each molecule).
+    float inv_box_len;
 } pc;
 
 void main() {
@@ -26,6 +28,8 @@ void main() {
 
     if (pc.mode == 0u) {
         vec3 p = pos_q[i].xyz;
+        // Put the atom back into `[0, L)` before the drift. For an atom in the box, `floor` gives 0, and the position stays the same.
+        p -= pc.box_len * floor(p * pc.inv_box_len);
         if (pc.save_old != 0u) {
             old_pos_vir[i] = vec4(p, 0.0);
         }

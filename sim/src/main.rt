@@ -607,6 +607,9 @@ fn main() {
     match cfg.engine {
         EngineKind::ClusterF32 => {
             let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            // The cluster engine does not use the pair list of the scalar system. Release this pair list.
+            // This decreases the memory that `md_sim` uses.
+            system.set_neighbor_list(Some(cfg.skin));
             let m0_c = cl.metrics();
             print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm());
             let e0 = m0_c.total_energy;
@@ -648,6 +651,9 @@ fn main() {
         }
         EngineKind::ClusterF64 => {
             let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            // The cluster engine does not use the pair list of the scalar system. Release this pair list.
+            // This decreases the memory that `md_sim` uses.
+            system.set_neighbor_list(Some(cfg.skin));
             let m0_c = cl.metrics();
             print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm());
             let e0 = m0_c.total_energy;
