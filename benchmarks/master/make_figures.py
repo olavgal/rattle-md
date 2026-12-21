@@ -361,15 +361,19 @@ save(fig, "memory", "Peak memory of the process, Core Ultra 7 258V")
 
 # ---- memory against system size -------------------------------------------------------------------------------------------
 M2 = D["memory_scaling"]
-NAMES = {"rattle f32": "rattle cluster-f32", "GROMACS": "GROMACS", "LAMMPS": "LAMMPS", "OpenMM": "OpenMM"}
+NAMES = {"rattle f32": "rattle cluster-f32", "rattle f32 57545ce": "rattle, 57545ce", "GROMACS": "GROMACS", "LAMMPS": "LAMMPS",
+         "OpenMM": "OpenMM"}
 fig, axes = plt.subplots(1, 2, figsize=(W, 2.35), layout="constrained")
 for ax, letter, bench, name in zip(axes, "ab", ("LJ", "SPC/E"), ("Lennard-Jones", "SPC/E water")):
     xs, ends = M2["atoms"][bench], []
     for _, key, lj, w in M2["rows"]:
-        if key == "rattle f64":
-            continue  # within 15 % of cluster-f32; the README table gives the numbers
+        if key.startswith("rattle f64"):
+            continue  # within 40 % of cluster-f32; the README table gives the numbers
         ys = lj if bench == "LJ" else w
-        ax.plot(xs, ys, color=C[key], marker="o", ms=4, mec="white", mew=0.6, lw=1.2, zorder=3)
+        old = key.endswith("57545ce")  # the old set-up of rattle: dashed line, open markers
+        ax.plot(xs, ys, color=C["rattle f32" if old else key], marker="o", ms=4, mec=C["rattle f32"] if old else "white",
+                mfc="white" if old else C[key], mew=0.8 if old else 0.6, lw=1.0 if old else 1.2, ls=(0, (3, 1.6)) if old else "-",
+                zorder=3)
         ends.append([math.log10(ys[-1]), NAMES[key]])
     ends.sort()
     for i in range(1, len(ends)):  # keep the end labels apart (log10 units)

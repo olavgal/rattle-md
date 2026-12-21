@@ -195,9 +195,9 @@ Slope of the total energy of the box (kJ/mol per ns):
 
 ![Bisection of the CPU drift at 2 fs](figures/drift_bisection_2fs.png)
 
-**Figure 8.** SPC/E at 2 fs, CPU `f32` engine. (a) rattle cluster-f32 with each patch and test variant; cluster-f64 and the patched GPU engine for comparison. (b) Drift against the box-length mismatch in SETTLE, scaled by the factor k (L64 − L32 = −2.0e-8 nm; time-step patch applied). Dashed line: weighted linear fit. 1 standard error.
+**Figure 8.** SPC/E at 2 fs, CPU `f32` engine. (a) rattle cluster-f32 with each patch and test variant; cluster-f64 and the patched GPU engine for comparison. (b) Drift against the box-length mismatch in SETTLE, scaled by the factor k ($L_{64} - L_{32}$ = −2.0e-8 nm; time-step patch applied). Dashed line: weighted linear fit. 1 standard error.
 
-- Box lengths: `f32` wrap L32 = 3.10741520 nm; SETTLE and PME (`57545ce`) L64 = 3.10741518 nm. Error of the bond vector in SETTLE for a molecule across the box boundary: L64 − L32 = −2.0e-8 nm. For boxes near 3 nm, L64 − L32 is up to ±1.2e-7 nm.
+- Box lengths: `f32` wrap $L_{32}$ = 3.10741520 nm; SETTLE and PME (`57545ce`) $L_{64}$ = 3.10741518 nm. Error of the bond vector in SETTLE for a molecule across the box boundary: $L_{64} - L_{32}$ = −2.0e-8 nm. For boxes near 3 nm, $L_{64} - L_{32}$ is up to ±1.2e-7 nm.
 - Scaled mismatch: k = 21: −36.6 kJ/mol per ns; k = −19: +34.9 (2 runs of 2 ns each, on the 275HX and the 12600K). Weighted fit: −1.78 ± 0.17 kJ/mol per ns for each unit of k; −0.2 ± 0.4 at k = 0.
 - Time-step patch + box-length patch: +0.2 ± 1.0 kJ/mol per ns (3 runs of 2 ns; slopes per atom −0.29e-6, +0.29e-6, +0.19e-6).
 - Positions in `f64`, rounded to `f32` after each drift and each SETTLE (test): +0.8 ± 1.2 with the `f64` box period, −1.0 ± 0.5 with the `f32` wrap.
@@ -313,17 +313,22 @@ Cost, Core Ultra 7 258V: time of the MD loop per simulated ns (runs of 18 to 20 
 
 **Figure 11.** LJ/cut with potential shift (2.5 σ) and LJ/spline (Hafskjold et al. 2019, LAMMPS `lj/cubic`, 1.737 σ). (a) Pair potential. (b) Pair force. (c) Pair force near 2.5 σ. (d) g(r) of LJ/spline minus g(r) of LJ/cut, LAMMPS double, NVE, 1000 frames, same start state.
 
-LJ/spline: u = LJ for r < r_s = (26/7)^(1/6) σ; u = a (r − r_c)² + b (r − r_c)³ for r_s ≤ r < r_c = (67/48) r_s, with a = −(24192/3211) ε/r_s² and b = −(387072/61009) ε/r_s³.
+LJ/spline:
+
+```math
+u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r - r_c)^2 + b\,(r - r_c)^3, & r_s \le r < r_c = \tfrac{67}{48}\,r_s \\ 0, & r \ge r_c \end{cases}
+\qquad a = -\frac{24192}{3211}\,\frac{\varepsilon}{r_s^2}, \quad b = -\frac{387072}{61009}\,\frac{\varepsilon}{r_s^3}
+```
 
 | Quantity | LJ/cut | LJ/spline |
 |---|---|---|
-| Cut-off r_c | 2.5 σ | 1.7371 σ (r_s = 1.2445 σ) |
+| Cut-off $r_c$ | 2.5 σ | 1.7371 σ ($r_s$ = 1.2445 σ) |
 | Energy shift | +0.016317 ε | – |
-| Continuous at r_c | u | u, F |
-| Jump at r_c | F: 0.039 ε/σ; slope of F: 0.108 ε/σ² | slope of F: 9.73 ε/σ² |
-| At r_s | – | u, F and the slope of F continuous (inflection point of LJ) |
-| Neighbours within r_c (ρ\* = 0.7) | 45.8 | 15.4 |
-| g(r_c); ratio of the crossings of r_c per unit time, r_c² g(r_c) | 0.960; 2.42 | 0.823; 1 |
+| Continuous at $r_c$ | u | u, F |
+| Jump at $r_c$ | F: 0.039 ε/σ; slope of F: 0.108 ε/σ² | slope of F: 9.73 ε/σ² |
+| At $r_s$ | – | u, F and the slope of F continuous (inflection point of LJ) |
+| Neighbours within $r_c$ ($\rho^{\ast}$ = 0.7) | 45.8 | 15.4 |
+| $g(r_c)$; ratio of the crossings of $r_c$ per unit time, $r_c^2\,g(r_c)$ | 0.960; 2.42 | 0.823; 1 |
 | D of the total energy, LAMMPS double, 5 × 998 τ (ε²/τ) | 4.83e-3 ± 0.21e-3 | 0.667e-3 ± 0.068e-3 |
 | Slope per atom, LAMMPS double (ε/τ) | +6.1e-7 ± 4.7e-7 | +1.2e-7 ± 0.8e-7 |
 | ⟨T\*⟩, NVE from state s1, LAMMPS double | 2.00077 ± 0.00035 | 1.98973 ± 0.00025 |
@@ -398,13 +403,13 @@ SPC/Fw, start state e1, 100 ps each, differences to LAMMPS double (⟨T⟩ = 298
 
 **Figure 13.** Peak resident memory of the process, Core Ultra 7 258V, 1 thread unless stated, no GPU memory: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules.
 
-Peak resident memory of the process (MB), Core Ultra 7 258V, 1 thread, short runs:
+Peak resident memory of the process (MB), Core Ultra 7 258V, 1 thread, short runs. rattle cluster engines: set-up without scalar forces (`57545ce`: LJ 12.4, SPC/E 25.0, SPC/Fw 24.9; 8 threads: 12.4, 28.5, 28.2):
 
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
-| rattle cluster-f32 | 12.4 | 25.0 | 24.9 |
-| rattle cluster-f64 | 12.4 | 25.1 | 25.1 |
-| rattle cluster-f32, 8 threads | 12.4 | 28.5 | 28.2 |
+| rattle cluster-f32 | 11.8 | 11.9 | 11.8 |
+| rattle cluster-f64 | 11.8 | 11.9 | 11.9 |
+| rattle cluster-f32, 8 threads | 11.8 | 13.7 | 13.1 |
 | rattle Vulkan GPU (host) | 18.4 | 38.2 | 38.3 |
 | LAMMPS | 32.3 | 48.1 | 46.9 |
 | GROMACS mixed | 113.1 | 116.2 | 117.0 |
@@ -412,7 +417,7 @@ Peak resident memory of the process (MB), Core Ultra 7 258V, 1 thread, short run
 
 A Python process that only imports OpenMM: 137 MB.
 
-Peak resident memory (MB), Core i5-12600K, 1 thread, short runs; GPU: increase of the used GPU memory (`nvidia-smi`) during the run:
+Peak resident memory (MB), Core i5-12600K, 1 thread, short runs; GPU: increase of the used GPU memory (`nvidia-smi`) during the run. rattle: set-up of `35eff7b` (with scalar forces):
 
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
@@ -426,20 +431,23 @@ Peak resident memory (MB), Core i5-12600K, 1 thread, short runs; GPU: increase o
 
 ![Memory against system size](figures/memory_scaling.png)
 
-**Figure 14.** Peak resident memory against system size (1×, 2× and 3× the box in each direction), Core Ultra 7 258V, 1 thread: (a) LJ, (b) SPC/E. rattle cluster-f64 is within 15 % of cluster-f32.
+**Figure 14.** Peak resident memory against system size (1×, 2× and 3× the box in each direction), Core Ultra 7 258V, 1 thread: (a) LJ, (b) SPC/E. Solid line: rattle cluster-f32 with the set-up without scalar forces. Dashed line: rattle `57545ce`. rattle cluster-f64: see the table.
 
 Peak MB, Core Ultra 7 258V, 1 thread:
 
 | Engine | LJ 4000 | LJ 32000 | LJ 108000 | SPC/E 3000 | SPC/E 24000 | SPC/E 81000 |
 |---|---|---|---|---|---|---|
-| rattle cluster-f32 | 12.4 | 41.1 | 131.1 | 24.8 | 178.5 | 596.0 |
-| rattle cluster-f64 | 12.4 | 45.2 | 150.9 | 24.8 | 178.7 | 595.9 |
+| rattle cluster-f32 | 11.8 | 14.7 | 43.7 | 11.8 | 30.4 | 96.3 |
+| rattle cluster-f64 | 11.9 | 20.2 | 60.8 | 11.8 | 48.8 | 142.6 |
+| rattle cluster-f32, `57545ce` | 12.4 | 41.1 | 131.1 | 24.8 | 178.5 | 596.0 |
+| rattle cluster-f64, `57545ce` | 12.4 | 45.2 | 150.9 | 24.8 | 178.7 | 595.9 |
 | GROMACS mixed | 109.9 | 113.2 | 134.2 | 113.7 | 125.7 | 165.8 |
 | LAMMPS | 32.5 | 45.7 | 82.9 | 48.0 | 136.4 | 336.9 |
 | OpenMM CPU | 139.2 | 158.6 | 226.3 | 142.6 | 185.6 | 324.6 |
 
-- Memory for each added atom (kB): LJ: rattle 1.14, GROMACS 0.23, LAMMPS 0.48, OpenMM 0.84. SPC/E: rattle 7.3, GROMACS 0.67, LAMMPS 3.7, OpenMM 2.3.
+- Memory for each added atom (kB): LJ: rattle 0.31 (`57545ce`: 1.14), GROMACS 0.23, LAMMPS 0.48, OpenMM 0.84. SPC/E: rattle 1.11 (`57545ce`: 7.3), GROMACS 0.67, LAMMPS 3.7, OpenMM 2.3.
 - rattle keeps the pair list of the scalar `System` of the set-up (`Vec<usize>`, fixed row length) for the full run; the cluster engines do not use it. Patch 4 (`35eff7b`), resident memory during the run: SPC/E 81000 atoms `f32` 491 → 140 MB, `f64` 542 → 186 MB; LJ 108000 atoms `f32` 130 → 57 MB, `f64` 148 → 76 MB; results bit-identical. Peak for water with the patch: 595 MB (one force calculation of the set-up with the scalar engine).
+- Set-up without scalar forces (`md_sim` with a cluster engine, no `--equil`, no `--dump-state`): the scalar `System` does not calculate forces and does not assemble its pair list. Same binary and start state, peak MB, old set-up → new set-up: SPC/E 81000 atoms `f32` 596.5 → 95.6, `f64` 596.6 → 141.9; LJ 108000 atoms `f32` 120.6 → 43.6, `f64` 140.7 → 60.5. Energy output identical.
 
 ## Defects and patches (rattle-md)
 
@@ -448,13 +456,13 @@ Peak MB, Core Ultra 7 258V, 1 thread:
 | 1 | GPU engine: the master copy of the positions is not put back into the box | Coordinates grow when atoms leave the box; the `f32` rounding grows with the coordinate | SPC/E 10 ns, RTX 5090: +116 kJ/mol, with the patch +36 kJ/mol (linear). LJ state moved by 64 box lengths: energy +20 % in 1000 τ; with the patch the same as the original state | wrap patch |
 | 2 | CPU and GPU: SETTLE uses the time step as `f64`, the position update as `f32` | +3.4 kJ/mol per ns at 2 fs for the box (sign and size change with the time step) | GPU with patches 1 and 2: −0.03e-6 ± 0.18e-6 per atom in 10 ns | time-step patch |
 | 3 | CPU cluster engines: wrong forces for a start state with atoms well outside the box | Atoms one box length outside: LJ goes to NaN, SPC/E heats to 400 K, no error message (scalar engine correct) | With the patch the results are correct; states in the box: bit-identical | wrap on load |
-| 4 | The scalar pair list of the set-up stays in memory | 7.3 kB for each water atom; 491 MB for 81000 atoms | With the patch 140 MB, bit-identical results | release of the scalar pair list |
+| 4 | The scalar pair list of the set-up stays in memory; the set-up calculates forces with the scalar engine | 7.3 kB for each water atom; 491 MB for 81000 atoms, peak 596 MB | With the patch 140 MB during the run; with the set-up without scalar forces, peak 96 MB; bit-identical results | release of the scalar pair list; set-up without scalar forces: a later commit (`System::from_state_without_forces`) |
 | 5 | `md_gpu` takes the charges from the state file, `md_sim` from the water model | A state file with other charges gives a different system on the GPU, no warning | First SPC/Fw start states | – |
 | 6 | Cluster engines: the summary line prints the values of the last sample with the labels of averages (`<KE*>`, `<T*>`) | The "mean" values in the log are wrong | Energy log of the same run | – |
 | 7 | Runs with 2 or more threads are not bitwise reproducible | Two runs with the same input give different trajectories | Repeated runs | – |
 | 8 | CPU `f32` engine: the wrap uses the `f32` box length, SETTLE and PME the `f64` box length | −1.8 kJ/mol per ns at 2 fs for this box; up to 6 times larger, either sign, for other boxes | Mismatch × 21: −36.6 kJ/mol per ns; × −19: +34.9; with patches 2 and 8: +0.2 ± 1.0 | box-length patch |
 
-Total momentum, water systems: |P_cm| grows from 3e-6 to about 50 amu nm/ps in 2 ns (also `f64`); kinetic energy of this motion below 0.1 kJ/mol. GROMACS default: `comm-mode = Linear`.
+Total momentum, water systems: $\lvert P_\mathrm{cm} \rvert$ grows from 3e-6 to about 50 amu nm/ps in 2 ns (also `f64`); kinetic energy of this motion below 0.1 kJ/mol. GROMACS default: `comm-mode = Linear`.
 
 ## Integrators (`f64` test-bed)
 
@@ -466,7 +474,7 @@ Equal cost: the same number of force evaluations per unit of time.
 
 - LJ/cut and LJ/spline: velocity Verlet has the smallest random walk of the energy of all splitting schemes with the same number of force evaluations. A model without free parameters gives the measured D of 12 schemes within a factor of 0.73 to 1.53. Fourth-order schemes are stable to 0.25 times the velocity Verlet step per force evaluation.
 - LJ, bias of the averages: two-stage scheme, λ = 0.2189, dt = 0.01: no measurable bias of U, P and T, random walk about 2 times larger. Velocity Verlet at the same cost (dt = 0.005): U/N +0.0014, P +0.0036, T −0.0010.
-- SPC/E, two-stage minimum-error scheme (λ = 0.1932) at 4 fs against velocity Verlet at 2 fs: energy fluctuation 0.34 and 1.11 kJ/mol; bias of U +0.005 ± 0.007 and +0.033 ± 0.007 kJ/mol per molecule; T_rot − T −0.1 ± 0.3 and −1.1 ± 0.3 K.
+- SPC/E, two-stage minimum-error scheme (λ = 0.1932) at 4 fs against velocity Verlet at 2 fs: energy fluctuation 0.34 and 1.11 kJ/mol; bias of U +0.005 ± 0.007 and +0.033 ± 0.007 kJ/mol per molecule; $T_\mathrm{rot} - T$ −0.1 ± 0.3 and −1.1 ± 0.3 K.
 - SPC/Fw, the same scheme at 1 fs against velocity Verlet at 0.5 fs: fluctuation 0.11 and 1.72 kJ/mol; bias of U −0.003 and +0.023 kJ/mol per molecule. At 2 fs: fluctuation 1.2 kJ/mol, random walk 16 times larger, energy rise +0.06 kJ/mol/ps.
 - Multiple time steps, PME in an outer loop (rigid water, 4 fs outer, 2 fs inner): half the PME work, errors near velocity Verlet at 2 fs. SPC/Fw: pressure bias +900 to +4600 bar.
 - Arrays: no splitting scheme needs more arrays than velocity Verlet; r-RESPA and the force-gradient schemes need 1 or 2 more arrays per atom.

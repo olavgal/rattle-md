@@ -589,25 +589,25 @@
   ]
  },
  "memory_core_ultra_7_258v": {
-  "note": "Peak resident set size of the process (host memory), short runs, 1 thread unless stated. Measured on the Core Ultra 7 258V.",
+  "note": "Peak resident set size of the process (host memory), short runs, 1 thread unless stated. Measured on the Core Ultra 7 258V. rattle cluster rows: set-up without scalar forces (System::from_state_without_forces, after 35eff7b); rattle_57545ce: the same runs with 57545ce.",
   "rows": [
    [
     "rattle cluster-f32",
-    12.4,
-    25.0,
-    24.9
+    11.8,
+    11.9,
+    11.8
    ],
    [
     "rattle cluster-f64",
-    12.4,
-    25.1,
-    25.1
+    11.8,
+    11.9,
+    11.9
    ],
    [
     "rattle cluster-f32, 8 threads",
-    12.4,
-    28.5,
-    28.2
+    11.8,
+    13.7,
+    13.1
    ],
    [
     "rattle Vulkan GPU (host side)",
@@ -634,7 +634,24 @@
     null
    ]
   ],
-  "python_baseline_openmm_import": 136.9
+  "python_baseline_openmm_import": 136.9,
+  "rattle_57545ce": {
+   "rattle cluster-f32": [
+    12.4,
+    25.0,
+    24.9
+   ],
+   "rattle cluster-f64": [
+    12.4,
+    25.1,
+    25.1
+   ],
+   "rattle cluster-f32, 8 threads": [
+    12.4,
+    28.5,
+    28.2
+   ]
+  }
  },
  "long_drift": {
   "note": "Slope of the total energy per atom (SPC/E: kJ/mol/ps; LJ: eps/tau) with 1 standard error (the larger of the scatter between runs and the random-walk prediction). Runs on Core Ultra 9 275HX (275HX) and the Core i5-12600K (12600K). rattle rows marked 'patch' use the patches that the commit after 57545ce adds to the source code. Rows marked 'test' are test builds that are not in the repository.",
@@ -1031,7 +1048,7 @@
   }
  },
  "memory_scaling": {
-  "note": "Peak resident memory (MB), Core Ultra 7 258V, 1 thread, short runs. Systems are 1x, 2x and 3x replicas per side.",
+  "note": "Peak resident memory (MB), Core Ultra 7 258V, 1 thread, short runs. Systems are 1x, 2x and 3x replicas per side. rattle rows: set-up without scalar forces; rows with 57545ce: the old set-up.",
   "atoms": {
    "LJ": [
     4000,
@@ -1049,6 +1066,20 @@
     "rattle cluster-f32",
     "rattle f32",
     [
+     11.8,
+     14.7,
+     43.7
+    ],
+    [
+     11.8,
+     30.4,
+     96.3
+    ]
+   ],
+   [
+    "rattle cluster-f32, `57545ce`",
+    "rattle f32 57545ce",
+    [
      12.4,
      41.1,
      131.1
@@ -1062,6 +1093,20 @@
    [
     "rattle cluster-f64",
     "rattle f64",
+    [
+     11.9,
+     20.2,
+     60.8
+    ],
+    [
+     11.8,
+     48.8,
+     142.6
+    ]
+   ],
+   [
+    "rattle cluster-f64, `57545ce`",
+    "rattle f64 57545ce",
     [
      12.4,
      45.2,
@@ -1118,16 +1163,18 @@
   ],
   "kB_per_added_atom": {
    "LJ": {
-    "rattle f32": 1.14,
     "GROMACS": 0.23,
     "LAMMPS": 0.48,
-    "OpenMM": 0.84
+    "OpenMM": 0.84,
+    "rattle f32 57545ce": 1.14,
+    "rattle f32": 0.31
    },
    "SPC/E": {
-    "rattle f32": 7.3,
     "GROMACS": 0.67,
     "LAMMPS": 3.7,
-    "OpenMM": 2.3
+    "OpenMM": 2.3,
+    "rattle f32 57545ce": 7.3,
+    "rattle f32": 1.11
    }
   },
   "release_scalar_pair_list_patch": {
@@ -1150,6 +1197,26 @@
     "steady_after": 76
    },
    "note": "steady = resident size during the MD loop; results are bit-identical with and without the patch"
+  },
+  "kB_per_added_atom_note": "rattle f32 (new set-up): end points, 1x to 3x.",
+  "set_up_without_scalar_forces": {
+   "note": "Same binary and start state; old = scalar force pass in the set-up (forced with --dump-state), new = no scalar force pass. Peak resident memory (MB), 20 steps, 1 thread. The energy output is the same in both modes.",
+   "SPC/E 81000 f32": {
+    "old": 596.5,
+    "new": 95.6
+   },
+   "SPC/E 81000 f64": {
+    "old": 596.6,
+    "new": 141.9
+   },
+   "LJ 108000 f32": {
+    "old": 120.6,
+    "new": 43.6
+   },
+   "LJ 108000 f64": {
+    "old": 140.7,
+    "new": 60.5
+   }
   }
  },
  "profile_core_ultra_9_275hx_1thread": {
