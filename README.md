@@ -38,7 +38,7 @@ The [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) script meas
 
 | Workload (1,000 NVE steps) | Engine | 1 core (ms) | 4 P-cores (ms) | 8 cores (ms) | Best Speed / Throughput |
 |---|---|---:|---:|---:|---:|
-| **4,000 Supercritical LJ** ($\rho^*=0.7, T^*=2.0, r_c=2.5$) | **Rattle `cluster-f32`** | **249.2** | **101.3** (`2.46x`) | **108.5** (`2.30x`) | **39.5M atom-st/s (`1.37x` GMX 4c, `2.53x` GMX 8c)** |
+| **4,000 Supercritical LJ** ($\rho^{\ast}=0.7$, $T^{\ast}=2.0$, $r_c=2.5\sigma$) | **Rattle `cluster-f32`** | **249.2** | **101.3** (`2.46x`) | **108.5** (`2.30x`) | **39.5M atom-st/s (`1.37x` GMX 4c, `2.53x` GMX 8c)** |
 | | GROMACS 2026.3 | 305.0 | 139.0 (`2.19x`) | 274.0 (`1.11x`) | 28.8M atom-st/s |
 | | LAMMPS 2025 (`-sf omp`) | 1315.8 | 502.7 (`2.62x`) | 546.2 (`2.41x`) | 8.0M atom-st/s |
 | | OpenMM 8.6.1 CPU | 1413.5 | 688.0 (`2.05x`) | 739.8 (`1.91x`) | 5.8M atom-st/s |
