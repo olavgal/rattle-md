@@ -598,6 +598,24 @@ impl ClusterSystemF32 {
         out
     }
 
+    /// `velocities_by_original_id` gives the velocities in the atom sequence of the start state.
+    pub fn velocities_by_original_id(&self) -> Vec<Vec3> {
+        let mut out = vec![ZERO; self.n];
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                if self.inv_m[jc].0[k] != 0.0 {
+                    let id = self.orig_id[jc * 8 + k];
+                    out[id] = Vec3::new(
+                        self.vx[jc].0[k] as f64,
+                        self.vy[jc].0[k] as f64,
+                        self.vz[jc].0[k] as f64,
+                    );
+                }
+            }
+        }
+        out
+    }
+
     /// This method unpacks atoms into `tmp_*`, sorts columns, and makes 8-wide clusters, AABBs,
     /// and `self_mask`. It gives `(ncx, ncy, d_col, multi_z_shift)` for parallel column-pair AABB checks.
     fn rebuild_clusters_only(&mut self) -> (usize, usize, isize, bool) {
@@ -5111,6 +5129,20 @@ impl ClusterSystemF64 {
         out
     }
 
+    /// `velocities_by_original_id` gives the velocities in the atom sequence of the start state.
+    pub fn velocities_by_original_id(&self) -> Vec<Vec3> {
+        let mut out = vec![ZERO; self.n];
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                if self.inv_m[c].0[k] != 0.0 {
+                    let id = self.orig_id[c * 4 + k];
+                    out[id] = Vec3::new(self.vx[c].0[k], self.vy[c].0[k], self.vz[c].0[k]);
+                }
+            }
+        }
+        out
+    }
+
     fn rebuild_outer(&mut self) {
         let l = self.params.box_len;
         let inv_l = 1.0 / l;
@@ -7297,6 +7329,29 @@ mod tests {
             // approximately 10^4 bar.
             assert!((m_vv.pressure - m_ts.pressure).abs() < 1000.0, "SPC/E P {} vs {}", m_vv.pressure, m_ts.pressure);
         }
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_state_by_original_id_gives_the_start_state() {
+        use crate::topology::WaterModel;
+
+        // `md_sim --dump-final` with a cluster engine writes the state in the atom sequence of the start state.
+        let sys = System::water_box(WaterModel::Spce, 4, 0.997, 300.0, 0.002, 0.6, 61).ok().unwrap();
+        let c64 = ClusterSystemF64::from_system(&sys, 0.16, 0.06);
+        let c32 = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        let (p64, v64) = (c64.positions_by_original_id(), c64.velocities_by_original_id());
+        let (p32, v32) = (c32.positions_by_original_id(), c32.velocities_by_original_id());
+        let l = sys.params().box_len;
+        for i in 0..sys.len() {
+            let (p, v) = (sys.positions()[i], sys.velocities()[i]);
+            assert!((p64[i] - p).min_image(l).norm() < 1e-12 && (v64[i] - v).norm() == 0.0, "f64 atom {i}");
+            assert!((p32[i] - p).min_image(l).norm() < 1e-5 && (v32[i] - v).norm() < 1e-5 * v.norm().max(1.0), "f32 atom {i}");
+        }
+        let mut copy = System::from_state_without_forces(sys.positions().to_vec(), sys.velocities().to_vec(), *sys.params());
+        copy.set_positions_and_velocities(p64.clone(), v64.clone());
+        assert_eq!(copy.neighbor_list().unwrap().rebuilds(), 0, "a new neighbor list");
+        assert!(copy.positions().iter().zip(p64.iter()).all(|(a, b)| a.x == b.x && a.y == b.y && a.z == b.z));
     }
 
     #[test]

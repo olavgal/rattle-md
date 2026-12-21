@@ -226,6 +226,21 @@ impl System {
         self.pme = Some(pme);
     }
 
+    /// `set_positions_and_velocities` replaces the positions and the velocities, for example with the
+    /// state of a cluster engine. The next force pass assembles a new neighbor list.
+    pub fn set_positions_and_velocities(&mut self, positions: Vec<Vec3>, velocities: Vec<Vec3>)
+        requires { length positions ≡ length self.old.positions }
+        requires { length velocities ≡ length self.old.positions }
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        self.positions = positions;
+        self.velocities = velocities;
+        self.old_positions = Vec::new();
+        if let Some(nl) = self.nlist.as_ref() {
+            self.nlist = Some(NeighborList::new(nl.requested_skin()));
+        }
+    }
+
     /// `neighbor_list` gives the active neighbor list, or `None` when the system evaluates all pairs.
     #[inline]
     #[total]
