@@ -76,7 +76,7 @@ The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) reco
   - Charged LJ with PME (`4k` atoms) gives `PE_rel = 1.1e-8`, `vir_rel = 7.5e-7`, `F_rms = 1.2e-5`, and `|dE/E0| = 2.2e-6`.
   - Rigid `SPC/E` water (`1k` molecules) gives `PE_rel = 3.9e-7`, `vir_rel = 1.0e-6`, `F_rms = 3.5e-6`, SETTLE `max|dOH - r0| = 2.7e-7 nm`, and `|dE/E0| = 8.4e-5`.
   - Flexible `SPC/Fw` water (`1k` molecules) gives `PE_rel = 2.0e-5`, `vir_rel = 1.6e-5`, `F_rms = 1.9e-4`, and `|dE/E0| = 6.7e-7`.
-- **Test suite**: The `md` crate includes 19 unit tests for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water.
+- **Test suite**: The `md` crate includes 22 unit tests for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread.
 
 ## Command Examples
 
@@ -89,6 +89,9 @@ md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluste
 
 # 1,000 flexible SPC/Fw water molecules on all CPU cores
 md_sim --water spcfw --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0
+
+# 1,000 rigid SPC/E water molecules with the two-stage integrator at 4 fs (two force calculations in each step; cluster-f32 only)
+md_sim --water spce --molecules-side 10 --equil 200 --steps 500 --dt 0.004 --integrator two-stage --engine cluster-f32 --threads 0
 
 # 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU
 md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate

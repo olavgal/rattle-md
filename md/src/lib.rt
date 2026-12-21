@@ -24,7 +24,8 @@ pub mod topology;
 pub mod vec3;
 
 pub use cluster::{
-    ClusterStats, ClusterSystemF32, ClusterSystemF64, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
+    ClusterStats, ClusterSystemF32, ClusterSystemF64, Integrator, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
+    TWO_STAGE_MIN_ERROR_LAMBDA,
 };
 pub use neighbor::{NeighborList, DEFAULT_SKIN};
 pub use params::{ParamsError, SimParams};

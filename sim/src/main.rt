@@ -1,15 +1,16 @@
 //! The `md_sim` binary is the CLI runner for the Rattle 3D molecular dynamics simulator.
 //!
-//! The runner operates optional Berendsen NVT equilibration and NVE Velocity-Verlet
-//! integration. The runner writes system metrics, reads and writes full-precision state files
-//! for validation across engines, and writes an optional `.xyz` trajectory file.
+//! The runner operates optional Berendsen NVT equilibration and NVE integration (velocity Verlet,
+//! or the two-stage integrator for `cluster-f32`). The runner writes system metrics, reads and
+//! writes full-precision state files for validation across engines, and writes an optional `.xyz`
+//! trajectory file.
 
 #![dialect(Rust)]
 
 use md::{
-    alternating_charges, ClusterSystemF32, ClusterSystemF64, WaterModel, DEFAULT_PME_RTOL,
+    alternating_charges, ClusterSystemF32, ClusterSystemF64, Integrator, WaterModel, DEFAULT_PME_RTOL,
     DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
-    System, Vec3,
+    System, Vec3, TWO_STAGE_MIN_ERROR_LAMBDA,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -60,6 +61,9 @@ struct Config {
     pme_grid: Option<usize>,
     pme_rtol: f64,
     threads: usize,
+    two_stage: bool,
+    lambda: f64,
+    lambda_set: bool,
 }
 
 impl Config {
@@ -101,6 +105,9 @@ impl Config {
             pme_grid: None,
             pme_rtol: DEFAULT_PME_RTOL,
             threads: 1,
+            two_stage: false,
+            lambda: TWO_STAGE_MIN_ERROR_LAMBDA,
+            lambda_set: false,
         }
     }
 }
@@ -117,7 +124,7 @@ fn usage() {
     eprintln!("  --temp T          Target temperature T* (default: 1.0) or K (default: 300.0)");
     eprintln!("  --dt DT           Timestep dt* (0.005) or ps (0.002 rigid / 0.0005 flex water)");
     eprintln!("  --equil STEPS     Berendsen NVT equilibration steps (default: 200)");
-    eprintln!("  --steps STEPS     NVE Velocity-Verlet production steps (default: 1000)");
+    eprintln!("  --steps STEPS     NVE production steps of length --dt (default: 1000)");
     eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5 / 0.1 ps)");
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
     eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
@@ -137,6 +144,10 @@ fn usage() {
     eprintln!("  --pme-grid K      Override cubic PME grid size K (rounded to smooth even)");
     eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
     eprintln!("  --threads N       Worker threads for cluster engines (default: 1, 0 = auto)");
+    eprintln!("  --integrator NAME NVE integrator: vv | two-stage (default: vv; two-stage only with cluster-f32)");
+    eprintln!("                    two-stage: two force calculations in each step of length --dt");
+    eprintln!("  --lambda L        Parameter of two-stage, 0 < L < 0.5 (default: 0.1931833275, minimum error;");
+    eprintln!("                    0.25 gives two velocity Verlet steps of length --dt/2)");
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -228,6 +239,17 @@ fn parse_args() -> Result<Config, String> {
             "--pme-grid" => cfg.pme_grid = Some(val.parse().map_err(|_| format!("invalid --pme-grid: {val}"))?),
             "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| format!("invalid --pme-rtol: {val}"))?,
             "--threads" => cfg.threads = val.parse().map_err(|_| format!("invalid --threads: {val}"))?,
+            "--integrator" => {
+                cfg.two_stage = match val {
+                    "vv" => false,
+                    "two-stage" => true,
+                    other => return Err(format!("unknown --integrator: {other}")),
+                };
+            }
+            "--lambda" => {
+                cfg.lambda = val.parse().map_err(|_| format!("invalid --lambda: {val}"))?;
+                cfg.lambda_set = true;
+            }
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
@@ -243,6 +265,17 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
         if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
         if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
+    }
+    if cfg.lambda_set && !cfg.two_stage {
+        return Err("--lambda needs --integrator two-stage".to_string());
+    }
+    if cfg.two_stage {
+        if !matches!(cfg.engine, EngineKind::ClusterF32) {
+            return Err("--integrator two-stage needs --engine cluster-f32".to_string());
+        }
+        if !(cfg.lambda > 0.0 && cfg.lambda < 0.5) {
+            return Err(format!("--lambda must be between 0 and 0.5: {}", cfg.lambda));
+        }
     }
     if cfg.threads == 0 {
         cfg.threads = std::thread::available_parallelism()
@@ -603,10 +636,13 @@ fn main() {
         }
     }
 
-    // Phase 2 operates symplectic NVE Velocity-Verlet integration.
+    // Phase 2 operates symplectic NVE integration (velocity Verlet, or two-stage for `cluster-f32`).
     match cfg.engine {
         EngineKind::ClusterF32 => {
             let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            if cfg.two_stage {
+                cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
+            }
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
@@ -642,9 +678,9 @@ fn main() {
                     elapsed_s,
                 );
                 println!(
-                    "# ClusterF32 4x8: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
+                    "# ClusterF32 4x8: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2} integrator={}",
                     cfg.threads, st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
-                    st.n_clusters, st.skin_outer, st.skin_inner,
+                    st.n_clusters, st.skin_outer, st.skin_inner, cl.integrator().describe(),
                 );
             }
             return;

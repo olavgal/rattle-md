@@ -104,6 +104,92 @@ pub struct ClusterStats {
     pub skin_inner: f64,
 }
 
+/// The value of `lambda` that gives the minimum error for the two-stage integrator
+/// (McLachlan 1995; Omelyan, Mryglod and Folk 2002).
+pub const TWO_STAGE_MIN_ERROR_LAMBDA: f64 = 0.1931833275037836;
+
+/// The integrator of the NVE steps of the `f32` cluster engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Integrator {
+    /// Velocity Verlet: the integrator calculates the forces one time in each step.
+    VelocityVerlet,
+    /// Two-stage symplectic integrator: the integrator calculates the forces two times in each step.
+    /// One step of length `h` has five parts: velocities for `lambda*h`, positions for `h/2`,
+    /// velocities for `(1 - 2*lambda)*h`, positions for `h/2` and velocities for `lambda*h`.
+    /// With `lambda = 0.25`, one step is the same as two velocity Verlet steps of length `h/2`.
+    TwoStage { lambda: f64 },
+}
+
+impl Integrator {
+    /// The number of times that the integrator calculates the forces in each step.
+    pub fn stages(&self) -> usize {
+        match self {
+            Integrator::VelocityVerlet => 1,
+            Integrator::TwoStage { .. } => 2,
+        }
+    }
+
+    /// The name of the integrator for the output.
+    pub fn describe(&self) -> String {
+        match self {
+            Integrator::VelocityVerlet => "velocity-verlet".to_string(),
+            Integrator::TwoStage { lambda } => format!("two-stage(lambda={lambda:.10})"),
+        }
+    }
+}
+
+/// The time intervals of one step in `f32`, for the integrator.
+/// Stage `s` (count from 1) changes the velocities one time, changes the positions one time and
+/// calculates the forces one time.
+#[derive(Clone, Copy)]
+struct StepPlan {
+    /// The number of stages in each step.
+    stages: usize,
+    /// The time of the velocity change at the start and at the end of a step.
+    open: f32,
+    /// The time of the velocity change between the two stages (two-stage integrator only).
+    mid: f32,
+    /// The time of the position change in each stage.
+    drift: f32,
+    /// The time step.
+    dt: f32,
+}
+
+impl StepPlan {
+    fn new(integrator: Integrator, dt: f32) -> StepPlan {
+        match integrator {
+            Integrator::VelocityVerlet => StepPlan { stages: 1, open: 0.5 * dt, mid: 0.0, drift: dt, dt },
+            Integrator::TwoStage { lambda } => {
+                let h = dt as f64;
+                StepPlan {
+                    stages: 2,
+                    open: (lambda * h) as f32,
+                    mid: ((1.0 - 2.0 * lambda) * h) as f32,
+                    drift: 0.5 * dt,
+                    dt,
+                }
+            }
+        }
+    }
+
+    /// The time of the velocity change before the position change of stage `s`. When `merge` is `true`, this
+    /// value includes the velocity change at the end of the previous step.
+    fn pre_kick(&self, s: usize, merge: bool) -> f32 {
+        if (s - 1) % self.stages != 0 {
+            self.mid
+        } else if merge && s > 1 {
+            2.0 * self.open
+        } else {
+            self.open
+        }
+    }
+
+    /// Gives `true` when stage `s` is the last stage of a step.
+    fn ends_step(&self, s: usize) -> bool {
+        s % self.stages == 0
+    }
+}
+
 fn clamp_skins(rc: f64, box_len: f64, req_outer: f64, req_inner: f64) -> (f64, f64) {
     let max_room = (0.49 * box_len - rc).max(0.0);
     let so = if req_outer.is_finite() && req_outer > 0.0 {
@@ -222,6 +308,8 @@ pub struct ClusterSystemF32 {
     inner_prunes: u64,
     outer_tiles: u64,
     inner_tiles: u64,
+
+    integrator: Integrator,
 }
 
 impl ClusterSystemF32 {
@@ -423,6 +511,7 @@ impl ClusterSystemF32 {
             inner_prunes: 0,
             outer_tiles: 0,
             inner_tiles: 0,
+            integrator: Integrator::VelocityVerlet,
         };
         sim.rebuild_outer_from_tmp();
         sim.eval_forces_no_energy(2);
@@ -435,6 +524,15 @@ impl ClusterSystemF32 {
 
     pub fn params(&self) -> &SimParams {
         &self.params
+    }
+
+    /// This method sets the integrator of `run_nve` and `run_nve_parallel`. The default is velocity Verlet.
+    pub fn set_integrator(&mut self, integrator: Integrator) {
+        self.integrator = integrator;
+    }
+
+    pub fn integrator(&self) -> Integrator {
+        self.integrator
     }
 
     pub fn stats(&self) -> ClusterStats {
@@ -2674,90 +2772,118 @@ impl ClusterSystemF32 {
         self.check_displacement()
     }
 
-    /// This method operates `steps` NVE steps with the Velocity-Verlet integrator.
-    /// It fuses internal velocity steps for free systems or applies accurate SETTLE and RATTLE
-    /// constraints for rigid water, and gives `StepMetrics` at the last step.
+    /// This method keeps a copy of the positions before the position change. SETTLE uses this copy.
+    fn save_old_positions(&mut self) {
+        self.old_x.clear(); self.old_x.extend_from_slice(&self.x);
+        self.old_y.clear(); self.old_y.extend_from_slice(&self.y);
+        self.old_z.clear(); self.old_z.extend_from_slice(&self.z);
+    }
+
+    /// This method changes the velocities with the forces for the time `kick_dt`.
+    fn kick(&mut self, kick_dt: f32) {
+        let kdt_v = V8::splat(kick_dt);
+        for jc in 0..self.n_jclusters {
+            let h = kdt_v.mul(V8::from_array(self.inv_m[jc].0));
+            self.vx[jc] = F32x8(V8::from_array(self.fx[jc].0).fmadd(h, V8::from_array(self.vx[jc].0)).to_array());
+            self.vy[jc] = F32x8(V8::from_array(self.fy[jc].0).fmadd(h, V8::from_array(self.vy[jc].0)).to_array());
+            self.vz[jc] = F32x8(V8::from_array(self.fz[jc].0).fmadd(h, V8::from_array(self.vz[jc].0)).to_array());
+        }
+    }
+
+    /// This method changes the velocities for the time `kick_dt`, then the positions for the time `drift_dt`.
+    /// It does not examine the displacements, because SETTLE changes the positions after this method.
+    fn kick_then_drift(&mut self, kick_dt: f32, drift_dt: f32) {
+        let kdt_v = V8::splat(kick_dt);
+        let ddt_v = V8::splat(drift_dt);
+        for jc in 0..self.n_jclusters {
+            let h = kdt_v.mul(V8::from_array(self.inv_m[jc].0));
+            let vx = V8::from_array(self.fx[jc].0).fmadd(h, V8::from_array(self.vx[jc].0));
+            let vy = V8::from_array(self.fy[jc].0).fmadd(h, V8::from_array(self.vy[jc].0));
+            let vz = V8::from_array(self.fz[jc].0).fmadd(h, V8::from_array(self.vz[jc].0));
+            self.vx[jc] = F32x8(vx.to_array());
+            self.vy[jc] = F32x8(vy.to_array());
+            self.vz[jc] = F32x8(vz.to_array());
+            self.x[jc] = F32x8(vx.fmadd(ddt_v, V8::from_array(self.x[jc].0)).to_array());
+            self.y[jc] = F32x8(vy.fmadd(ddt_v, V8::from_array(self.y[jc].0)).to_array());
+            self.z[jc] = F32x8(vz.fmadd(ddt_v, V8::from_array(self.z[jc].0)).to_array());
+        }
+    }
+
+    /// This method changes the velocities for the time `kick_dt` and gives the kinetic energy (sum in `f64`).
+    fn kick_kinetic_energy(&mut self, kick_dt: f32) -> f64 {
+        let mut ke2 = 0.0_f64;
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                let h = kick_dt * self.inv_m[jc].0[k];
+                let vx = self.vx[jc].0[k] + self.fx[jc].0[k] * h;
+                let vy = self.vy[jc].0[k] + self.fy[jc].0[k] * h;
+                let vz = self.vz[jc].0[k] + self.fz[jc].0[k] * h;
+                self.vx[jc].0[k] = vx;
+                self.vy[jc].0[k] = vy;
+                self.vz[jc].0[k] = vz;
+                let m = self.mass[jc].0[k] as f64;
+                if m != 0.0 {
+                    let vxd = vx as f64;
+                    let vyd = vy as f64;
+                    let vzd = vz as f64;
+                    ke2 += m * (vxd * vxd + vyd * vyd + vzd * vzd);
+                }
+            }
+        }
+        0.5 * ke2
+    }
+
+    /// This method operates `steps` NVE steps with the integrator of `set_integrator` (default: velocity Verlet)
+    /// and gives `StepMetrics` at the last step. For systems with no constraints, the method does one velocity
+    /// change between two steps. For rigid water, SETTLE changes the positions after each position change, and
+    /// changes the velocities at the end of each step.
     pub fn run_nve(&mut self, steps: usize) -> StepMetrics {
         if steps == 0 {
             return self.metrics();
         }
-        let dt = self.params.dt as f32;
-        // The drift of the positions uses the `f32` time step. SETTLE must use the same value.
+        // The position change uses the `f32` time step. SETTLE must use the same value.
         // A different value gives an energy drift.
-        let dt_f64 = dt as f64;
-        let hdt = 0.5 * dt;
+        let plan = StepPlan::new(self.integrator, self.params.dt as f32);
+        let n_sub = steps * plan.stages;
+        self.run_substeps_serial(plan, 1, n_sub)
+    }
+
+    /// This method operates the stages `s_first..=n_sub` on one thread and gives `StepMetrics` after
+    /// stage `n_sub`. The constraint virial comes from the stages of the last step.
+    fn run_substeps_serial(&mut self, plan: StepPlan, s_first: usize, n_sub: usize) -> StepMetrics {
         let has_settle = match self.topology.as_ref() {
             Some(t) => t.has_settle(),
             None => false,
         };
-
-        if has_settle {
-            let hdt_v = V8::splat(hdt);
-            let dt_v = V8::splat(dt);
-            for step in 1..=steps {
-                self.old_x.clear(); self.old_x.extend_from_slice(&self.x);
-                self.old_y.clear(); self.old_y.extend_from_slice(&self.y);
-                self.old_z.clear(); self.old_z.extend_from_slice(&self.z);
-
-                for jc in 0..self.n_jclusters {
-                    let h = hdt_v.mul(V8::from_array(self.inv_m[jc].0));
-                    let vx = V8::from_array(self.fx[jc].0).fmadd(h, V8::from_array(self.vx[jc].0));
-                    let vy = V8::from_array(self.fy[jc].0).fmadd(h, V8::from_array(self.vy[jc].0));
-                    let vz = V8::from_array(self.fz[jc].0).fmadd(h, V8::from_array(self.vz[jc].0));
-                    self.vx[jc] = F32x8(vx.to_array());
-                    self.vy[jc] = F32x8(vy.to_array());
-                    self.vz[jc] = F32x8(vz.to_array());
-                    self.x[jc] = F32x8(vx.fmadd(dt_v, V8::from_array(self.x[jc].0)).to_array());
-                    self.y[jc] = F32x8(vy.fmadd(dt_v, V8::from_array(self.y[jc].0)).to_array());
-                    self.z[jc] = F32x8(vz.fmadd(dt_v, V8::from_array(self.z[jc].0)).to_array());
+        let dt_f64 = plan.dt as f64;
+        let drift_f64 = plan.drift as f64;
+        // SETTLE gives the virial of the position constraint for the time of one position change.
+        // The method multiplies this virial by `w_scale` to get the mean value for the full step, as for velocity Verlet.
+        let w_scale = drift_f64 / dt_f64;
+        let mut w_constr = 0.0_f64;
+        for s in s_first..=n_sub {
+            let in_last_step = s + plan.stages > n_sub;
+            let action = if has_settle {
+                self.save_old_positions();
+                self.kick_then_drift(plan.pre_kick(s, false), plan.drift);
+                let w = self.apply_settle_positions(drift_f64, in_last_step);
+                if in_last_step {
+                    w_constr += w_scale * w;
                 }
+                self.check_displacement()
+            } else {
+                self.kick_drift(plan.pre_kick(s, true), plan.drift)
+            };
 
-                let w_constr = self.apply_settle_positions(dt_f64, step == steps);
-                let action = self.check_displacement();
-
-                if step < steps {
-                    if action == 2 {
-                        self.rebuild_outer();
-                    }
-                    self.eval_forces_no_energy(action);
-                    for jc in 0..self.n_jclusters {
-                        let h = hdt_v.mul(V8::from_array(self.inv_m[jc].0));
-                        self.vx[jc] = F32x8(V8::from_array(self.fx[jc].0).fmadd(h, V8::from_array(self.vx[jc].0)).to_array());
-                        self.vy[jc] = F32x8(V8::from_array(self.fy[jc].0).fmadd(h, V8::from_array(self.vy[jc].0)).to_array());
-                        self.vz[jc] = F32x8(V8::from_array(self.fz[jc].0).fmadd(h, V8::from_array(self.vz[jc].0)).to_array());
-                    }
-                    let _ = self.apply_settle_velocities(dt_f64, false);
-                } else {
-                    if action == 2 {
-                        self.rebuild_outer();
-                        self.kernel_fused_prune_and_force::<false, false>(true);
-                    } else if action == 1 {
-                        self.kernel_fused_prune_and_force::<false, false>(false);
-                    }
-                    let (pe, vir_raw) = self.compute_forces_with_energy();
-                    for jc in 0..self.n_jclusters {
-                        let h = hdt_v.mul(V8::from_array(self.inv_m[jc].0));
-                        self.vx[jc] = F32x8(V8::from_array(self.fx[jc].0).fmadd(h, V8::from_array(self.vx[jc].0)).to_array());
-                        self.vy[jc] = F32x8(V8::from_array(self.fy[jc].0).fmadd(h, V8::from_array(self.vy[jc].0)).to_array());
-                        self.vz[jc] = F32x8(V8::from_array(self.fz[jc].0).fmadd(h, V8::from_array(self.vz[jc].0)).to_array());
-                    }
-                    let w_vel = self.apply_settle_velocities(dt_f64, true);
-                    let ke = self.kinetic_energy();
-                    return self.build_metrics(ke, pe, vir_raw + w_constr + w_vel);
-                }
-            }
-            return self.metrics();
-        }
-
-        for step in 1..=steps {
-            let kick_dt = if step == 1 { hdt } else { dt };
-            let action = self.kick_drift(kick_dt, dt);
-
-            if step < steps {
+            if s < n_sub {
                 if action == 2 {
                     self.rebuild_outer();
                 }
                 self.eval_forces_no_energy(action);
+                if has_settle && plan.ends_step(s) {
+                    self.kick(plan.open);
+                    let _ = self.apply_settle_velocities(dt_f64, false);
+                }
             } else {
                 if action == 2 {
                     self.rebuild_outer();
@@ -2765,28 +2891,15 @@ impl ClusterSystemF32 {
                 } else if action == 1 {
                     self.kernel_fused_prune_and_force::<false, false>(false);
                 }
-                let (pe, vir) = self.compute_forces_with_energy();
-                let mut ke2 = 0.0_f64;
-                for jc in 0..self.n_jclusters {
-                    for k in 0..8 {
-                        let h = hdt * self.inv_m[jc].0[k];
-                        let vx = self.vx[jc].0[k] + self.fx[jc].0[k] * h;
-                        let vy = self.vy[jc].0[k] + self.fy[jc].0[k] * h;
-                        let vz = self.vz[jc].0[k] + self.fz[jc].0[k] * h;
-                        self.vx[jc].0[k] = vx;
-                        self.vy[jc].0[k] = vy;
-                        self.vz[jc].0[k] = vz;
-                        let m = self.mass[jc].0[k] as f64;
-                        if m != 0.0 {
-                            let vxd = vx as f64;
-                            let vyd = vy as f64;
-                            let vzd = vz as f64;
-                            ke2 += m * (vxd * vxd + vyd * vyd + vzd * vzd);
-                        }
-                    }
+                let (pe, vir_raw) = self.compute_forces_with_energy();
+                if has_settle {
+                    self.kick(plan.open);
+                    let w_vel = self.apply_settle_velocities(dt_f64, true);
+                    let ke = self.kinetic_energy();
+                    return self.build_metrics(ke, pe, vir_raw + w_constr + w_vel);
                 }
-                let ke = 0.5 * ke2;
-                return self.build_metrics(ke, pe, vir);
+                let ke = self.kick_kinetic_energy(plan.open);
+                return self.build_metrics(ke, pe, vir_raw);
             }
         }
         self.metrics()
@@ -4112,19 +4225,20 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// The parallel NVE engine operates `steps` steps with the Velocity-Verlet integrator across `n_threads` CPU cores.
+    /// The parallel NVE engine operates `steps` steps with the integrator of `set_integrator` across `n_threads` CPU cores.
     /// The engine uses a static thread pool and dynamic work queues for hybrid CPU cores.
     /// The engine also does outer list assembly, SETTLE, force sums, and PME FFT in 3D across parallel slabs without `unsafe` code.
+    /// Thread 0 does the last step (with the energies) without the other threads.
     pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
         if steps == 0 || n_threads <= 1 {
             return self.run_nve(steps);
         }
         let nt = n_threads.min(64);
-        let dt = self.params.dt as f32;
-        // The drift of the positions uses the `f32` time step. SETTLE must use the same value.
+        // The position change uses the `f32` time step. SETTLE must use the same value.
         // A different value gives an energy drift.
-        let dt_f64 = dt as f64;
-        let hdt = 0.5 * dt;
+        let plan = StepPlan::new(self.integrator, self.params.dt as f32);
+        let n_sub = steps * plan.stages;
+        let drift_f64 = plan.drift as f64;
         let has_coul = self.has_coulomb;
         let water_lj = self.water_lj;
         let n_settles = match self.topology.as_ref() {
@@ -4209,30 +4323,17 @@ impl ClusterSystemF32 {
         let final_metrics: RwLock<Option<StepMetrics>> = RwLock::new(None);
 
         let run_worker = |tid: usize| {
-            let hdt_v = V8::splat(hdt);
-            let dt_v = V8::splat(dt);
+            // Thread 0 does the last step without the other threads. `first_of_last` is the first stage of the last step.
+            let first_of_last = n_sub + 1 - plan.stages;
 
-            for step in 1..=steps {
+            for sub in 1..=n_sub {
                 // Phase 0: Calculate new velocities and positions, and apply parallel SETTLE positions for rigid water.
-                if has_settle && step < steps {
+                if has_settle && sub < first_of_last {
                     if tid == 0 {
                         let mut sim_guard = sim_lock.write().unwrap();
                         let sim: &mut Self = &mut *sim_guard;
-                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
-                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
-                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
-                        for jc in 0..sim.n_jclusters {
-                            let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
-                            let vx = V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0));
-                            let vy = V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0));
-                            let vz = V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0));
-                            sim.vx[jc] = F32x8(vx.to_array());
-                            sim.vy[jc] = F32x8(vy.to_array());
-                            sim.vz[jc] = F32x8(vz.to_array());
-                            sim.x[jc] = F32x8(vx.fmadd(dt_v, V8::from_array(sim.x[jc].0)).to_array());
-                            sim.y[jc] = F32x8(vy.fmadd(dt_v, V8::from_array(sim.y[jc].0)).to_array());
-                            sim.z[jc] = F32x8(vz.fmadd(dt_v, V8::from_array(sim.z[jc].0)).to_array());
-                        }
+                        sim.save_old_positions();
+                        sim.kick_then_drift(plan.pre_kick(sub, false), plan.drift);
                         next_settle_p.store(0, Ordering::Relaxed);
                     }
                     barrier.wait();
@@ -4245,7 +4346,7 @@ impl ClusterSystemF32 {
                             let s = next_settle_p.fetch_add(32, Ordering::Relaxed);
                             if s >= n_settles { break; }
                             let e = (s + 32).min(n_settles);
-                            sim.settle_positions_range_into(s, e, dt_f64, &mut w.settle_pos_out);
+                            sim.settle_positions_range_into(s, e, drift_f64, &mut w.settle_pos_out);
                         }
                     }
                     barrier.wait();
@@ -4282,68 +4383,12 @@ impl ClusterSystemF32 {
                 } else if tid == 0 {
                     let mut sim_guard = sim_lock.write().unwrap();
                     let sim: &mut Self = &mut *sim_guard;
-                    let (action, w_constr) = if has_settle {
-                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
-                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
-                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
-                        for jc in 0..sim.n_jclusters {
-                            let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
-                            let vx = V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0));
-                            let vy = V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0));
-                            let vz = V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0));
-                            sim.vx[jc] = F32x8(vx.to_array());
-                            sim.vy[jc] = F32x8(vy.to_array());
-                            sim.vz[jc] = F32x8(vz.to_array());
-                            sim.x[jc] = F32x8(vx.fmadd(dt_v, V8::from_array(sim.x[jc].0)).to_array());
-                            sim.y[jc] = F32x8(vy.fmadd(dt_v, V8::from_array(sim.y[jc].0)).to_array());
-                            sim.z[jc] = F32x8(vz.fmadd(dt_v, V8::from_array(sim.z[jc].0)).to_array());
-                        }
-                        let wc = sim.apply_settle_positions(dt_f64, true);
-                        let act = sim.check_displacement();
-                        (act, wc)
-                    } else {
-                        let kick_dt = if step == 1 { hdt } else { dt };
-                        (sim.kick_drift(kick_dt, dt), 0.0)
-                    };
-
-                    if step == steps {
-                        if action == 2 {
-                            sim.rebuild_outer();
-                            sim.kernel_fused_prune_and_force::<false, false>(true);
-                        } else if action == 1 {
-                            sim.kernel_fused_prune_and_force::<false, false>(false);
-                        }
-                        let (pe, vir_raw) = sim.compute_forces_with_energy();
-                        let mut ke2 = 0.0_f64;
-                        if has_settle {
-                            for jc in 0..sim.n_jclusters {
-                                let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
-                                sim.vx[jc] = F32x8(V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0)).to_array());
-                                sim.vy[jc] = F32x8(V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0)).to_array());
-                                sim.vz[jc] = F32x8(V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0)).to_array());
-                            }
-                            let w_vel = sim.apply_settle_velocities(dt_f64, true);
-                            let ke = sim.kinetic_energy();
-                            *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw + w_constr + w_vel));
-                        } else {
-                            for jc in 0..sim.n_jclusters {
-                                for k in 0..8 {
-                                    let h = hdt * sim.inv_m[jc].0[k];
-                                    let vx = sim.vx[jc].0[k] + sim.fx[jc].0[k] * h;
-                                    let vy = sim.vy[jc].0[k] + sim.fy[jc].0[k] * h;
-                                    let vz = sim.vz[jc].0[k] + sim.fz[jc].0[k] * h;
-                                    sim.vx[jc].0[k] = vx; sim.vy[jc].0[k] = vy; sim.vz[jc].0[k] = vz;
-                                    let m = sim.mass[jc].0[k] as f64;
-                                    if m != 0.0 {
-                                        let vxd = vx as f64; let vyd = vy as f64; let vzd = vz as f64;
-                                        ke2 += m * (vxd * vxd + vyd * vyd + vzd * vzd);
-                                    }
-                                }
-                            }
-                            *final_metrics.write().unwrap() = Some(sim.build_metrics(0.5 * ke2, pe, vir_raw));
-                        }
+                    if sub == first_of_last {
+                        let m = sim.run_substeps_serial(plan, sub, n_sub);
+                        *final_metrics.write().unwrap() = Some(m);
                         step_action.store(99, Ordering::Release);
                     } else {
+                        let action = sim.kick_drift(plan.pre_kick(sub, true), plan.drift);
                         if action == 2 {
                             let (ncx, ncy, d_col, multi_z) = sim.rebuild_clusters_only();
                             reb_ncx.store(ncx, Ordering::Relaxed);
@@ -4716,19 +4761,17 @@ impl ClusterSystemF32 {
                         }
                     }
 
-                    if has_settle {
-                        for jc in 0..nc {
-                            let h = hdt_v.mul(V8::from_array(sim.inv_m[jc].0));
-                            sim.vx[jc] = F32x8(V8::from_array(sim.fx[jc].0).fmadd(h, V8::from_array(sim.vx[jc].0)).to_array());
-                            sim.vy[jc] = F32x8(V8::from_array(sim.fy[jc].0).fmadd(h, V8::from_array(sim.vy[jc].0)).to_array());
-                            sim.vz[jc] = F32x8(V8::from_array(sim.fz[jc].0).fmadd(h, V8::from_array(sim.vz[jc].0)).to_array());
-                        }
+                    // For rigid water, the velocity change at the end of each step comes here. SETTLE corrects the
+                    // positions after each position change. Thus the velocity SETTLE is not necessary after the
+                    // velocity change between the two stages.
+                    if has_settle && plan.ends_step(sub) {
+                        sim.kick(plan.open);
                         next_settle_v.store(0, Ordering::Relaxed);
                     }
                 }
 
-                // Apply parallel SETTLE velocity constraints.
-                if has_settle {
+                // Apply parallel SETTLE velocity constraints at the end of each step.
+                if has_settle && plan.ends_step(sub) {
                     barrier.wait();
                     {
                         let sim = sim_lock.read().unwrap();
@@ -7190,6 +7233,136 @@ mod tests {
             let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
             assert!(rel32 < 2.0e-5, "SPCFW f32 parallel vs single E rel diff = {rel32}");
             assert!((m32_1.potential_energy - m32_4.potential_energy).abs() / m32_1.potential_energy.abs() < 2.0e-4);
+        }
+    }
+
+    fn same_bits(a: &[Vec3], b: &[Vec3]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(p, q)| {
+                p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits() && p.z.to_bits() == q.z.to_bits()
+            })
+    }
+
+    fn largest_distance(a: &[Vec3], b: &[Vec3], box_len: f64) -> f64 {
+        a.iter().zip(b).map(|(p, q)| (*p - *q).min_image(box_len).norm()).fold(0.0, f64::max)
+    }
+
+    #[test]
+    #[partial]
+    fn two_stage_quarter_lambda_equals_two_velocity_verlet_half_steps() {
+        use crate::topology::WaterModel;
+
+        // Test 1: Lennard-Jones, no constraints. With `lambda = 0.25`, one two-stage step of length `h` does the
+        // same `f32` operations as two velocity Verlet steps of length `h/2`. Thus all results have the same bits.
+        {
+            let mut sys = System::fcc_lattice(5, 0.7, 2.0, 0.005, 23).ok().unwrap();
+            for _ in 0..40 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(2.0, 0.5);
+            }
+            let mut vv = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
+            let mut ts = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
+            ts.params.dt = 2.0 * vv.params.dt;
+            ts.set_integrator(Integrator::TwoStage { lambda: 0.25 });
+            let m_vv = vv.run_nve(120);
+            let m_ts = ts.run_nve(60);
+            assert_eq!(m_vv.total_energy.to_bits(), m_ts.total_energy.to_bits(), "LJ E {} vs {}", m_vv.total_energy, m_ts.total_energy);
+            assert_eq!(m_vv.pressure.to_bits(), m_ts.pressure.to_bits(), "LJ P {} vs {}", m_vv.pressure, m_ts.pressure);
+            assert!(same_bits(&vv.positions_by_original_id(), &ts.positions_by_original_id()), "LJ positions are different");
+        }
+
+        // Test 2: Rigid SPC/E water with SETTLE. Velocity Verlet applies the velocity SETTLE between the two stages
+        // of the two-stage step. The two-stage step does not apply it, because the position SETTLE after the next
+        // position change gives the same result. Thus the results agree only to the rounding error.
+        {
+            let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 31).ok().unwrap();
+            for _ in 0..60 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(300.0, 0.05);
+            }
+            let l = sys.params().box_len;
+            let mut vv = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+            let mut ts = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+            ts.params.dt = 2.0 * vv.params.dt;
+            ts.set_integrator(Integrator::TwoStage { lambda: 0.25 });
+            let m_vv = vv.run_nve(20);
+            let m_ts = ts.run_nve(10);
+            // Measured: relative energy difference 1.2e-6, largest position difference 2.6e-6 nm, pressure difference 124 bar.
+            let rel = (m_vv.total_energy - m_ts.total_energy).abs() / m_vv.total_energy.abs();
+            assert!(rel < 1.0e-5, "SPC/E E {} vs {} (rel {rel})", m_vv.total_energy, m_ts.total_energy);
+            let d = largest_distance(&vv.positions_by_original_id(), &ts.positions_by_original_id(), l);
+            assert!(d < 1.0e-4, "SPC/E largest position difference {d} nm");
+            // The constraint virial is the mean value for the last step: `h/2` for velocity Verlet, `h` for two-stage.
+            // This gives a difference of approximately 100 bar. An incorrect SETTLE virial gives a difference of
+            // approximately 10^4 bar.
+            assert!((m_vv.pressure - m_ts.pressure).abs() < 1000.0, "SPC/E P {} vs {}", m_vv.pressure, m_ts.pressure);
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn two_stage_rigid_water_energy_fluctuation_is_smaller_than_velocity_verlet_at_same_cost() {
+        use crate::topology::WaterModel;
+
+        // `SPC/E` with SETTLE: two-stage at 4 fs and velocity Verlet at 2 fs calculate the forces the same number of times.
+        let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 37).ok().unwrap();
+        for _ in 0..150 {
+            let _ = sys.step_velocity_verlet();
+            sys.apply_berendsen_thermostat(300.0, 0.05);
+        }
+        let mut vv = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        let mut ts = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        ts.params.dt = 2.0 * vv.params.dt;
+        ts.set_integrator(Integrator::TwoStage { lambda: TWO_STAGE_MIN_ERROR_LAMBDA });
+        let n = 100;
+        let mut e_vv = Vec::with_capacity(n);
+        let mut e_ts = Vec::with_capacity(n);
+        for _ in 0..n {
+            e_vv.push(vv.run_nve(2).total_energy);
+            e_ts.push(ts.run_nve(1).total_energy);
+        }
+        let std_dev = |e: &[f64]| {
+            let mean = e.iter().sum::<f64>() / e.len() as f64;
+            (e.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (e.len() - 1) as f64).sqrt()
+        };
+        let (s_vv, s_ts) = (std_dev(&e_vv), std_dev(&e_ts));
+        assert!(s_ts < 0.6 * s_vv, "energy fluctuation: two-stage 4 fs {s_ts} against velocity Verlet 2 fs {s_vv} kJ/mol");
+    }
+
+    #[test]
+    #[partial]
+    fn two_stage_parallel_matches_single_thread() {
+        use crate::topology::WaterModel;
+
+        // Lennard-Jones (one velocity change between two steps), rigid `SPC/E` (SETTLE) and flexible `SPC/Fw`.
+        let mut lj = System::fcc_lattice(5, 0.7, 2.0, 0.01, 13).ok().unwrap();
+        for _ in 0..40 {
+            let _ = lj.step_velocity_verlet();
+            lj.apply_berendsen_thermostat(2.0, 0.5);
+        }
+        let mut spce = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.004, 0.75, 41).ok().unwrap();
+        let mut spcfw = System::water_box(WaterModel::Spcfw, 6, 0.997, 300.0, 0.001, 0.75, 47).ok().unwrap();
+        for _ in 0..40 {
+            let _ = spce.step_velocity_verlet();
+            spce.apply_berendsen_thermostat(300.0, 0.05);
+            let _ = spcfw.step_velocity_verlet();
+            spcfw.apply_berendsen_thermostat(300.0, 0.05);
+        }
+        for (name, sys, so, si, steps) in [("LJ", &lj, 1.15, 0.25, 40), ("SPC/E", &spce, 0.30, 0.08, 25), ("SPC/Fw", &spcfw, 0.30, 0.08, 25)] {
+            let mut c1 = ClusterSystemF32::from_system(sys, so, si);
+            let mut c4 = ClusterSystemF32::from_system(sys, so, si);
+            c1.set_integrator(Integrator::TwoStage { lambda: TWO_STAGE_MIN_ERROR_LAMBDA });
+            c4.set_integrator(Integrator::TwoStage { lambda: TWO_STAGE_MIN_ERROR_LAMBDA });
+            let m1 = c1.run_nve(steps);
+            let m4 = c4.run_nve_parallel(steps, 4);
+            let rel = (m1.total_energy - m4.total_energy).abs() / m1.total_energy.abs();
+            assert!(rel < 2.0e-5, "{name} two-stage parallel vs single E rel diff = {rel}");
+            assert!(
+                (m1.pressure - m4.pressure).abs() < 500.0_f64.max(1.0e-3 * m1.pressure.abs()),
+                "{name} two-stage parallel pressure {} vs single {}",
+                m4.pressure,
+                m1.pressure
+            );
         }
     }
 }
