@@ -564,6 +564,32 @@ impl ClusterSystemF32 {
         Vec3::new(px, py, pz)
     }
 
+    /// `remove_com_velocity` subtracts the velocity of the center of mass from all atoms (as GROMACS
+    /// `comm-mode = Linear`). The engine calculates the sums in `f64`. The function gives the removed
+    /// velocity. The constraints of rigid molecules stay correct, because all atoms get the same velocity change.
+    pub fn remove_com_velocity(&mut self) -> Vec3 {
+        let mut mass = 0.0_f64;
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                mass += self.mass[jc].0[k] as f64;
+            }
+        }
+        if mass == 0.0 {
+            return ZERO;
+        }
+        let v_cm = self.total_momentum() * (1.0 / mass);
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                if self.mass[jc].0[k] != 0.0 {
+                    self.vx[jc].0[k] = ((self.vx[jc].0[k] as f64) - v_cm.x) as f32;
+                    self.vy[jc].0[k] = ((self.vy[jc].0[k] as f64) - v_cm.y) as f32;
+                    self.vz[jc].0[k] = ((self.vz[jc].0[k] as f64) - v_cm.z) as f32;
+                }
+            }
+        }
+        v_cm
+    }
+
     pub fn forces_by_original_id(&self) -> Vec<Vec3> {
         let mut out = vec![ZERO; self.n];
         for jc in 0..self.n_jclusters {
@@ -5101,6 +5127,32 @@ impl ClusterSystemF64 {
             }
         }
         Vec3::new(px, py, pz)
+    }
+
+    /// `remove_com_velocity` subtracts the velocity of the center of mass from all atoms (as GROMACS
+    /// `comm-mode = Linear`). The function gives the removed velocity. The constraints of rigid
+    /// molecules stay correct, because all atoms get the same velocity change.
+    pub fn remove_com_velocity(&mut self) -> Vec3 {
+        let mut mass = 0.0_f64;
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                mass += self.mass[c].0[k];
+            }
+        }
+        if mass == 0.0 {
+            return ZERO;
+        }
+        let v_cm = self.total_momentum() * (1.0 / mass);
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                if self.mass[c].0[k] != 0.0 {
+                    self.vx[c].0[k] -= v_cm.x;
+                    self.vy[c].0[k] -= v_cm.y;
+                    self.vz[c].0[k] -= v_cm.z;
+                }
+            }
+        }
+        v_cm
     }
 
     pub fn forces_by_original_id(&self) -> Vec<Vec3> {

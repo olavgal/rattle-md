@@ -46,6 +46,7 @@ struct Config {
     load_state: Option<String>,
     dump_state: Option<String>,
     state_charges: bool,
+    comm_every: usize,
     dump_final: Option<String>,
     skin: f64,
     skin_set: bool,
@@ -91,6 +92,7 @@ impl Config {
             load_state: None,
             dump_state: None,
             state_charges: false,
+            comm_every: 0,
             dump_final: None,
             skin: md::DEFAULT_SKIN,
             skin_set: false,
@@ -129,6 +131,8 @@ fn usage() {
     eprintln!("  --steps STEPS     NVE production steps of length --dt (default: 1000)");
     eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5 / 0.1 ps)");
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
+    eprintln!("  --comm-every N    Remove the velocity of the center of mass every N steps, as GROMACS");
+    eprintln!("                    comm-mode = Linear (default: 0 = no removal)");
     eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
     eprintln!("  --xyz-every K     Write XYZ frame every K production steps (default: 50)");
     eprintln!("  --load-state PATH Load initial phase-space state instead of building a lattice");
@@ -212,6 +216,7 @@ fn parse_args() -> Result<Config, String> {
                 cfg.tau_set = true;
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
+            "--comm-every" => cfg.comm_every = val.parse().map_err(|_| format!("invalid --comm-every: {val}"))?,
             "--xyz" => cfg.xyz_path = Some(val.to_string()),
             "--xyz-every" => cfg.xyz_every = val.parse().map_err(|_| format!("invalid --xyz-every: {val}"))?,
             "--load-state" => cfg.load_state = Some(val.to_string()),
@@ -290,6 +295,16 @@ fn parse_args() -> Result<Config, String> {
         cfg.threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
+    }
+    // The cluster barrier spins. More threads than CPUs makes each step much slower.
+    if let Ok(n) = std::thread::available_parallelism()
+        && cfg.threads > n.get()
+    {
+        eprintln!(
+            "warning: --threads {} is more than the {} available CPUs; the spinning barrier makes this much slower",
+            cfg.threads,
+            n.get()
+        );
     }
     if cfg.print_every == 0 {
         cfg.print_every = 1;
@@ -457,6 +472,17 @@ fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics
         }
     }
     Ok(())
+}
+
+/// `next_stop` gives the step where the NVE loop must stop next. The loop stops for a log row
+/// (`print_every`) and for a removal of the center-of-mass velocity (`comm_every`, 0 = no removal).
+/// It also stops at the last step.
+fn next_stop(done: usize, last: usize, print_every: usize, comm_every: usize) -> usize {
+    let mut next = (done / print_every + 1) * print_every;
+    if comm_every > 0 {
+        next = next.min((done / comm_every + 1) * comm_every);
+    }
+    next.min(last)
 }
 
 fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64) {
@@ -693,9 +719,15 @@ fn main() {
             let mut sums = [0.0_f64; 4];
             let mut n_samples = 0_usize;
             while done < cfg.prod_steps {
-                let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-                let m_last = cl.run_nve_parallel(chunk, cfg.threads);
-                done += chunk;
+                let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
+                let m_last = cl.run_nve_parallel(next - done, cfg.threads);
+                done = next;
+                if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
+                    cl.remove_com_velocity();
+                }
+                if done % cfg.print_every != 0 && done != cfg.prod_steps {
+                    continue;
+                }
                 let de = (m_last.total_energy - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
                 sums[0] += m_last.kinetic_energy;
@@ -753,9 +785,15 @@ fn main() {
             let mut sums = [0.0_f64; 4];
             let mut n_samples = 0_usize;
             while done < cfg.prod_steps {
-                let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-                let m_last = cl.run_nve_parallel(chunk, cfg.threads);
-                done += chunk;
+                let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
+                let m_last = cl.run_nve_parallel(next - done, cfg.threads);
+                done = next;
+                if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
+                    cl.remove_com_velocity();
+                }
+                if done % cfg.print_every != 0 && done != cfg.prod_steps {
+                    continue;
+                }
                 let de = (m_last.total_energy - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
                 sums[0] += m_last.kinetic_energy;
@@ -831,6 +869,9 @@ fn main() {
     let mut prod = 1;
     while prod <= cfg.prod_steps {
         let m = system.step_velocity_verlet();
+        if cfg.comm_every > 0 && prod % cfg.comm_every == 0 {
+            system.zero_momentum();
+        }
         let de = (m.total_energy - e0).abs();
         if de > max_abs_de {
             max_abs_de = de;

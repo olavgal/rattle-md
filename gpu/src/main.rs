@@ -43,6 +43,7 @@ struct Config {
     validate: bool,
     profile: bool,
     state_charges: bool,
+    comm_every: usize,
 }
 
 impl Config {
@@ -81,6 +82,7 @@ impl Config {
             validate: false,
             profile: false,
             state_charges: false,
+            comm_every: 0,
         }
     }
 }
@@ -200,6 +202,7 @@ fn parse_args() -> Result<Config, String> {
                 cfg.tau_set = true;
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| "bad --print-every")?,
+            "--comm-every" => cfg.comm_every = val.parse().map_err(|_| "bad --comm-every")?,
             "--load-state" => cfg.load_state = Some(val.to_string()),
             "--spv-dir" => cfg.spv_dir = PathBuf::from(val),
             "--skin" => {
@@ -449,12 +452,26 @@ fn main() {
     let mut sums = [0.0_f64; 4];
     let mut n_samples = 0_usize;
     while done < cfg.prod_steps {
-        let chunk = (cfg.prod_steps - done).min(cfg.print_every);
-        let m_last = gpu.run_nve(chunk).unwrap_or_else(|e| {
+        // Stop at the next log row, the next removal of the center-of-mass velocity, or the last step.
+        let mut next = (done / cfg.print_every + 1) * cfg.print_every;
+        if cfg.comm_every > 0 {
+            next = next.min((done / cfg.comm_every + 1) * cfg.comm_every);
+        }
+        let next = next.min(cfg.prod_steps);
+        let m_last = gpu.run_nve(next - done).unwrap_or_else(|e| {
             eprintln!("Vulkan GPU run_nve failed: {e}");
             std::process::exit(1);
         });
-        done += chunk;
+        done = next;
+        if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
+            gpu.remove_com_velocity().unwrap_or_else(|e| {
+                eprintln!("Vulkan GPU remove_com_velocity failed: {e}");
+                std::process::exit(1);
+            });
+        }
+        if done % cfg.print_every != 0 && done != cfg.prod_steps {
+            continue;
+        }
         sums[0] += m_last.kinetic_energy;
         sums[1] += m_last.potential_energy;
         sums[2] += m_last.temperature;

@@ -2131,6 +2131,31 @@ impl VulkanMdSystem {
         Vec3::new(px, py, pz)
     }
 
+    /// Subtracts the velocity of the center of mass from all atoms (as GROMACS `comm-mode = Linear`).
+    /// The host calculates the sums in `f64`. Use this function only between two `run_nve` operations,
+    /// where the velocities are at a full step. The function gives the removed velocity.
+    pub fn remove_com_velocity(&mut self) -> Result<Vec3, String> {
+        let mut vel_im = self.download_buf::<[f32; 4]>(1, 0, self.n_atoms)?;
+        let mass: f64 = self.masses.iter().sum();
+        if mass == 0.0 {
+            return Ok(Vec3::new(0.0, 0.0, 0.0));
+        }
+        let mut p = [0.0_f64; 3];
+        for (i, v) in vel_im.iter().enumerate() {
+            for d in 0..3 {
+                p[d] += self.masses[i] * v[d] as f64;
+            }
+        }
+        let v_cm = Vec3::new(p[0] / mass, p[1] / mass, p[2] / mass);
+        for v in vel_im.iter_mut() {
+            v[0] = (v[0] as f64 - v_cm.x) as f32;
+            v[1] = (v[1] as f64 - v_cm.y) as f32;
+            v[2] = (v[2] as f64 - v_cm.z) as f32;
+        }
+        self.upload_buf(1, &vel_im)?;
+        Ok(v_cm)
+    }
+
     pub fn positions(&self) -> Vec<Vec3> {
         let pq = self
             .download_buf::<[f32; 4]>(0, 0, self.n_atoms)

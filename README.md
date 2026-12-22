@@ -93,6 +93,9 @@ md_sim --water spcfw --molecules-side 10 --equil 200 --steps 1000 --engine clust
 # 1,000 rigid SPC/E water molecules with the two-stage integrator at 4 fs (two force calculations in each step; cluster-f32 only)
 md_sim --water spce --molecules-side 10 --equil 200 --steps 500 --dt 0.004 --integrator two-stage --engine cluster-f32 --threads 0
 
+# 1,000 rigid SPC/E water molecules for 1 ns; remove the velocity of the center of mass after each 100 steps (as GROMACS comm-mode = Linear)
+md_sim --water spce --molecules-side 10 --equil 200 --steps 500000 --comm-every 100 --engine cluster-f32 --threads 0
+
 # 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU
 md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
 

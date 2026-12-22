@@ -137,14 +137,14 @@ impl V8 {
         V8((-self.0).mul_add(b.0, c.0))
     }
 
-    /// `rcp` calculates the reciprocal `1.0 / self` (with `vrcpps` and one FMA step on AVX2 backends).
+    /// `rcp` calculates the reciprocal `1.0 / self` accurately (`vdivps` on AVX2 backends).
     #[inline]
     #[total]
     pub fn rcp(self) -> V8 {
         V8(f32x8::splat(1.0) / self.0)
     }
 
-    /// `rsqrt` calculates the reciprocal square root `1.0 / sqrt(self)` (with `vrsqrtps` and one FMA step on AVX2 backends).
+    /// `rsqrt` calculates the reciprocal square root `1.0 / sqrt(self)` accurately (`vsqrtps` and `vdivps` on AVX2 backends).
     #[inline]
     #[total]
     pub fn rsqrt(self) -> V8 {
