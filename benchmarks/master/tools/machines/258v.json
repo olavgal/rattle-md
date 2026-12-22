@@ -1,0 +1,26 @@
+{
+ "machine": "258V",
+ "md_sim": "/tmp/rattle-md-bench/rattle_simd_build/md_sim",
+ "md_gpu": "/tmp/rattle-md-bench/rattle_simd_build/md_gpu",
+ "spv": "/tmp/rattle-md-bench/spv",
+ "work": "/tmp/rattle-md-bench/speed_work",
+ "out": "../speed/258v.jsonl",
+ "gmx": "../../../.tools/md-env/bin/gmx",
+ "gmx_d": "../../../.tools/gmxd-env/bin/gmx_d",
+ "lmp": "../../../.tools/md-env/bin/lmp",
+ "hoomd_py": "../../../.tools/hoomd-env/bin/python",
+ "espresso": "../../../.tools/build-espresso-rattlefix/pypresso",
+ "cpus": {
+  "1": "0",
+  "4": "0,1,2,3"
+ },
+ "openmm_gpu_platform": null,
+ "hoomd_gpu": false,
+ "note": "Paths relative to benchmarks/master/tools. The CPU sets: one thread on each P-core.",
+ "failed_rows": {
+  "OpenMM GPU single": "fails: GPU job time-outs (OpenCL, xe driver)",
+  "OpenMM GPU mixed": "fails: GPU job time-outs (OpenCL, xe driver)",
+  "OpenMM GPU double": "fails: GPU job time-outs (OpenCL, xe driver)",
+  "HOOMD-blue GPU": "no Intel GPU support"
+ }
+}

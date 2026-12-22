@@ -1,0 +1,62 @@
+diff --git a/src/core/integrate.cpp b/src/core/integrate.cpp
+index 0e97503..afa70b5 100644
+--- a/src/core/integrate.cpp
++++ b/src/core/integrate.cpp
+@@ -666,7 +666,7 @@ int System::System::integrate(int n_steps, int reuse_forces) {
+ #ifdef ESPRESSO_BOND_CONSTRAINT
+     // Correct particle positions that participate in a rigid/constrained bond
+     if (n_rigid_bonds) {
+-      correct_position_shake(*cell_structure, *box_geo, *bonded_ias);
++      correct_position_shake(*cell_structure, *box_geo, *bonded_ias, time_step);
+     }
+ #endif
+ 
+diff --git a/src/core/rattle.cpp b/src/core/rattle.cpp
+index 4a73880..72c3786 100644
+--- a/src/core/rattle.cpp
++++ b/src/core/rattle.cpp
+@@ -147,15 +147,17 @@ static bool compute_correction_vector(CellStructure &cs,
+  *
+  * @param particles particle range
+  */
+-static void apply_positional_correction(const ParticleRange &particles) {
+-  boost::for_each(particles, [](Particle &p) {
++static void apply_positional_correction(const ParticleRange &particles,
++                                        double time_step) {
++  boost::for_each(particles, [time_step](Particle &p) {
+     p.pos() += p.rattle_params().correction;
+-    p.v() += p.rattle_params().correction;
++    p.v() += p.rattle_params().correction / time_step;
+   });
+ }
+ 
+ void correct_position_shake(CellStructure &cs, BoxGeometry const &box_geo,
+-                            BondedInteractionsMap const &bonded_ias) {
++                            BondedInteractionsMap const &bonded_ias,
++                            double time_step) {
+   unsigned const flag = Cells::DATA_PART_POSITION | Cells::DATA_PART_PROPERTIES;
+   cs.update_ghosts_and_resort_particle(flag);
+ 
+@@ -176,7 +178,7 @@ void correct_position_shake(CellStructure &cs, BoxGeometry const &box_geo,
+ 
+     cs.ghosts_reduce_rattle_correction();
+ 
+-    apply_positional_correction(particles);
++    apply_positional_correction(particles, time_step);
+     cs.ghosts_update(Cells::DATA_PART_POSITION | Cells::DATA_PART_MOMENTUM);
+   }
+   check_convergence(cnt, "RATTLE");
+diff --git a/src/core/rattle.hpp b/src/core/rattle.hpp
+index e3bbf2c..29eaca0 100644
+--- a/src/core/rattle.hpp
++++ b/src/core/rattle.hpp
+@@ -48,7 +48,8 @@ void save_old_position(ParticleRange const &particles,
+  * constraint.
+  */
+ void correct_position_shake(CellStructure &cs, BoxGeometry const &box_geo,
+-                            BondedInteractionsMap const &bonded_ias);
++                            BondedInteractionsMap const &bonded_ias,
++                            double time_step);
+ 
+ /**
+  * @brief Correction of current velocities using RATTLE algorithm.

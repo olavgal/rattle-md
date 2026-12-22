@@ -1,8 +1,10 @@
 # Master benchmark
 
-rattle-md commit `57545ce`, unless a row names a patch or the two-stage integrator. Commit `35eff7b` applies the five patches of the defects table. All numbers are in [`data.json`](data.json). `python3 make_figures.py` (matplotlib) makes the figures in [`figures/`](figures/) (PNG, 300 dpi, and PDF).
+rattle-md commit `57545ce`, unless a section or a row names a different commit, a patch or the two-stage integrator. Commit `35eff7b` applies the five patches of the defects table. All numbers are in [`data.json`](data.json). `python3 make_figures.py` (matplotlib) makes the figures in [`figures/`](figures/) (PNG, 300 dpi, and PDF).
 
 ## Systems
+
+<div align="center">
 
 | Benchmark | System | Settings (all engines) |
 |---|---|---|
@@ -11,15 +13,23 @@ rattle-md commit `57545ce`, unless a row names a patch or the two-stage integrat
 | SPC/E | 1000 rigid molecules, 300 K, 0.997 g/cm³ | cut-off 0.9 nm, potential shift, PME 32³, order 4, α = 3.4705 nm⁻¹, step 2 fs, NVE |
 | SPC/Fw | 1000 flexible molecules, 300 K | as SPC/E, step 0.5 fs, NVE |
 
+</div>
+
 Drift runs: all engines start from the same state files. Pair lists are exact (no missed pairs) unless a row gives the list settings.
 
 ## Hardware and engines
+
+<div align="center">
 
 | Short name | CPU | GPU |
 |---|---|---|
 | 258V | Intel Core Ultra 7 258V, 4 P + 4 E cores | Intel Arc 140V |
 | 275HX | Intel Core Ultra 9 275HX, 8 P + 16 E cores | NVIDIA GeForce RTX 5090 Laptop GPU, 24 GB |
 | 12600K | Intel Core i5-12600K, 6 P + 4 E cores | NVIDIA GeForce RTX 3060 Ti, 8 GB |
+
+</div>
+
+<div align="center">
 
 | Engine | Version and build | Precision | Hardware |
 |---|---|---|---|
@@ -31,6 +41,8 @@ Drift runs: all engines start from the same state files. Pair lists are exact (n
 | HOOMD-blue | 7.2.2, conda-forge, CUDA 12.9 | double (also on the GPU) | 12600K, RTX 3060 Ti |
 | ESPResSo | 5.0.2, from source: release, `-march=native`, FFTW | double | 12600K |
 
+</div>
+
 Engine settings:
 
 - GROMACS: `md-vv`, potential shift, PME 32³, order 4, `ewald-rtol` 1e-5 (α = 3.4705 nm⁻¹). The double build uses the same `.mdp` files as the mixed build. With `continuation = yes`, `md-vv` starts from v(0) + (Δt/2) F(0)/m: for LJ s1 the kinetic energy at t = 0 is 12000.9966 (state file: 11983.1554), and the total energy of the GROMACS double LJ runs is 0.0045 ε per atom above that of the other engines.
@@ -40,67 +52,205 @@ Engine settings:
 
 ## Speed
 
-Time per MD step in microseconds (ms where marked), lower is better.
+Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/speed_bench.py) on each computer, the same start states, steps and settings. Time of the MD loop only (no set-up), best of 3. CPU engines: 1 and 4 threads, one thread on each P-core (ESPResSo: MPI ranks). The figures show the 4-thread time. GPU engines: one host thread. Bars longer than the axis have a cut and the time in the bar. rattle CPU rows: velocity Verlet, code of `9a4ce23` or later. rattle Vulkan rows: the GPU code of `897bb84`.
 
 ### Core Ultra 7 258V and Arc 140V
 
-![Speed of the engines, Core Ultra 7 258V](figures/speed_core_ultra_7_258v.png)
+<div align="center">
 
-**Figure 1.** Core Ultra 7 258V and Arc 140V: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs. CPU engines: best of 1, 4 and 8 threads.
+![Speed of the engines, Core Ultra 7 258V](figures/speed_258v_cpu.png)
 
-1 thread / 4 P-cores / 8 cores (`benchmarks/bench_multicore.py`: 1000 steps, median of 3):
+</div>
 
-| Benchmark | rattle cluster-f32 | rattle Vulkan GPU | GROMACS mixed | LAMMPS | OpenMM CPU |
-|---|---|---|---|---|---|
-| LJ | 249 / 101 / 109 | 59 | 305 / 139 / 274 | 1316 / 503 / 546 | 1414 / 688 / 740 |
-| SPC/E | 1282 / 490 / 494 | 274 | 1249 / 535 / 793 | 7990 / 4969 / 5123 | 5568 / 2390 / 2033 |
-| SPC/Fw | 1175 / 411 / 373 | 259 | 1262 / 533 / 744 | 6543 / 4673 / 4554 | 5252 / 2252 / 1799 |
+**Figure 1.** CPU engines, Core Ultra 7 258V: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs. Rows with only a 1-thread time give the thread count.
 
-OpenMM Reference platform (double): 41 ms (LJ) and 115 ms (SPC/E) per step.
+<div align="center">
 
-### Core i5-12600K and RTX 3060 Ti
+| Engine | LJ, 1 / 4 threads | SPC/E, 1 / 4 threads | SPC/Fw, 1 / 4 threads |
+|---|---|---|---|
+| rattle cluster-f32, f32 | 257 / 99.2 | 1 326 / 465 | 1 149 / 383 |
+| rattle cluster-f64, f64 | 411 / 228 | 3 342 / 2 143 | 2 969 / 1 900 |
+| GROMACS 2026.3, mixed | 308 / 137 | 1 391 / 585 | 1 384 / 577 |
+| GROMACS 2026.3, double | 548 / 217 | 2 830 / 1 085 | 2 820 / 1 084 |
+| LAMMPS 2025, double | 1 614 / 533 | 7 556 / 3 485 | 6 154 / 2 903 |
+| OpenMM 8.6.1 CPU, single | 1 481 / 676 | 5 636 / 2 325 | 5 219 / 2 156 |
+| OpenMM 8.6.1 Reference, double | 27 828 (1 thread) | 99 157 (1 thread) | 99 248 (1 thread) |
+| HOOMD-blue 7.2.2, double | 2 536 (1 thread) | 79 949 (1 thread) | 67 150 (1 thread) |
+| ESPResSo 5.0.2, double | 5 637 / 2 165 | 36 334 / 140 556 | 25 033 / 11 478 |
 
-![Speed of the engines, Core i5-12600K](figures/speed_core_i5_12600k.png)
+</div>
 
-**Figure 2.** Core i5-12600K and RTX 3060 Ti, log scale: (a) LJ; (b) SPC/E; (c) SPC/Fw. Markers: 1 thread (CPU 0), 4 and 6 threads (one thread on each P-core), GPU.
+<div align="center">
 
-Time of the MD loop (no set-up), best of 3, µs. 1 / 4 / 6 threads; ESPResSo: MPI ranks. rattle CPU: velocity Verlet of the two-stage build; rattle GPU: `57545ce` with patches 1 and 2 (the GPU code of `35eff7b`), pinned to CPU 0; `57545ce` without the patches: the same times within 1 %. HOOMD-blue GPU: LJ timed after the kernel autotuning; water: the best long drift run (5 × 10⁵ to 10⁶ steps, energy output every 100 steps).
+![Speed of the engines, Arc 140V](figures/speed_258v_gpu.png)
+
+</div>
+
+**Figure 2.** GPU engines, Arc 140V: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs.
+
+<div align="center">
 
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
-| rattle cluster-f32 | 262 / 92 / 73 | 1 337 / 435 / 331 | 1 211 / 365 / 268 |
-| rattle cluster-f64 | 399 / 204 / 176 | 3 548 / 2 154 / 2 048 | 3 269 / 1 952 / 1 812 |
-| GROMACS 2026.3, double | 568 / 196 / 154 | 3 229 / 1 002 / 1 164 | 3 259 / 970 / 720 |
-| ESPResSo 5.0.2 (MPI ranks) | 5 384 / 1 796 / 1 315 | 39 286 / 128 432 / – | 25 450 / 9 853 / – |
-| HOOMD-blue 7.2.2, CPU (1 thread) | 2 791 | 81 102 | 66 044 |
-| rattle Vulkan, RTX 3060 Ti | 23 | 181 | 147 |
-| HOOMD-blue 7.2.2, RTX 3060 Ti | 227 | 5 868 | 3 949 |
+| rattle Vulkan, f32 | 48.2 | 190 | 179 |
+| OpenMM 8.6.1, single | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) |
+| OpenMM 8.6.1, mixed | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) |
+| OpenMM 8.6.1, double | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) |
+| HOOMD-blue 7.2.2, double | no Intel GPU support | no Intel GPU support | no Intel GPU support |
+
+</div>
+
+### Core i5-12600K and RTX 3060 Ti
+
+<div align="center">
+
+![Speed of the engines, Core i5-12600K](figures/speed_12600k_cpu.png)
+
+</div>
+
+**Figure 3.** CPU engines, Core i5-12600K: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs. Rows with only a 1-thread time give the thread count.
+
+<div align="center">
+
+| Engine | LJ, 1 / 4 threads | SPC/E, 1 / 4 threads | SPC/Fw, 1 / 4 threads |
+|---|---|---|---|
+| rattle cluster-f32, f32 | 261 / 89.2 | 1 361 / 427 | 1 190 / 352 |
+| rattle cluster-f64, f64 | 404 / 193 | 3 463 / 2 116 | 3 186 / 1 892 |
+| GROMACS 2026.3, mixed | 328 / 124 | 1 419 / 477 | 1 423 / 484 |
+| GROMACS 2026.3, double | 565 / 194 | 3 208 / 961 | 3 230 / 968 |
+| LAMMPS 2025, double | 1 644 / 482 | 7 964 / 2 827 | 6 468 / 2 259 |
+| OpenMM 8.6.1 CPU, single | 1 582 / 593 | 6 489 / 2 349 | 6 068 / 2 203 |
+| OpenMM 8.6.1 Reference, double | 33 383 (1 thread) | 102 166 (1 thread) | 105 252 (1 thread) |
+| HOOMD-blue 7.2.2, double | 2 752 (1 thread) | 79 238 (1 thread) | 65 667 (1 thread) |
+| ESPResSo 5.0.2, double | 5 300 / 1 766 | 38 936 / 123 411 | 24 977 / 9 652 |
+
+</div>
+
+<div align="center">
+
+![Speed of the engines, RTX 3060 Ti](figures/speed_12600k_gpu.png)
+
+</div>
+
+**Figure 4.** GPU engines, RTX 3060 Ti: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs. OpenMM GPU platform: CUDA.
+
+<div align="center">
+
+| Engine | LJ | SPC/E | SPC/Fw |
+|---|---|---|---|
+| rattle Vulkan, f32 | 16.3 | 94.0 | 61.3 |
+| OpenMM 8.6.1, single | 69.2 | 90.6 | 90.5 |
+| OpenMM 8.6.1, mixed | 70.2 | 102 | 92.2 |
+| OpenMM 8.6.1, double | 904 | 5 687 | 5 733 |
+| HOOMD-blue 7.2.2, double | 226 | 5 796 | 3 904 |
+
+</div>
 
 ### Core Ultra 9 275HX and RTX 5090 Laptop GPU
 
-rattle `57545ce`, best of 3:
+<div align="center">
 
-| Benchmark | 1 thread | 4 threads | 8 P-cores | Vulkan GPU | ns/day on the GPU |
-|---|---|---|---|---|---|
-| LJ | 226 | 110 | 88 | 22 | – |
-| SPC/E | 1196 | 497 | 360 | 166 | 1042 |
-| SPC/Fw | 1165 | 411 | 284 | 147 | 294 |
+![Speed of the engines, Core Ultra 9 275HX](figures/speed_275hx_cpu.png)
 
-- cluster-f64, 1 and 8 threads: LJ 419 and 228, SPC/E 3437 and 2129, SPC/Fw 3145 and 1865.
-- Vulkan GPU, 4096 and 8000 SPC/E molecules: RTX 5090 286 and 352; RTX 3060 Ti 364 and 537.
+</div>
+
+**Figure 5.** CPU engines, Core Ultra 9 275HX: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs. Rows with only a 1-thread time give the thread count.
+
+<div align="center">
+
+| Engine | LJ, 1 / 4 threads | SPC/E, 1 / 4 threads | SPC/Fw, 1 / 4 threads |
+|---|---|---|---|
+| rattle cluster-f32, f32 | 227 / 88.0 | 1 191 / 393 | 1 080 / 331 |
+| rattle cluster-f64, f64 | 362 / 195 | 3 021 / 1 690 | 2 860 / 1 526 |
+| GROMACS 2026.3, mixed | 276 / 116 | 1 264 / 524 | 1 296 / 519 |
+| GROMACS 2026.3, double | 497 / 198 | 2 580 / 912 | 2 584 / 942 |
+| LAMMPS 2025, double | 1 422 / 445 | 6 763 / 2 616 | 5 541 / 2 188 |
+| OpenMM 8.6.1 CPU, single | 1 315 / 510 | 5 449 / 1 990 | 5 102 / 1 849 |
+| OpenMM 8.6.1 Reference, double | 25 383 (1 thread) | 88 750 (1 thread) | 90 703 (1 thread) |
+| HOOMD-blue 7.2.2, double | 2 178 (1 thread) | 71 183 (1 thread) | 60 802 (1 thread) |
+| ESPResSo 5.0.2, double | 5 090 / 1 630 | 32 552 / 71 560 | 22 591 / 8 322 |
+
+</div>
+
+<div align="center">
+
+![Speed of the engines, RTX 5090 Laptop GPU](figures/speed_275hx_gpu.png)
+
+</div>
+
+**Figure 6.** GPU engines, RTX 5090 Laptop GPU: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules, 2 fs; (c) SPC/Fw, 1000 molecules, 0.5 fs. OpenMM GPU platform: CUDA.
+
+<div align="center">
+
+| Engine | LJ | SPC/E | SPC/Fw |
+|---|---|---|---|
+| rattle Vulkan, f32 | 13.5 | 72.3 | 48.3 |
+| OpenMM 8.6.1, single | 47.6 | 54.0 | 54.0 |
+| OpenMM 8.6.1, mixed | 48.2 | 62.6 | 52.1 |
+| OpenMM 8.6.1, double | 501 | 1 574 | 1 573 |
+| HOOMD-blue 7.2.2, double | 90.8 | 2 012 | 1 336 |
+
+</div>
+
+Thread scaling of rattle cluster-f32 on this computer (Figure 7 and the table below it):
+
 - Fit of t(n) = s + p/n to 1, 4 and 8 threads: s = 65 µs (LJ) and 226 µs (SPC/E); at 8 threads s is 74 % (LJ) and 63 % (SPC/E) of the step.
-- LJ: 24 threads on the 24 cores take 2.6 times longer than 8 threads; 23 threads do not. 16 threads on the 8 P-cores take 4.7 times longer than 8 threads.
+- LJ: 24 threads on the 24 cores take 2.6 times longer than 8 threads; 23 threads do not. 16 threads on the 8 P-cores take 4.7 times longer than 8 threads. The time of 24 threads on the 24 cores is different in each test: 230 µs in Figure 7, 89 µs (best of 3) in the barrier test below.
 - SPC/E, 16 threads on 8 P + 8 E cores: 319 against 359 for 8 threads in the same series. LJ: no gain from the E-cores.
+
+<div align="center">
 
 ![Thread scaling, Core Ultra 9 275HX](figures/thread_scaling.png)
 
-**Figure 3.** Thread scaling of rattle cluster-f32, Core Ultra 9 275HX (8 P-cores and 16 E-cores): (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules.
+</div>
+
+**Figure 7.** Thread scaling of rattle cluster-f32, Core Ultra 9 275HX (8 P-cores and 16 E-cores): (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules.
+
+<div align="center">
+
+| Threads and cores | LJ (µs/step) | SPC/E (µs/step) |
+|---|---|---|
+| 1 thread, P-core | 250.0 | 1299.4 |
+| 4 threads, P-cores | 111.1 | 495.7 |
+| 8 threads, P-cores | 88.0 | 358.9 |
+| 12 threads, 8 P + 4 E | 89.5 | 330.6 |
+| 16 threads, 8 P + 8 E | 86.9 | 318.5 |
+| 23 threads on 24 cores | 95.3 | 339.5 |
+| 24 threads on 24 cores | 230.4 | 506.9 |
+| 8 threads, E-cores only | 106.8 | 413.3 |
+| 16 threads, E-cores only | 99.3 | 321.4 |
+| 16 threads on 8 P-cores | 417.2 | 1008.7 |
+
+</div>
+
+Barrier test, Core Ultra 9 275HX, time for each step in µs, best of 3. The test adds a last stage to the barrier: after the spins, a waiting thread stops on a `Condvar`. The stage helps only when there are more threads than cores. With all cores in use, the time to start the stopped threads adds to each step. Thus the barrier keeps the spin and `yield_now` stages only, and `md_sim` gives a warning when `--threads` is more than the available CPUs.
+
+<div align="center">
+
+| System | Threads and cores | Spin only | Condvar after 4000 spins | after 500 | after 100 | after 20 |
+|---|---|---|---|---|---|---|
+| LJ | 16 threads on 8 P-cores | 328.4 | 311.2 | 126.8 | 128.8 | 131.5 |
+| LJ | 8 threads, P-cores | 70.3 | 77.6 | 72.2 | 75.0 | 75.3 |
+| LJ | 16 threads, 8 P + 8 E | 84.5 | 115.2 | 79.6 | 87.2 | 103.9 |
+| LJ | 24 threads on 24 cores | 89.1 | 549.6 | 273.2 | 152.1 | 389.3 |
+| SPC/E | 16 threads on 8 P-cores | 906.5 | 1124.2 | 476.7 | 503.8 | 531.1 |
+| SPC/E | 8 threads, P-cores | 282.4 | 290.6 | 322.3 | 298.7 | 305.5 |
+| SPC/E | 16 threads, 8 P + 8 E | 269.8 | 317.9 | 345.0 | 376.9 | 407.0 |
+| SPC/E | 24 threads on 24 cores | 318.6 | 349.7 | 374.4 | 439.7 | 465.5 |
+
+</div>
+
+<div align="center">
 
 ![Profile of one step](figures/profile.png)
 
-**Figure 4.** Parts of one step of rattle cluster-f32 in percent of the step time (timer build, 1 thread on a P-core, Core Ultra 9 275HX). The row label gives the time per step. Parts below 5 % have no number.
+</div>
+
+**Figure 8.** Parts of one step of rattle cluster-f32 in percent of the step time (timer build, 1 thread on a P-core, Core Ultra 9 275HX). The row label gives the time per step. Parts below 5 % have no number.
 
 Timer build, 1 thread on a P-core, µs per step:
+
+<div align="center">
 
 | Part | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
@@ -113,19 +263,116 @@ Timer build, 1 thread on a P-core, µs per step:
 | **Total, 1 thread** | **231** | **1207** | **1045** |
 | Total, 8 threads on the P-cores (same timer runs) | 67 | 272 | 258 |
 
+</div>
+
 - Outer list built every 18.3 steps (LJ, SPC/E) and every 71 steps (SPC/Fw). Inner list pruned every 4.6, 5.1 and 18 steps, in the same pass as the forces.
 - PME for SPC/E: charge spread 31 µs, FFT and influence function 88 µs, force gather 37 µs.
 - 8 threads: the parts on thread 0 only are 30 % (LJ) and 16 % (SPC/E) of the step. Speed-up on 8 cores: 3.5 (LJ) and 4.4 (SPC/E).
+
+#### cluster-f64 and water
+
+In `cluster-f64`, water is 2.3 to 2.5 times slower than in `cluster-f32`; LJ is 1.6 times slower. Core Ultra 9 275HX, 1 thread, best of 3, time for each step in µs:
+
+<div align="center">
+
+| System | P-core, f32 | P-core, f64 | P-core, f64 / f32 | E-core, f32 | E-core, f64 | E-core, f64 / f32 |
+|---|---|---|---|---|---|---|
+| LJ | 269.9 | 422.9 | 1.57 | 443.3 | 719.0 | 1.62 |
+| SPC/E | 1361.5 | 3150.7 | 2.31 | 2403.9 | 5911.8 | 2.46 |
+| SPC/Fw | 1163.3 | 2889.2 | 2.48 | 2240.3 | 5638.8 | 2.52 |
+
+</div>
+
+Parts of the SPC/E step, P-core, 1 thread (timer builds; f32 from the table above):
+
+<div align="center">
+
+| Part | f32 (µs) | f64 (µs) | f64 / f32 |
+|---|---|---|---|
+| Pair kernels (with the exclusion tiles and the prune) | 910 | 2039 | 2.2 |
+| PME reciprocal part, exclusion correction and bonds | 173 | 846 | 4.9 |
+| Build of the outer pair list | 82 | 128 | 1.6 |
+| SETTLE | 37 | 120 | 3.2 |
+| Pair slots for each step (inner tiles × tile size) | 1.33 M (4×8) | 1.15 M (4×4) | 0.87 |
+
+</div>
+
+- The pair list is not the cause: the 4×4 list of `cluster-f64` has less pair slots than the 4×8 list of `cluster-f32`.
+- Pair kernels: 2.2 times slower. With AVX2, a `V4` (`f64`) has half the lanes of a `V8` (`f32`). Thus the f64 kernel is 2 times slower or more.
+- PME: 4.9 times slower. `cluster-f64` uses `PmeGridF64`, the scalar solver of the scalar engines. `cluster-f32` uses `PmeGridF32`: 8-wide FFTs, a spread and gather for clusters, and X-slabs on all threads.
+- In `run_nve_parallel` of `cluster-f64`, thread 0 does PME, the bonds, the exclusion tiles and the SETTLE of the velocities. The other threads wait. Thus more threads do not increase the speed much. Core Ultra 7 258V, SPC/E, 4 threads against 1 thread: `cluster-f64` 1.56 times faster, `cluster-f32` 2.85 times faster.
+
+Test of the hardware units for `sqrt` and `div`, SPC/E pair kernels of `cluster-f64` (µs for each step). The variants replace `sqrt` and `div` in the Coulomb kernel with an `f32` estimate and Newton steps.
+
+<div align="center">
+
+| Variant | Relative error | P-core | E-core |
+|---|---|---|---|
+| `vsqrtpd` and `vdivpd` (now) | 1e-16 | 2039 | 4555 |
+| `f32` `sqrt` and `div`, 2 Newton steps | 1e-16 | 2744 | 5236 |
+| `vrsqrtps` and `vrcpps` estimate, 3 Newton steps | 1e-16 | 2833 | 5432 |
+| Estimate, 2 Newton steps | 1e-13 | 2561 | 4754 |
+| Estimate, no Newton step (time only) | 3e-4 | 2081 | 3574 |
+
+</div>
+
+- With the accuracy of `f64`, all variants are slower.
+- Without Newton steps, the time on the P-core is the same. Thus the units for `sqrt` and `div` are not the cause on the P-core. On the E-core, approximately 22 % of the time is in these units.
+- Possible next step: an `f64` version of the `PmeGridF32` pipeline (4-wide FFTs, spread and gather for clusters, X-slabs on all threads). PME is 27 % of the `f64` SPC/E step on one thread, and the threads do not divide it.
+
+### Scaling with system size
+
+Core Ultra 7 258V and Arc 140V. LJ/cut: 4000, 32000 and 108000 atoms; SPC/E: 3000, 24000 and 81000 atoms (box side 1, 2 and 3 times; PME grid 32³, 64³ and 96³). Time of the MD loop only, best of 3. Tool: [`tools/scaling.py`](tools/scaling.py).
+
+<div align="center">
+
+![Time per step against system size](figures/speed_scaling.png)
+
+</div>
+
+**Figure 9.** Time per step for each 1000 atoms against the number of atoms, log scales: (a, b) 4 threads, GPU with 1 host thread; (c, d) 1 thread. Dashed lines and open markers: the second version of a program (GROMACS double, OpenMM Reference).
+
+Time per step in µs (not for each 1000 atoms):
+
+<div align="center">
+
+| Engine | Threads | LJ 4000 | LJ 32000 | LJ 108000 | SPC/E 3000 | SPC/E 24000 | SPC/E 81000 |
+|---|---|---|---|---|---|---|---|
+| rattle cluster-f32 | 1 | 290 | 2 254 | 7 654 | 1 428 | 13 265 | 49 391 |
+| rattle cluster-f32 | 4 | 109 | 800 | 2 856 | 482 | 4 328 | 17 565 |
+| rattle cluster-f64 | 1 | 479 | 3 753 | 12 971 | 3 553 | 34 534 | 132 330 |
+| rattle cluster-f64 | 4 | 261 | 2 251 | 8 052 | 2 232 | 23 156 | 85 207 |
+| rattle Vulkan, Arc 140V | GPU, 1 host thread | 48.0 | 239 | 751 | 190 | 1 345 | 4 070 |
+| GROMACS mixed | 1 | 428 | 3 502 | 11 428 | 1 743 | 15 097 | 55 172 |
+| GROMACS mixed | 4 | 176 | 1 148 | 3 553 | 656 | 5 684 | 20 416 |
+| GROMACS double | 1 | 677 | 5 541 | 19 622 | 3 191 | 26 857 | 90 995 |
+| GROMACS double | 4 | 264 | 1 804 | 6 351 | 1 196 | 8 752 | 29 839 |
+| LAMMPS | 1 | 1 798 | 15 744 | 52 927 | 8 913 | 80 708 | 301 950 |
+| LAMMPS | 4 | 541 | 4 405 | 14 850 | 3 983 | 36 130 | 124 586 |
+| OpenMM CPU | 1 | 1 441 | 12 124 | 42 582 | 6 563 | 52 247 | 167 258 |
+| OpenMM CPU | 4 | 626 | 4 700 | 16 282 | 2 712 | 19 019 | 57 870 |
+| OpenMM Reference | 1 | 29 458 | 269 939 | 912 287 | 89 999 | 742 816 | 2 367 945 |
+| HOOMD-blue CPU | 1 | 2 427 | 19 740 | 61 103 | 79 148 | 711 346 | 2 361 043 |
+| ESPResSo | 1 | 5 645 | 47 227 | 158 451 | 36 592 | 368 832 | 1 602 705 |
+| ESPResSo | 4 | 2 085 | 16 507 | 53 675 | 119 281 | 515 826 | 1 120 450 |
+
+</div>
 
 ## Energy drift
 
 ### SPC/E, short runs, all engines
 
+<div align="center">
+
 ![SPC/E drift, short runs](figures/drift_spce.png)
 
-**Figure 5.** SPC/E, short NVE runs from the same start states: slope of the total energy per atom, 1 standard error.
+</div>
+
+**Figure 10.** SPC/E, short NVE runs from the same start states: slope of the total energy per atom, 1 standard error.
 
 Slope of the total energy per atom (kJ/mol/ps):
+
+<div align="center">
 
 | Engine and setting | Runs × length | Slope per atom | Standard error |
 |---|---|---|---|
@@ -140,15 +387,23 @@ Slope of the total energy per atom (kJ/mol/ps):
 | GROMACS mixed, leap-frog, default buffer | 1 × 199 ps | +1.49e-4 | 4.4e-5 |
 | ESPResSo 5.0.2, RATTLE patch, P3M | 3 × 199 ps | +2.44e-5 | 5.2e-6 |
 
+</div>
+
 - GROMACS mixed, energy change per step: −2.4e-4 kJ/mol (2 fs) and −2.6e-4 kJ/mol (1 fs).
 
 ### SPC/E, long runs
 
+<div align="center">
+
 ![SPC/E drift, long runs](figures/drift_long_spce.png)
 
-**Figure 6.** SPC/E at 2 fs, long NVE runs: slope of the total energy per atom, 1 standard error. (a) All runs (GROMACS mixed, LAMMPS and OpenMM: the short runs of Figure 5). (b) The same data on a narrower axis; a triangle marks a value outside the axis. "patch": the patches of `35eff7b`; "test": test builds that are not in the repository.
+</div>
+
+**Figure 11.** SPC/E at 2 fs, long NVE runs: slope of the total energy per atom, 1 standard error. (a) All runs (GROMACS mixed, LAMMPS and OpenMM: the short runs of Figure 5). (b) The same data on a narrower axis; a triangle marks a value outside the axis. "patch": the patches of `35eff7b`; "test": test builds that are not in the repository.
 
 Slope per atom (kJ/mol/ps). Standard error: the larger of the scatter between the runs and the random-walk value.
+
+<div align="center">
 
 | Engine and setting | Hardware | Runs × length | Slope per atom | Standard error |
 |---|---|---|---|---|
@@ -168,16 +423,24 @@ Slope per atom (kJ/mol/ps). Standard error: the larger of the scatter between th
 | rattle GPU + wrap patch | RTX 3060 Ti | 1 × 5 ns | +1.02e-6 | 0.28e-6 |
 | rattle GPU + wrap patch + time-step patch | RTX 3060 Ti | 1 × 5 ns | +0.26e-6 | 0.21e-6 |
 
+</div>
+
 - rattle GPU on the RTX 5090, total energy change in 10 ns: `57545ce` +116 kJ/mol (the rate increases with time); + wrap patch +36 kJ/mol (linear); + wrap and time-step patches: within 4 kJ/mol of the start.
 - Random-walk coefficient D of the total energy ((kJ/mol)²/ps, lags of 2, 4 and 8 ps): rattle f32 1.1e-3; GROMACS double 3.4e-3 ± 0.6e-3; HOOMD-blue GPU 0.107 ± 0.008; ESPResSo (short runs) 0.42 ± 0.09.
 
 ### SPC/E, drift against the time step
 
+<div align="center">
+
 ![Drift against the time step](figures/drift_vs_dt.png)
 
-**Figure 7.** SPC/E (3000 atoms): drift of the total energy of the box against the time step. (a) CPU cluster engines. (b) GPU engine with the wrap and time-step patches, and the CPU engine with both patches. 1 standard error; a point without a whisker is one run. The points are moved a little to the side.
+</div>
+
+**Figure 12.** SPC/E (3000 atoms): drift of the total energy of the box against the time step. (a) CPU cluster engines. (b) GPU engine with the wrap and time-step patches, and the CPU engine with both patches. 1 standard error; a point without a whisker is one run. The points are moved a little to the side.
 
 Slope of the total energy of the box (kJ/mol per ns):
+
+<div align="center">
 
 | Engine and setting | 0.5 fs | 1 fs | 2 fs | 2.5 fs | 3 fs |
 |---|---|---|---|---|---|
@@ -189,13 +452,19 @@ Slope of the total energy of the box (kJ/mol per ns):
 | rattle GPU RTX 3060 Ti + wrap and time-step patches | +7.6 ± 1.5 | +2.5 ± 0.8 | +0.8 ± 0.6 | −1.5 ± 1.0 | +1.8 ± 1.7 |
 | rattle f64 CPU | −0.1 ± 0.3 | – | +0.1 ± 0.7 | – | – |
 
+</div>
+
 - SETTLE time step: the position update uses the time step as `f32`, SETTLE (`57545ce`) as `f64`; ratio 1 + 4.75e-8 at 0.5, 1, 2 and 4 fs. Drift from this mismatch at 2 fs: +3.4 kJ/mol per ns (measured with a scaled mismatch; the drift is linear in the mismatch).
 - Position rounding, 0.5 fs: `f32` engines +6 to +10 kJ/mol per ns. `f64` engine that rounds its state to `f32` after each part of the step: +9.2 ± 3.0. Positions kept in `f64`, forces from `f32` copies (test): +0.8, and the random walk of the energy 100 times smaller. From 0.5 to 1 fs the heating per ns falls by a factor of 3 to 9.
 - 2.5 fs, patched `f32` engines: CPU −1.6, RTX 5090 −1.3, RTX 3060 Ti −1.5; weighted mean −1.5 ± 0.6. Positions in `f64` (test): +1.3 ± 1.2.
 
+<div align="center">
+
 ![Bisection of the CPU drift at 2 fs](figures/drift_bisection_2fs.png)
 
-**Figure 8.** SPC/E at 2 fs, CPU `f32` engine. (a) rattle cluster-f32 with each patch and test variant; cluster-f64 and the patched GPU engine for comparison. (b) Drift against the box-length mismatch in SETTLE, scaled by the factor k ($L_{64} - L_{32}$ = −2.0e-8 nm; time-step patch applied). Dashed line: weighted linear fit. 1 standard error.
+</div>
+
+**Figure 13.** SPC/E at 2 fs, CPU `f32` engine. (a) rattle cluster-f32 with each patch and test variant; cluster-f64 and the patched GPU engine for comparison. (b) Drift against the box-length mismatch in SETTLE, scaled by the factor k ($L_{64} - L_{32}$ = −2.0e-8 nm; time-step patch applied). Dashed line: weighted linear fit. 1 standard error.
 
 - Box lengths: `f32` wrap $L_{32}$ = 3.10741520 nm; SETTLE and PME (`57545ce`) $L_{64}$ = 3.10741518 nm. Error of the bond vector in SETTLE for a molecule across the box boundary: $L_{64} - L_{32}$ = −2.0e-8 nm. For boxes near 3 nm, $L_{64} - L_{32}$ is up to ±1.2e-7 nm.
 - Scaled mismatch: k = 21: −36.6 kJ/mol per ns; k = −19: +34.9 (2 runs of 2 ns each, on the 275HX and the 12600K). Weighted fit: −1.78 ± 0.17 kJ/mol per ns for each unit of k; −0.2 ± 0.4 at k = 0.
@@ -205,6 +474,8 @@ Slope of the total energy of the box (kJ/mol per ns):
 ### SPC/Fw
 
 Slope per atom at 0.5 fs (kJ/mol/ps):
+
+<div align="center">
 
 | Engine | Hardware | Runs × length | Slope per atom | Standard error |
 |---|---|---|---|---|
@@ -217,16 +488,24 @@ Slope per atom at 0.5 fs (kJ/mol/ps):
 | HOOMD-blue GPU (double) | RTX 3060 Ti | 2 × 0.25 ns | +5.3e-6 | 5.6e-6 |
 | ESPResSo | 12600K | 2 × 0.1 ns | +1.1e-6 | 14e-6 |
 
+</div>
+
 - Random-walk coefficient D ((kJ/mol)²/ps): rattle f32 0.027 (SPC/E at 2 fs: 0.0011); GROMACS double 0.0068 ± 0.0017; HOOMD-blue GPU 0.12 ± 0.03; ESPResSo 0.29 ± 0.07.
 - GROMACS mixed: +20 and +24 kJ/mol in its two runs of 1 ns.
 
 ### Lennard-Jones
 
+<div align="center">
+
 ![LJ random walk](figures/drift_lj_random_walk.png)
 
-**Figure 9.** LJ, 4000 atoms, ρ\* = 0.7, T\* = 2.0, step 0.005 τ: random-walk coefficient D of the total energy (Var[E(t)] = D t), 1 standard error. Top: LJ/cut, 2.5 σ, potential shift. Bottom: LJ/spline (LAMMPS `lj/cubic`).
+</div>
+
+**Figure 14.** LJ, 4000 atoms, ρ\* = 0.7, T\* = 2.0, step 0.005 τ: random-walk coefficient D of the total energy (Var[E(t)] = D t), 1 standard error. Top: LJ/cut, 2.5 σ, potential shift. Bottom: LJ/spline (LAMMPS `lj/cubic`).
 
 D in ε²/τ, slope per atom in ε/τ:
+
+<div align="center">
 
 | Potential | Engine | Runs × length | D | Standard error | Slope per atom | Standard error |
 |---|---|---|---|---|---|---|
@@ -244,7 +523,11 @@ D in ε²/τ, slope per atom in ε/τ:
 | LJ/spline | LAMMPS double (`lj/cubic`) | 5 × 998 τ | 0.667e-3 | 0.068e-3 | +1.2e-7 | 0.8e-7 |
 | LJ/spline | OpenMM CPU single | 1 × 500 τ | – | – | −1.1e-7 | 0.4e-7 |
 
+</div>
+
 Long runs, rattle, LJ/cut:
+
+<div align="center">
 
 | Engine | Hardware | Runs × length | D | Slope per atom | Standard error |
 |---|---|---|---|---|---|
@@ -255,17 +538,106 @@ Long runs, rattle, LJ/cut:
 | rattle GPU + wrap patch | RTX 5090 | 4 × 10000 τ | 3.8e-3 | +0.60e-7 | 0.89e-7 |
 | rattle GPU + wrap patch | RTX 3060 Ti | 4 × 5000 τ | 4.0e-3 | +2.58e-7 | 1.2e-7 |
 
+</div>
+
 - Heating rate of a random walk D of the energy, D/(2kT) per atom: 2.5e-7 to 3.7e-7 ε/τ for D = 4e-3 to 6e-3.
+
+### Scaling with system size
+
+The same systems and computer as the speed scaling. One NVE simulation for each engine and size, from the same start state. The product of atoms and length is the same for each size: 1e7 atom τ (LJ) and 3e6 atom ps (SPC/E). Slow engines have a shorter length (the column "Length"). Slope: least squares, standard error √(6D/(5T)). D: fit of c + Dτ to the mean square of E(t + τ) − E(t), τ = T/64 to T/8, standard error from the 4 quarters of the simulation. Units: slope ε/τ (LJ) and kJ/mol/ps (SPC/E); D ε²/τ (LJ) and (kJ/mol)²/ps (SPC/E).
+
+<div align="center">
+
+![Energy drift against system size](figures/drift_scaling.png)
+
+</div>
+
+**Figure 15.** Energy drift against the number of atoms: (a, b) slope of the total energy for each atom, 1 standard error; (c, d) random-walk coefficient D for each atom, log scale. Dashed lines and open markers: the second version of a program. Panels (c, d) do not show D ≤ 0.
+
+D ≤ 0: the mean square change of the energy does not increase with the time interval in the simulation length. Then the table gives no standard error for the slope.
+
+<div align="center">
+
+| System | Atoms | Engine | Length | Slope per atom | D per atom |
+|---|---|---|---|---|---|
+| LJ/cut | 4000 | rattle cluster-f32 | 2499.6 τ | 2.60e−7 ± 3.24e−7 | 8.73e−7 ± 2.99e−7 |
+| LJ/cut | 4000 | rattle cluster-f64 | 2499.6 τ | 1.95e−7 ± 2.36e−7 | 4.65e−7 ± 3.07e−7 |
+| LJ/cut | 4000 | rattle Vulkan, Arc 140V | 2499.6 τ | −9.24e−9 ± 3.22e−7 | 8.65e−7 ± 2.16e−7 |
+| LJ/cut | 4000 | GROMACS mixed | 2499.6 τ | −1.37e−7 ± 4.33e−7 | 1.57e−6 ± 1.13e−7 |
+| LJ/cut | 4000 | GROMACS double | 2499.6 τ | 2.89e−7 ± 4.87e−7 | 1.98e−6 ± 2.65e−7 |
+| LJ/cut | 4000 | LAMMPS | 2499.6 τ | −1.57e−8 ± 4.03e−7 | 1.36e−6 ± 1.63e−7 |
+| LJ/cut | 4000 | OpenMM CPU | 2499.6 τ | 2.35e−7 ± 1.82e−7 | 2.77e−7 ± 1.48e−7 |
+| LJ/cut | 4000 | OpenMM Reference | 125.0 τ | 6.68e−8 ± 1.51e−6 | 9.52e−7 ± 8.57e−7 |
+| LJ/cut | 4000 | HOOMD-blue CPU | 624.8 τ | 5.85e−7 ± 5.53e−7 | 6.37e−7 ± 2.97e−7 |
+| LJ/cut | 4000 | ESPResSo | 624.9 τ | −7.71e−8 ± 6.07e−7 | 7.67e−7 ± 1.45e−7 |
+| LJ/cut | 32000 | rattle cluster-f32 | 312.5 τ | 6.95e−7 ± 3.61e−7 | 1.09e−6 ± 3.12e−7 |
+| LJ/cut | 32000 | rattle cluster-f64 | 312.5 τ | 3.76e−7 ± 2.12e−7 | 3.74e−7 ± 4.40e−7 |
+| LJ/cut | 32000 | rattle Vulkan, Arc 140V | 312.5 τ | 2.31e−7 ± 3.75e−7 | 1.17e−6 ± 4.95e−7 |
+| LJ/cut | 32000 | GROMACS mixed | 312.5 τ | 7.48e−7 ± 5.88e−7 | 2.88e−6 ± 7.89e−7 |
+| LJ/cut | 32000 | GROMACS double | 312.5 τ | −1.94e−7 ± 3.36e−7 | 9.39e−7 ± 6.52e−7 |
+| LJ/cut | 32000 | LAMMPS | 312.5 τ | 6.57e−8 ± 3.24e−7 | 8.72e−7 ± 1.97e−7 |
+| LJ/cut | 32000 | OpenMM CPU | 312.5 τ | 4.06e−8 ± 3.27e−7 | 8.94e−7 ± 5.33e−7 |
+| LJ/cut | 32000 | OpenMM Reference | 15.6 τ | 1.02e−6 ± – | −2.11e−5 ± 4.54e−5 |
+| LJ/cut | 32000 | HOOMD-blue CPU | 78.0 τ | 5.35e−7 ± 4.87e−7 | 4.93e−7 ± 1.41e−6 |
+| LJ/cut | 32000 | ESPResSo | 78.1 τ | −1.59e−7 ± 5.86e−7 | 7.15e−7 ± 1.89e−6 |
+| LJ/cut | 108000 | rattle cluster-f32 | 92.5 τ | 2.58e−7 ± 3.54e−7 | 1.05e−6 ± 1.59e−6 |
+| LJ/cut | 108000 | rattle cluster-f64 | 92.5 τ | 6.21e−7 ± 2.94e−7 | 7.21e−7 ± 2.05e−6 |
+| LJ/cut | 108000 | rattle Vulkan, Arc 140V | 92.5 τ | 1.73e−8 ± 3.53e−7 | 1.04e−6 ± 1.73e−6 |
+| LJ/cut | 108000 | GROMACS mixed | 92.5 τ | −2.73e−7 ± 9.02e−8 | 6.77e−8 ± 1.50e−7 |
+| LJ/cut | 108000 | GROMACS double | 92.5 τ | −3.38e−8 ± 5.78e−7 | 2.78e−6 ± 9.01e−7 |
+| LJ/cut | 108000 | LAMMPS | 92.5 τ | −5.72e−8 ± – | −5.17e−7 ± 1.86e−6 |
+| LJ/cut | 108000 | OpenMM CPU | 92.5 τ | 8.54e−7 ± 4.40e−7 | 1.61e−6 ± 1.35e−6 |
+| LJ/cut | 108000 | OpenMM Reference | 4.6 τ | 3.11e−6 ± 5.71e−6 | 1.35e−5 ± 3.17e−4 |
+| LJ/cut | 108000 | HOOMD-blue CPU | 23.1 τ | 7.10e−7 ± 1.57e−6 | 5.14e−6 ± 1.30e−5 |
+| LJ/cut | 108000 | ESPResSo | 23.1 τ | 4.25e−7 ± 1.28e−6 | 3.40e−6 ± 4.36e−6 |
+| SPC/E | 3000 | rattle cluster-f32 | 999.8 ps | −3.53e−7 ± 1.57e−7 | 6.15e−8 ± 1.21e−6 |
+| SPC/E | 3000 | rattle cluster-f64 | 499.9 ps | 4.05e−7 ± – | −3.34e−7 ± 1.55e−6 |
+| SPC/E | 3000 | rattle Vulkan, Arc 140V | 999.8 ps | −4.62e−7 ± 2.70e−7 | 1.82e−7 ± 1.47e−6 |
+| SPC/E | 3000 | GROMACS mixed | 999.8 ps | −3.95e−5 ± 1.65e−5 | 6.82e−4 ± 2.60e−6 |
+| SPC/E | 3000 | GROMACS double | 499.9 ps | 3.54e−7 ± 4.27e−7 | 2.28e−7 ± 1.48e−6 |
+| SPC/E | 3000 | LAMMPS | 250.0 ps | −5.80e−7 ± – | −6.97e−7 ± 3.23e−6 |
+| SPC/E | 3000 | OpenMM CPU | 250.0 ps | −4.35e−7 ± 1.39e−6 | 1.20e−6 ± 3.69e−6 |
+| SPC/E | 3000 | OpenMM Reference | 10.0 ps | 2.56e−5 ± – | −1.92e−5 ± 3.96e−4 |
+| SPC/E | 3000 | HOOMD-blue CPU | 20.0 ps | 2.12e−5 ± 4.84e−5 | 1.17e−4 ± 1.03e−4 |
+| SPC/E | 3000 | ESPResSo | 30.0 ps | 9.41e−6 ± 2.19e−5 | 3.60e−5 ± 6.69e−5 |
+| SPC/E | 24000 | rattle cluster-f32 | 125.0 ps | 5.71e−7 ± 6.88e−7 | 1.18e−6 ± 4.28e−6 |
+| SPC/E | 24000 | rattle cluster-f64 | 62.5 ps | −2.33e−7 ± – | −2.21e−6 ± 1.06e−5 |
+| SPC/E | 24000 | rattle Vulkan, Arc 140V | 125.0 ps | 4.41e−7 ± – | −1.01e−6 ± 5.39e−6 |
+| SPC/E | 24000 | GROMACS mixed | 125.0 ps | −3.57e−5 ± 1.50e−5 | 5.60e−4 ± 6.53e−6 |
+| SPC/E | 24000 | GROMACS double | 62.5 ps | −1.17e−7 ± 2.27e−6 | 6.42e−6 ± 1.27e−5 |
+| SPC/E | 24000 | LAMMPS | 31.2 ps | −6.04e−8 ± – | −1.39e−5 ± 1.26e−4 |
+| SPC/E | 24000 | OpenMM CPU | 31.2 ps | 4.82e−7 ± 4.05e−6 | 1.03e−5 ± 1.16e−5 |
+| SPC/E | 24000 | OpenMM Reference | 1.2 ps | 4.53e−5 ± – | −4.23e−4 ± 1.06e−2 |
+| SPC/E | 24000 | HOOMD-blue CPU | 2.5 ps | −1.80e−5 ± 1.54e−4 | 1.17e−3 ± 6.70e−3 |
+| SPC/E | 24000 | ESPResSo | 3.7 ps | 6.41e−5 ± 3.36e−5 | 8.43e−5 ± 1.01e−3 |
+| SPC/E | 81000 | rattle cluster-f32 | 37.0 ps | −3.04e−7 ± 1.03e−6 | 2.63e−6 ± 2.33e−5 |
+| SPC/E | 81000 | rattle cluster-f64 | 18.5 ps | −9.14e−7 ± – | −3.09e−5 ± 4.74e−5 |
+| SPC/E | 81000 | rattle Vulkan, Arc 140V | 37.0 ps | −1.29e−6 ± – | −5.40e−6 ± 2.96e−5 |
+| SPC/E | 81000 | GROMACS mixed | 37.0 ps | −3.14e−5 ± 1.28e−5 | 4.12e−4 ± 5.15e−5 |
+| SPC/E | 81000 | GROMACS double | 18.5 ps | −1.28e−6 ± 4.23e−6 | 2.24e−5 ± 1.95e−4 |
+| SPC/E | 81000 | LAMMPS | 9.3 ps | 4.21e−6 ± 1.35e−5 | 1.15e−4 ± 4.69e−4 |
+| SPC/E | 81000 | OpenMM CPU | 9.3 ps | −4.42e−6 ± – | −3.96e−5 ± 1.29e−4 |
+| SPC/E | 81000 | OpenMM Reference | 0.4 ps | −5.27e−5 ± 5.42e−4 | 7.15e−3 ± 4.34e−6 |
+| SPC/E | 81000 | HOOMD-blue CPU | 0.7 ps | 1.67e−4 ± 5.26e−4 | 1.35e−2 ± 3.22e−6 |
+| SPC/E | 81000 | ESPResSo | 1.1 ps | 5.77e−6 ± 2.53e−4 | 4.75e−3 ± 1.02e−2 |
+
+</div>
 
 ## Two-stage integrator in rattle cluster-f32
 
+<div align="center">
+
 ![Two-stage integrator in the f32 engine](figures/two_stage_f32.png)
 
-**Figure 10.** rattle cluster-f32, `--integrator two-stage` (λ = 0.1932) against velocity Verlet: total energy minus its start value. (a, b) Block means of all runs. (c, d) All outputs of the first part of one run (the same start state for each integrator).
+</div>
+
+**Figure 16.** rattle cluster-f32, `--integrator two-stage` (λ = 0.1932) against velocity Verlet: total energy minus its start value. (a, b) Block means of all runs. (c, d) All outputs of the first part of one run (the same start state for each integrator).
 
 Settings: `--integrator two-stage --lambda 0.1932` (the default λ), SETTLE after each drift and after the last kick. Core Ultra 7 258V, 2 threads on 2 P-cores for each run; the two-stage 6 fs runs: Core i5-12600K, same binary. Velocity Verlet runs: the same binary with `--integrator vv`. Build: `35eff7b` and the commit that adds `--integrator`.
 
 Total energy of the box. Bounded fluctuation: standard deviation in blocks of 1 ps. D: least-squares fit of c + D τ to the mean square of E(t + τ) − E(t), τ = 10 to 160 ps. Slope: mean of the least-squares slopes of the runs, 1 standard error (the larger of the scatter of the runs and the random-walk value √(6D/(5T)), T the total length).
+
+<div align="center">
 
 | System | Integrator | Step | Force calculations per ps | Runs, total | Bounded fluctuation (kJ/mol) | D (10⁻³ (kJ/mol)²/ps) | Slope (kJ/mol per ns) |
 |---|---|---|---|---|---|---|---|
@@ -275,7 +647,11 @@ Total energy of the box. Bounded fluctuation: standard deviation in blocks of 1 
 | SPC/Fw | velocity Verlet | 0.5 fs | 2000 | 2, 2 ns | 1.511 | 27.0 | +8.5 ± 4.0 |
 | SPC/Fw | two-stage, λ = 0.1932 | 1 fs | 2000 | 2, 2 ns | 0.137 | 27.1 | +6.3 ± 4.0 |
 
+</div>
+
 Two-stage minus velocity Verlet, same start state (means over each run, 1 standard error):
+
+<div align="center">
 
 | System | State | Two-stage step | ΔPE per molecule (kJ/mol) | ΔT (K) | ΔP (bar) |
 |---|---|---|---|---|---|
@@ -287,7 +663,11 @@ Two-stage minus velocity Verlet, same start state (means over each run, 1 standa
 | SPC/Fw | e1 | 1 fs | −0.0414 ± 0.0048 | +1.07 ± 0.12 | +32.8 ± 9.5 |
 | SPC/Fw | e2 | 1 fs | −0.0465 ± 0.0052 | +1.25 ± 0.14 | +38 ± 10 |
 
+</div>
+
 Cost, Core Ultra 7 258V: time of the MD loop per simulated ns (runs of 18 to 20 ps for SPC/E and 5 ps for SPC/Fw, mean of 3, the integrators alternate):
+
+<div align="center">
 
 | System | Integrator, step | Threads | Wall time per ns (s) | ns/day | Speed against velocity Verlet |
 |---|---|---|---|---|---|
@@ -307,11 +687,17 @@ Cost, Core Ultra 7 258V: time of the MD loop per simulated ns (runs of 18 to 20 
 | SPC/Fw | two-stage, 1 fs | 2 | 1421 | 60.8 | 1.00 |
 | SPC/Fw | two-stage, 1 fs | 4 | 1017 | 85.0 | 0.97 |
 
+</div>
+
 ## LJ/cut and LJ/spline
+
+<div align="center">
 
 ![LJ/cut and LJ/spline](figures/lj_cut_vs_spline.png)
 
-**Figure 11.** LJ/cut with potential shift (2.5 σ) and LJ/spline (Hafskjold et al. 2019, LAMMPS `lj/cubic`, 1.737 σ). (a) Pair potential. (b) Pair force. (c) Pair force near 2.5 σ. (d) g(r) of LJ/spline minus g(r) of LJ/cut, LAMMPS double, NVE, 1000 frames, same start state.
+</div>
+
+**Figure 17.** LJ/cut with potential shift (2.5 σ) and LJ/spline (Hafskjold et al. 2019, LAMMPS `lj/cubic`, 1.737 σ). (a) Pair potential. (b) Pair force. (c) Pair force near 2.5 σ. (d) g(r) of LJ/spline minus g(r) of LJ/cut, LAMMPS double, NVE, 1000 frames, same start state.
 
 LJ/spline:
 
@@ -319,6 +705,8 @@ LJ/spline:
 u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r - r_c)^2 + b\,(r - r_c)^3, & r_s \le r < r_c = \tfrac{67}{48}\,r_s \\ 0, & r \ge r_c \end{cases}
 \qquad a = -\frac{24192}{3211}\,\frac{\varepsilon}{r_s^2}, \quad b = -\frac{387072}{61009}\,\frac{\varepsilon}{r_s^3}
 ```
+
+<div align="center">
 
 | Quantity | LJ/cut | LJ/spline |
 |---|---|---|
@@ -336,16 +724,24 @@ u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r
 | g(r), first peak: position (σ), height | 1.0706, 2.081 | 1.0732, 2.070 |
 | LAMMPS double, µs per step: 1 thread, Core Ultra 7 258V, 5000 steps from state s1, best of 3 | 1751 | 998 |
 
+</div>
+
 - LJ/spline against Hafskjold et al. 2019 (Table 4, T\* = 2, n\* = 0.7), LAMMPS `lj/cubic`, NVT, 2 seeds × 300000 steps: P\* 4.0276 ± 0.0009 (paper: 4.028 ± 0.003); U/NkT −1.43459 ± 0.00011 (paper: −1.4345 ± 0.0004).
 - LJ/spline, OpenMM CPU single against LAMMPS double, same start state: g(r) χ²/bin 1.37 (p = 0.27); T\* 1.9902 and 1.9897; PE/N −2.8740 and −2.8733.
 
 ## Correctness
 
+<div align="center">
+
 ![LJ forces](figures/forces_lj.png)
 
-**Figure 12.** LJ forces on the same 4000-atom configuration: relative rms difference to LAMMPS double. Dashed lines: unit round-off of `f64` (2⁻⁵³) and `f32` (2⁻²⁴).
+</div>
+
+**Figure 18.** LJ forces on the same 4000-atom configuration: relative rms difference to LAMMPS double. Dashed lines: unit round-off of `f64` (2⁻⁵³) and `f32` (2⁻²⁴).
 
 Forces at step 0, relative rms difference:
+
+<div align="center">
 
 | System | Engine | Reference | Difference |
 |---|---|---|---|
@@ -372,10 +768,14 @@ Forces at step 0, relative rms difference:
 | SPC/Fw | ESPResSo P3M | Ewald sum | 2.2e-4 |
 | SPC/Fw | HOOMD-blue PPPM | Ewald sum | 2.0e-4 |
 
+</div>
+
 - GROMACS default kernel: real-space Ewald term from a table (interval 8.85e-4 nm); analytical kernel: `GMX_NBNXN_EWALD_ANALYTICAL=1`.
 - rattle cluster-f32 pair list: 5.9e9 pair evaluations against a brute-force list: 0 missed, 0 double.
 
 Structure and mean values, NVE from the same start state:
+
+<div align="center">
 
 | Quantity | Range over the engines | Engines |
 |---|---|---|
@@ -386,9 +786,13 @@ Structure and mean values, NVE from the same start state:
 | SPC/E ⟨T⟩ | 298.2 to 299.1 K (standard error 0.25) | rattle f32, rattle f64, GROMACS mixed, LAMMPS, OpenMM CPU |
 | SPC/E ⟨PE⟩ per molecule | −46.16 to −46.19 kJ/mol (standard error 0.006) | same |
 
+</div>
+
 LJ: 1000 frames (500 τ) for rattle, GROMACS, LAMMPS and OpenMM; HOOMD-blue and ESPResSo: the 2000 τ drift runs from the same state.
 
 SPC/Fw, start state e1, 100 ps each, differences to LAMMPS double (⟨T⟩ = 298.55 ± 0.12 K):
+
+<div align="center">
 
 | Engine | ΔT (K) | ΔPE per molecule (kJ/mol) | g(r) against LAMMPS: χ²/bin (p) |
 |---|---|---|---|
@@ -397,43 +801,65 @@ SPC/Fw, start state e1, 100 ps each, differences to LAMMPS double (⟨T⟩ = 298
 | OpenMM CPU single | +0.57 ± 0.25 | −0.023 ± 0.009 | 1.63 (0.012) |
 | GROMACS mixed | +1.21 ± 0.25 | −0.050 ± 0.009 | 2.44 (0.002) |
 
+</div>
+
 ## Memory
+
+<div align="center">
 
 ![Peak memory, Core Ultra 7 258V](figures/memory.png)
 
-**Figure 13.** Peak resident memory of the process, Core Ultra 7 258V, 1 thread unless stated, no GPU memory: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules.
+</div>
+
+**Figure 19.** Peak resident memory of the process, Core Ultra 7 258V, 1 thread unless stated, no GPU memory: (a) LJ, 4000 atoms; (b) SPC/E, 1000 molecules.
 
 Peak resident memory of the process (MB), Core Ultra 7 258V, 1 thread, short runs. rattle cluster engines: set-up without scalar forces (`57545ce`: LJ 12.4, SPC/E 25.0, SPC/Fw 24.9; 8 threads: 12.4, 28.5, 28.2):
+
+<div align="center">
 
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
 | rattle cluster-f32 | 11.8 | 11.9 | 11.8 |
 | rattle cluster-f64 | 11.8 | 11.9 | 11.9 |
 | rattle cluster-f32, 8 threads | 11.8 | 13.7 | 13.1 |
-| rattle Vulkan GPU (host) | 18.4 | 38.2 | 38.3 |
+| rattle Vulkan GPU (host) | 15.7 | 15.7 | 15.9 |
 | LAMMPS | 32.3 | 48.1 | 46.9 |
 | GROMACS mixed | 113.1 | 116.2 | 117.0 |
 | OpenMM CPU (Python process) | 143.4 | 144.6 | – |
 
+</div>
+
 A Python process that only imports OpenMM: 137 MB.
 
-Peak resident memory (MB), Core i5-12600K, 1 thread, short runs; GPU: increase of the used GPU memory (`nvidia-smi`) during the run. rattle: set-up of `35eff7b` (with scalar forces):
+Peak resident memory (MB), Core i5-12600K, 1 thread, short runs; GPU: increase of the used GPU memory (`nvidia-smi`) during the run. rattle: set-up without scalar forces, also in `md_gpu` (set-up of `35eff7b`, with scalar forces: cluster engines 11.9 / 25.2 / 25.2, `md_gpu` 129.8 / 150.8 / 150.9 MB):
+
+<div align="center">
 
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
-| rattle cluster-f32 | 11.9 | 25.2 | 25.2 |
-| rattle cluster-f64 | 11.9 | 25.2 | 25.1 |
-| rattle Vulkan GPU | 129.8 + 16 GPU | 150.8 + 30 GPU | 150.9 + 30 GPU |
+| rattle cluster-f32 | 12.4 | 12.4 | 12.4 |
+| rattle cluster-f64 | 12.4 | 12.5 | 12.4 |
+| rattle Vulkan GPU | 127.2 + 40 GPU | 129.9 + 39 GPU | 130.0 + 39 GPU |
 | GROMACS double | 18.6 | 23.4 | 23.6 |
 | HOOMD-blue GPU | 658.0 + 339 GPU | 701.3 + 363 GPU | 694.7 + 357 GPU |
 | HOOMD-blue CPU | 494.5 | 510.0 | 505.6 |
 | ESPResSo | 114.0 | 130.8 | 131.2 |
 
+</div>
+
+GPU memory of `md_gpu`, SPC/E: 39 MB for the GPU code before and after the change of 2026-12-21, with the same measurement. The earlier values (16 and 30 MB) came from a different measurement. The host memory of `md_gpu` on the 12600K is mostly the NVIDIA driver (258V, Intel driver: 15.7 MB).
+
+<div align="center">
+
 ![Memory against system size](figures/memory_scaling.png)
 
-**Figure 14.** Peak resident memory against system size (1×, 2× and 3× the box in each direction), Core Ultra 7 258V, 1 thread: (a) LJ, (b) SPC/E. Solid line: rattle cluster-f32 with the set-up without scalar forces. Dashed line: rattle `57545ce`. rattle cluster-f64: see the table.
+</div>
+
+**Figure 20.** Peak resident memory against system size (1×, 2× and 3× the box in each direction), Core Ultra 7 258V, 1 thread: (a) LJ, (b) SPC/E. Solid line: rattle cluster-f32 with the set-up without scalar forces. Dashed line: rattle `57545ce`. rattle cluster-f64: see the table.
 
 Peak MB, Core Ultra 7 258V, 1 thread:
+
+<div align="center">
 
 | Engine | LJ 4000 | LJ 32000 | LJ 108000 | SPC/E 3000 | SPC/E 24000 | SPC/E 81000 |
 |---|---|---|---|---|---|---|
@@ -445,11 +871,15 @@ Peak MB, Core Ultra 7 258V, 1 thread:
 | LAMMPS | 32.5 | 45.7 | 82.9 | 48.0 | 136.4 | 336.9 |
 | OpenMM CPU | 139.2 | 158.6 | 226.3 | 142.6 | 185.6 | 324.6 |
 
+</div>
+
 - Memory for each added atom (kB): LJ: rattle 0.31 (`57545ce`: 1.14), GROMACS 0.23, LAMMPS 0.48, OpenMM 0.84. SPC/E: rattle 1.11 (`57545ce`: 7.3), GROMACS 0.67, LAMMPS 3.7, OpenMM 2.3.
 - rattle keeps the pair list of the scalar `System` of the set-up (`Vec<usize>`, fixed row length) for the full run; the cluster engines do not use it. Patch 4 (`35eff7b`), resident memory during the run: SPC/E 81000 atoms `f32` 491 → 140 MB, `f64` 542 → 186 MB; LJ 108000 atoms `f32` 130 → 57 MB, `f64` 148 → 76 MB; results bit-identical. Peak for water with the patch: 595 MB (one force calculation of the set-up with the scalar engine).
 - Set-up without scalar forces (`md_sim` with a cluster engine, no `--equil`, no `--dump-state`): the scalar `System` does not calculate forces and does not assemble its pair list. Same binary and start state, peak MB, old set-up → new set-up: SPC/E 81000 atoms `f32` 596.5 → 95.6, `f64` 596.6 → 141.9; LJ 108000 atoms `f32` 120.6 → 43.6, `f64` 140.7 → 60.5. Energy output identical.
 
 ## Defects and patches (rattle-md)
+
+<div align="center">
 
 | # | Defect | Effect | Evidence | Patch in `35eff7b` |
 |---|---|---|---|---|
@@ -457,18 +887,78 @@ Peak MB, Core Ultra 7 258V, 1 thread:
 | 2 | CPU and GPU: SETTLE uses the time step as `f64`, the position update as `f32` | +3.4 kJ/mol per ns at 2 fs for the box (sign and size change with the time step) | GPU with patches 1 and 2: −0.03e-6 ± 0.18e-6 per atom in 10 ns | time-step patch |
 | 3 | CPU cluster engines: wrong forces for a start state with atoms well outside the box | Atoms one box length outside: LJ goes to NaN, SPC/E heats to 400 K, no error message (scalar engine correct) | With the patch the results are correct; states in the box: bit-identical | wrap on load |
 | 4 | The scalar pair list of the set-up stays in memory; the set-up calculates forces with the scalar engine | 7.3 kB for each water atom; 491 MB for 81000 atoms, peak 596 MB | With the patch 140 MB during the run; with the set-up without scalar forces, peak 96 MB; bit-identical results | release of the scalar pair list; set-up without scalar forces: a later commit (`System::from_state_without_forces`) |
-| 5 | `md_gpu` takes the charges from the state file, `md_sim` from the water model | A state file with other charges gives a different system on the GPU, no warning | First SPC/Fw start states | – |
-| 6 | Cluster engines: the summary line prints the values of the last sample with the labels of averages (`<KE*>`, `<T*>`) | The "mean" values in the log are wrong | Energy log of the same run | – |
+| 5 | `md_gpu` takes the charges from the state file, `md_sim` from the water model | A state file with other charges gives a different system on the GPU, no warning | First SPC/Fw start states | later commit: `md_sim` and `md_gpu` use the charges of the model; other charges in the state file give an error (`--state-charges`: the charges of the file, CPU only) |
+| 6 | Cluster engines: the summary line prints the values of the last sample with the labels of averages (`<KE*>`, `<T*>`) | The "mean" values in the log are wrong | Energy log of the same run | later commit: means of the log samples, also in `md_gpu` |
 | 7 | Runs with 2 or more threads are not bitwise reproducible | Two runs with the same input give different trajectories | Repeated runs | – |
 | 8 | CPU `f32` engine: the wrap uses the `f32` box length, SETTLE and PME the `f64` box length | −1.8 kJ/mol per ns at 2 fs for this box; up to 6 times larger, either sign, for other boxes | Mismatch × 21: −36.6 kJ/mol per ns; × −19: +34.9; with patches 2 and 8: +0.2 ± 1.0 | box-length patch |
 
-Total momentum, water systems: $\lvert P_\mathrm{cm} \rvert$ grows from 3e-6 to about 50 amu nm/ps in 2 ns (also `f64`); kinetic energy of this motion below 0.1 kJ/mol. GROMACS default: `comm-mode = Linear`.
+</div>
+
+### Total momentum
+
+Without removal, the total momentum $\lvert P_\mathrm{cm} \rvert$ of the water systems increases from 3e-6 to 50–190 u nm/ps in 1–2 ns. This also occurs in `f64`. The kinetic energy of the center of mass is 0.07–0.97 kJ/mol at the end. `--comm-every N` (`md_sim` and `md_gpu`) removes the velocity of the center of mass after each N steps, as GROMACS `comm-mode = Linear`. The default is N = 0, the same as `comm-mode = None` in the GROMACS simulations of this benchmark.
+
+Table: N = 0 (no removal) against N = 100 (removal), the same start states, Core Ultra 9 275HX and RTX 5090 Laptop GPU. Units of $\lvert P_\mathrm{cm} \rvert$: u nm/ps. Drift: slope of the total energy of the box, 1 standard error from D.
+
+<div align="center">
+
+| Model | Engine | Time (ns) | \|P_cm\| at end, no removal (u nm/ps) | \|P_cm\| at end, removal (u nm/ps) | Drift, no removal (kJ/mol/ns) | Drift, removal (kJ/mol/ns) | D, no removal (kJ²/mol²/ps) | D, removal (kJ²/mol²/ps) |
+|---|---|---|---|---|---|---|---|---|
+| SPC/E | `cluster-f32`, 4 threads | 2 | 187 | 7.2e-5 | −1.21 ± 0.79 | +0.35 ± 0.45 | 0.0010 | 0.0003 |
+| SPC/E | `cluster-f64`, 4 threads | 2 | 138 | 5.7e-13 | +0.02 ± 0.31 | +0.25 ± 0.57 | 0.0002 | 0.0005 |
+| SPC/E | Vulkan, RTX 5090 Laptop | 2 | 140 | 1.3e-4 | −0.16 ± 1.29 | −0.36 ± 0.47 | 0.0028 | 0.0004 |
+| SPC/Fw | `cluster-f32`, 4 threads | 1 | 117 | 1.2e-4 | +2.09 ± 3.53 | −0.69 ± 3.69 | 0.0104 | 0.0113 |
+| SPC/Fw | `cluster-f64`, 4 threads | 1 | 49 | 5.9e-13 | +0.13 ± 1.69 | −0.87 | 0.0024 | no value |
+| SPC/Fw | Vulkan, RTX 5090 Laptop | 2 | 95 | 3.1e-5 | +5.51 ± 4.86 | +3.49 ± 3.15 | 0.0394 | 0.0166 |
+
+</div>
+
+- With removal, $\lvert P_\mathrm{cm} \rvert$ stays at the rounding error of the engine: about 1e-4 (`f32`) and 6e-13 (`f64`).
+- In the six pairs, the difference of the drift is less than 2 standard errors.
+- D is smaller with removal in three pairs and not smaller in two. Each pair has only one simulation, thus this result is not sure.
+- "No value": in 1 ns, the mean square change of the energy does not increase with the time interval.
 
 ## Integrators (`f64` test-bed)
 
+<div align="center">
+
 ![Integrators for water](figures/integrators_water.png)
 
-**Figure 15.** Integrators for water at equal cost (`f64` test-bed with the force code, pair lists and SETTLE of rattle; 1000 molecules, PME). (a, b) Fluctuation of the total energy. (c, d) Bias of the potential energy against velocity Verlet at 0.5 fs (SPC/E) or 0.25 fs (SPC/Fw), 1 standard error. Labels: time step.
+</div>
+
+**Figure 21.** Integrators for water at equal cost (`f64` test-bed with the force code, pair lists and SETTLE of rattle; 1000 molecules, PME). (a, b) Fluctuation of the total energy. (c, d) Bias of the potential energy against velocity Verlet at 0.5 fs (SPC/E) or 0.25 fs (SPC/Fw), 1 standard error. Labels: time step.
+
+<div align="center">
+
+| System | Scheme | Time step (fs) | Force evaluations per ps | Fluctuation of E (kJ/mol) | Bias of U (J/mol per molecule) | Mode temperature − T (K) | Runs |
+|---|---|---|---|---|---|---|---|
+| SPC/E | velocity Verlet | 0.5 | 2000 | 0.0991 | +0.0 ± 8.4 | +0.23 | 2 |
+| SPC/E | velocity Verlet | 1 | 1000 | 0.285 | +5.1 ± 7.0 | −0.57 | 2 |
+| SPC/E | velocity Verlet | 2 | 500 | 1.11 | +33.3 ± 7.0 | −1.13 | 2 |
+| SPC/E | velocity Verlet | 2.5 | 400 | 1.73 | +38.3 ± 12.8 | −2.03 | 1 |
+| SPC/E | velocity Verlet | 3 | 333 | 2.53 | +78.9 ± 6.9 | −2.70 | 2 |
+| SPC/E | velocity Verlet | 4 | 250 | 4.58 | +141.3 ± 6.9 | −4.60 | 2 |
+| SPC/E | velocity Verlet | 5 | 200 | 6.98 | +229.6 ± 13.7 | −7.99 | 1 |
+| SPC/E | velocity Verlet | 6 | 167 | 10.4 | +357.8 ± 12.9 | −11.19 | 1 |
+| SPC/E | two-stage, λ = 0.1932 | 2 | 1000 | 0.112 | −2.5 ± 12.8 | −0.84 | 1 |
+| SPC/E | two-stage, λ = 0.1932 | 4 | 500 | 0.339 | +5.0 ± 7.1 | −0.13 | 2 |
+| SPC/E | two-stage, λ = 0.1932 | 5 | 400 | 0.509 | +13.5 ± 15.6 | −0.32 | 1 |
+| SPC/E | two-stage, λ = 0.1932 | 6 | 333 | 0.728 | +22.9 ± 7.0 | −0.63 | 2 |
+| SPC/E | two-stage, λ = 0.1932 | 8 | 250 | 1.64 | +63.5 ± 12.2 | −1.14 | 1 |
+| SPC/E | two-stage, λ = 0.1932 | 10 | 200 | 13.1 | +999.0 ± 88.8 | −1.71 | 1 |
+| SPC/Fw | velocity Verlet | 0.25 | 4000 | 0.414 | −4.8 ± 6.4 | +3.60 | 2 |
+| SPC/Fw | velocity Verlet | 0.5 | 2000 | 1.72 | +23.2 ± 7.5 | −0.23 | 2 |
+| SPC/Fw | velocity Verlet | 0.75 | 1333 | 3.89 | +70.7 ± 12.9 | −7.63 | 1 |
+| SPC/Fw | velocity Verlet | 1 | 1000 | 7.02 | +170.4 ± 6.5 | −10.42 | 2 |
+| SPC/Fw | velocity Verlet | 1.5 | 667 | 17.3 | +436.7 ± 10.4 | −31.90 | 1 |
+| SPC/Fw | velocity Verlet | 2 | 500 | 35.4 | +1102.9 ± 11.6 | −53.16 | 1 |
+| SPC/Fw | two-stage, λ = 0.1932 | 1 | 2000 | 0.112 | −3.0 ± 5.6 | −1.09 | 2 |
+| SPC/Fw | two-stage, λ = 0.1932 | 2 | 1000 | 1.21 | −6.2 ± 6.0 | −0.52 | 2 |
+| SPC/Fw | two-stage, λ = 0.1932 | 3 | 667 | 12.6 | −239.7 ± 10.4 | +35.24 | 1 |
+
+</div>
+
+Mode temperature: $T_\mathrm{rot}$ (SPC/E) or $T_\mathrm{stretch}$ (SPC/Fw). Fluctuation: standard deviation of the total energy in 0.5 ps blocks. Bias against velocity Verlet at 0.5 fs (SPC/E) or 0.25 fs (SPC/Fw), 1 standard error. Figure 21 does not show the rows with a fluctuation above 12 kJ/mol.
 
 Equal cost: the same number of force evaluations per unit of time.
 

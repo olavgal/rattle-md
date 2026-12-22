@@ -133,53 +133,73 @@ def off_scale(ax, y, v, lim, color):
             mew=0.5, clip_on=False, zorder=4)
 
 
-# ---- speed of the engines on the Core Ultra 7 258V (numbers of the repository README) ------------------------------
-S = D["speed_core_ultra_7_258v"]
-ENG = [("rattle cluster-f32", "rattle f32", "rattle cluster-f32 (CPU)"), ("rattle Vulkan GPU", "rattle GPU", "rattle Vulkan (Arc 140V GPU)"),
-       ("GROMACS", "GROMACS", "GROMACS 2026.3, mixed"), ("LAMMPS", "LAMMPS", "LAMMPS 2025, double"),
-       ("OpenMM", "OpenMM", "OpenMM 8.6.1, CPU")]
-fig, axes = plt.subplots(1, 3, figsize=(W, 1.7), sharey=True, layout="constrained")
-y = list(range(len(ENG)))[::-1]
-for ax, letter, (bench, name) in zip(axes, "abc", SYSTEMS):
-    vals = [min(S[bench][k]) if isinstance(S[bench][k], list) else S[bench][k] for k, _, _ in ENG]
-    bars(ax, y, vals, [C[c] for _, c, _ in ENG])
-    title(ax, letter, name)
-    ax.set_xlabel(US)
-axes[0].set_yticks(y, [lab for _, _, lab in ENG])
-save(fig, "speed_core_ultra_7_258v", "Time per MD step of the engines, Core Ultra 7 258V and Arc 140V")
+# ---- speed of the engines: one CPU figure and one GPU figure per machine, the same rows in each ------------------------
+SPD = D["speed"]
+ROW_COLOR = {"rattle cluster-f32": "rattle f32", "rattle cluster-f64": "rattle f64", "rattle Vulkan": "rattle GPU",
+             "GROMACS mixed": "GROMACS", "GROMACS double": "GROMACS", "LAMMPS": "LAMMPS", "OpenMM CPU": "OpenMM",
+             "OpenMM Reference": "OpenMM", "OpenMM GPU single": "OpenMM", "OpenMM GPU mixed": "OpenMM",
+             "OpenMM GPU double": "OpenMM", "HOOMD-blue CPU": "HOOMD-blue", "HOOMD-blue GPU": "HOOMD-blue",
+             "ESPResSo": "ESPResSo"}
+THREADS = "4"  # the CPU bar: 4 threads on each machine; other thread counts are marked at the number
 
-# ---- speed of the engines on the Core i5-12600K and the RTX 3060 Ti ---------------------------------------------------
-SP = D.get("speed_core_i5_12600k")
-if SP:
-    U = SP["us_per_step"]
-    ROWS = (("rattle cluster-f32", "rattle cluster-f32", "rattle f32"), ("rattle cluster-f64", "rattle cluster-f64", "rattle f64"),
-            ("GROMACS double", "GROMACS 2026.3, double", "GROMACS"), ("ESPResSo", "ESPResSo 5.0.2", "ESPResSo"),
-            ("HOOMD-blue CPU", "HOOMD-blue 7.2.2, CPU", "HOOMD-blue"), ("rattle Vulkan GPU", "rattle Vulkan, RTX 3060 Ti", "rattle GPU"),
-            ("HOOMD-blue GPU", "HOOMD-blue 7.2.2, RTX 3060 Ti", "HOOMD-blue"))
-    MK = (("1", "o", "1 thread"), ("4", "s", "4 threads"), ("6", "D", "6 threads"), ("0", "^", "GPU"))
-    fig, axes = plt.subplots(1, 3, figsize=(W, 2.35), sharey=True, layout="constrained")
-    y = list(range(len(ROWS)))[::-1]
+
+def thin(v):
+    return f"{v:,.0f}".replace(",", "\u2009")
+
+
+def speed_value(entry, bench):
+    """(time, note) for one row and one system: the 4-thread time, or else the nearest thread count."""
+    v = entry.get(bench)
+    if v is None:
+        return None, ""
+    if not isinstance(v, dict):
+        return v, ""
+    if THREADS in v:
+        return v[THREADS], ""
+    t = min(v, key=lambda k: abs(int(k) - int(THREADS)))
+    return v[t], f" ({t} thread{'s' if t != '1' else ''})"
+
+
+def speed_figure(machine, kind):
+    m = SPD["machines"][machine]
+    rows = SPD[f"{kind}_rows"]
+    data = m[f"{kind}_rows"]
+    fig, axes = plt.subplots(1, 3, figsize=(W, 0.62 + 0.25 * len(rows)), sharey=True, layout="constrained")
+    y = list(range(len(rows)))[::-1]
     for ax, letter, (bench, name), bk in zip(axes, "abc", SYSTEMS, ("lj", "spce", "spcfw")):
-        for yi, (eng, _, ck) in zip(y, ROWS):
-            pts = U.get(eng, {}).get(bk, {})
-            if len(pts) > 1:
-                ax.plot([min(pts.values()), max(pts.values())], [yi, yi], color=C[ck], lw=0.8, zorder=2)
-            for t, mk, _ in MK:
-                if t in pts:
-                    ax.plot([pts[t]], [yi], marker=mk, ls="none", color=C[ck], mec="white", mew=0.5, ms=4.6, zorder=3)
-        ax.set_xscale("log")
-        ax.set_xlim(15, 3e5)
-        ax.set_xticks([100, 1000, 10000, 100000], ["100", "1000", "10$^4$", "10$^5$"])
-        ax.grid(axis="x", which="major", color=GRID, lw=0.5)
-        ax.set_axisbelow(True)
-        ax.set_ylim(-0.7, len(ROWS) - 0.3)
-        rows_axis(ax)
+        vals = [speed_value(data.get(k, {}), bk) for k, _ in rows]
+        have = sorted(v for v, _ in vals if v is not None)
+        # axis limit: 1.25 times the largest time within 15 times the smallest; longer bars are cut
+        lim = 1.25 * max(v for v in have if v <= 15 * have[0]) if have else 1.0
+        for yi, (k, _), (v, note) in zip(y, rows, vals):
+            col = C[ROW_COLOR[k]]
+            if v is None:
+                ax.text(lim * 0.012, yi, m.get("failed_rows", {}).get(k, "not measured"), va="center", ha="left",
+                        fontsize=6.5, color=INK2)
+                continue
+            if v <= lim / 1.2:
+                ax.barh(yi, v, height=0.64, color=col, lw=0, zorder=2)
+                ax.text(v + lim * 0.015, yi, thin(v) + note, va="center", ha="left", fontsize=6.5)
+            else:  # cut bar: two white strokes near the end, the time in the bar
+                ax.barh(yi, lim, height=0.64, color=col, lw=0, zorder=2)
+                for dx in (0.555, 0.575):
+                    ax.plot([lim * dx - lim * 0.006, lim * dx + lim * 0.006], [yi - 0.36, yi + 0.36], color="white",
+                            lw=1.4, zorder=3, solid_capstyle="butt")
+                ax.text(lim * 0.985, yi, thin(v) + note, va="center", ha="right", fontsize=6.5, color=ink_on(col),
+                        zorder=4)
+        ax.set_xlim(0, lim)
+        ax.set_ylim(min(y) - 0.6, max(y) + 0.6)
+        ax.tick_params(axis="y", length=0)
         title(ax, letter, name)
         ax.set_xlabel(US)
-    axes[0].set_yticks(y, [lab for _, lab, _ in ROWS])
-    fig.legend(handles=[plt.Line2D([], [], marker=mk, ls="none", color=INK2, mec="white", mew=0.5, ms=4.6, label=lab)
-                        for _, mk, lab in MK], loc="outside upper center", ncols=4)
-    save(fig, "speed_core_i5_12600k", "Time per MD step of the engines, Core i5-12600K and RTX 3060 Ti")
+    axes[0].set_yticks(y, [lab for _, lab in rows])
+    hw = m["cpu"] if kind == "cpu" else m["gpu"]
+    save(fig, f"speed_{machine.lower()}_{kind}", f"Time per MD step of the engines, {hw}")
+
+
+for _machine in SPD["machines"]:
+    for _kind in ("cpu", "gpu"):
+        speed_figure(_machine, _kind)
 
 # ---- thread scaling on the Core Ultra 9 275HX -------------------------------------------------------------------------
 T = D["thread_scaling_core_ultra_9_275hx"]["rows"]
@@ -510,3 +530,90 @@ if LS:
     title(d, "d", r"Difference of $g(r)$, $\rho^*$ = 0.7, NVE from the same state (LAMMPS)")
     fig.legend(*a.get_legend_handles_labels(), loc="outside upper center", ncols=2)
     save(fig, "lj_cut_vs_spline", "LJ/cut with potential shift against LJ/spline")
+
+# ---- speed and energy drift against system size -------------------------------------------------------------------------
+if "scaling" in D:
+    S = D["scaling"]
+    ENG = [("rattle-f32", "rattle cluster-f32", "rattle f32"), ("rattle-f64", "rattle cluster-f64", "rattle f64"),
+           ("rattle-gpu", "rattle Vulkan, Arc 140V", "rattle GPU"), ("gromacs", "GROMACS mixed", "GROMACS"),
+           ("gromacs-double", "GROMACS double", "GROMACS"), ("lammps", "LAMMPS", "LAMMPS"),
+           ("openmm", "OpenMM CPU", "OpenMM"), ("openmm-ref", "OpenMM Reference (1 thread)", "OpenMM"),
+           ("hoomd-cpu", "HOOMD-blue CPU (1 thread)", "HOOMD-blue"), ("espresso", "ESPResSo", "ESPResSo")]
+    # the second version of a program: the colour of the program, dashed line and open markers
+    SECOND = {"gromacs-double", "openmm-ref"}
+
+    def look(eng, ck):
+        return dict(color=C[ck], marker="^" if eng == "rattle-gpu" else "o", mec=C[ck] if eng in SECOND else "white",
+                    mfc="white" if eng in SECOND else C[ck], ls="--" if eng in SECOND else "-")
+    SYS = (("lj", "LJ/cut"), ("spce", "SPC/E"))
+
+    # speed: time per step for each 1000 atoms; rows: 4 threads (GPU: host thread on 1 core) and 1 thread
+    fig, axes = plt.subplots(2, 2, figsize=(W, 4.6), layout="constrained")
+    for row, threads in enumerate((4, 1)):
+        for col, (sysname, sysl) in enumerate(SYS):
+            ax = axes[row, col]
+            for eng, lab, ck in ENG:
+                t = 1 if eng == "rattle-gpu" else threads
+                if eng == "rattle-gpu" and threads == 1:
+                    continue
+                pts = sorted((r["atoms"], r["us_per_step"] * 1000.0 / r["atoms"]) for r in S["speed"]
+                             if r["system"] == sysname and r["engine"] == eng and r["threads"] == t)
+                if not pts:
+                    continue
+                xs, ys = zip(*pts)
+                ax.plot(xs, ys, ms=4, mew=0.6, lw=1.2, label=lab, zorder=3, **look(eng, ck))
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+            xs = sorted({r["atoms"] for r in S["speed"] if r["system"] == sysname})
+            ax.set_xticks(xs, [f"{x:,}" for x in xs])
+            ax.minorticks_off()
+            ax.grid(color=GRID, lw=0.5)
+            ax.set_axisbelow(True)
+            ax.set_xlabel("Number of atoms")
+            ax.set_ylabel("µs per step per 1000 atoms")
+            title(ax, "abcd"[2 * row + col], f"{sysl}, {'4 threads (GPU: 1 host thread)' if threads == 4 else '1 thread'}")
+    got = {}
+    for ax in axes.flat:  # all panels: the 1-thread engines are only in (c, d)
+        for hh, ll in zip(*ax.get_legend_handles_labels()):
+            got.setdefault(ll, hh)
+    l = [lab for _, lab, _ in ENG if lab in got]
+    fig.legend([got[x] for x in l], l, loc="outside upper center", ncols=4)
+    save(fig, "speed_scaling", "Time per step against system size, Core Ultra 7 258V")
+
+    # drift: slope per atom (a, b) and random-walk coefficient per atom (c, d)
+    fig, axes = plt.subplots(2, 2, figsize=(W, 4.8), layout="constrained")
+    unit = {"lj": ("ε/τ", "ε²/τ"), "spce": ("kJ/mol/ps", "(kJ/mol)²/ps")}
+    for col, (sysname, sysl) in enumerate(SYS):
+        rows = [r for r in S["drift"] if r["system"] == sysname]
+        xs = sorted({r["atoms"] for r in rows})
+        for k, (eng, lab, ck) in enumerate(ENG):
+            pts = sorted((r["atoms"], r) for r in rows if r["engine"] == eng)
+            if not pts:
+                continue
+            shift = 1.0 + 0.03 * (k - 4.5)  # move the points a little to the side
+            x = [a * shift for a, _ in pts]
+            ax = axes[0, col]
+            ax.errorbar(x, [r["slope_per_atom"] for _, r in pts], yerr=[r["slope_se_per_atom"] for _, r in pts],
+                        ms=3.5, mew=0.6, lw=0.9, elinewidth=0.9, capsize=0, label=lab, zorder=3, **look(eng, ck))
+            ax = axes[1, col]
+            pos = [r["D_per_atom"] > 0 for _, r in pts]  # the log axis cannot show D <= 0: no point, no error bar
+            ax.errorbar(x, [r["D_per_atom"] if ok else float("nan") for ok, (_, r) in zip(pos, pts)],
+                        yerr=[r["D_se_per_atom"] if ok else float("nan") for ok, (_, r) in zip(pos, pts)],
+                        ms=3.5, mew=0.6, lw=0.9, elinewidth=0.9, capsize=0, zorder=3, **look(eng, ck))
+        for row in (0, 1):
+            ax = axes[row, col]
+            ax.set_xscale("log")
+            ax.set_xticks(xs, [f"{x:,}" for x in xs])
+            ax.minorticks_off()
+            ax.grid(color=GRID, lw=0.5)
+            ax.set_axisbelow(True)
+            ax.set_xlabel("Number of atoms")
+        axes[0, col].axhline(0.0, color="#555555", lw=0.6, zorder=1)
+        axes[1, col].set_yscale("log")
+        axes[0, col].set_ylabel(f"Slope per atom ({unit[sysname][0]})")
+        axes[1, col].set_ylabel(f"D per atom ({unit[sysname][1]})")
+        title(axes[0, col], "ab"[col], f"{sysl}: slope of the total energy")
+        title(axes[1, col], "cd"[col], f"{sysl}: random-walk coefficient")
+    h, l = axes[0, 0].get_legend_handles_labels()
+    fig.legend(h, l, loc="outside upper center", ncols=4)
+    save(fig, "drift_scaling", "Energy drift against system size, Core Ultra 7 258V")
