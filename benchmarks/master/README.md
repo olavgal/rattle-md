@@ -52,7 +52,7 @@ Engine settings:
 
 ## Speed
 
-Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/speed_bench.py) on each computer, the same start states, steps and settings. Time of the MD loop only (no set-up), best of 3. CPU engines: 1 and 4 threads, one thread on each P-core (ESPResSo: MPI ranks). The figures show the 4-thread time. GPU engines: one host thread. Bars longer than the axis have a cut and the time in the bar. rattle CPU rows: velocity Verlet, code of `9a4ce23` or later. rattle Vulkan rows: the GPU code of `897bb84`.
+Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/speed_bench.py) on each computer, the same start states, steps and settings. Time of the MD loop only (no set-up), best of 3. CPU engines: 1 and 4 threads, one thread on each P-core (ESPResSo: MPI ranks). The figures show the 4-thread time. GPU engines: one host thread. Bars longer than the axis have a cut and the time in the bar. rattle CPU rows: velocity Verlet, code of `9a4ce23` or later; `cluster-f64`: the step on all threads (see [cluster-f64 on all threads](#cluster-f64-on-all-threads)). rattle Vulkan rows: the GPU code of `897bb84`.
 
 ### Core Ultra 7 258V and Arc 140V
 
@@ -69,7 +69,7 @@ Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/s
 | Engine | LJ, 1 / 4 threads | SPC/E, 1 / 4 threads | SPC/Fw, 1 / 4 threads |
 |---|---|---|---|
 | rattle cluster-f32, f32 | 257 / 99.2 | 1 326 / 465 | 1 149 / 383 |
-| rattle cluster-f64, f64 | 411 / 228 | 3 342 / 2 143 | 2 969 / 1 900 |
+| rattle cluster-f64, f64 | 426 / 183 | 3 116 / 1 215 | 2 798 / 1 061 |
 | GROMACS 2026.3, mixed | 308 / 137 | 1 391 / 585 | 1 384 / 577 |
 | GROMACS 2026.3, double | 548 / 217 | 2 830 / 1 085 | 2 820 / 1 084 |
 | LAMMPS 2025, double | 1 614 / 533 | 7 556 / 3 485 | 6 154 / 2 903 |
@@ -115,7 +115,7 @@ Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/s
 | Engine | LJ, 1 / 4 threads | SPC/E, 1 / 4 threads | SPC/Fw, 1 / 4 threads |
 |---|---|---|---|
 | rattle cluster-f32, f32 | 261 / 89.2 | 1 361 / 427 | 1 190 / 352 |
-| rattle cluster-f64, f64 | 404 / 193 | 3 463 / 2 116 | 3 186 / 1 892 |
+| rattle cluster-f64, f64 | 451 / 166 | 3 648 / 1 222 | 3 346 / 1 168 |
 | GROMACS 2026.3, mixed | 328 / 124 | 1 419 / 477 | 1 423 / 484 |
 | GROMACS 2026.3, double | 565 / 194 | 3 208 / 961 | 3 230 / 968 |
 | LAMMPS 2025, double | 1 644 / 482 | 7 964 / 2 827 | 6 468 / 2 259 |
@@ -161,7 +161,7 @@ Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/s
 | Engine | LJ, 1 / 4 threads | SPC/E, 1 / 4 threads | SPC/Fw, 1 / 4 threads |
 |---|---|---|---|
 | rattle cluster-f32, f32 | 227 / 88.0 | 1 191 / 393 | 1 080 / 331 |
-| rattle cluster-f64, f64 | 362 / 195 | 3 021 / 1 690 | 2 860 / 1 526 |
+| rattle cluster-f64, f64 | 389 / 157 | 2 957 / 992 | 2 702 / 871 |
 | GROMACS 2026.3, mixed | 276 / 116 | 1 264 / 524 | 1 296 / 519 |
 | GROMACS 2026.3, double | 497 / 198 | 2 580 / 912 | 2 584 / 942 |
 | LAMMPS 2025, double | 1 422 / 445 | 6 763 / 2 616 | 5 541 / 2 188 |
@@ -300,7 +300,7 @@ Parts of the SPC/E step, P-core, 1 thread (timer builds; f32 from the table abov
 - The pair list is not the cause: the 4×4 list of `cluster-f64` has less pair slots than the 4×8 list of `cluster-f32`.
 - Pair kernels: 2.2 times slower. With AVX2, a `V4` (`f64`) has half the lanes of a `V8` (`f32`). Thus the f64 kernel is 2 times slower or more.
 - PME: 4.9 times slower. `cluster-f64` uses `PmeGridF64`, the scalar solver of the scalar engines. `cluster-f32` uses `PmeGridF32`: 8-wide FFTs, a spread and gather for clusters, and X-slabs on all threads.
-- In `run_nve_parallel` of `cluster-f64`, thread 0 does PME, the bonds, the exclusion tiles and the SETTLE of the velocities. The other threads wait. Thus more threads do not increase the speed much. Core Ultra 7 258V, SPC/E, 4 threads against 1 thread: `cluster-f64` 1.56 times faster, `cluster-f32` 2.85 times faster.
+- Before the change in the next section, thread 0 did PME, the bonds, the exclusion tiles and the SETTLE of the velocities. The other threads waited. Core Ultra 7 258V, SPC/E, 4 threads against 1 thread: `cluster-f64` 1.56 times faster, `cluster-f32` 2.85 times faster.
 
 Test of the hardware units for `sqrt` and `div`, SPC/E pair kernels of `cluster-f64` (µs for each step). The variants replace `sqrt` and `div` in the Coulomb kernel with an `f32` estimate and Newton steps.
 
@@ -318,7 +318,42 @@ Test of the hardware units for `sqrt` and `div`, SPC/E pair kernels of `cluster-
 
 - With the accuracy of `f64`, all variants are slower.
 - Without Newton steps, the time on the P-core is the same. Thus the units for `sqrt` and `div` are not the cause on the P-core. On the E-core, approximately 22 % of the time is in these units.
-- Possible next step: an `f64` version of the `PmeGridF32` pipeline (4-wide FFTs, spread and gather for clusters, X-slabs on all threads). PME is 27 % of the `f64` SPC/E step on one thread, and the threads do not divide it.
+- PME was 27 % of the `f64` SPC/E step on one thread, and the threads did not divide it.
+
+#### cluster-f64 on all threads
+
+Changes in `run_nve_parallel` of `cluster-f64`:
+
+- PME on all threads, as in `cluster-f32`: spread into a grid for each thread, three FFT passes in slabs along `X` and `Y`, then the gather of the forces for each cluster. The FFTs are scalar `f64` FFTs, not 4-wide.
+- Also on all threads: the pairs in each cluster, the exclusion tiles, the bonds, the angles and the PME exclusion corrections. SETTLE of the positions and velocities, and the outer pair list, are also on all threads.
+- Thread 0 only: the kick and drift, the sum of the forces of the threads, and the sort of the atoms into clusters. With 4 threads, these parts are 6 % of the SPC/E step (Core Ultra 7 258V, version with timers).
+
+Same results:
+
+- 1 thread: bit-identical to `c7e4a4a` (LJ, SPC/E and SPC/Fw, 200 steps).
+- 2, 3 and 4 threads: the same energies as 1 thread in the output (200 steps). After 200 steps, the difference of the positions is 1e-7 nm, as with `c7e4a4a` on 4 threads. The threads add the forces in a different sequence.
+
+4 threads, time for each step in µs, best of 3 (protocol of [`tools/speed_bench.py`](tools/speed_bench.py)):
+
+<div align="center">
+
+| CPU | System | f64, before | f64, after | Before / after | f64, after, 1 thread / 4 threads | GROMACS double | f64, after / GROMACS double | Control: f32, after / before |
+|---|---|---|---|---|---|---|---|---|
+| Core Ultra 7 258V | LJ | 228 | 183 | 1.24 | 2.33 | 217 | 0.84 | 1.09 |
+| Core Ultra 7 258V | SPC/E | 2 143 | 1 215 | 1.76 | 2.57 | 1 085 | 1.12 | 1.03 |
+| Core Ultra 7 258V | SPC/Fw | 1 900 | 1 061 | 1.79 | 2.64 | 1 084 | 0.98 | 1.04 |
+| Core Ultra 9 275HX | LJ | 195 | 157 | 1.24 | 2.47 | 198 | 0.80 | 1.06 |
+| Core Ultra 9 275HX | SPC/E | 1 690 | 992 | 1.70 | 2.98 | 912 | 1.09 | 1.06 |
+| Core Ultra 9 275HX | SPC/Fw | 1 526 | 871 | 1.75 | 3.10 | 942 | 0.92 | 1.05 |
+| Core i5-12600K | LJ | 193 | 166 | 1.16 | 2.72 | 194 | 0.86 | 1.15 |
+| Core i5-12600K | SPC/E | 2 116 | 1 222 | 1.73 | 2.99 | 961 | 1.27 | 1.13 |
+| Core i5-12600K | SPC/Fw | 1 892 | 1 168 | 1.62 | 2.87 | 968 | 1.21 | 1.17 |
+
+</div>
+
+- Before: the values of the speed tables before this change. After the change: the same computers and states, measured in one series. The speed tables above give these values.
+- Control: `cluster-f32` has no change, but it is 3 % to 9 % slower in this series (Core i5-12600K: 13 % to 17 %, a load of approximately 10 from other users). Thus the values "after" can be a little slow.
+- With 4 threads, `cluster-f64` is 1.6 to 1.8 times faster for water and 1.2 times faster for LJ. For water, it is within 0.92 to 1.12 times the time of GROMACS double on the Core Ultra CPUs.
 
 ### Scaling with system size
 
@@ -340,8 +375,8 @@ Time per step in µs (not for each 1000 atoms):
 |---|---|---|---|---|---|---|---|
 | rattle cluster-f32 | 1 | 290 | 2 254 | 7 654 | 1 428 | 13 265 | 49 391 |
 | rattle cluster-f32 | 4 | 109 | 800 | 2 856 | 482 | 4 328 | 17 565 |
-| rattle cluster-f64 | 1 | 479 | 3 753 | 12 971 | 3 553 | 34 534 | 132 330 |
-| rattle cluster-f64 | 4 | 261 | 2 251 | 8 052 | 2 232 | 23 156 | 85 207 |
+| rattle cluster-f64 | 1 | 458 | 3 822 | 13 233 | 3 418 | 28 849 | 105 684 |
+| rattle cluster-f64 | 4 | 189 | 1 626 | 5 988 | 1 232 | 9 993 | 39 028 |
 | rattle Vulkan, Arc 140V | GPU, 1 host thread | 48.0 | 239 | 751 | 190 | 1 345 | 4 070 |
 | GROMACS mixed | 1 | 428 | 3 502 | 11 428 | 1 743 | 15 097 | 55 172 |
 | GROMACS mixed | 4 | 176 | 1 148 | 3 553 | 656 | 5 684 | 20 416 |
@@ -357,6 +392,8 @@ Time per step in µs (not for each 1000 atoms):
 | ESPResSo | 4 | 2 085 | 16 507 | 53 675 | 119 281 | 515 826 | 1 120 450 |
 
 </div>
+
+- rattle cluster-f64: the step on all threads (see [cluster-f64 on all threads](#cluster-f64-on-all-threads)), measured again with new start states from the same protocol. Control: cluster-f32 in the same series took 0.89 to 1.08 times the time in the table.
 
 ## Energy drift
 
@@ -399,7 +436,7 @@ Slope of the total energy per atom (kJ/mol/ps):
 
 </div>
 
-**Figure 11.** SPC/E at 2 fs, long NVE runs: slope of the total energy per atom, 1 standard error. (a) All runs (GROMACS mixed, LAMMPS and OpenMM: the short runs of Figure 5). (b) The same data on a narrower axis; a triangle marks a value outside the axis. "patch": the patches of `35eff7b`; "test": test builds that are not in the repository.
+**Figure 11.** SPC/E at 2 fs, long NVE runs: slope of the total energy per atom, 1 standard error. (a) All runs (GROMACS mixed, LAMMPS and OpenMM: the short runs of Figure 10). (b) The same data on a narrower axis; a triangle marks a value outside the axis. "patch": the patches of `35eff7b`; "test": test builds that are not in the repository.
 
 Slope per atom (kJ/mol/ps). Standard error: the larger of the scatter between the runs and the random-walk value.
 
@@ -411,6 +448,7 @@ Slope per atom (kJ/mol/ps). Standard error: the larger of the scatter between th
 | HOOMD-blue GPU (double), rigid bodies | RTX 3060 Ti | 1 × 2 ns + 2 × 1 ns | +6.0e-6 | 1.9e-6 |
 | rattle f64 CPU | 275HX | 3 × 2 ns | +0.02e-6 | 0.23e-6 |
 | rattle f64 CPU | 12600K | 3 × 1 ns | +0.11e-6 | 0.24e-6 |
+| rattle f64 CPU, step on all threads (4 threads) | 275HX | 3 × 2 ns | −0.02e-6 | 0.10e-6 |
 | rattle f32 CPU, `57545ce` | 275HX | 3 × 2 ns | +0.51e-6 | 0.18e-6 |
 | rattle f32 CPU, `57545ce` | 12600K | 3 × 1 ns | +0.49e-6 | 0.25e-6 |
 | rattle f32 CPU + SETTLE time-step patch | 12600K | 3 × 2 ns | −0.65e-6 | 0.11e-6 |
@@ -422,6 +460,8 @@ Slope per atom (kJ/mol/ps). Standard error: the larger of the scatter between th
 | rattle GPU, `57545ce` | RTX 3060 Ti | 1 × 5 ns | +2.05e-6 | 0.45e-6 |
 | rattle GPU + wrap patch | RTX 3060 Ti | 1 × 5 ns | +1.02e-6 | 0.28e-6 |
 | rattle GPU + wrap patch + time-step patch | RTX 3060 Ti | 1 × 5 ns | +0.26e-6 | 0.21e-6 |
+| rattle GPU, `897bb84` | RTX 5090 | 1 × 10 ns | −0.09e-6 | 0.09e-6 |
+| rattle GPU, `897bb84` | RTX 3060 Ti | 1 × 10 ns | −0.16e-6 | 0.10e-6 |
 
 </div>
 
@@ -483,6 +523,8 @@ Slope per atom at 0.5 fs (kJ/mol/ps):
 | rattle f32 CPU | 12600K | 2 × 0.5 ns | −0.74e-6 | 1.9e-6 |
 | rattle GPU + wrap patch | RTX 5090 | 2 × 1 ns | +2.6e-6 | 2.6e-6 |
 | rattle GPU + wrap patch | RTX 3060 Ti | 2 × 0.5 ns | +3.4e-6 | 1.7e-6 |
+| rattle GPU, `897bb84` | RTX 5090 | 1 × 2 ns | +0.13e-6 | 0.52e-6 |
+| rattle GPU, `897bb84` | RTX 3060 Ti | 1 × 2 ns | +2.1e-6 | 1.1e-6 |
 | GROMACS mixed | 258V | 2 × 1 ns | +7.4e-6 | 2.0e-6 |
 | GROMACS double | 12600K | 2 × 1 ns | +0.03e-6 | 0.67e-6 |
 | HOOMD-blue GPU (double) | RTX 3060 Ti | 2 × 0.25 ns | +5.3e-6 | 5.6e-6 |
@@ -492,6 +534,7 @@ Slope per atom at 0.5 fs (kJ/mol/ps):
 
 - Random-walk coefficient D ((kJ/mol)²/ps): rattle f32 0.027 (SPC/E at 2 fs: 0.0011); GROMACS double 0.0068 ± 0.0017; HOOMD-blue GPU 0.12 ± 0.03; ESPResSo 0.29 ± 0.07.
 - GROMACS mixed: +20 and +24 kJ/mol in its two runs of 1 ns.
+- rattle GPU, `897bb84`: D 0.0040 (RTX 5090) and 0.017 (RTX 3060 Ti), the same start state and code. SPC/E at 2 fs: D 0.00065 and 0.00081.
 
 ### Lennard-Jones
 
@@ -756,7 +799,12 @@ Forces at step 0, relative rms difference:
 | LJ/cut | OpenMM CPU single | LAMMPS double | 7.4e-6 (1.8e-6 at its `f32` positions) |
 | LJ/cut | rattle Vulkan GPU (RTX 5090, RTX 3060 Ti) | rattle cluster-f64 | 1.1e-5 |
 | SPC/E | rattle Vulkan GPU (RTX 5090, RTX 3060 Ti) | rattle cluster-f64 | 3.5e-6 |
-| SPC/Fw | rattle Vulkan GPU (RTX 5090) | rattle cluster-f64 | 4.6e-5 |
+| SPC/Fw | rattle Vulkan GPU (RTX 5090, RTX 3060 Ti) | rattle cluster-f64 | 5.0e-6 (4.6e-5 with the code of `ea91236`) |
+| SPC/E | rattle cluster-f32 | rattle cluster-f64 | 2.7e-6 |
+| SPC/Fw | rattle cluster-f32 | rattle cluster-f64 | 4.5e-6 |
+| LJ/cut | rattle cluster-f64 at the positions rounded to `f32` | rattle cluster-f64 | 7.1e-6 |
+| SPC/E | rattle cluster-f64 at the positions rounded to `f32` | rattle cluster-f64 | 2.6e-6 |
+| SPC/Fw | rattle cluster-f64 at the positions rounded to `f32` | rattle cluster-f64 | 5.1e-7 |
 | SPC/E | GROMACS double, default kernel (Ewald table) | rattle cluster-f64 | 7.4e-7 |
 | SPC/E | GROMACS double, analytical Ewald kernel | rattle cluster-f64 | 1.7e-10 |
 | SPC/Fw | GROMACS double, default kernel | rattle cluster-f64 | 5.4e-7 |
@@ -772,6 +820,8 @@ Forces at step 0, relative rms difference:
 
 - GROMACS default kernel: real-space Ewald term from a table (interval 8.85e-4 nm); analytical kernel: `GMX_NBNXN_EWALD_ANALYTICAL=1`.
 - rattle cluster-f32 pair list: 5.9e9 pair evaluations against a brute-force list: 0 missed, 0 double.
+- GPU rows: `897bb84` and later; `md_gpu --validate` on the same start states, the same values within 1 % on the two cards.
+- Rows "at the positions rounded to `f32`": the difference that comes only from the rounding of the positions. For LJ and SPC/E, the `f32` engines are at this value. For SPC/Fw, the start state is already near the `f32` values; thus this row is smaller.
 
 Structure and mean values, NVE from the same start state:
 
@@ -891,12 +941,13 @@ Peak MB, Core Ultra 7 258V, 1 thread:
 | 6 | Cluster engines: the summary line prints the values of the last sample with the labels of averages (`<KE*>`, `<T*>`) | The "mean" values in the log are wrong | Energy log of the same run | later commit: means of the log samples, also in `md_gpu` |
 | 7 | Runs with 2 or more threads are not bitwise reproducible | Two runs with the same input give different trajectories | Repeated runs | – |
 | 8 | CPU `f32` engine: the wrap uses the `f32` box length, SETTLE and PME the `f64` box length | −1.8 kJ/mol per ns at 2 fs for this box; up to 6 times larger, either sign, for other boxes | Mismatch × 21: −36.6 kJ/mol per ns; × −19: +34.9; with patches 2 and 8: +0.2 ± 1.0 | box-length patch |
+| 9 | CPU cluster engines: in a very small box, the pair list does not include the pairs between a cluster and its `Z` image | 108 LJ atoms (the default of `md_sim`), `cluster-f32`: PE 1.9 ε too high; jumps of the total energy, max\|dE/E0\| = 9e-2 to 1.2 | All-pairs, `nlist` and `cluster-f64` on the same state: PE −513.157; `cluster-f32` −511.229, with the patch −513.157. The benchmark systems of this README do not have this defect | later commit: the list includes the `+L` `Z` image of each cluster |
 
 </div>
 
 ### Total momentum
 
-Without removal, the total momentum $\lvert P_\mathrm{cm} \rvert$ of the water systems increases from 3e-6 to 50–190 u nm/ps in 1–2 ns. This also occurs in `f64`. The kinetic energy of the center of mass is 0.07–0.97 kJ/mol at the end. `--comm-every N` (`md_sim` and `md_gpu`) removes the velocity of the center of mass after each N steps, as GROMACS `comm-mode = Linear`. The default is N = 0, the same as `comm-mode = None` in the GROMACS simulations of this benchmark.
+Without removal, the total momentum $\lvert P_\mathrm{cm} \rvert$ of the water systems increases from 3e-6 to 50–190 u nm/ps in 1–2 ns. This also occurs in `f64`. The kinetic energy of the center of mass is 0.07–0.97 kJ/mol at the end. `--comm-every N` (`md_sim` and `md_gpu`) removes the velocity of the center of mass after each N steps, as GROMACS `comm-mode = Linear`. The default is N = 100, the same as the GROMACS defaults `comm-mode = Linear` and `nstcomm = 100`. All rattle simulations of this benchmark use N = 0 (`--comm-every 0`), the same as `comm-mode = None` in the GROMACS simulations.
 
 Table: N = 0 (no removal) against N = 100 (removal), the same start states, Core Ultra 9 275HX and RTX 5090 Laptop GPU. Units of $\lvert P_\mathrm{cm} \rvert$: u nm/ps. Drift: slope of the total energy of the box, 1 standard error from D.
 
@@ -926,7 +977,7 @@ Table: N = 0 (no removal) against N = 100 (removal), the same start states, Core
 
 </div>
 
-**Figure 21.** Integrators for water at equal cost (`f64` test-bed with the force code, pair lists and SETTLE of rattle; 1000 molecules, PME). (a, b) Fluctuation of the total energy. (c, d) Bias of the potential energy against velocity Verlet at 0.5 fs (SPC/E) or 0.25 fs (SPC/Fw), 1 standard error. Labels: time step.
+**Figure 21.** Integrators for water at equal cost (`f64` test-bed with the force code, pair lists and SETTLE of rattle; 1000 molecules, PME). (a, b) Fluctuation of the total energy. (c, d) Bias of the potential energy, 1 standard error: the difference from the value for a time step of zero. For SPC/E, this value comes from velocity Verlet at 0.5 fs. For SPC/Fw, it is the weighted mean of velocity Verlet at 0.25 fs and PEFRL at 1 fs (four forces in each step). Labels: time step.
 
 <div align="center">
 
@@ -958,7 +1009,7 @@ Table: N = 0 (no removal) against N = 100 (removal), the same start states, Core
 
 </div>
 
-Mode temperature: $T_\mathrm{rot}$ (SPC/E) or $T_\mathrm{stretch}$ (SPC/Fw). Fluctuation: standard deviation of the total energy in 0.5 ps blocks. Bias against velocity Verlet at 0.5 fs (SPC/E) or 0.25 fs (SPC/Fw), 1 standard error. Figure 21 does not show the rows with a fluctuation above 12 kJ/mol.
+Mode temperature: $T_\mathrm{rot}$ (SPC/E) or $T_\mathrm{stretch}$ (SPC/Fw). Fluctuation: standard deviation of the total energy in 0.5 ps blocks. Bias: the difference from the value for a time step of zero (see Figure 21), 1 standard error. Thus the SPC/Fw row of velocity Verlet at 0.25 fs is not zero. Figure 21 does not show the rows with a fluctuation above 12 kJ/mol.
 
 Equal cost: the same number of force evaluations per unit of time.
 

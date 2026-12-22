@@ -1735,6 +1735,392 @@ impl PmeGridF64 {
 
         (energy, virial)
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Parallel steps for `ClusterSystemF64::run_nve_parallel` (the same stages as `PmeGridF32`)
+    // ---------------------------------------------------------------------------------------------
+
+    #[inline]
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    #[inline]
+    pub fn grid_len(&self) -> usize {
+        self.real_grid.len()
+    }
+
+    /// Length of one half-complex plane `[k][k / 2 + 1]`.
+    #[inline]
+    pub fn plane_len(&self) -> usize {
+        self.k * self.kh
+    }
+
+    /// Length of one `X` slab of the grid in `r` space, with the `Y` and `Z` halos.
+    #[inline]
+    pub fn slab_real_len(&self) -> usize {
+        self.stride_x
+    }
+
+    pub fn new_worker_scratch(&self) -> PmeWorkerScratchF64 {
+        let k = self.k;
+        PmeWorkerScratchF64 {
+            real_slab: vec![0.0_f64; self.stride_x],
+            tmp_re: vec![0.0_f64; k * self.kh],
+            tmp_im: vec![0.0_f64; k * self.kh],
+            buf_re: vec![0.0_f64; k],
+            buf_im: vec![0.0_f64; k],
+            wrk_re: vec![0.0_f64; k],
+            wrk_im: vec![0.0_f64; k],
+        }
+    }
+
+    /// Sets only the written `X` slabs of a thread-local grid to zero.
+    #[inline]
+    pub fn clear_touched_slabs(&self, grid: &mut [f64], touched: &mut [bool]) {
+        let sx = self.stride_x;
+        let slab_len = (self.k + 3) * self.stride_y;
+        for ix in 0..touched.len() {
+            if touched[ix] {
+                let start = ix * sx;
+                grid[start..start + slab_len].fill(0.0_f64);
+                touched[ix] = false;
+            }
+        }
+    }
+
+    /// Spreads the charges of one 4-atom cluster into a thread-local grid with the layout of `real_grid`.
+    /// The method records each written `X` slab in `touched[0..k + 3]`.
+    #[inline]
+    pub fn spread_cluster_into(
+        &self,
+        x: &F64x4,
+        y: &F64x4,
+        z: &F64x4,
+        q_arr: &F64x4,
+        grid: &mut [f64],
+        touched: &mut [bool],
+    ) {
+        let k = self.k;
+        let kf = k as f64;
+        let inv_l = 1.0 / self.box_len;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+        for lane in 0..4 {
+            let q = q_arr.0[lane];
+            if q == 0.0 {
+                continue;
+            }
+            let sx_p = x.0[lane] * inv_l;
+            let sy_p = y.0[lane] * inv_l;
+            let sz_p = z.0[lane] * inv_l;
+            let ux = (sx_p - sx_p.floor()) * kf;
+            let uy = (sy_p - sy_p.floor()) * kf;
+            let uz = (sz_p - sz_p.floor()) * kf;
+            let mut ix = ux.floor() as usize;
+            let mut iy = uy.floor() as usize;
+            let mut iz = uz.floor() as usize;
+            if ix >= k { ix = k - 1; }
+            if iy >= k { iy = k - 1; }
+            if iz >= k { iz = k - 1; }
+            let (wx, _) = bspline4_f64(ux - (ix as f64));
+            let (wy, _) = bspline4_f64(uy - (iy as f64));
+            let (wz, _) = bspline4_f64(uz - (iz as f64));
+            let vz = V4::from_array(wz);
+            for a in 0..4 {
+                touched[ix + a] = true;
+                let qx = q * wx[a];
+                let bx = (ix + a) * sx;
+                for b in 0..4 {
+                    let qxy = V4::splat(qx * wy[b]);
+                    let base = bx + (iy + b) * sy + iz;
+                    let cur = V4::from_slice(&grid[base..base + 4]);
+                    qxy.fmadd(vz, cur).store_slice(&mut grid[base..base + 4]);
+                }
+            }
+        }
+    }
+
+    /// Pass 1 for one `ix` slab: sums the thread-local grids that wrote `ix` (or the halo `k + ix`).
+    /// Then it folds the `Z` and `Y` halos, and calculates the `Z`-axis `R2C` FFT and the forward `Y`-axis FFT.
+    /// The output goes into `out_re`, `out_im` (layout `[iy][iz]`, length `plane_len`).
+    pub fn pass1_ix_from_grids(
+        &self,
+        ix: usize,
+        grids: &[&[f64]],
+        touched: &[&[bool]],
+        scr: &mut PmeWorkerScratchF64,
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+    ) {
+        let k = self.k;
+        let m = k / 2;
+        let half_m = m / 2;
+        let kh = self.kh;
+        let sy = self.stride_y;
+        let sx = self.stride_x;
+        let slab_len = (k + 3) * sy;
+        let base_ix = ix * sx;
+        let halo_ix = (k + ix) * sx;
+
+        scr.real_slab[..slab_len].fill(0.0_f64);
+        for t in 0..grids.len() {
+            if touched[t][ix] {
+                let src = &grids[t][base_ix..base_ix + slab_len];
+                for p in 0..slab_len {
+                    scr.real_slab[p] += src[p];
+                }
+            }
+            if ix < 3 && touched[t][k + ix] {
+                let src = &grids[t][halo_ix..halo_ix + slab_len];
+                for p in 0..slab_len {
+                    scr.real_slab[p] += src[p];
+                }
+            }
+        }
+        for iy in 0..(k + 3) {
+            let row = iy * sy;
+            scr.real_slab[row] += scr.real_slab[row + k];
+            scr.real_slab[row + 1] += scr.real_slab[row + k + 1];
+            scr.real_slab[row + 2] += scr.real_slab[row + k + 2];
+        }
+        for dy in 0..3 {
+            let dst = dy * sy;
+            let src = (k + dy) * sy;
+            for iz in 0..k {
+                scr.real_slab[dst + iz] += scr.real_slab[src + iz];
+            }
+        }
+
+        // `Z`-axis `R2C` FFT of each `iy` row into `tmp[iy][0..kh]`.
+        for iy in 0..k {
+            let src = iy * sy;
+            for n in 0..m {
+                scr.buf_re[n] = scr.real_slab[src + 2 * n];
+                scr.buf_im[n] = scr.real_slab[src + 2 * n + 1];
+            }
+            self.plan_half.exec(&mut scr.buf_re[..m], &mut scr.buf_im[..m], &mut scr.wrk_re[..m], &mut scr.wrk_im[..m], -1.0);
+            let out = iy * kh;
+            let z0r = scr.buf_re[0];
+            let z0i = scr.buf_im[0];
+            scr.tmp_re[out] = z0r + z0i;
+            scr.tmp_im[out] = 0.0;
+            scr.tmp_re[out + m] = z0r - z0i;
+            scr.tmp_im[out + m] = 0.0;
+            for j in 1..=half_m {
+                let jp = m - j;
+                let ar = scr.buf_re[j];
+                let ai = scr.buf_im[j];
+                let br = scr.buf_re[jp];
+                let bi = -scr.buf_im[jp];
+                let er = 0.5 * (ar + br);
+                let ei = 0.5 * (ai + bi);
+                let or = 0.5 * (ai - bi);
+                let oi = -0.5 * (ar - br);
+                let wr = self.r2c_cos[j];
+                let wi = -self.r2c_sin[j];
+                let wor = wr * or - wi * oi;
+                let woi = wr * oi + wi * or;
+                scr.tmp_re[out + j] = er + wor;
+                scr.tmp_im[out + j] = ei + woi;
+                scr.tmp_re[out + jp] = er - wor;
+                scr.tmp_im[out + jp] = -(ei - woi);
+            }
+        }
+
+        // Forward `Y`-axis FFT of each `iz` column.
+        for iz in 0..kh {
+            for iy in 0..k {
+                scr.buf_re[iy] = scr.tmp_re[iy * kh + iz];
+                scr.buf_im[iy] = scr.tmp_im[iy * kh + iz];
+            }
+            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, -1.0);
+            for iy in 0..k {
+                out_re[iy * kh + iz] = scr.buf_re[iy];
+                out_im[iy * kh + iz] = scr.buf_im[iy];
+            }
+        }
+    }
+
+    /// Pass 2 for one `iy` row: forward `X`-axis FFT, product with the k-space kernel, and inverse `X`-axis FFT.
+    /// `planes_re[ix]` has the layout `[iy][iz]`. The output has the layout `[ix][iz]`.
+    pub fn pass2_iy_from_planes(
+        &self,
+        iy: usize,
+        planes_re: &[&[f64]],
+        planes_im: &[&[f64]],
+        scr: &mut PmeWorkerScratchF64,
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+    ) {
+        let k = self.k;
+        let kh = self.kh;
+        for iz in 0..kh {
+            let row = iy * kh + iz;
+            for ix in 0..k {
+                scr.buf_re[ix] = planes_re[ix][row];
+                scr.buf_im[ix] = planes_im[ix][row];
+            }
+            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, -1.0);
+            for ix in 0..k {
+                let g = self.g_table[(ix * k + iy) * kh + iz];
+                scr.buf_re[ix] *= g;
+                scr.buf_im[ix] *= g;
+            }
+            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, 1.0);
+            for ix in 0..k {
+                out_re[ix * kh + iz] = scr.buf_re[ix];
+                out_im[ix * kh + iz] = scr.buf_im[ix];
+            }
+        }
+    }
+
+    /// Pass 3 for one `ix` slab: inverse `Y`-axis FFT, inverse `Z`-axis `C2R` FFT, and the `Z` and `Y` halos.
+    /// `planes2_re[iy]` has the layout `[ix][iz]`. The output is one slab in `r` space (length `slab_real_len`).
+    pub fn pass3_ix_from_planes(
+        &self,
+        ix: usize,
+        planes2_re: &[&[f64]],
+        planes2_im: &[&[f64]],
+        scr: &mut PmeWorkerScratchF64,
+        out_real_slab: &mut [f64],
+    ) {
+        let k = self.k;
+        let m = k / 2;
+        let half_m = m / 2;
+        let kh = self.kh;
+        let sy = self.stride_y;
+
+        for iz in 0..kh {
+            let row = ix * kh + iz;
+            for iy in 0..k {
+                scr.buf_re[iy] = planes2_re[iy][row];
+                scr.buf_im[iy] = planes2_im[iy][row];
+            }
+            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, 1.0);
+            for iy in 0..k {
+                scr.tmp_re[iy * kh + iz] = scr.buf_re[iy];
+                scr.tmp_im[iy * kh + iz] = scr.buf_im[iy];
+            }
+        }
+
+        for iy in 0..k {
+            let inp = iy * kh;
+            let x0 = scr.tmp_re[inp];
+            let xm = scr.tmp_re[inp + m];
+            scr.buf_re[0] = x0 + xm;
+            scr.buf_im[0] = x0 - xm;
+            for j in 1..=half_m {
+                let jp = m - j;
+                let pr = scr.tmp_re[inp + j];
+                let pi = scr.tmp_im[inp + j];
+                let qr = scr.tmp_re[inp + jp];
+                let qi = -scr.tmp_im[inp + jp];
+                let er = pr + qr;
+                let ei = pi + qi;
+                let dr = pr - qr;
+                let di = pi - qi;
+                let wr = self.r2c_cos[j];
+                let wi = self.r2c_sin[j];
+                let or = dr * wr - di * wi;
+                let oi = dr * wi + di * wr;
+                scr.buf_re[j] = er - oi;
+                scr.buf_im[j] = ei + or;
+                scr.buf_re[jp] = er + oi;
+                scr.buf_im[jp] = -(ei - or);
+            }
+            self.plan_half.exec(&mut scr.buf_re[..m], &mut scr.buf_im[..m], &mut scr.wrk_re[..m], &mut scr.wrk_im[..m], 1.0);
+            let dst = iy * sy;
+            for n in 0..m {
+                out_real_slab[dst + 2 * n] = scr.buf_re[n];
+                out_real_slab[dst + 2 * n + 1] = scr.buf_im[n];
+            }
+            out_real_slab[dst + k] = out_real_slab[dst];
+            out_real_slab[dst + k + 1] = out_real_slab[dst + 1];
+            out_real_slab[dst + k + 2] = out_real_slab[dst + 2];
+        }
+        for dy in 0..3 {
+            let src = dy * sy;
+            let dst = (k + dy) * sy;
+            for iz in 0..(k + 3) {
+                out_real_slab[dst + iz] = out_real_slab[src + iz];
+            }
+        }
+    }
+
+    /// Gathers the reciprocal PME force of one 4-atom cluster from the `K` slabs (in `r` space) along `X`.
+    #[inline]
+    pub fn gather_cluster_from_slabs(
+        &self,
+        x: &F64x4,
+        y: &F64x4,
+        z: &F64x4,
+        q_arr: &F64x4,
+        real_slabs: &[&[f64]],
+        fx: &mut F64x4,
+        fy: &mut F64x4,
+        fz: &mut F64x4,
+    ) {
+        let k = self.k;
+        let kf = k as f64;
+        let inv_l = 1.0 / self.box_len;
+        let scale = kf * inv_l;
+        let sy = self.stride_y;
+        for lane in 0..4 {
+            let q = q_arr.0[lane];
+            if q == 0.0 {
+                continue;
+            }
+            let sx_p = x.0[lane] * inv_l;
+            let sy_p = y.0[lane] * inv_l;
+            let sz_p = z.0[lane] * inv_l;
+            let ux = (sx_p - sx_p.floor()) * kf;
+            let uy = (sy_p - sy_p.floor()) * kf;
+            let uz = (sz_p - sz_p.floor()) * kf;
+            let mut ix = ux.floor() as usize;
+            let mut iy = uy.floor() as usize;
+            let mut iz = uz.floor() as usize;
+            if ix >= k { ix = k - 1; }
+            if iy >= k { iy = k - 1; }
+            if iz >= k { iz = k - 1; }
+            let (wx, dwx) = bspline4_f64(ux - (ix as f64));
+            let (wy, dwy) = bspline4_f64(uy - (iy as f64));
+            let (wz, dwz) = bspline4_f64(uz - (iz as f64));
+            let wz = V4::from_array(wz);
+            let dwz = V4::from_array(dwz);
+            let mut fx_v = V4::zero();
+            let mut fy_v = V4::zero();
+            let mut fz_v = V4::zero();
+            for a in 0..4 {
+                let ix_a = if ix + a < k { ix + a } else { ix + a - k };
+                let slab = real_slabs[ix_a];
+                let wxa = wx[a];
+                let dwxa = dwx[a];
+                for b in 0..4 {
+                    let base = (iy + b) * sy + iz;
+                    let p = V4::from_slice(&slab[base..base + 4]);
+                    fx_v = V4::splat(dwxa * wy[b]).fmadd(p.mul(wz), fx_v);
+                    fy_v = V4::splat(wxa * dwy[b]).fmadd(p.mul(wz), fy_v);
+                    fz_v = V4::splat(wxa * wy[b]).fmadd(p.mul(dwz), fz_v);
+                }
+            }
+            let fac = -q * scale;
+            fx.0[lane] += fac * fx_v.reduce_sum();
+            fy.0[lane] += fac * fy_v.reduce_sum();
+            fz.0[lane] += fac * fz_v.reduce_sum();
+        }
+    }
+}
+
+/// Scratch buffers for each thread during parallel `PmeGridF64` steps.
+pub struct PmeWorkerScratchF64 {
+    pub real_slab: Vec<f64>,
+    pub tmp_re: Vec<f64>,
+    pub tmp_im: Vec<f64>,
+    pub buf_re: Vec<f64>,
+    pub buf_im: Vec<f64>,
+    pub wrk_re: Vec<f64>,
+    pub wrk_im: Vec<f64>,
 }
 
 // =================================================================================================

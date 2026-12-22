@@ -1,12 +1,12 @@
 {"machine": "12600K", "row": "rattle cluster-f32", "bench": "lj", "threads": 1, "us_per_step": 260.92, "all": [260.92, 265.97, 305.98]}
-{"machine": "12600K", "row": "rattle cluster-f64", "bench": "lj", "threads": 1, "us_per_step": 403.74, "all": [403.74, 407.45, 453.83]}
+{"machine": "12600K", "row": "rattle cluster-f64", "bench": "lj", "threads": 1, "us_per_step": 451.45, "all": [451.74, 451.45, 457.54]}
 {"machine": "12600K", "row": "GROMACS mixed", "bench": "lj", "threads": 1, "us_per_step": 327.56, "all": [328.27, 328.27, 327.56]}
 {"machine": "12600K", "row": "GROMACS double", "bench": "lj", "threads": 1, "us_per_step": 564.81, "all": [567.61, 565.87, 564.81]}
 {"machine": "12600K", "row": "LAMMPS", "bench": "lj", "threads": 1, "us_per_step": 1643.88, "all": [1643.88, 1647.27, 1654.07]}
 {"machine": "12600K", "row": "OpenMM CPU", "bench": "lj", "threads": 1, "us_per_step": 1582.15, "all": [1582.15, 1584.13, 1585.01], "platform": "CPU"}
 {"machine": "12600K", "row": "ESPResSo", "bench": "lj", "threads": 1, "us_per_step": 5299.5, "all": [5299.5, 5319.4, 5321.7]}
 {"machine": "12600K", "row": "rattle cluster-f32", "bench": "lj", "threads": 4, "us_per_step": 89.24, "all": [89.24, 90.26, 91.21]}
-{"machine": "12600K", "row": "rattle cluster-f64", "bench": "lj", "threads": 4, "us_per_step": 193.13, "all": [196.0, 197.42, 193.13]}
+{"machine": "12600K", "row": "rattle cluster-f64", "bench": "lj", "threads": 4, "us_per_step": 165.88, "all": [165.88, 166.4, 168.69]}
 {"machine": "12600K", "row": "GROMACS mixed", "bench": "lj", "threads": 4, "us_per_step": 124.27, "all": [127.33, 124.27, 124.58]}
 {"machine": "12600K", "row": "GROMACS double", "bench": "lj", "threads": 4, "us_per_step": 193.71, "all": [196.9, 193.71, 196.8]}
 {"machine": "12600K", "row": "LAMMPS", "bench": "lj", "threads": 4, "us_per_step": 482.28, "all": [483.47, 487.29, 482.28]}
@@ -15,14 +15,14 @@
 {"machine": "12600K", "row": "OpenMM Reference", "bench": "lj", "threads": 1, "us_per_step": 33382.51, "all": [33382.51, 33470.5, 33514.7], "platform": "Reference"}
 {"machine": "12600K", "row": "HOOMD-blue CPU", "bench": "lj", "threads": 1, "us_per_step": 2752.5, "all": [2762.8, 2752.5, 2753.4]}
 {"machine": "12600K", "row": "rattle cluster-f32", "bench": "spce", "threads": 1, "us_per_step": 1361.39, "all": [1361.39, 1412.7, 1376.12]}
-{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spce", "threads": 1, "us_per_step": 3463.22, "all": [3463.22, 3466.03, 3474.05]}
+{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spce", "threads": 1, "us_per_step": 3647.5, "all": [3647.5, 3666.89, 3674.49]}
 {"machine": "12600K", "row": "GROMACS mixed", "bench": "spce", "threads": 1, "us_per_step": 1419.36, "all": [1420.74, 1419.36, 1420.39]}
 {"machine": "12600K", "row": "GROMACS double", "bench": "spce", "threads": 1, "us_per_step": 3207.96, "all": [3213.57, 3213.03, 3207.96]}
 {"machine": "12600K", "row": "LAMMPS", "bench": "spce", "threads": 1, "us_per_step": 7963.54, "all": [8021.58, 7963.54, 7982.1]}
 {"machine": "12600K", "row": "OpenMM CPU", "bench": "spce", "threads": 1, "us_per_step": 6489.49, "all": [6489.49, 6504.64, 6493.91], "platform": "CPU"}
 {"machine": "12600K", "row": "ESPResSo", "bench": "spce", "threads": 1, "us_per_step": 38936.3, "all": [39487.4, 38936.3, 39037.5]}
 {"machine": "12600K", "row": "rattle cluster-f32", "bench": "spce", "threads": 4, "us_per_step": 427.19, "all": [427.19, 429.96, 428.91]}
-{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spce", "threads": 4, "us_per_step": 2115.99, "all": [2128.37, 2115.99, 2122.5]}
+{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spce", "threads": 4, "us_per_step": 1221.7, "all": [1245.08, 1267.51, 1221.7]}
 {"machine": "12600K", "row": "GROMACS mixed", "bench": "spce", "threads": 4, "us_per_step": 477.18, "all": [477.18, 482.08, 482.87]}
 {"machine": "12600K", "row": "GROMACS double", "bench": "spce", "threads": 4, "us_per_step": 960.91, "all": [964.02, 960.91, 961.7]}
 {"machine": "12600K", "row": "LAMMPS", "bench": "spce", "threads": 4, "us_per_step": 2827.1, "all": [2827.1, 2954.3, 2835.82]}
@@ -31,14 +31,14 @@
 {"machine": "12600K", "row": "OpenMM Reference", "bench": "spce", "threads": 1, "us_per_step": 102166.44, "all": [102596.22, 102166.44, 102371.35], "platform": "Reference"}
 {"machine": "12600K", "row": "HOOMD-blue CPU", "bench": "spce", "threads": 1, "us_per_step": 79237.5, "all": [81165.8, 80097.9, 79237.5]}
 {"machine": "12600K", "row": "rattle cluster-f32", "bench": "spcfw", "threads": 1, "us_per_step": 1190.48, "all": [1207.19, 1190.48, 1205.76]}
-{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spcfw", "threads": 1, "us_per_step": 3186.04, "all": [3374.58, 3216.07, 3186.04]}
+{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spcfw", "threads": 1, "us_per_step": 3346.01, "all": [3346.01, 3404.63, 3431.95]}
 {"machine": "12600K", "row": "GROMACS mixed", "bench": "spcfw", "threads": 1, "us_per_step": 1422.69, "all": [1422.69, 1562.56, 1428.34]}
 {"machine": "12600K", "row": "GROMACS double", "bench": "spcfw", "threads": 1, "us_per_step": 3229.91, "all": [3229.91, 3236.44, 3243.0]}
 {"machine": "12600K", "row": "LAMMPS", "bench": "spcfw", "threads": 1, "us_per_step": 6468.48, "all": [6468.48, 6492.72, 6472.6]}
 {"machine": "12600K", "row": "OpenMM CPU", "bench": "spcfw", "threads": 1, "us_per_step": 6068.01, "all": [6094.03, 6068.01, 6077.62], "platform": "CPU"}
 {"machine": "12600K", "row": "ESPResSo", "bench": "spcfw", "threads": 1, "us_per_step": 24977.3, "all": [24984.9, 24977.3, 24996.5]}
 {"machine": "12600K", "row": "rattle cluster-f32", "bench": "spcfw", "threads": 4, "us_per_step": 351.75, "all": [354.29, 352.11, 351.75]}
-{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spcfw", "threads": 4, "us_per_step": 1892.48, "all": [1893.52, 1907.7, 1892.48]}
+{"machine": "12600K", "row": "rattle cluster-f64", "bench": "spcfw", "threads": 4, "us_per_step": 1167.85, "all": [1167.85, 1175.74, 1168.98]}
 {"machine": "12600K", "row": "GROMACS mixed", "bench": "spcfw", "threads": 4, "us_per_step": 483.76, "all": [484.17, 484.8, 483.76]}
 {"machine": "12600K", "row": "GROMACS double", "bench": "spcfw", "threads": 4, "us_per_step": 968.07, "all": [1115.9, 968.07, 970.7]}
 {"machine": "12600K", "row": "LAMMPS", "bench": "spcfw", "threads": 4, "us_per_step": 2258.68, "all": [2258.68, 2267.92, 2264.88]}

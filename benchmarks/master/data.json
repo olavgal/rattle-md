@@ -706,6 +706,13 @@
     2.4e-07
    ],
    [
+    "rattle f64 CPU, step on all threads (275HX)",
+    "rattle f64",
+    "3 x 2 ns",
+    -1.9e-08,
+    1.02e-07
+   ],
+   [
     "rattle f32 CPU, repo (275HX)",
     "rattle f32",
     "3 x 2 ns",
@@ -781,6 +788,20 @@
     "1 x 5 ns",
     2.55e-07,
     2.1e-07
+   ],
+   [
+    "rattle GPU RTX 5090, 897bb84",
+    "rattle GPU",
+    "1 x 10 ns",
+    -9.42e-08,
+    9.3e-08
+   ],
+   [
+    "rattle GPU RTX 3060 Ti, 897bb84",
+    "rattle GPU",
+    "1 x 10 ns",
+    -1.62e-07,
+    1.04e-07
    ]
   ],
   "lj": [
@@ -1657,6 +1678,18 @@
     "2 x 0.1 ns",
     1.06e-06,
     1.4e-05
+   ],
+   [
+    "rattle GPU RTX 5090, 897bb84",
+    "1 x 2 ns",
+    1.3e-07,
+    5.2e-07
+   ],
+   [
+    "rattle GPU RTX 3060 Ti, 897bb84",
+    "1 x 2 ns",
+    2.13e-06,
+    1.08e-06
    ]
   ]
  },
@@ -12548,16 +12581,16 @@
      },
      "rattle cluster-f64": {
       "lj": {
-       "1": 403.74,
-       "4": 193.13
+       "1": 451.45,
+       "4": 165.88
       },
       "spce": {
-       "1": 3463.22,
-       "4": 2115.99
+       "1": 3647.5,
+       "4": 1221.7
       },
       "spcfw": {
-       "1": 3186.04,
-       "4": 1892.48
+       "1": 3346.01,
+       "4": 1167.85
       }
      },
      "GROMACS mixed": {
@@ -12704,16 +12737,16 @@
      },
      "rattle cluster-f64": {
       "lj": {
-       "1": 411.45,
-       "4": 227.66
+       "1": 426.06,
+       "4": 182.93
       },
       "spce": {
-       "1": 3341.71,
-       "4": 2142.58
+       "1": 3116.32,
+       "4": 1214.88
       },
       "spcfw": {
-       "1": 2969.33,
-       "4": 1900.14
+       "1": 2797.64,
+       "4": 1060.68
       }
      },
      "GROMACS mixed": {
@@ -12844,16 +12877,16 @@
      },
      "rattle cluster-f64": {
       "lj": {
-       "1": 361.8,
-       "4": 194.95
+       "1": 388.8,
+       "4": 157.49
       },
       "spce": {
-       "1": 3020.93,
-       "4": 1689.7
+       "1": 2956.91,
+       "4": 991.69
       },
       "spcfw": {
-       "1": 2860.32,
-       "4": 1526.36
+       "1": 2701.64,
+       "4": 871.07
       }
      },
      "GROMACS mixed": {
@@ -13004,14 +13037,14 @@
     "atoms": 4000,
     "engine": "rattle-f64",
     "threads": 1,
-    "us_per_step": 478.58
+    "us_per_step": 457.77
    },
    {
     "system": "lj",
     "atoms": 4000,
     "engine": "rattle-f64",
     "threads": 4,
-    "us_per_step": 261.24
+    "us_per_step": 189.26
    },
    {
     "system": "lj",
@@ -13060,14 +13093,14 @@
     "atoms": 32000,
     "engine": "rattle-f64",
     "threads": 1,
-    "us_per_step": 3752.57
+    "us_per_step": 3822.39
    },
    {
     "system": "lj",
     "atoms": 32000,
     "engine": "rattle-f64",
     "threads": 4,
-    "us_per_step": 2251.45
+    "us_per_step": 1626.29
    },
    {
     "system": "lj",
@@ -13116,14 +13149,14 @@
     "atoms": 108000,
     "engine": "rattle-f64",
     "threads": 1,
-    "us_per_step": 12970.81
+    "us_per_step": 13233.06
    },
    {
     "system": "lj",
     "atoms": 108000,
     "engine": "rattle-f64",
     "threads": 4,
-    "us_per_step": 8052.31
+    "us_per_step": 5988.12
    },
    {
     "system": "lj",
@@ -13214,14 +13247,14 @@
     "atoms": 3000,
     "engine": "rattle-f64",
     "threads": 1,
-    "us_per_step": 3553.22
+    "us_per_step": 3417.98
    },
    {
     "system": "spce",
     "atoms": 3000,
     "engine": "rattle-f64",
     "threads": 4,
-    "us_per_step": 2231.6
+    "us_per_step": 1232.08
    },
    {
     "system": "spce",
@@ -13284,14 +13317,14 @@
     "atoms": 24000,
     "engine": "rattle-f64",
     "threads": 1,
-    "us_per_step": 34533.96
+    "us_per_step": 28848.59
    },
    {
     "system": "spce",
     "atoms": 24000,
     "engine": "rattle-f64",
     "threads": 4,
-    "us_per_step": 23155.98
+    "us_per_step": 9992.63
    },
    {
     "system": "spce",
@@ -13354,14 +13387,14 @@
     "atoms": 81000,
     "engine": "rattle-f64",
     "threads": 1,
-    "us_per_step": 132330.07
+    "us_per_step": 105684.47
    },
    {
     "system": "spce",
     "atoms": 81000,
     "engine": "rattle-f64",
     "threads": 4,
-    "us_per_step": 85206.53
+    "us_per_step": 39028.27
    },
    {
     "system": "spce",
