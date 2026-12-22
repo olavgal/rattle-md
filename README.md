@@ -96,6 +96,12 @@ md_sim --water spce --molecules-side 10 --equil 200 --steps 500 --dt 0.004 --int
 # 1,000 rigid SPC/E water molecules for 1 ns without removal of the velocity of the center of mass (as GROMACS comm-mode = None; the default --comm-every 100 is as GROMACS comm-mode = Linear)
 md_sim --water spce --molecules-side 10 --equil 200 --steps 500000 --comm-every 0 --engine cluster-f32 --threads 0
 
+# 1,000 rigid SPC/E water molecules with the positions in f64 (drift and SETTLE in f64; forces and PME from f32 copies)
+md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --precision mixed --threads 0
+
+# The same bits in each run with the same --threads: each thread does the same chunks of work (cluster engines)
+md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --deterministic yes --threads 4
+
 # 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU
 md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
 

@@ -29,6 +29,21 @@ use crate::vec3::{Vec3, ZERO};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 
+/// Gives the start of the next chunk of work of thread `tid`. With `det == false`, the threads get chunks from the
+/// shared counter. Then the sequence of chunks of a thread is different in each simulation. With `det == true`,
+/// thread `tid` gets the chunks `tid`, `tid + nt`, `tid + 2 nt` and the subsequent chunks. Then the chunks and the sums are the same
+/// in each simulation.
+#[inline(always)]
+fn next_chunk(counter: &AtomicUsize, det: bool, k: &mut usize, tid: usize, nt: usize, ch: usize) -> usize {
+    if det {
+        let s = (*k * nt + tid) * ch;
+        *k += 1;
+        s
+    } else {
+        counter.fetch_add(ch, Ordering::Relaxed)
+    }
+}
+
 /// Low-latency (`~0.4 us`) spin barrier with zero `unsafe` code for MD steps on multiple CPU cores.
 struct SpinBarrier {
     n: usize,
@@ -76,7 +91,8 @@ struct WorkerBufF32 {
     reb_excl_tiles: Vec<(u32, u8, u32, u32)>,
     b0: Vec<Vec<u32>>,
     b1: Vec<Vec<u32>>,
-    settle_pos_out: Vec<(usize, [f32; 6])>,
+    /// SETTLE of the positions: `(slot, [x, y, z, dvx, dvy, dvz])` in `f64`. The `f32` engine keeps `f32` copies.
+    settle_pos_out: Vec<(usize, [f64; 6])>,
     settle_vel_out: Vec<(usize, [f32; 3])>,
 }
 
@@ -314,6 +330,22 @@ pub struct ClusterSystemF32 {
     inner_tiles: u64,
 
     integrator: Integrator,
+
+    /// Mixed precision (`--precision mixed`): the positions are in `f64` (`mx`, `my`, `mz`, in the slot sequence
+    /// of `x`, `y`, `z`: slot `jc * 8 + k`). The force kernels and PME use the `f32` copies in `x`, `y`, `z`.
+    mixed: bool,
+    mx: Vec<f64>,
+    my: Vec<f64>,
+    mz: Vec<f64>,
+    old_mx: Vec<f64>,
+    old_my: Vec<f64>,
+    old_mz: Vec<f64>,
+    /// The `f64` positions in the sequence of the atoms (3 values for each atom) while the engine makes new clusters.
+    m_by_id: Vec<f64>,
+    /// Output of SETTLE of the positions on one thread (mixed precision).
+    settle_out_scratch: Vec<(usize, [f64; 6])>,
+    /// Each thread does the same chunks of work in each simulation (see `next_chunk`).
+    deterministic: bool,
 }
 
 impl ClusterSystemF32 {
@@ -516,10 +548,173 @@ impl ClusterSystemF32 {
             outer_tiles: 0,
             inner_tiles: 0,
             integrator: Integrator::VelocityVerlet,
+            mixed: false,
+            mx: Vec::new(),
+            my: Vec::new(),
+            mz: Vec::new(),
+            old_mx: Vec::new(),
+            old_my: Vec::new(),
+            old_mz: Vec::new(),
+            m_by_id: Vec::new(),
+            settle_out_scratch: Vec::new(),
+            deterministic: false,
         };
         sim.rebuild_outer_from_tmp();
         sim.eval_forces_no_energy(2);
         sim
+    }
+
+    /// Mixed precision: the engine keeps the positions in `f64` and changes them in `f64` (drift and SETTLE,
+    /// with the `f64` time step). The force kernels and PME use `f32` copies of the positions.
+    /// The velocities and forces stay in `f32`. The `f64` start positions come from `sys`.
+    /// The box length of the `f64` positions (wrap and SETTLE) is `params.box_len`, the `f32` value of the
+    /// kernels. The kernels move the images by this value; thus all parts use the same box.
+    pub fn with_mixed_precision(mut self, sys: &System) -> ClusterSystemF32 {
+        let l = self.params.box_len;
+        self.m_by_id = vec![0.0; 3 * self.n];
+        for (i, p) in sys.positions().iter().enumerate() {
+            self.m_by_id[3 * i] = p.x - l * (p.x / l).floor();
+            self.m_by_id[3 * i + 1] = p.y - l * (p.y / l).floor();
+            self.m_by_id[3 * i + 2] = p.z - l * (p.z / l).floor();
+        }
+        self.mixed = true;
+        self.fill_master_from_ids();
+        self.rebuild_outer();
+        self.eval_forces_no_energy(2);
+        self
+    }
+
+    /// With `true`, each thread of `run_nve_parallel` does the same chunks of work in each simulation. Then two
+    /// simulations with the same number of threads give the same bits.
+    pub fn set_deterministic(&mut self, det: bool) {
+        self.deterministic = det;
+    }
+
+    /// Gives `true` when the engine keeps the positions in `f64` (see `with_mixed_precision`).
+    pub fn is_mixed_precision(&self) -> bool {
+        self.mixed
+    }
+
+    /// Mixed precision: this method puts the `f64` positions of `m_by_id` into the slots of the clusters, and
+    /// sets the `f32` copies. An empty slot gets its `f32` position.
+    fn fill_master_from_ids(&mut self) {
+        let ns = self.n_jclusters * 8;
+        self.mx.resize(ns, 0.0);
+        self.my.resize(ns, 0.0);
+        self.mz.resize(ns, 0.0);
+        for jc in 0..self.n_jclusters {
+            for k in 0..8 {
+                let sl = jc * 8 + k;
+                if self.inv_m[jc].0[k] != 0.0 {
+                    let a = self.orig_id[sl];
+                    self.mx[sl] = self.m_by_id[3 * a];
+                    self.my[sl] = self.m_by_id[3 * a + 1];
+                    self.mz[sl] = self.m_by_id[3 * a + 2];
+                    self.x[jc].0[k] = self.mx[sl] as f32;
+                    self.y[jc].0[k] = self.my[sl] as f32;
+                    self.z[jc].0[k] = self.mz[sl] as f32;
+                } else {
+                    self.mx[sl] = self.x[jc].0[k] as f64;
+                    self.my[sl] = self.y[jc].0[k] as f64;
+                    self.mz[sl] = self.z[jc].0[k] as f64;
+                }
+            }
+        }
+    }
+
+    /// Mixed precision: the time of the position change of each stage in `f64`.
+    fn drift_f64(&self) -> f64 {
+        self.params.dt / (self.integrator.stages() as f64)
+    }
+
+    /// Mixed precision: this method changes the `f64` positions with the velocities for the time `dt`.
+    /// The `f32` positions get the rounded values. Empty slots have zero velocity. The result is the largest
+    /// squared displacement from the positions of the last pruned pair list (`f32`).
+    fn drift_master(&mut self, dt: f64) -> f32 {
+        let mut max_d2 = V8::zero();
+        for jc in 0..self.n_jclusters {
+            let b = jc * 8;
+            let (mx, my, mz) = (&mut self.mx[b..b + 8], &mut self.my[b..b + 8], &mut self.mz[b..b + 8]);
+            let (vx, vy, vz) = (&self.vx[jc].0, &self.vy[jc].0, &self.vz[jc].0);
+            let mut xa = [0.0_f32; 8];
+            let mut ya = [0.0_f32; 8];
+            let mut za = [0.0_f32; 8];
+            for k in 0..8 {
+                mx[k] += dt * (vx[k] as f64);
+                my[k] += dt * (vy[k] as f64);
+                mz[k] += dt * (vz[k] as f64);
+                xa[k] = mx[k] as f32;
+                ya[k] = my[k] as f32;
+                za[k] = mz[k] as f32;
+            }
+            self.x[jc] = F32x8(xa);
+            self.y[jc] = F32x8(ya);
+            self.z[jc] = F32x8(za);
+            let dx = V8::from_array(xa).sub(V8::from_array(self.ref_inner_x[jc].0));
+            let dy = V8::from_array(ya).sub(V8::from_array(self.ref_inner_y[jc].0));
+            let dz = V8::from_array(za).sub(V8::from_array(self.ref_inner_z[jc].0));
+            max_d2 = max_d2.max(dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx))));
+        }
+        max_d2.to_array().into_iter().fold(0.0_f32, f32::max)
+    }
+
+    /// Mixed precision: SETTLE of the positions on the `f64` positions of the molecules `m_start..m_end`.
+    /// The output is `(slot, [x, y, z, dvx, dvy, dvz])`; the result is the virial value `w dt^2`.
+    fn settle_master_range_into(&self, m_start: usize, m_end: usize, dt: f64, out: &mut Vec<(usize, [f64; 6])>) -> f64 {
+        let l = self.params.box_len;
+        let inv_dt = 1.0 / dt;
+        let mut w_dt2_sum = 0.0_f64;
+        if let Some(topo) = self.topology.as_ref() {
+            for t in &topo.settles[m_start..m_end] {
+                let sp = &topo.settle_params[t.param_idx];
+                let sl = [self.atom_slot[t.o], self.atom_slot[t.h1], self.atom_slot[t.h2]];
+                let r0 = sl.map(|q| Vec3::new(self.old_mx[q], self.old_my[q], self.old_mz[q]));
+                let r1 = sl.map(|q| Vec3::new(self.mx[q], self.my[q], self.mz[q]));
+                let (ro_n, r1_n, r2_n, w_dt2) = settle_positions_one(sp, r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], l);
+                w_dt2_sum += w_dt2;
+                for (k, rn) in [ro_n, r1_n, r2_n].iter().enumerate() {
+                    out.push((sl[k], [rn.x, rn.y, rn.z, (rn.x - r1[k].x) * inv_dt, (rn.y - r1[k].y) * inv_dt, (rn.z - r1[k].z) * inv_dt]));
+                }
+            }
+        }
+        w_dt2_sum
+    }
+
+    /// Mixed precision: this method writes the output of `settle_master_range_into` into the `f64` positions,
+    /// the `f32` copies and the velocities.
+    fn apply_master_settle_out(&mut self, out: &[(usize, [f64; 6])]) {
+        for &(sl, v) in out {
+            self.mx[sl] = v[0];
+            self.my[sl] = v[1];
+            self.mz[sl] = v[2];
+            let (c, l) = (sl >> 3, sl & 7);
+            self.x[c].0[l] = v[0] as f32;
+            self.y[c].0[l] = v[1] as f32;
+            self.z[c].0[l] = v[2] as f32;
+            self.vx[c].0[l] += v[3] as f32;
+            self.vy[c].0[l] += v[4] as f32;
+            self.vz[c].0[l] += v[5] as f32;
+        }
+    }
+
+    /// Mixed precision: SETTLE of the positions on one thread. The result is the constraint virial when
+    /// `compute_virial` is `true` (scalar SETTLE). If not, the result is zero (4-wide SIMD SETTLE).
+    fn apply_settle_positions_mixed(&mut self, dt: f64, compute_virial: bool) -> f64 {
+        let n_set = match self.topology.as_ref() {
+            Some(t) => t.settles.len(),
+            None => 0,
+        };
+        let mut out = std::mem::take(&mut self.settle_out_scratch);
+        out.clear();
+        let w_dt2 = if compute_virial {
+            self.settle_master_range_into(0, n_set, dt, &mut out)
+        } else {
+            self.settle_positions_range_into::<true>(0, n_set, dt, &mut out);
+            0.0
+        };
+        self.apply_master_settle_out(&out);
+        self.settle_out_scratch = out;
+        w_dt2 / (dt * dt)
     }
 
     pub fn len(&self) -> usize {
@@ -613,6 +808,14 @@ impl ClusterSystemF32 {
 
     pub fn positions_by_original_id(&self) -> Vec<Vec3> {
         let mut out = vec![ZERO; self.n];
+        if self.mixed {
+            for (sl, &a) in self.orig_id.iter().enumerate() {
+                if self.inv_m[sl >> 3].0[sl & 7] != 0.0 {
+                    out[a] = Vec3::new(self.mx[sl], self.my[sl], self.mz[sl]);
+                }
+            }
+            return out;
+        }
         for jc in 0..self.n_jclusters {
             for k in 0..8 {
                 if self.inv_m[jc].0[k] != 0.0 {
@@ -658,9 +861,29 @@ impl ClusterSystemF32 {
         self.tmp_atype.clear();
         self.tmp_id.clear();
 
+        let l64 = self.params.box_len;
         for jc in 0..self.n_jclusters {
             for k in 0..8 {
                 if self.inv_m[jc].0[k] != 0.0 {
+                    if self.mixed {
+                        // Mixed precision: put the `f64` positions into the box in `f64`. The `f32` copies come from these values.
+                        let sl = jc * 8 + k;
+                        let a = self.orig_id[sl];
+                        for (d, m) in [self.mx[sl], self.my[sl], self.mz[sl]].into_iter().enumerate() {
+                            self.m_by_id[3 * a + d] = if (0.0..l64).contains(&m) { m } else { m - l64 * (m / l64).floor() };
+                        }
+                        self.tmp_px.push(self.m_by_id[3 * a] as f32);
+                        self.tmp_py.push(self.m_by_id[3 * a + 1] as f32);
+                        self.tmp_pz.push(self.m_by_id[3 * a + 2] as f32);
+                        self.tmp_vx.push(self.vx[jc].0[k]);
+                        self.tmp_vy.push(self.vy[jc].0[k]);
+                        self.tmp_vz.push(self.vz[jc].0[k]);
+                        self.tmp_q.push(self.q[jc].0[k]);
+                        self.tmp_mass.push(self.mass[jc].0[k]);
+                        self.tmp_atype.push(self.atype[jc][k]);
+                        self.tmp_id.push(a);
+                        continue;
+                    }
                     let mut x = self.x[jc].0[k];
                     let mut y = self.y[jc].0[k];
                     let mut z = self.z[jc].0[k];
@@ -698,7 +921,11 @@ impl ClusterSystemF32 {
                 }
             }
         }
-        self.rebuild_clusters_from_tmp()
+        let r = self.rebuild_clusters_from_tmp();
+        if self.mixed {
+            self.fill_master_from_ids();
+        }
+        r
     }
 
     fn rebuild_outer(&mut self) {
@@ -2790,6 +3017,16 @@ impl ClusterSystemF32 {
     }
 
     fn kick_drift(&mut self, kick_dt: f32, drift_dt: f32) -> u8 {
+        if self.mixed {
+            self.kick(kick_dt);
+            let d = self.drift_f64();
+            let max_d2 = self.drift_master(d);
+            let inner_half = (0.5 * self.skin_inner) as f32;
+            if max_d2 <= inner_half * inner_half {
+                return 0;
+            }
+            return self.check_displacement();
+        }
         let kdt_v = V8::splat(kick_dt);
         let ddt_v = V8::splat(drift_dt);
         let inner_half = (0.5 * self.skin_inner) as f32;
@@ -2827,6 +3064,11 @@ impl ClusterSystemF32 {
 
     /// This method keeps a copy of the positions before the position change. SETTLE uses this copy.
     fn save_old_positions(&mut self) {
+        if self.mixed {
+            self.old_mx.clear(); self.old_mx.extend_from_slice(&self.mx);
+            self.old_my.clear(); self.old_my.extend_from_slice(&self.my);
+            self.old_mz.clear(); self.old_mz.extend_from_slice(&self.mz);
+        }
         self.old_x.clear(); self.old_x.extend_from_slice(&self.x);
         self.old_y.clear(); self.old_y.extend_from_slice(&self.y);
         self.old_z.clear(); self.old_z.extend_from_slice(&self.z);
@@ -2846,6 +3088,12 @@ impl ClusterSystemF32 {
     /// This method changes the velocities for the time `kick_dt`, then the positions for the time `drift_dt`.
     /// It does not examine the displacements, because SETTLE changes the positions after this method.
     fn kick_then_drift(&mut self, kick_dt: f32, drift_dt: f32) {
+        if self.mixed {
+            self.kick(kick_dt);
+            let d = self.drift_f64();
+            let _ = self.drift_master(d);
+            return;
+        }
         let kdt_v = V8::splat(kick_dt);
         let ddt_v = V8::splat(drift_dt);
         for jc in 0..self.n_jclusters {
@@ -2919,7 +3167,12 @@ impl ClusterSystemF32 {
             let action = if has_settle {
                 self.save_old_positions();
                 self.kick_then_drift(plan.pre_kick(s, false), plan.drift);
-                let w = self.apply_settle_positions(drift_f64, in_last_step);
+                let w = if self.mixed {
+                    let d = self.drift_f64();
+                    self.apply_settle_positions_mixed(d, in_last_step)
+                } else {
+                    self.apply_settle_positions(drift_f64, in_last_step)
+                };
                 if in_last_step {
                     w_constr += w_scale * w;
                 }
@@ -3933,13 +4186,27 @@ impl ClusterSystemF32 {
     }
 
     /// Shared `&self` parallel 4-wide SIMD SETTLE position solver for molecules `m_start..m_end`.
-    fn settle_positions_range_into(
+    /// One position for SETTLE: the `f64` value (mixed precision) or the `f32` value, at the slot `sl`.
+    /// `old` selects the positions before the drift.
+    #[inline(always)]
+    fn settle_pos<const MIXED: bool>(&self, old: bool, sl: usize) -> Vec3 {
+        let (c, l) = (sl >> 3, sl & 7);
+        match (MIXED, old) {
+            (true, true) => Vec3::new(self.old_mx[sl], self.old_my[sl], self.old_mz[sl]),
+            (true, false) => Vec3::new(self.mx[sl], self.my[sl], self.mz[sl]),
+            (false, true) => Vec3::new(self.old_x[c].0[l] as f64, self.old_y[c].0[l] as f64, self.old_z[c].0[l] as f64),
+            (false, false) => Vec3::new(self.x[c].0[l] as f64, self.y[c].0[l] as f64, self.z[c].0[l] as f64),
+        }
+    }
+
+    fn settle_positions_range_into<const MIXED: bool>(
         &self,
         m_start: usize,
         m_end: usize,
         dt: f64,
-        out: &mut Vec<(usize, [f32; 6])>,
+        out: &mut Vec<(usize, [f64; 6])>,
     ) {
+        // Mixed precision: SETTLE reads the `f64` positions. The box length is the same in the two modes.
         let box_len = self.params.box_len;
         let inv_dt = 1.0 / dt;
         let l_v = V4::splat(box_len);
@@ -3981,12 +4248,12 @@ impl ClusterSystemF32 {
                         let (co, lo) = (so[b] >> 3, so[b] & 7);
                         let (c1, l1) = (s1[b] >> 3, s1[b] & 7);
                         let (c2, l2) = (s2[b] >> 3, s2[b] & 7);
-                        ro0x[b] = self.old_x[co].0[lo] as f64; ro0y[b] = self.old_y[co].0[lo] as f64; ro0z[b] = self.old_z[co].0[lo] as f64;
-                        r10x[b] = self.old_x[c1].0[l1] as f64; r10y[b] = self.old_y[c1].0[l1] as f64; r10z[b] = self.old_z[c1].0[l1] as f64;
-                        r20x[b] = self.old_x[c2].0[l2] as f64; r20y[b] = self.old_y[c2].0[l2] as f64; r20z[b] = self.old_z[c2].0[l2] as f64;
-                        ro1x[b] = self.x[co].0[lo] as f64; ro1y[b] = self.y[co].0[lo] as f64; ro1z[b] = self.z[co].0[lo] as f64;
-                        r11x[b] = self.x[c1].0[l1] as f64; r11y[b] = self.y[c1].0[l1] as f64; r11z[b] = self.z[c1].0[l1] as f64;
-                        r21x[b] = self.x[c2].0[l2] as f64; r21y[b] = self.y[c2].0[l2] as f64; r21z[b] = self.z[c2].0[l2] as f64;
+                        let q = self.settle_pos::<MIXED>(true, co * 8 + lo); ro0x[b] = q.x; ro0y[b] = q.y; ro0z[b] = q.z;
+                        let q = self.settle_pos::<MIXED>(true, c1 * 8 + l1); r10x[b] = q.x; r10y[b] = q.y; r10z[b] = q.z;
+                        let q = self.settle_pos::<MIXED>(true, c2 * 8 + l2); r20x[b] = q.x; r20y[b] = q.y; r20z[b] = q.z;
+                        let q = self.settle_pos::<MIXED>(false, co * 8 + lo); ro1x[b] = q.x; ro1y[b] = q.y; ro1z[b] = q.z;
+                        let q = self.settle_pos::<MIXED>(false, c1 * 8 + l1); r11x[b] = q.x; r11y[b] = q.y; r11z[b] = q.z;
+                        let q = self.settle_pos::<MIXED>(false, c2 * 8 + l2); r21x[b] = q.x; r21y[b] = q.y; r21z[b] = q.z;
                     }
                     let v_ro0x = V4::from_array(ro0x); let v_ro0y = V4::from_array(ro0y); let v_ro0z = V4::from_array(ro0z);
                     let v_r10x = V4::from_array(r10x); let v_r10y = V4::from_array(r10y); let v_r10z = V4::from_array(r10z);
@@ -4098,9 +4365,9 @@ impl ClusterSystemF32 {
                         let h2x_o = r2nux.add(sh2x).to_array(); let h2y_o = r2nuy.add(sh2y).to_array(); let h2z_o = r2nuz.add(sh2z).to_array();
 
                         for b in 0..4 {
-                            out.push((so[b], [ox_o[b] as f32, oy_o[b] as f32, oz_o[b] as f32, dvox[b] as f32, dvoy[b] as f32, dvoz[b] as f32]));
-                            out.push((s1[b], [h1x_o[b] as f32, h1y_o[b] as f32, h1z_o[b] as f32, dv1x[b] as f32, dv1y[b] as f32, dv1z[b] as f32]));
-                            out.push((s2[b], [h2x_o[b] as f32, h2y_o[b] as f32, h2z_o[b] as f32, dv2x[b] as f32, dv2y[b] as f32, dv2z[b] as f32]));
+                            out.push((so[b], [ox_o[b], oy_o[b], oz_o[b], dvox[b], dvoy[b], dvoz[b]]));
+                            out.push((s1[b], [h1x_o[b], h1y_o[b], h1z_o[b], dv1x[b], dv1y[b], dv1z[b]]));
+                            out.push((s2[b], [h2x_o[b], h2y_o[b], h2z_o[b], dv2x[b], dv2y[b], dv2z[b]]));
                         }
                         idx += 4;
                         continue;
@@ -4111,16 +4378,16 @@ impl ClusterSystemF32 {
                     let sp = &topo.settle_params[t.param_idx];
                     let so = self.atom_slot[t.o]; let s1 = self.atom_slot[t.h1]; let s2 = self.atom_slot[t.h2];
                     let (co, lo) = (so >> 3, so & 7); let (c1, l1) = (s1 >> 3, s1 & 7); let (c2, l2) = (s2 >> 3, s2 & 7);
-                    let ro0 = Vec3::new(self.old_x[co].0[lo] as f64, self.old_y[co].0[lo] as f64, self.old_z[co].0[lo] as f64);
-                    let r10 = Vec3::new(self.old_x[c1].0[l1] as f64, self.old_y[c1].0[l1] as f64, self.old_z[c1].0[l1] as f64);
-                    let r20 = Vec3::new(self.old_x[c2].0[l2] as f64, self.old_y[c2].0[l2] as f64, self.old_z[c2].0[l2] as f64);
-                    let ro1 = Vec3::new(self.x[co].0[lo] as f64, self.y[co].0[lo] as f64, self.z[co].0[lo] as f64);
-                    let r11 = Vec3::new(self.x[c1].0[l1] as f64, self.y[c1].0[l1] as f64, self.z[c1].0[l1] as f64);
-                    let r21 = Vec3::new(self.x[c2].0[l2] as f64, self.y[c2].0[l2] as f64, self.z[c2].0[l2] as f64);
+                    let ro0 = self.settle_pos::<MIXED>(true, co * 8 + lo);
+                    let r10 = self.settle_pos::<MIXED>(true, c1 * 8 + l1);
+                    let r20 = self.settle_pos::<MIXED>(true, c2 * 8 + l2);
+                    let ro1 = self.settle_pos::<MIXED>(false, co * 8 + lo);
+                    let r11 = self.settle_pos::<MIXED>(false, c1 * 8 + l1);
+                    let r21 = self.settle_pos::<MIXED>(false, c2 * 8 + l2);
                     let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
-                    out.push((so, [ro_n.x as f32, ro_n.y as f32, ro_n.z as f32, ((ro_n.x - ro1.x) * inv_dt) as f32, ((ro_n.y - ro1.y) * inv_dt) as f32, ((ro_n.z - ro1.z) * inv_dt) as f32]));
-                    out.push((s1, [r1_n.x as f32, r1_n.y as f32, r1_n.z as f32, ((r1_n.x - r11.x) * inv_dt) as f32, ((r1_n.y - r11.y) * inv_dt) as f32, ((r1_n.z - r11.z) * inv_dt) as f32]));
-                    out.push((s2, [r2_n.x as f32, r2_n.y as f32, r2_n.z as f32, ((r2_n.x - r21.x) * inv_dt) as f32, ((r2_n.y - r21.y) * inv_dt) as f32, ((r2_n.z - r21.z) * inv_dt) as f32]));
+                    out.push((so, [ro_n.x, ro_n.y, ro_n.z, ((ro_n.x - ro1.x) * inv_dt), ((ro_n.y - ro1.y) * inv_dt), ((ro_n.z - ro1.z) * inv_dt)]));
+                    out.push((s1, [r1_n.x, r1_n.y, r1_n.z, ((r1_n.x - r11.x) * inv_dt), ((r1_n.y - r11.y) * inv_dt), ((r1_n.z - r11.z) * inv_dt)]));
+                    out.push((s2, [r2_n.x, r2_n.y, r2_n.z, ((r2_n.x - r21.x) * inv_dt), ((r2_n.y - r21.y) * inv_dt), ((r2_n.z - r21.z) * inv_dt)]));
                 }
                 idx += 4;
             }
@@ -4129,16 +4396,16 @@ impl ClusterSystemF32 {
                 let sp = &topo.settle_params[t.param_idx];
                 let so = self.atom_slot[t.o]; let s1 = self.atom_slot[t.h1]; let s2 = self.atom_slot[t.h2];
                 let (co, lo) = (so >> 3, so & 7); let (c1, l1) = (s1 >> 3, s1 & 7); let (c2, l2) = (s2 >> 3, s2 & 7);
-                let ro0 = Vec3::new(self.old_x[co].0[lo] as f64, self.old_y[co].0[lo] as f64, self.old_z[co].0[lo] as f64);
-                let r10 = Vec3::new(self.old_x[c1].0[l1] as f64, self.old_y[c1].0[l1] as f64, self.old_z[c1].0[l1] as f64);
-                let r20 = Vec3::new(self.old_x[c2].0[l2] as f64, self.old_y[c2].0[l2] as f64, self.old_z[c2].0[l2] as f64);
-                let ro1 = Vec3::new(self.x[co].0[lo] as f64, self.y[co].0[lo] as f64, self.z[co].0[lo] as f64);
-                let r11 = Vec3::new(self.x[c1].0[l1] as f64, self.y[c1].0[l1] as f64, self.z[c1].0[l1] as f64);
-                let r21 = Vec3::new(self.x[c2].0[l2] as f64, self.y[c2].0[l2] as f64, self.z[c2].0[l2] as f64);
+                let ro0 = self.settle_pos::<MIXED>(true, co * 8 + lo);
+                let r10 = self.settle_pos::<MIXED>(true, c1 * 8 + l1);
+                let r20 = self.settle_pos::<MIXED>(true, c2 * 8 + l2);
+                let ro1 = self.settle_pos::<MIXED>(false, co * 8 + lo);
+                let r11 = self.settle_pos::<MIXED>(false, c1 * 8 + l1);
+                let r21 = self.settle_pos::<MIXED>(false, c2 * 8 + l2);
                 let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
-                out.push((so, [ro_n.x as f32, ro_n.y as f32, ro_n.z as f32, ((ro_n.x - ro1.x) * inv_dt) as f32, ((ro_n.y - ro1.y) * inv_dt) as f32, ((ro_n.z - ro1.z) * inv_dt) as f32]));
-                out.push((s1, [r1_n.x as f32, r1_n.y as f32, r1_n.z as f32, ((r1_n.x - r11.x) * inv_dt) as f32, ((r1_n.y - r11.y) * inv_dt) as f32, ((r1_n.z - r11.z) * inv_dt) as f32]));
-                out.push((s2, [r2_n.x as f32, r2_n.y as f32, r2_n.z as f32, ((r2_n.x - r21.x) * inv_dt) as f32, ((r2_n.y - r21.y) * inv_dt) as f32, ((r2_n.z - r21.z) * inv_dt) as f32]));
+                out.push((so, [ro_n.x, ro_n.y, ro_n.z, ((ro_n.x - ro1.x) * inv_dt), ((ro_n.y - ro1.y) * inv_dt), ((ro_n.z - ro1.z) * inv_dt)]));
+                out.push((s1, [r1_n.x, r1_n.y, r1_n.z, ((r1_n.x - r11.x) * inv_dt), ((r1_n.y - r11.y) * inv_dt), ((r1_n.z - r11.z) * inv_dt)]));
+                out.push((s2, [r2_n.x, r2_n.y, r2_n.z, ((r2_n.x - r21.x) * inv_dt), ((r2_n.y - r21.y) * inv_dt), ((r2_n.z - r21.z) * inv_dt)]));
                 idx += 1;
             }
         }
@@ -4361,6 +4628,7 @@ impl ClusterSystemF32 {
         }
 
         let barrier = SpinBarrier::new(nt);
+        let det = self.deterministic;
         let sim_lock = RwLock::new(&mut *self);
         let step_action = AtomicUsize::new(0);
         let reb_ncx = AtomicUsize::new(0);
@@ -4400,11 +4668,17 @@ impl ClusterSystemF32 {
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF32 = &mut *w_guard;
                         w.settle_pos_out.clear();
+                        let drift_mixed = sim.drift_f64();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_settle_p.fetch_add(32, Ordering::Relaxed);
+                            let s = next_chunk(&next_settle_p, det, &mut chunk_k, tid, nt, 32);
                             if s >= n_settles { break; }
                             let e = (s + 32).min(n_settles);
-                            sim.settle_positions_range_into(s, e, drift_f64, &mut w.settle_pos_out);
+                            if sim.mixed {
+                                sim.settle_positions_range_into::<true>(s, e, drift_mixed, &mut w.settle_pos_out);
+                            } else {
+                                sim.settle_positions_range_into::<false>(s, e, drift_f64, &mut w.settle_pos_out);
+                            }
                         }
                     }
                     barrier.wait();
@@ -4413,10 +4687,14 @@ impl ClusterSystemF32 {
                         let sim: &mut Self = &mut *sim_guard;
                         for wk in &workers {
                             let w = wk.read().unwrap();
+                            if sim.mixed {
+                                sim.apply_master_settle_out(&w.settle_pos_out);
+                                continue;
+                            }
                             for &(slot, v) in &w.settle_pos_out {
                                 let (c, l) = (slot >> 3, slot & 7);
-                                sim.x[c].0[l] = v[0]; sim.y[c].0[l] = v[1]; sim.z[c].0[l] = v[2];
-                                sim.vx[c].0[l] += v[3]; sim.vy[c].0[l] += v[4]; sim.vz[c].0[l] += v[5];
+                                sim.x[c].0[l] = v[0] as f32; sim.y[c].0[l] = v[1] as f32; sim.z[c].0[l] = v[2] as f32;
+                                sim.vx[c].0[l] += v[3] as f32; sim.vy[c].0[l] += v[4] as f32; sim.vz[c].0[l] += v[5] as f32;
                             }
                         }
                         let action = sim.check_displacement();
@@ -4487,8 +4765,9 @@ impl ClusterSystemF32 {
                         w.outer_slabs_tmp.clear();
                         w.outer_j_tmp.clear();
                         w.reb_excl_tiles.clear();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let cs = next_col.fetch_add(4, Ordering::Relaxed);
+                            let cs = next_chunk(&next_col, det, &mut chunk_k, tid, nt, 4);
                             if cs >= ncols { break; }
                             let ce = (cs + 4).min(ncols);
                             sim.rebuild_outer_cols_range_into(cs, ce, ncx, ncy, d_col, multi_z, w);
@@ -4533,8 +4812,9 @@ impl ClusterSystemF32 {
                         w.fz.fill(F32x8([0.0; 8]));
 
                         // Phase 1a: Evaluate pairs in each cluster.
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_self.fetch_add(16, Ordering::Relaxed);
+                            let s = next_chunk(&next_self, det, &mut chunk_k, tid, nt, 16);
                             if s >= nc { break; }
                             let e = (s + 16).min(nc);
                             if has_coul && water_lj {
@@ -4549,8 +4829,9 @@ impl ClusterSystemF32 {
                         // Phase 1b: Pair slabs between clusters or fused prune-and-force.
                         if act == 0 {
                             let n_slabs = sim.inner_slabs.len();
+                            let mut chunk_k = 0usize;
                             loop {
-                                let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                                let s = next_chunk(&next_slab, det, &mut chunk_k, tid, nt, 8);
                                 if s >= n_slabs { break; }
                                 let e = (s + 8).min(n_slabs);
                                 if has_coul && water_lj {
@@ -4570,8 +4851,9 @@ impl ClusterSystemF32 {
                                 w.outer_j_tmp.clear();
                             }
                             let n_slabs = sim.outer_slabs.len();
+                            let mut chunk_k = 0usize;
                             loop {
-                                let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                                let s = next_chunk(&next_slab, det, &mut chunk_k, tid, nt, 8);
                                 if s >= n_slabs { break; }
                                 let e = (s + 8).min(n_slabs);
                                 if has_coul && water_lj {
@@ -4587,8 +4869,9 @@ impl ClusterSystemF32 {
                         // Phase 1c: Tiles with exclusion pairs.
                         let n_et = sim.excl_tiles.len();
                         if n_et > 0 {
+                            let mut chunk_k = 0usize;
                             loop {
-                                let s = next_excl.fetch_add(32, Ordering::Relaxed);
+                                let s = next_chunk(&next_excl, det, &mut chunk_k, tid, nt, 32);
                                 if s >= n_et { break; }
                                 let e = (s + 32).min(n_et);
                                 sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
@@ -4607,8 +4890,9 @@ impl ClusterSystemF32 {
                             let mut sg_guard = spread_grids[tid].write().unwrap();
                             let (ref mut sg, ref mut touched) = *sg_guard;
                             pme.clear_touched_slabs(sg, touched);
+                            let mut chunk_k = 0usize;
                             loop {
-                                let s = next_spread.fetch_add(sp_chunk, Ordering::Relaxed);
+                                let s = next_chunk(&next_spread, det, &mut chunk_k, tid, nt, sp_chunk);
                                 if s >= nc { break; }
                                 let e = (s + sp_chunk).min(nc);
                                 for jc in s..e {
@@ -4627,8 +4911,9 @@ impl ClusterSystemF32 {
                             let g_slices: Vec<&[f32]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
                             let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
                             let mut scr = fft_scratches[tid].write().unwrap();
+                            let mut chunk_k = 0usize;
                             loop {
-                                let grp = next_p1.fetch_add(1, Ordering::Relaxed);
+                                let grp = next_chunk(&next_p1, det, &mut chunk_k, tid, nt, 1);
                                 if grp >= pme_n_grp { break; }
                                 let ix0 = grp * pme_grp;
                                 let ix1 = (ix0 + pme_grp).min(pme_k);
@@ -4661,8 +4946,9 @@ impl ClusterSystemF32 {
                                 }
                             }
                             let mut scr = fft_scratches[tid].write().unwrap();
+                            let mut chunk_k = 0usize;
                             loop {
-                                let grp = next_p2.fetch_add(1, Ordering::Relaxed);
+                                let grp = next_chunk(&next_p2, det, &mut chunk_k, tid, nt, 1);
                                 if grp >= pme_n_grp { break; }
                                 let iy0 = grp * pme_grp;
                                 let iy1 = (iy0 + pme_grp).min(pme_k);
@@ -4695,8 +4981,9 @@ impl ClusterSystemF32 {
                                 }
                             }
                             let mut scr = fft_scratches[tid].write().unwrap();
+                            let mut chunk_k = 0usize;
                             loop {
-                                let grp = next_p3.fetch_add(1, Ordering::Relaxed);
+                                let grp = next_chunk(&next_p3, det, &mut chunk_k, tid, nt, 1);
                                 if grp >= pme_n_grp { break; }
                                 let ix0 = grp * pme_grp;
                                 let ix1 = (ix0 + pme_grp).min(pme_k);
@@ -4726,8 +5013,9 @@ impl ClusterSystemF32 {
                             }
                             let mut w_guard = workers[tid].write().unwrap();
                             let w: &mut WorkerBufF32 = &mut *w_guard;
+                            let mut chunk_k = 0usize;
                             loop {
-                                let s = next_gather.fetch_add(16, Ordering::Relaxed);
+                                let s = next_chunk(&next_gather, det, &mut chunk_k, tid, nt, 16);
                                 if s >= nc { break; }
                                 let e = (s + 16).min(nc);
                                 for jc in s..e {
@@ -4836,8 +5124,9 @@ impl ClusterSystemF32 {
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF32 = &mut *w_guard;
                         w.settle_vel_out.clear();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_settle_v.fetch_add(32, Ordering::Relaxed);
+                            let s = next_chunk(&next_settle_v, det, &mut chunk_k, tid, nt, 32);
                             if s >= n_settles { break; }
                             let e = (s + 32).min(n_settles);
                             sim.settle_velocities_range_into(s, e, &mut w.settle_vel_out);
@@ -4968,9 +5257,17 @@ pub struct ClusterSystemF64 {
     inner_prunes: u64,
     outer_tiles: u64,
     inner_tiles: u64,
+    /// Each thread does the same chunks of work in each simulation (see `next_chunk`).
+    deterministic: bool,
 }
 
 impl ClusterSystemF64 {
+    /// With `true`, each thread of `run_nve_parallel` does the same chunks of work in each simulation. Then two
+    /// simulations with the same number of threads give the same bits.
+    pub fn set_deterministic(&mut self, det: bool) {
+        self.deterministic = det;
+    }
+
     pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF64 {
         let params = *sys.params();
         let n = sys.len();
@@ -5100,6 +5397,7 @@ impl ClusterSystemF64 {
                 Vec::new(), Vec::new(), Vec::new(),
             ],
             outer_rebuilds: 0, inner_prunes: 0, outer_tiles: 0, inner_tiles: 0,
+            deterministic: false,
         };
         sim.rebuild_outer_from_tmp();
         sim.eval_forces_no_energy(2);
@@ -6955,6 +7253,7 @@ impl ClusterSystemF64 {
         }
 
         let barrier = SpinBarrier::new(nt);
+        let det = self.deterministic;
         let sim_lock = RwLock::new(&mut *self);
         let step_action = AtomicUsize::new(0);
         let next_slab = AtomicUsize::new(0);
@@ -7006,8 +7305,9 @@ impl ClusterSystemF64 {
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF64 = &mut *w_guard;
                         w.settle_pos_out.clear();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_settle_p.fetch_add(32, Ordering::Relaxed);
+                            let s = next_chunk(&next_settle_p, det, &mut chunk_k, tid, nt, 32);
                             if s >= n_settles { break; }
                             let e = (s + 32).min(n_settles);
                             sim.settle_positions_range_into(s, e, dt, &mut w.settle_pos_out);
@@ -7184,8 +7484,9 @@ impl ClusterSystemF64 {
 
                     if act == 0 {
                         let n_slabs = sim.inner_slabs.len();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                            let s = next_chunk(&next_slab, det, &mut chunk_k, tid, nt, 8);
                             if s >= n_slabs { break; }
                             let e = (s + 8).min(n_slabs);
                             for s_idx in s..e {
@@ -7276,8 +7577,9 @@ impl ClusterSystemF64 {
                         w.inner_slabs.clear(); w.inner_j.clear();
                         if compact { w.outer_slabs_tmp.clear(); w.outer_j_tmp.clear(); }
                         let n_slabs = sim.outer_slabs.len();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_slab.fetch_add(8, Ordering::Relaxed);
+                            let s = next_chunk(&next_slab, det, &mut chunk_k, tid, nt, 8);
                             if s >= n_slabs { break; }
                             let e = (s + 8).min(n_slabs);
                             for s_idx in s..e {
@@ -7393,8 +7695,9 @@ impl ClusterSystemF64 {
                     let nc = sim.n_clusters;
                     let mut w_guard = workers[tid].write().unwrap();
                     let w: &mut WorkerBufF64 = &mut *w_guard;
+                    let mut chunk_k = 0usize;
                     loop {
-                        let s = next_self.fetch_add(16, Ordering::Relaxed);
+                        let s = next_chunk(&next_self, det, &mut chunk_k, tid, nt, 16);
                         if s >= nc { break; }
                         let e = (s + 16).min(nc);
                         if has_coul && water_lj {
@@ -7406,8 +7709,9 @@ impl ClusterSystemF64 {
                         }
                     }
                     let n_et = sim.excl_tiles.len();
+                    let mut chunk_k = 0usize;
                     loop {
-                        let s = next_excl.fetch_add(32, Ordering::Relaxed);
+                        let s = next_chunk(&next_excl, det, &mut chunk_k, tid, nt, 32);
                         if s >= n_et { break; }
                         let e = (s + 32).min(n_et);
                         sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
@@ -7425,8 +7729,9 @@ impl ClusterSystemF64 {
                         let mut sg_guard = spread_grids[tid].write().unwrap();
                         let (ref mut sg, ref mut touched) = *sg_guard;
                         pme.clear_touched_slabs(sg, touched);
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_spread.fetch_add(sp_chunk, Ordering::Relaxed);
+                            let s = next_chunk(&next_spread, det, &mut chunk_k, tid, nt, sp_chunk);
                             if s >= nc { break; }
                             let e = (s + sp_chunk).min(nc);
                             for c in s..e {
@@ -7444,8 +7749,9 @@ impl ClusterSystemF64 {
                         let g_slices: Vec<&[f64]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
                         let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
                         let mut scr = fft_scratches[tid].write().unwrap();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let grp = next_p1.fetch_add(1, Ordering::Relaxed);
+                            let grp = next_chunk(&next_p1, det, &mut chunk_k, tid, nt, 1);
                             if grp >= pme_n_grp { break; }
                             let ix0 = grp * pme_grp;
                             let ix1 = (ix0 + pme_grp).min(pme_k);
@@ -7479,8 +7785,9 @@ impl ClusterSystemF64 {
                             }
                         }
                         let mut scr = fft_scratches[tid].write().unwrap();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let grp = next_p2.fetch_add(1, Ordering::Relaxed);
+                            let grp = next_chunk(&next_p2, det, &mut chunk_k, tid, nt, 1);
                             if grp >= pme_n_grp { break; }
                             let iy0 = grp * pme_grp;
                             let iy1 = (iy0 + pme_grp).min(pme_k);
@@ -7514,8 +7821,9 @@ impl ClusterSystemF64 {
                             }
                         }
                         let mut scr = fft_scratches[tid].write().unwrap();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let grp = next_p3.fetch_add(1, Ordering::Relaxed);
+                            let grp = next_chunk(&next_p3, det, &mut chunk_k, tid, nt, 1);
                             if grp >= pme_n_grp { break; }
                             let ix0 = grp * pme_grp;
                             let ix1 = (ix0 + pme_grp).min(pme_k);
@@ -7544,8 +7852,9 @@ impl ClusterSystemF64 {
                         }
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF64 = &mut *w_guard;
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_gather.fetch_add(16, Ordering::Relaxed);
+                            let s = next_chunk(&next_gather, det, &mut chunk_k, tid, nt, 16);
                             if s >= nc { break; }
                             let e = (s + 16).min(nc);
                             for c in s..e {
@@ -7624,8 +7933,9 @@ impl ClusterSystemF64 {
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF64 = &mut *w_guard;
                         w.settle_vel_out.clear();
+                        let mut chunk_k = 0usize;
                         loop {
-                            let s = next_settle_v.fetch_add(32, Ordering::Relaxed);
+                            let s = next_chunk(&next_settle_v, det, &mut chunk_k, tid, nt, 32);
                             if s >= n_settles { break; }
                             let e = (s + 32).min(n_settles);
                             sim.settle_velocities_range_into(s, e, &mut w.settle_vel_out);
@@ -8214,6 +8524,60 @@ mod tests {
                 m4.pressure,
                 m1.pressure
             );
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn mixed_precision_keeps_f64_constraints_and_matches_f32() {
+        use crate::topology::WaterModel;
+
+        let mut lj = System::fcc_lattice(5, 0.7, 2.0, 0.005, 17).ok().unwrap();
+        for _ in 0..40 {
+            let _ = lj.step_velocity_verlet();
+        }
+        let mut spce = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 43).ok().unwrap();
+        let mut spcfw = System::water_box(WaterModel::Spcfw, 6, 0.997, 300.0, 0.0005, 0.75, 53).ok().unwrap();
+        for _ in 0..40 {
+            let _ = spce.step_velocity_verlet();
+            spce.apply_berendsen_thermostat(300.0, 0.05);
+            let _ = spcfw.step_velocity_verlet();
+            spcfw.apply_berendsen_thermostat(300.0, 0.05);
+        }
+        for (name, sys, so, si, steps) in [("LJ", &lj, 1.15, 0.25, 60), ("SPC/E", &spce, 0.30, 0.08, 50), ("SPC/Fw", &spcfw, 0.30, 0.08, 50)] {
+            let l = sys.params().box_len;
+            let mut c32 = ClusterSystemF32::from_system(sys, so, si);
+            let mut m1 = ClusterSystemF32::from_system(sys, so, si).with_mixed_precision(sys);
+            let mut m4 = ClusterSystemF32::from_system(sys, so, si).with_mixed_precision(sys);
+            assert!(m1.is_mixed_precision() && !c32.is_mixed_precision());
+            // The start positions are the `f64` positions of `sys`, put into the box.
+            let p0 = m1.positions_by_original_id();
+            for (i, p) in sys.positions().iter().enumerate() {
+                assert!((p0[i] - *p).min_image(l).norm() < 1.0e-7, "{name} atom {i}: start position");
+            }
+            let e0 = m1.metrics().total_energy;
+            let e32 = c32.run_nve(steps).total_energy;
+            let e1 = m1.run_nve(steps).total_energy;
+            let e4 = m4.run_nve_parallel(steps, 4).total_energy;
+            assert!((e1 - e32).abs() < 1.0e-4 * e0.abs(), "{name}: mixed {e1} against f32 {e32}");
+            assert!((e1 - e4).abs() < 2.0e-5 * e0.abs(), "{name}: 4 threads {e4} against 1 thread {e1}");
+            // The energy change of the mixed engine is not larger than the change of the `f32` engine.
+            assert!((e1 - e0).abs() < 1.5 * (e32 - e0).abs() + 1.0e-4 * e0.abs(), "{name}: energy change {e0} to {e1}");
+            if name == "SPC/E" {
+                // SETTLE operates on the `f64` positions: the bond lengths have the precision of `f64`.
+                // The box length of the engine is the `f32` value of `l`.
+                let spec = WaterModel::Spce.spec();
+                let l = (l as f32) as f64;
+                for m in [&m1, &m4] {
+                    let p = m.positions_by_original_id();
+                    for k in 0..(sys.len() / 3) {
+                        let (io, i1, i2) = (3 * k, 3 * k + 1, 3 * k + 2);
+                        assert!(((p[i1] - p[io]).min_image(l).norm() - spec.r_oh).abs() < 1.0e-12);
+                        assert!(((p[i2] - p[io]).min_image(l).norm() - spec.r_oh).abs() < 1.0e-12);
+                        assert!(((p[i2] - p[i1]).min_image(l).norm() - spec.d_hh).abs() < 1.0e-12);
+                    }
+                }
+            }
         }
     }
 }

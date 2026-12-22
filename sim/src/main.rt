@@ -66,6 +66,8 @@ struct Config {
     two_stage: bool,
     lambda: f64,
     lambda_set: bool,
+    mixed: bool,
+    deterministic: bool,
 }
 
 impl Config {
@@ -112,6 +114,8 @@ impl Config {
             two_stage: false,
             lambda: TWO_STAGE_MIN_ERROR_LAMBDA,
             lambda_set: false,
+            mixed: false,
+            deterministic: false,
         }
     }
 }
@@ -157,6 +161,10 @@ fn usage() {
     eprintln!("                    two-stage: two force calculations in each step of length --dt");
     eprintln!("  --lambda L        Parameter of two-stage, 0 < L < 0.5 (default: 0.1931833275, minimum error;");
     eprintln!("                    0.25 gives two velocity Verlet steps of length --dt/2)");
+    eprintln!("  --precision P     cluster-f32 only: f32 | mixed (default: f32). mixed: positions, drift and SETTLE");
+    eprintln!("                    in f64 (f64 time step); forces and PME on f32 copies");
+    eprintln!("  --deterministic B cluster engines: yes | no (default: no). yes: each thread does the same work in each");
+    eprintln!("                    run, thus runs with the same --threads give the same bits");
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -265,6 +273,20 @@ fn parse_args() -> Result<Config, String> {
                 cfg.lambda = val.parse().map_err(|_| format!("invalid --lambda: {val}"))?;
                 cfg.lambda_set = true;
             }
+            "--deterministic" => {
+                cfg.deterministic = match val {
+                    "yes" => true,
+                    "no" => false,
+                    other => return Err(format!("unknown --deterministic: {other}")),
+                };
+            }
+            "--precision" => {
+                cfg.mixed = match val {
+                    "f32" => false,
+                    "mixed" => true,
+                    other => return Err(format!("unknown --precision: {other}")),
+                };
+            }
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
@@ -280,6 +302,9 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
         if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
         if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
+    }
+    if cfg.mixed && !matches!(cfg.engine, EngineKind::ClusterF32) {
+        return Err("--precision mixed needs --engine cluster-f32".to_string());
     }
     if cfg.lambda_set && !cfg.two_stage {
         return Err("--lambda needs --integrator two-stage".to_string());
@@ -704,6 +729,10 @@ fn main() {
     match cfg.engine {
         EngineKind::ClusterF32 => {
             let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            if cfg.mixed {
+                cl = cl.with_mixed_precision(&system);
+            }
+            cl.set_deterministic(cfg.deterministic);
             if cfg.two_stage {
                 cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
             }
@@ -756,9 +785,10 @@ fn main() {
                     elapsed_s,
                 );
                 println!(
-                    "# ClusterF32 4x8: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2} integrator={}",
+                    "# ClusterF32 4x8: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2} integrator={} precision={}",
                     cfg.threads, st.outer_rebuilds, st.inner_prunes, st.inner_tiles, st.outer_tiles,
                     st.n_clusters, st.skin_outer, st.skin_inner, cl.integrator().describe(),
+                    if cl.is_mixed_precision() { "mixed" } else { "f32" },
                 );
             }
             if let Some(ref path) = cfg.dump_final {
@@ -773,6 +803,7 @@ fn main() {
         }
         EngineKind::ClusterF64 => {
             let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
+            cl.set_deterministic(cfg.deterministic);
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
