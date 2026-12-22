@@ -135,7 +135,7 @@ def off_scale(ax, y, v, lim, color):
 
 # ---- speed of the engines: one CPU figure and one GPU figure per machine, the same rows in each ------------------------
 SPD = D["speed"]
-ROW_COLOR = {"rattle cluster-f32": "rattle f32", "rattle cluster-f64": "rattle f64", "rattle Vulkan": "rattle GPU",
+ROW_COLOR = {"rattle cluster-f32": "rattle f32", "rattle cluster-f32 mixed": "rattle f32", "rattle cluster-f64": "rattle f64", "rattle Vulkan": "rattle GPU",
              "GROMACS mixed": "GROMACS", "GROMACS double": "GROMACS", "LAMMPS": "LAMMPS", "OpenMM CPU": "OpenMM",
              "OpenMM Reference": "OpenMM", "OpenMM GPU single": "OpenMM", "OpenMM GPU mixed": "OpenMM",
              "OpenMM GPU double": "OpenMM", "HOOMD-blue CPU": "HOOMD-blue", "HOOMD-blue GPU": "HOOMD-blue",
@@ -275,6 +275,7 @@ PANELS = (("CPU, cluster-f32 and cluster-f64", [
               ("rattle f32 CPU, repo", f"cluster-f32, {COMMIT}", C["rattle f32"], "-", "o"),
               ("rattle f32 CPU + time-step patch", "+ time-step patch", VIOLET, "-", "^"), BOTH,
               ("rattle f32 CPU + patch + f64 positions (test)", "+ time-step patch, positions in f64 (test)", RED, "-", "s"),
+              ("rattle f32 CPU, --precision mixed", "cluster-f32 --precision mixed", C["rattle f32"], ":", "v"),
               ("rattle f64 CPU", "cluster-f64", C["rattle f64"], "none", "o")]),
           ("GPU (wrap and time-step patches) and patched CPU", [
               ("rattle GPU RTX 5090 + wrap + time-step patch", "Vulkan, RTX 5090", C["rattle GPU"], "-", "s"),
@@ -617,3 +618,45 @@ if "scaling" in D:
     h, l = axes[0, 0].get_legend_handles_labels()
     fig.legend(h, l, loc="outside upper center", ncols=4)
     save(fig, "drift_scaling", "Energy drift against system size, Core Ultra 7 258V")
+
+# ---- GPU engines against system size, one row per GPU ------------------------------------------------------------------------
+if "gpu_compare" in D:
+    GC = D["gpu_compare"]
+    GSER = (("rattle-vulkan", "rattle Vulkan", C["rattle GPU"], "-", "o"),
+            ("gromacs-lf", "GROMACS md, update on GPU", C["GROMACS"], "-", "o"),
+            ("gromacs-vv", "GROMACS md-vv", C["GROMACS"], (0, (3, 1.6)), "s"),
+            ("openmm-single", "OpenMM single", C["OpenMM"], "-", "o"),
+            ("openmm-mixed", "OpenMM mixed", C["OpenMM"], (0, (3, 1.6)), "s"),
+            ("lammps-kokkos", "LAMMPS KOKKOS", C["LAMMPS"], "-", "o"),
+            ("lammps-gpu", "LAMMPS GPU package", C["LAMMPS"], (0, (3, 1.6)), "s"))
+    order = [k for k in ("275HX", "285", "12600K") if k in GC["machines"]]
+    fig, axes = plt.subplots(len(order), 2, figsize=(W, 0.4 + 2.0 * len(order)), layout="constrained", squeeze=False)
+    for row, mk in enumerate(order):
+        m = GC["machines"][mk]
+        for col, (bench, name) in enumerate((("lj", "Lennard-Jones"), ("spce", "SPC/E water"))):
+            ax = axes[row][col]
+            xs = [GC["atoms_1x"][bench] * s ** 3 for s in (1, 2, 3)]
+            for key, lab, colr, ls, mkr in GSER:
+                v = m["speed"].get(key, {})
+                pts = [(x, v.get(f"{bench}_{s}x")) for x, s in zip(xs, (1, 2, 3))]
+                pts = [p for p in pts if p[1] is not None]
+                if pts:
+                    ax.plot([p[0] for p in pts], [p[1] for p in pts], color=colr, ls=ls, marker=mkr, ms=3.8,
+                            mec="white", mew=0.5, lw=1.1, label=lab, zorder=3)
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+            ax.set_xticks(xs, [f"{x:,}".replace(",", "\u2009") for x in xs])
+            ax.minorticks_off()
+            ax.set_xlim(xs[0] / 1.25, xs[-1] * 1.25)
+            ax.set_ylim(8, 1.2e5)
+            ax.set_yticks([10, 100, 1000, 10000, 100000], ["10", "100", "1\u2009000", "10\u2009000", "100\u2009000"])
+            ax.grid(color=GRID, lw=0.5)
+            ax.set_axisbelow(True)
+            if row == len(order) - 1:
+                ax.set_xlabel("Number of atoms")
+            if col == 0:
+                ax.set_ylabel(US)
+            title(ax, "abcdefgh"[2 * row + col], f"{name}, {m['gpu']}")
+    h, lab = axes[0][0].get_legend_handles_labels()
+    fig.legend(h, lab, loc="outside lower center", ncol=4, fontsize=6.5)
+    save(fig, "gpu_compare", "Time per MD step of the GPU engines against system size")

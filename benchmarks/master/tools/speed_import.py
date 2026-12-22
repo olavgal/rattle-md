@@ -7,7 +7,7 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 MASTER = os.path.join(HERE, "..")
 HW = {"258V": ("Core Ultra 7 258V", "Arc 140V"), "12600K": ("Core i5-12600K", "RTX 3060 Ti"),
-      "275HX": ("Core Ultra 9 275HX", "RTX 5090 Laptop GPU"), "Parisa": ("", "RTX 5070")}
+      "275HX": ("Core Ultra 9 275HX", "RTX 5090 Laptop GPU"), "285": ("Core Ultra 9 285", "RTX 5070")}
 GPU_ROWS = {"rattle Vulkan", "OpenMM GPU single", "OpenMM GPU mixed", "OpenMM GPU double", "HOOMD-blue GPU"}
 
 

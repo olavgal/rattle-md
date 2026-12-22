@@ -1,0 +1,21 @@
+{
+ "machine": "285",
+ "md_sim": "/tmp/rattle-md-bench/rattle_simd_build/md_sim",
+ "md_gpu": "/tmp/rattle-md-bench/rattle_simd_build/md_gpu",
+ "spv": "/tmp/rattle-md-bench/spv",
+ "work": "/tmp/rattle-md-bench/speed_work",
+ "out": "../speed/285.jsonl",
+ "gmx": "/tmp/mdbench/envs/md/bin/gmx",
+ "gmx_d": "/tmp/mdbench/envs/gmxd/bin/gmx_d",
+ "lmp": "/tmp/mdbench/envs/md/bin/lmp",
+ "hoomd_py": "/tmp/mdbench/envs/hoomd/bin/python",
+ "espresso": "/tmp/mdbench/build-espresso-rattlefix/pypresso",
+ "openmm_gpu_py": "/tmp/mdbench/envs/ommgpu/bin/python",
+ "cpus": {
+  "1": "0",
+  "4": "0,1,2,3"
+ },
+ "openmm_gpu_platform": "CUDA",
+ "hoomd_gpu": true,
+ "note": "Core Ultra 9 285 (8 P-cores: 0-7) and RTX 5070, run as SLURM jobs with the whole machine. /tmp/mdbench: BASE of tools/setup_machine.sh. The CPU sets: one thread on each P-core."
+}

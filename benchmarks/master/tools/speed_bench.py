@@ -4,7 +4,7 @@
 usage: speed_bench.py CONFIG.json [ROW ...]
 
 CONFIG gives the machine name, the paths of the programs and the CPU sets (see machines/*.json).
-Rows (the keys of data.json "speed"): rattle cluster-f32, rattle cluster-f64, GROMACS mixed,
+Rows (the keys of data.json "speed"): rattle cluster-f32, rattle cluster-f32 mixed, rattle cluster-f64, GROMACS mixed,
 GROMACS double, LAMMPS, OpenMM CPU, OpenMM Reference, HOOMD-blue CPU, ESPResSo (CPU, 1 and 4
 threads; ESPResSo: MPI ranks) and rattle Vulkan, OpenMM GPU single/mixed/double, HOOMD-blue GPU
 (GPU, one host thread on the first CPU). Time: the MD loop only (no set-up), best of 3, in
@@ -40,7 +40,7 @@ STEPS = {  # steps of one timed run: about 0.5 to 2 s on the fastest engine
     "hoomd-gpu": {"lj": 5000, "spce": 1000, "spcfw": 1000},
     "espresso": {"lj": 2000, "spce": 200, "spcfw": 200},
 }
-CPU_ROWS = ["rattle cluster-f32", "rattle cluster-f64", "GROMACS mixed", "GROMACS double", "LAMMPS", "OpenMM CPU",
+CPU_ROWS = ["rattle cluster-f32", "rattle cluster-f32 mixed", "rattle cluster-f64", "GROMACS mixed", "GROMACS double", "LAMMPS", "OpenMM CPU",
             "OpenMM Reference", "HOOMD-blue CPU", "ESPResSo"]
 GPU_ROWS = ["rattle Vulkan", "OpenMM GPU single", "OpenMM GPU mixed", "OpenMM GPU double", "HOOMD-blue GPU"]
 
@@ -80,10 +80,10 @@ def water(bench):
 
 
 # ----------------------------------------------------------------------------- engines (return us per step)
-def rattle(bench, engine, threads, cpus):
+def rattle(bench, engine, threads, cpus, extra=()):
     n = STEPS["rattle"][bench]
     out = run([CFG["md_sim"], "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state(bench), *water(bench), "--equil", "0", "--steps", str(n),
-               "--print-every", str(n), "--engine", engine, "--threads", str(threads)], cpus)
+               "--print-every", str(n), "--engine", engine, "--threads", str(threads), *extra], cpus)
     return 1e6 * float(re.search(r"wall_s=([0-9.eE+-]+)", out).group(1)) / n
 
 
@@ -206,6 +206,8 @@ def jobs():
         for t in (1, 4):
             c = cp[str(t)]
             out += [("rattle cluster-f32", bench, t, lambda b=bench, t=t, c=c: rattle(b, "cluster-f32", t, c)),
+                    ("rattle cluster-f32 mixed", bench, t, lambda b=bench, t=t, c=c: rattle(
+                        b, "cluster-f32", t, c, ("--precision", "mixed"))),
                     ("rattle cluster-f64", bench, t, lambda b=bench, t=t, c=c: rattle(b, "cluster-f64", t, c)),
                     ("GROMACS mixed", bench, t, lambda b=bench, t=t, c=c: gromacs(b, CFG["gmx"], t, c)),
                     ("GROMACS double", bench, t, lambda b=bench, t=t, c=c: gromacs(b, CFG["gmx_d"], t, c)),

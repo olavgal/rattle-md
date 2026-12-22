@@ -393,6 +393,14 @@
     "exact pair list; drift from SETTLE in single precision"
    ],
    [
+    "GROMACS mixed, md-vv, GPU (RTX 5070)",
+    1,
+    199,
+    -3.93e-05,
+    1.6e-05,
+    "-nb gpu -pme gpu, buffer 0.15 nm, nstlist 10; CUDA build"
+   ],
+   [
     "LAMMPS double, SHAKE 1e-8, PPPM ik",
     1,
     99,
@@ -802,6 +810,13 @@
     "1 x 10 ns",
     -1.62e-07,
     1.04e-07
+   ],
+   [
+    "rattle f32 CPU, --precision mixed (275HX)",
+    "rattle f32",
+    "3 x 2 ns",
+    5.28e-08,
+    1.17e-07
    ]
   ],
   "lj": [
@@ -879,7 +894,7 @@
   }
  },
  "drift_vs_dt": {
-  "note": "SPC/E, 1000 molecules, slope of the total energy of the box in kJ/mol per ns with 1 standard error (None = error not known; the one run at 0.5 fs with both CPU patches has the error that the random walk of its energy gives). Runs of 1 to 10 ns, 1 to 3 start states for each point. The series with both CPU patches uses the test switches RATTLE_SETTLE_DT=f32 and RATTLE_BOX_F32=1 (same results as the two patches); 0.5 fs: one run of 0.5 ns; 1 fs: 2 x 1 ns; 2 fs: 3 x 2 ns; 2.5 and 3 fs: 2 x 2 ns.",
+  "note": "SPC/E, 1000 molecules, slope of the total energy of the box in kJ/mol per ns with 1 standard error (None = error not known; the one run at 0.5 fs with both CPU patches has the error that the random walk of its energy gives). Runs of 1 to 10 ns, 1 to 3 start states for each point. The series with both CPU patches uses the test switches RATTLE_SETTLE_DT=f32 and RATTLE_BOX_F32=1 (same results as the two patches); 0.5 fs: one run of 0.5 ns; 1 fs: 2 x 1 ns; 2 fs: 3 x 2 ns; 2.5 and 3 fs: 2 x 2 ns. The series with --precision mixed (cluster-f32, positions in f64, 275HX, 4 threads): 0.5 and 1 fs: 2 x 1 ns; 2 fs: 3 x 2 ns; 2.5 fs: 2 x 2 ns.",
   "dt_fs": [
    0.5,
    1,
@@ -1029,6 +1044,25 @@
      0.86,
      1.07
     ]
+   ],
+   "rattle f32 CPU, --precision mixed": [
+    [
+     0.15,
+     0.132
+    ],
+    [
+     0.145,
+     0.232
+    ],
+    [
+     0.158,
+     0.351
+    ],
+    [
+     0.043,
+     0.336
+    ],
+    null
    ]
   },
   "emulation": {
@@ -1690,6 +1724,12 @@
     "1 x 2 ns",
     2.13e-06,
     1.08e-06
+   ],
+   [
+    "rattle f32 CPU, --precision mixed (275HX)",
+    "2 x 1 ns",
+    -2.92e-07,
+    5.82e-07
    ]
   ]
  },
@@ -12506,6 +12546,10 @@
     "rattle cluster-f32, f32"
    ],
    [
+    "rattle cluster-f32 mixed",
+    "rattle cluster-f32, --precision mixed"
+   ],
+   [
     "rattle cluster-f64",
     "rattle cluster-f64, f64"
    ],
@@ -12715,6 +12759,9 @@
     },
     "platform": {
      "OpenMM GPU": "CUDA"
+    },
+    "failed_rows": {
+     "rattle cluster-f32 mixed": "other test: see the --precision mixed table"
     }
    },
    "258V": {
@@ -12854,7 +12901,8 @@
      "OpenMM GPU single": "fails: GPU job time-outs (OpenCL, xe driver)",
      "OpenMM GPU mixed": "fails: GPU job time-outs (OpenCL, xe driver)",
      "OpenMM GPU double": "fails: GPU job time-outs (OpenCL, xe driver)",
-     "HOOMD-blue GPU": "no Intel GPU support"
+     "HOOMD-blue GPU": "no Intel GPU support",
+     "rattle cluster-f32 mixed": "other test: see the --precision mixed table"
     }
    },
    "275HX": {
@@ -13007,6 +13055,176 @@
       "lj": 13.49,
       "spce": 72.26,
       "spcfw": 48.34
+     }
+    },
+    "platform": {
+     "OpenMM GPU": "CUDA"
+    }
+   },
+   "285": {
+    "cpu": "Core Ultra 9 285",
+    "gpu": "RTX 5070",
+    "cpu_rows": {
+     "rattle cluster-f32": {
+      "lj": {
+       "1": 212.68,
+       "4": 86.52
+      },
+      "spce": {
+       "1": 1099.35,
+       "4": 385.27
+      },
+      "spcfw": {
+       "1": 983.31,
+       "4": 311.93
+      }
+     },
+     "rattle cluster-f32 mixed": {
+      "lj": {
+       "1": 218.19,
+       "4": 87.63
+      },
+      "spce": {
+       "1": 1115.92,
+       "4": 395.4
+      },
+      "spcfw": {
+       "1": 982.46,
+       "4": 310.92
+      }
+     },
+     "rattle cluster-f64": {
+      "lj": {
+       "1": 333.58,
+       "4": 153.74
+      },
+      "spce": {
+       "1": 2706.25,
+       "4": 923.85
+      },
+      "spcfw": {
+       "1": 2472.94,
+       "4": 801.61
+      }
+     },
+     "GROMACS mixed": {
+      "lj": {
+       "1": 258.34,
+       "4": 126.61
+      },
+      "spce": {
+       "1": 1185.8,
+       "4": 538.19
+      },
+      "spcfw": {
+       "1": 1196.34,
+       "4": 547.95
+      }
+     },
+     "GROMACS double": {
+      "lj": {
+       "1": 465.05,
+       "4": 193.44
+      },
+      "spce": {
+       "1": 2418.61,
+       "4": 889.53
+      },
+      "spcfw": {
+       "1": 2420.71,
+       "4": 883.2
+      }
+     },
+     "LAMMPS": {
+      "lj": {
+       "1": 1329.19,
+       "4": 440.98
+      },
+      "spce": {
+       "1": 6357.74,
+       "4": 2976.48
+      },
+      "spcfw": {
+       "1": 5208.54,
+       "4": 2375.88
+      }
+     },
+     "OpenMM CPU": {
+      "lj": {
+       "1": 1236.24,
+       "4": 522.9
+      },
+      "spce": {
+       "1": 5154.0,
+       "4": 2092.43
+      },
+      "spcfw": {
+       "1": 4825.77,
+       "4": 1947.78
+      }
+     },
+     "ESPResSo": {
+      "lj": {
+       "1": 4741.8,
+       "4": 1595.6
+      },
+      "spce": {
+       "1": 30579.4,
+       "4": 69083.3
+      },
+      "spcfw": {
+       "1": 21359.0,
+       "4": 7932.5
+      }
+     },
+     "OpenMM Reference": {
+      "lj": {
+       "1": 23663.83
+      },
+      "spce": {
+       "1": 60009.89
+      },
+      "spcfw": {
+       "1": 61446.54
+      }
+     },
+     "HOOMD-blue CPU": {
+      "lj": {
+       "1": 2006.0
+      },
+      "spce": {
+       "1": 37959.4
+      },
+      "spcfw": {
+       "1": 27840.8
+      }
+     }
+    },
+    "gpu_rows": {
+     "rattle Vulkan": {
+      "lj": 17.9,
+      "spce": 79.9,
+      "spcfw": 54.39
+     },
+     "OpenMM GPU single": {
+      "lj": 55.9,
+      "spce": 74.12,
+      "spcfw": 72.43
+     },
+     "OpenMM GPU mixed": {
+      "lj": 57.03,
+      "spce": 86.8,
+      "spcfw": 74.67
+     },
+     "OpenMM GPU double": {
+      "lj": 573.16,
+      "spce": 2553.82,
+      "spcfw": 2551.28
+     },
+     "HOOMD-blue GPU": {
+      "lj": 132.3,
+      "spce": 3144.1,
+      "spcfw": 2113.3
      }
     },
     "platform": {
@@ -14455,5 +14673,835 @@
     "fluct_per_sqrt_atom": 0.020241249855351244
    }
   ]
+ },
+ "mixed_precision": {
+  "note": "md_sim --engine cluster-f32 --precision mixed: positions in f64 (slot sequence of the clusters); drift and SETTLE of the positions in f64 with the f64 time step; wrap and SETTLE with L32, the box length of the kernels; force kernels and PME on f32 copies; velocities and forces f32. Drift: SPC/E 3000 atoms and SPC/Fw 1000 molecules, 275HX, 4 threads, kJ/mol per ns for the box, 1 standard error (larger of the scatter and the random-walk value). D: fit of c + D tau to the mean square of E(t+tau) - E(t), tau = T/64, T/32, T/16, T/8 ((kJ/mol)^2/ps).",
+  "drift": {
+   "SPC/E 0.5 fs": {
+    "runs": 2,
+    "T_ps": 1000.0,
+    "slope_box_per_ns": 0.1503375027057658,
+    "se": 0.13194011736391908,
+    "slopes": [
+     0.2822776200696849,
+     0.0183973853418467
+    ],
+    "D": [
+     3.3214095901001446e-05,
+     3.655736673939834e-06
+    ],
+    "slope_atom": 5.0112500901921926e-08,
+    "se_atom": 4.3980039121306364e-08
+   },
+   "SPC/E 1 fs": {
+    "runs": 2,
+    "T_ps": 1000.0,
+    "slope_box_per_ns": 0.1447204686108268,
+    "se": 0.2318270672909312,
+    "slopes": [
+     0.376547535901758,
+     -0.08710659868010441
+    ],
+    "D": [
+     3.881295653190297e-05,
+     3.471615936247381e-05
+    ],
+    "slope_atom": 4.824015620360893e-08,
+    "se_atom": 7.727568909697706e-08
+   },
+   "SPC/E 2 fs": {
+    "runs": 3,
+    "T_ps": 2000.0,
+    "slope_box_per_ns": 0.15835246735871383,
+    "se": 0.3508236260245652,
+    "slopes": [
+     0.2685976161725702,
+     -0.4968668951610402,
+     0.7033266810646115
+    ],
+    "D": [
+     0.0006545485428104076,
+     0.0005222518579457678,
+     0.0003171182557196274
+    ],
+    "slope_atom": 5.278415578623794e-08,
+    "se_atom": 1.1694120867485505e-07
+   },
+   "SPC/E 2.5 fs": {
+    "runs": 2,
+    "T_ps": 2000.0,
+    "slope_box_per_ns": 0.043162782376816304,
+    "se": 0.33640568924657305,
+    "slopes": [
+     0.01134702939232077,
+     0.07497853536131184
+    ],
+    "D": [
+     0.0007544585850497458,
+     -0.0004058499267576
+    ],
+    "slope_atom": 1.4387594125605435e-08,
+    "se_atom": 1.1213522974885769e-07
+   },
+   "SPC/Fw 0.5 fs": {
+    "runs": 2,
+    "T_ps": 1000.0,
+    "slope_box_per_ns": -0.8754830995978005,
+    "se": 1.74507702250532,
+    "slopes": [
+     0.8695939229075197,
+     -2.6205601221031207
+    ],
+    "D": [
+     -0.0003742858697391466,
+     0.004533810864435304
+    ],
+    "slope_atom": -2.918276998659335e-07,
+    "se_atom": 5.816923408351067e-07
+   }
+  },
+  "first_version_L64": {
+   "note": "wrap and SETTLE of the f64 positions with L64 (one run each)",
+   "SPC/E 0.5 fs": {
+    "T_ps": 1000,
+    "slope_box_per_ns": 1.72,
+    "se": 0.72,
+    "D": 0.000436
+   },
+   "SPC/E 2 fs": {
+    "T_ps": 2000,
+    "slope_box_per_ns": 1.99,
+    "se": 1.04,
+    "D": 0.0018
+   },
+   "SPC/Fw 0.5 fs": {
+    "T_ps": 1000,
+    "slope_box_per_ns": 3.85,
+    "se": 2.68,
+    "D": 0.006
+   }
+  },
+  "D_same_estimator_old_runs": {
+   "f32 engine 0.5 fs": 0.00854,
+   "f64 engine, state rounded to f32 (test) 0.5 fs": 0.0131,
+   "positions in f64 (test) 0.5 fs": 0.000134,
+   "positions in f64 (test) 1 fs": 0.000137,
+   "positions in f64 (test) 2 fs": [
+    0.000223,
+    0.000274
+   ]
+  },
+  "speed_overhead": {
+   "note": "us per step, the same binary, best of 5, f32 and mixed one after the other",
+   "258V": {
+    "1": {
+     "lj": [
+      284.4,
+      287.4
+     ],
+     "spce": [
+      1356.4,
+      1375.5
+     ],
+     "spcfw": [
+      1198.0,
+      1202.9
+     ]
+    },
+    "4": {
+     "lj": [
+      108.3,
+      114.1
+     ],
+     "spce": [
+      512.8,
+      523.5
+     ],
+     "spcfw": [
+      425.9,
+      429.9
+     ]
+    }
+   },
+   "12600K": {
+    "1": {
+     "lj": [
+      293.5,
+      304.3
+     ],
+     "spce": [
+      1483.8,
+      1521.7
+     ],
+     "spcfw": [
+      1338.8,
+      1349.0
+     ]
+    },
+    "4": {
+     "lj": [
+      102.2,
+      109.3
+     ],
+     "spce": [
+      482.4,
+      495.8
+     ],
+     "spcfw": [
+      394.2,
+      403.0
+     ]
+    }
+   },
+   "285": {
+    "1": {
+     "lj": [
+      212.9,
+      218.0
+     ],
+     "spce": [
+      1091.7,
+      1117.4
+     ],
+     "spcfw": [
+      976.3,
+      983.0
+     ]
+    },
+    "4": {
+     "lj": [
+      87.5,
+      87.9
+     ],
+     "spce": [
+      385.7,
+      394.5
+     ],
+     "spcfw": [
+      312.3,
+      313.2
+     ]
+    }
+   }
+  },
+  "memory_258V_MB": {
+   "note": "peak RSS, 1 thread, 100 steps; [f32, mixed]",
+   "LJ": {
+    "4000": [
+     8.3,
+     8.3
+    ],
+    "32000": [
+     17.1,
+     19.1
+    ],
+    "108000": [
+     51.9,
+     53.9
+    ]
+   },
+   "SPC/E": {
+    "3000": [
+     8.3,
+     8.3
+    ],
+    "24000": [
+     32.8,
+     31.8
+    ],
+    "81000": [
+     104.5,
+     109.0
+    ]
+   }
+  },
+  "gpu_design_note": {
+   "shaderFloat64": {
+    "Arc 140V": "yes (Mesa 26.3.2)",
+    "RTX 3060 Ti": "yes",
+    "RTX 5090 Laptop": "yes"
+   },
+   "bandwidth_GBs": {
+    "Arc 140V": 136,
+    "RTX 3060 Ti": 448,
+    "RTX 5090 Laptop": 896
+   },
+   "extra_us_81000_atoms_estimate": {
+    "Arc 140V": 60,
+    "RTX 3060 Ti": 17,
+    "RTX 5090 Laptop": 9
+   },
+   "choice": "native f64 (dvec4 buffers); double-single only for GPUs without shaderFloat64"
+  }
+ },
+ "gpu_compare": {
+  "note": "benchmarks/master/tools/gpu_bench.py: NVE, the same states, cut-offs, PME grid (32, 64, 96 for 1x, 2x, 3x) and alpha for all engines; one host thread on one P-core; MD loop time only, best of 3, microseconds per step. Keys of speed: engine -> system_size -> time, size 1x, 2x or 3x (atoms: size^3 times 4000 LJ or 3000 SPC/E). GROMACS 2026.3 (CUDA build, mixed precision; GROMACS has no double precision on GPUs), OpenMM 8.6.1 CUDA, LAMMPS 22Jul2025 (KOKKOS with Kokkos 4.7.02 and cuFFT; GPU package with FFTW3 and PPPM 'diff ik', because pppm/gpu has no 'diff ad'). GROMACS md-vv: the update stays on the CPU; md: leap-frog with -update gpu and CUDA graphs. GROMACS nstlist 100 with dynamic pruning is the GPU default of mdrun; nstlist 10 is the pair list of the CPU runs. memory: peak host RSS (MB) and peak GPU memory of the process (nvidia-smi, MB, with the CUDA or Vulkan context).",
+  "rows": [
+   [
+    "rattle-vulkan",
+    "rattle Vulkan, f32"
+   ],
+   [
+    "gromacs-vv",
+    "GROMACS mixed, md-vv"
+   ],
+   [
+    "gromacs-lf",
+    "GROMACS mixed, md, update on GPU"
+   ],
+   [
+    "gromacs-vv-nstlist10",
+    "GROMACS mixed, md-vv, nstlist 10"
+   ],
+   [
+    "gromacs-lf-nstlist10",
+    "GROMACS mixed, md, update on GPU, nstlist 10"
+   ],
+   [
+    "openmm-single",
+    "OpenMM single"
+   ],
+   [
+    "openmm-mixed",
+    "OpenMM mixed"
+   ],
+   [
+    "lammps-kokkos",
+    "LAMMPS KOKKOS, double"
+   ],
+   [
+    "lammps-gpu",
+    "LAMMPS GPU package, mixed"
+   ]
+  ],
+  "atoms_1x": {
+   "lj": 4000,
+   "spce": 3000,
+   "spcfw": 3000
+  },
+  "machines": {
+   "12600K": {
+    "cpu": "Core i5-12600K",
+    "gpu": "RTX 3060 Ti",
+    "driver": "620.85.02",
+    "cuda": "13.5",
+    "speed": {
+     "rattle-vulkan": {
+      "lj_1x": 16.96,
+      "spce_1x": 95.96,
+      "spcfw_1x": 63.38,
+      "lj_2x": 79.2,
+      "lj_3x": 228.55,
+      "spce_2x": 439.59,
+      "spce_3x": 1534.65
+     },
+     "gromacs-vv": {
+      "lj_1x": 67.15,
+      "spce_1x": 115.34,
+      "spcfw_1x": 88.86,
+      "lj_2x": 310.38,
+      "lj_3x": 1019.71,
+      "spce_2x": 550.81,
+      "spce_3x": 1878.73
+     },
+     "gromacs-lf": {
+      "lj_1x": 30.34,
+      "spce_1x": 55.93,
+      "spcfw_1x": 51.6,
+      "lj_2x": 156.05,
+      "lj_3x": 485.34,
+      "spce_2x": 268.55,
+      "spce_3x": 1167.3
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_1x": 95.16,
+      "spce_1x": 176.39,
+      "spcfw_1x": 156.79,
+      "lj_2x": 544.51,
+      "lj_3x": 1891.39,
+      "spce_2x": 979.45,
+      "spce_3x": 3262.9
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": 63.73,
+      "spce_1x": 119.76,
+      "spcfw_1x": 118.45,
+      "lj_2x": 386.66,
+      "lj_3x": 1349.31,
+      "spce_2x": 706.68,
+      "spce_3x": 2252.05
+     },
+     "openmm-single": {
+      "lj_1x": 70.69,
+      "spce_1x": 92.49,
+      "spcfw_1x": 90.54,
+      "lj_2x": 141.99,
+      "lj_3x": 474.62,
+      "spce_2x": 288.37,
+      "spce_3x": 1065.54
+     },
+     "openmm-mixed": {
+      "lj_1x": 71.91,
+      "spce_1x": 103.46,
+      "spcfw_1x": 92.66,
+      "lj_2x": 159.64,
+      "lj_3x": 514.73,
+      "spce_2x": 326.05,
+      "spce_3x": 1174.53
+     },
+     "lammps-kokkos": {
+      "lj_1x": 263.26,
+      "spce_1x": 2161.96,
+      "spcfw_1x": 1776.17,
+      "lj_2x": 887.26,
+      "lj_3x": 2669.89,
+      "spce_2x": 8176.32,
+      "spce_3x": 28979.07
+     },
+     "lammps-gpu": {
+      "lj_1x": 132.12,
+      "spce_1x": 2206.27,
+      "spcfw_1x": 1969.18,
+      "lj_2x": 806.31,
+      "lj_3x": 2814.61,
+      "spce_2x": 22199.92,
+      "spce_3x": 88132.67
+     }
+    },
+    "memory": {
+     "rattle-vulkan": {
+      "spce_1x": [
+       124.0,
+       10.0
+      ],
+      "spce_2x": [
+       133.7,
+       32.0
+      ],
+      "spce_3x": [
+       165.1,
+       92.0
+      ]
+     },
+     "gromacs-vv": {
+      "spce_1x": [
+       252.9,
+       148.0
+      ],
+      "spce_2x": [
+       266.0,
+       158.0
+      ],
+      "spce_3x": [
+       293.5,
+       188.0
+      ]
+     },
+     "gromacs-lf": {
+      "spce_1x": [
+       253.6,
+       150.0
+      ],
+      "spce_2x": [
+       265.9,
+       160.0
+      ],
+      "spce_3x": [
+       290.7,
+       192.0
+      ]
+     },
+     "openmm-single": {
+      "spce_1x": [
+       532.4,
+       144.0
+      ],
+      "spce_2x": [
+       539.8,
+       158.0
+      ],
+      "spce_3x": [
+       570.2,
+       246.0
+      ]
+     },
+     "openmm-mixed": {
+      "spce_1x": [
+       532.3,
+       146.0
+      ],
+      "spce_2x": [
+       539.9,
+       248.0
+      ],
+      "spce_3x": [
+       573.1,
+       200.0
+      ]
+     },
+     "lammps-kokkos": {
+      "spce_1x": [
+       365.9,
+       184.0
+      ],
+      "spce_2x": [
+       416.1,
+       312.0
+      ],
+      "spce_3x": [
+       494.7,
+       552.0
+      ]
+     },
+     "lammps-gpu": {
+      "spce_1x": [
+       213.6,
+       158.0
+      ],
+      "spce_2x": [
+       291.1,
+       308.0
+      ],
+      "spce_3x": [
+       486.3,
+       702.0
+      ]
+     }
+    },
+    "notes": {
+     "gromacs-vv": {
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm",
+      "spce_3x": "nstlist 100, rlist 1.083 nm"
+     },
+     "gromacs-lf": {
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm",
+      "spce_3x": "nstlist 100, rlist 1.083 nm"
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm",
+      "spce_2x": "nstlist 10, rlist 1.050 nm",
+      "spce_3x": "nstlist 10, rlist 1.050 nm"
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm",
+      "spce_2x": "nstlist 10, rlist 1.050 nm",
+      "spce_3x": "nstlist 10, rlist 1.050 nm"
+     }
+    },
+    "drift": {}
+   },
+   "285": {
+    "cpu": "Core Ultra 9 285",
+    "gpu": "RTX 5070",
+    "driver": "580.196.07",
+    "cuda": "13.0",
+    "speed": {
+     "rattle-vulkan": {
+      "lj_2x": 44.14,
+      "lj_1x": 17.95,
+      "spce_1x": 80.03,
+      "spcfw_1x": 54.47,
+      "lj_3x": 110.97,
+      "spce_2x": 243.58,
+      "spce_3x": 719.07
+     },
+     "gromacs-vv": {
+      "lj_2x": 221.69,
+      "lj_1x": 56.78,
+      "spce_1x": 126.65,
+      "spcfw_1x": 85.71,
+      "lj_3x": 712.59,
+      "spce_2x": 409.09,
+      "spce_3x": 1303.65
+     },
+     "gromacs-lf": {
+      "lj_2x": 93.7,
+      "lj_1x": 24.64,
+      "spce_1x": 40.34,
+      "spcfw_1x": 37.58,
+      "lj_3x": 267.98,
+      "spce_2x": 150.5,
+      "spce_3x": 588.39
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_2x": 412.88,
+      "lj_1x": 80.95,
+      "spce_1x": 174.13,
+      "spcfw_1x": 136.99,
+      "lj_3x": 1389.53,
+      "spce_2x": 756.11,
+      "spce_3x": 2346.77
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": 50.66,
+      "spce_1x": 91.57,
+      "spcfw_1x": 90.81,
+      "lj_2x": 285.56,
+      "lj_3x": 975.53,
+      "spce_2x": 488.93,
+      "spce_3x": 1555.05
+     },
+     "openmm-single": {
+      "lj_1x": 55.84,
+      "spce_1x": 74.12,
+      "spcfw_1x": 72.47,
+      "lj_2x": 90.51,
+      "lj_3x": 224.12,
+      "spce_2x": 165.96,
+      "spce_3x": 441.61
+     },
+     "openmm-mixed": {
+      "lj_1x": 57.1,
+      "spce_1x": 86.67,
+      "spcfw_1x": 74.72,
+      "lj_2x": 99.2,
+      "lj_3x": 244.03,
+      "spce_2x": 185.12,
+      "spce_3x": 504.63
+     },
+     "lammps-gpu": {
+      "lj_1x": 114.02,
+      "spce_1x": 1618.38,
+      "spcfw_1x": 1462.1,
+      "lj_2x": 633.82,
+      "lj_3x": 2212.05,
+      "spce_2x": 16893.57,
+      "spce_3x": 65536.07
+     },
+     "lammps-kokkos": {
+      "lj_1x": 198.13,
+      "spce_1x": 1724.06,
+      "spcfw_1x": 1374.05,
+      "lj_2x": 494.59,
+      "lj_3x": 1379.91,
+      "spce_2x": 4092.53,
+      "spce_3x": 12033.07
+     }
+    },
+    "memory": {
+     "rattle-vulkan": {
+      "spce_1x": [
+       154.0,
+       20.0
+      ],
+      "spce_2x": [
+       164.6,
+       42.0
+      ],
+      "spce_3x": [
+       189.9,
+       102.0
+      ]
+     },
+     "gromacs-vv": {
+      "spce_1x": [
+       171.8,
+       180.0
+      ],
+      "spce_2x": [
+       184.1,
+       190.0
+      ],
+      "spce_3x": [
+       219.0,
+       220.0
+      ]
+     },
+     "gromacs-lf": {
+      "spce_1x": [
+       172.8,
+       172.0
+      ],
+      "spce_2x": [
+       184.0,
+       194.0
+      ],
+      "spce_3x": [
+       211.9,
+       226.0
+      ]
+     },
+     "openmm-single": {
+      "spce_1x": [
+       281.7,
+       198.0
+      ],
+      "spce_2x": [
+       289.9,
+       188.0
+      ],
+      "spce_3x": [
+       318.3,
+       230.0
+      ]
+     },
+     "openmm-mixed": {
+      "spce_1x": [
+       282.5,
+       176.0
+      ],
+      "spce_2x": [
+       290.2,
+       192.0
+      ],
+      "spce_3x": [
+       321.5,
+       232.0
+      ]
+     },
+     "lammps-gpu": {
+      "spce_1x": [
+       135.0,
+       188.0
+      ],
+      "spce_2x": [
+       212.8,
+       338.0
+      ],
+      "spce_3x": [
+       400.7,
+       732.0
+      ]
+     },
+     "lammps-kokkos": {
+      "spce_1x": [
+       253.7,
+       222.0
+      ],
+      "spce_2x": [
+       312.6,
+       352.0
+      ],
+      "spce_3x": [
+       401.3,
+       584.0
+      ]
+     }
+    },
+    "notes": {
+     "gromacs-vv": {
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm",
+      "spce_3x": "nstlist 100, rlist 1.083 nm"
+     },
+     "gromacs-lf": {
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm",
+      "spce_3x": "nstlist 100, rlist 1.083 nm"
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm",
+      "spce_2x": "nstlist 10, rlist 1.050 nm",
+      "spce_3x": "nstlist 10, rlist 1.050 nm"
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm",
+      "spce_2x": "nstlist 10, rlist 1.050 nm",
+      "spce_3x": "nstlist 10, rlist 1.050 nm"
+     }
+    },
+    "drift": {
+     "engine": "GROMACS mixed, md-vv, -nb gpu -pme gpu",
+     "dt_fs": 2,
+     "steps": 99500,
+     "every": 50,
+     "T_ps": 199.0,
+     "slope_box_per_ns": -117.9,
+     "se_box_per_ns": 48.7,
+     "slope_atom_per_ps": -3.93e-05,
+     "se_atom_per_ps": 1.6e-05,
+     "D": 0.394
+    }
+   }
+  }
+ },
+ "determinism": {
+  "note": "--deterministic yes: thread t does the chunks t, t+n, t+2n, ... 5 runs of 1000 steps; numbers: distinct final states and distinct energy logs of 5 runs (LJ, SPC/E, SPC/Fw). Cost: best of 5, alternating, percent of the time per step.",
+  "repeat": {
+   "258V 4 threads": {
+    "no": "5/5 all (cluster-f64 SPC/Fw logs 1)",
+    "yes": "1/5 all"
+   },
+   "12600K 8 threads (6P+2E)": {
+    "no": "5/5 all (cluster-f64 SPC/Fw logs 1)",
+    "yes": "1/5 all"
+   },
+   "285 8 threads (8P)": {
+    "no": "5/5 all (cluster-f64 SPC/Fw logs 1)",
+    "yes": "1/5 all"
+   }
+  },
+  "cost_percent": {
+   "keys": [
+    "LJ 4000",
+    "LJ 32000",
+    "SPC/E 3000",
+    "SPC/E 24000"
+   ],
+   "258V 4 (4P)": [
+    1.6,
+    5.4,
+    4.4,
+    3.8
+   ],
+   "12600K 4 (4P)": [
+    0.2,
+    -0.2,
+    -0.1,
+    -0.5
+   ],
+   "12600K 8 (6P+2E)": [
+    81.7,
+    85.4,
+    117.6,
+    98.3
+   ],
+   "285 4 (4P)": [
+    -1.6,
+    -2.1,
+    1.4,
+    -0.2
+   ],
+   "285 8 (8P)": [
+    0.5,
+    0.2,
+    1.9,
+    0.0
+   ]
+  }
  }
 }

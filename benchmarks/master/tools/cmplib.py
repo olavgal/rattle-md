@@ -151,8 +151,15 @@ def parse_lammps_thermo(text):
     return names, np.array(rows)
 
 
+# Extra command-line options of LAMMPS for an accelerator package, for example ["-k", "on", "g", "1", "-sf", "kk"]
+# (KOKKOS on one GPU) or ["-sf", "gpu", "-pk", "gpu", "1"] (GPU package). Empty: CPU (OPENMP with more than 1 thread).
+LMP_ACCEL = []
+
+
 def _run_lammps(workdir, threads, timeout):
     omp = ["-sf", "omp", "-pk", "omp", str(threads)] if threads > 1 else []
+    if LMP_ACCEL:
+        omp = list(LMP_ACCEL)
     r = subprocess.run(NICE + ["timeout", str(timeout), LMP, *omp, "-in", "in.lmp", "-log", "log.lammps", "-screen", "none"],
                        cwd=workdir, env=env_threads(threads), capture_output=True, text=True)
     if r.returncode != 0:
