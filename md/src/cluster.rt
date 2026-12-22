@@ -1062,7 +1062,8 @@ impl ClusterSystemF32 {
 
                     for nb in 0..n_nbr {
                         let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
-                        let j_start = if col_j == col_i { jc_i + 1 } else { self.col_jc_start[col_j] };
+                        // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
+                        let j_start = if col_j == col_i { if multi_z_shift { jc_i } else { jc_i + 1 } } else { self.col_jc_start[col_j] };
                         let j_end = self.col_jc_start[col_j + 1];
                         if j_start >= j_end { continue; }
                         let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
@@ -1102,6 +1103,10 @@ impl ClusterSystemF32 {
                                         let lane = hit_bits.trailing_zeros() as usize;
                                         hit_bits &= hit_bits - 1;
                                         let jc_j = jb + lane;
+                                        // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
+                                        if jc_j == jc_i && sz_i != 1 {
+                                            continue;
+                                        }
                                         let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
                                         let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
                                         let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
@@ -3695,7 +3700,8 @@ impl ClusterSystemF32 {
 
                 for nb in 0..n_nbr {
                     let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
-                    let j_start = if col_j == col_i { jc_i + 1 } else { self.col_jc_start[col_j] };
+                    // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
+                    let j_start = if col_j == col_i { if multi_z_shift { jc_i } else { jc_i + 1 } } else { self.col_jc_start[col_j] };
                     let j_end = self.col_jc_start[col_j + 1];
                     if j_start >= j_end { continue; }
                     let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
@@ -3734,6 +3740,10 @@ impl ClusterSystemF32 {
                                     let lane = hit_bits.trailing_zeros() as usize;
                                     hit_bits &= hit_bits - 1;
                                     let jc_j = jb + lane;
+                                    // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
+                                    if jc_j == jc_i && sz_i != 1 {
+                                        continue;
+                                    }
                                     let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
                                     let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
                                     let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
@@ -5443,7 +5453,8 @@ impl ClusterSystemF64 {
                     let mut mask_b: u32 = 0;
                     for nb in 0..n_nbr {
                         let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
-                        let j_start = if col_j == col_i { ci + 1 } else { self.col_c_start[col_j] };
+                        // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
+                        let j_start = if col_j == col_i { if multi_z_shift { ci } else { ci + 1 } } else { self.col_c_start[col_j] };
                         let j_end = self.col_c_start[col_j + 1];
                         if j_start >= j_end { continue; }
                         let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
@@ -5480,6 +5491,10 @@ impl ClusterSystemF64 {
                                         let lane = hit_bits.trailing_zeros() as usize;
                                         hit_bits &= hit_bits - 1;
                                         let cj = jb + lane;
+                                        // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
+                                        if cj == ci && sz_i != 1 {
+                                            continue;
+                                        }
                                         if (mask_b & (1 << s_idx)) == 0 {
                                             self.buckets[s_idx].clear();
                                             mask_b |= 1 << s_idx;
@@ -7038,6 +7053,33 @@ mod tests {
         let rel_drift = (m_end.total_energy - m0.total_energy).abs() / m0.total_energy.abs();
         assert!(rel_drift < 1.0e-3, "rel_drift = {rel_drift}");
         assert!(c32.total_momentum().norm() < 1.0e-3);
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_engines_match_all_pairs_in_small_boxes() {
+        // 108 atoms: the `Z` length of the clusters is large. Thus each cluster is also near the `Z` image of the same cluster.
+        for &rho in &[0.8, 0.7, 0.5] {
+            let mut ref_sys = System::fcc_lattice(3, rho, 2.0, 0.005, 19).ok().unwrap();
+            for _ in 0..30 {
+                let _ = ref_sys.step_velocity_verlet();
+            }
+            ref_sys.set_neighbor_list(None);
+            let (pe_ref, _) = ref_sys.compute_forces();
+
+            let mut c64 = ClusterSystemF64::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+            let pe64 = c64.metrics().potential_energy;
+            assert!((pe64 - pe_ref).abs() < 1.0e-9 * pe_ref.abs(), "rho {rho}: f64 PE {pe64} against {pe_ref}");
+
+            let mut c32 = ClusterSystemF32::from_system(&ref_sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+            let pe32 = c32.metrics().potential_energy;
+            assert!((pe32 - pe_ref).abs() < 1.0e-5 * pe_ref.abs(), "rho {rho}: f32 PE {pe32} against {pe_ref}");
+            let f32_forces = c32.forces_by_original_id();
+            for i in 0..ref_sys.len() {
+                let d = (f32_forces[i] - ref_sys.forces()[i]).norm();
+                assert!(d < 1.0e-3 * (1.0 + ref_sys.forces()[i].norm()), "rho {rho}, atom {i}: f32 force diff {d}");
+            }
+        }
     }
 
     #[test]
