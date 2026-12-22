@@ -5,7 +5,7 @@
 
 use crate::neighbor::{NeighborList, DEFAULT_SKIN};
 use crate::params::{ParamsError, SimParams};
-use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_PME_RTOL};
+use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL};
 use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::topology::{
@@ -346,7 +346,7 @@ impl System {
         }
         let rc = cutoff_nm.min(0.49 * box_len);
         let params = SimParams::new(dt_ps, box_len, rc, s.sigma_o, s.epsilon_o, s.m_o)?;
-        let pme = PmeParams::auto(box_len, rc, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2);
+        let pme = PmeParams::auto_spacing(box_len, rc, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, DEFAULT_FOURIER_SPACING_NM);
         let n = positions.len();
         let grid = PmeGridF64::new(box_len, pme, &charges);
         let mut system = System {

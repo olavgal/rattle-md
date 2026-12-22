@@ -77,18 +77,18 @@ def parse_drift(out):
 def bench_cpu(md_sim, args, nt, cpus, reps=3):
     ts = []
     for _ in range(reps):
-        out = run_cmd([md_sim, *args, "--engine", "cluster-f32", "--threads", str(nt)], cpus=cpus)
+        out = run_cmd([md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", *args, "--engine", "cluster-f32", "--threads", str(nt)], cpus=cpus)
         ts.append(parse_wall_ms(out))
     return statistics.median(ts)
 
 
 def bench_gpu_run(md_gpu, args, reps=3):
     # Do one initial test to increase GPU clock frequency.
-    _ = run_cmd([md_gpu, "--spv-dir", SPV_DIR, *args])
+    _ = run_cmd([md_gpu, "--comm-every", "0", "--spv-dir", SPV_DIR, *args])
     ts = []
     drift = 0.0
     for _ in range(reps):
-        out = run_cmd([md_gpu, "--spv-dir", SPV_DIR, *args])
+        out = run_cmd([md_gpu, "--comm-every", "0", "--spv-dir", SPV_DIR, *args])
         ts.append(parse_wall_ms(out))
         drift = parse_drift(out)
     return statistics.median(ts), drift
@@ -111,7 +111,7 @@ def bench_gmx(tpr_dir, nt, cpus, reps=3):
 
 def ensure_state(md_sim, state_path, gen_args):
     if not os.path.exists(state_path):
-        run_cmd([md_sim, *gen_args, "--steps", "0", "--engine", "nlist", "--dump-state", state_path])
+        run_cmd([md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", *gen_args, "--steps", "0", "--engine", "nlist", "--dump-state", state_path])
 
 
 def main():
@@ -132,7 +132,7 @@ def main():
                  ["--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005", "--equil", "100"])
     gpu_name = "Vulkan GPU"
     for label, args in val_cases:
-        out = run_cmd([md_gpu, "--spv-dir", SPV_DIR, *args])
+        out = run_cmd([md_gpu, "--comm-every", "0", "--spv-dir", SPV_DIR, *args])
         m_dev = re.search(r"Vulkan GPU MD \((.+?)\) \|", out)
         if m_dev:
             gpu_name = m_dev.group(1)
@@ -148,9 +148,9 @@ def main():
     st_lj108 = os.path.join(WORK, "gpu_lj108000.state")
     ensure_state(md_sim, st_lj108, ["--cells", "30", "--density", "0.7", "--temp", "2.0", "--dt", "0.005", "--equil", "5"])
     st_w4k = os.path.join(WORK, "gpu_spce_4096.state")
-    ensure_state(md_sim, st_w4k, ["--water", "spce", "--molecules-side", "16", "--equil", "60"])
+    ensure_state(md_sim, st_w4k, ["--water", "spce", "--molecules-side", "16", "--cutoff", "0.9", "--equil", "60"])
     st_w8k = os.path.join(WORK, "gpu_spce_8000.state")
-    ensure_state(md_sim, st_w8k, ["--water", "spce", "--molecules-side", "20", "--equil", "40"])
+    ensure_state(md_sim, st_w8k, ["--water", "spce", "--molecules-side", "20", "--cutoff", "0.9", "--equil", "40"])
     st_c4k = os.path.join(WORK, "gpu_coul4000.state")
     ensure_state(md_sim, st_c4k, ["--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--charge", "0.7", "--equil", "50"])
 

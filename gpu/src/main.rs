@@ -1,8 +1,8 @@
 //! The `md_gpu` CLI executable operates the molecular dynamics engine on a Vulkan GPU.
 
 use md::{
-    DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics, System, Vec3, WaterModel,
-    alternating_charges, select_water_charges,
+    DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams,
+    StepMetrics, System, Vec3, WaterModel, alternating_charges, select_water_charges,
 };
 use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
@@ -82,7 +82,7 @@ impl Config {
             validate: false,
             profile: false,
             state_charges: false,
-            comm_every: 0,
+            comm_every: 100,
         }
     }
 }
@@ -234,7 +234,7 @@ fn parse_args() -> Result<Config, String> {
             cfg.temperature = 300.0;
         }
         if !cfg.cutoff_set {
-            cfg.cutoff = 0.9;
+            cfg.cutoff = 1.0;
         }
         if !cfg.dt_set {
             cfg.dt = if spec.rigid { 0.002 } else { 0.0005 };
@@ -318,7 +318,13 @@ fn main() {
 
     if let Some(model) = cfg.water {
         let p = *system.params();
-        let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
+        let mut pme = PmeParams::auto_spacing(
+            p.box_len,
+            p.cutoff,
+            cfg.pme_rtol,
+            cfg.coulomb_const,
+            DEFAULT_FOURIER_SPACING_NM,
+        );
         if let Some(a) = cfg.pme_alpha {
             pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const);
         }

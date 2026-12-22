@@ -385,7 +385,7 @@ def bench_rattle_engine(md_sim, state_path, engine, steps, extra_args=None, reps
     times = []
     last_out = ""
     for _ in range(reps):
-        cmd = [md_sim, "--load-state", state_path, "--equil", "0", "--steps", str(steps),
+        cmd = [md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state_path, "--equil", "0", "--steps", str(steps),
                "--print-every", str(steps), "--engine", engine] + (extra_args or [])
         res = pinned_run(cmd)
         last_out = res.stdout
@@ -493,7 +493,7 @@ def main():
     st_path = os.path.join(ce.WORKDIR, "supercrit_4000.state")
     if not os.path.exists(st_path):
         subprocess.run([
-            md_sim, "--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
             "--equil", "200", "--steps", "0", "--seed", "42", "--dump-state", st_path,
         ], capture_output=True, text=True, check=True)
     meta, pos0, vel0, _ = ce.load_state(st_path)

@@ -146,12 +146,12 @@ def states():
     os.makedirs(os.path.join(WORK, "states"), exist_ok=True)
     s1 = state_path("lj", 1)
     if not os.path.exists(s1):
-        sh([b["md_sim"], "--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005", "--equil", "20000",
+        sh([b["md_sim"], "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005", "--equil", "20000",
             "--steps", "0", "--engine", "nlist", "--seed", "11", "--print-every", "5000", "--dump-state", s1], cpus={0})
         log("state lj 1x")
     w1 = state_path("spce", 1)
     if not os.path.exists(w1):
-        sh([b["md_sim"], "--water", "spce", "--molecules-side", "10", "--dt", "0.002", "--equil", "50000",
+        sh([b["md_sim"], "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--water", "spce", "--molecules-side", "10", "--cutoff", "0.9", "--dt", "0.002", "--equil", "50000",
             "--steps", "0", "--engine", "nlist", "--seed", "11", "--print-every", "10000", "--dump-state", w1], cpus={0})
         log("state spce 1x")
     for m in (2, 3):
@@ -164,7 +164,7 @@ def states():
             raw = dst + ".raw"
             tile(state_path(sysname, 1), raw, m, sysname, seed=100 + m)
             # NVE with cluster-f64 (LJ 20 tau, water 10 ps): the copies lose their correlation
-            out = sh([b["md_sim"], *extra, "--load-state", raw, "--equil", "0", "--steps", nsteps, "--engine", "cluster-f64",
+            out = sh([b["md_sim"], "--comm-every", "0", "--engine", "nlist", "--threads", "1", *extra, "--load-state", raw, "--equil", "0", "--steps", nsteps, "--engine", "cluster-f64",
                       "--threads", "4", "--print-every", "500", "--dump-final", dst], cpus=CPUS4)
             open(dst + ".log", "w").write(out)
             log(f"state {sysname} {m}x: " + [l for l in out.splitlines() if l.startswith("# NVE summary")][0][:150])
@@ -240,7 +240,7 @@ def run_engine(sysname, m, engine, steps, every, threads, tag):
     if engine in ("rattle-f32", "rattle-f64", "rattle-gpu"):
         exe = b["md_gpu"] if engine == "rattle-gpu" else b["md_sim"]
         pre = ["--spv-dir", b["spv"]] if engine == "rattle-gpu" else []
-        out = sh([exe, *pre, *rattle_args(sysname, m, engine, steps, every, threads)], cpus=cpus)
+        out = sh([exe, "--comm-every", "0", *pre, *rattle_args(sysname, m, engine, steps, every, threads)], cpus=cpus)
         open(os.path.join(wd, "out.log"), "w").write(out)
         wall = float(re.search(r"wall_s=([0-9.eE+-]+)", out).group(1))
         return parse_rows(out), wall

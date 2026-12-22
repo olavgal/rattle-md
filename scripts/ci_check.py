@@ -630,7 +630,7 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
     }
 
     for key, (path, args, _) in states.items():
-        run([md_sim, *args, "--steps", "0", "--engine", "nlist", "--dump-state", path], capture=True)
+        run([md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", *args, "--steps", "0", "--engine", "nlist", "--dump-state", path], capture=True)
 
     # Limit notes for NVE energy and momentum tests:
     # The LJ force between two atoms is equal and opposite.
@@ -664,7 +664,7 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
     for label, key, extra, steps, pevery, lim_de, lim_slope, lim_p, lim_e0 in cases:
         state_path, _, n_atoms = states[key]
         cmd = [
-            md_sim, "--load-state", state_path, "--equil", "0",
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state_path, "--equil", "0",
             "--steps", str(steps), "--print-every", str(pevery), *extra,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -1071,7 +1071,7 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
 
     for eng_args in [["--engine", "nlist"], ["--engine", "cluster-f64", "--threads", "1"]]:
         base_cmd = [
-            md_sim, "--cells", "4", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--cells", "4", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
             "--equil", "50", "--steps", "200", "--print-every", "50", "--seed", "42", *eng_args,
         ]
         r1 = subprocess.run(base_cmd, capture_output=True, text=True, check=True)

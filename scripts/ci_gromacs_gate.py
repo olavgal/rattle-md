@@ -415,7 +415,7 @@ def main() -> None:
             os.makedirs(wdir, exist_ok=True)
             st_path = os.path.join(wdir, "init.state")
             subprocess.run(
-                [md_sim, *gen_args, "--steps", "0", "--engine", "nlist", "--dump-state", st_path],
+                [md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", *gen_args, "--steps", "0", "--engine", "nlist", "--dump-state", st_path],
                 capture_output=True, text=True, check=True,
             )
             meta, pos, vel = load_state_plain(st_path)
@@ -424,7 +424,7 @@ def main() -> None:
             # Measure energy drift for Rattle and GROMACS during the same time interval.
             r_drift_res = subprocess.run(
                 [
-                    md_sim, "--load-state", st_path, "--equil", "0",
+                    md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", st_path, "--equil", "0",
                     "--steps", str(d_steps), "--print-every", str(d_every),
                     "--engine", "cluster-f32", "--threads", str(threads), *extra_rt,
                 ],
@@ -458,7 +458,7 @@ def main() -> None:
             for rep in range(args.reps):
                 r_res = subprocess.run(
                     [
-                        md_sim, "--load-state", st_path, "--equil", "0",
+                        md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", st_path, "--equil", "0",
                         "--steps", str(s_steps), "--print-every", str(s_steps),
                         "--engine", "cluster-f32", "--threads", str(threads), *extra_rt,
                     ],

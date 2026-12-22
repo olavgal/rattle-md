@@ -104,7 +104,7 @@ def run_rattle(md_sim_bin, state_path, steps, print_every=10, nlist=True):
     tag = "nl" if nlist else "ap"
     final_path = os.path.join(WORKDIR, f"rattle_final_{steps}_{tag}.state")
     res = subprocess.run(
-        [md_sim_bin, "--load-state", state_path, "--equil", "0",
+        [md_sim_bin, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state_path, "--equil", "0",
          "--steps", str(steps), "--print-every", str(print_every),
          "--dump-final", final_path] + ([] if nlist else ["--no-nlist"]),
         capture_output=True, text=True, check=True,
@@ -503,7 +503,7 @@ def main():
     # Make an equilibrated state of 108 liquid Lennard-Jones atoms (`rho* = 0.8`, `T* = 1.0`, `dt* = 0.005`).
     init_state = os.path.join(WORKDIR, "init_108.state")
     subprocess.run(
-        [md_sim, "--cells", "3", "--density", "0.8", "--temp", "1.0", "--dt", "0.005",
+        [md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--cells", "3", "--density", "0.8", "--temp", "1.0", "--dt", "0.005",
          "--equil", "200", "--steps", "0", "--seed", "42", "--dump-state", init_state],
         capture_output=True, text=True, check=True,
     )
@@ -576,7 +576,7 @@ def main():
         n_atoms = 4 * (cells ** 3)
         st_path = os.path.join(WORKDIR, f"init_{n_atoms}.state")
         subprocess.run(
-            [md_sim, "--cells", str(cells), "--density", "0.8", "--temp", "1.0", "--dt", "0.005",
+            [md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--cells", str(cells), "--density", "0.8", "--temp", "1.0", "--dt", "0.005",
              "--equil", "100", "--steps", "0", "--seed", "42", "--dump-state", st_path],
             capture_output=True, text=True, check=True,
         )
@@ -584,7 +584,7 @@ def main():
         steps_bench = 1000
         ta = run_rattle(md_sim, st_path, steps=steps_bench, print_every=steps_bench, nlist=False)["wall_s"] * 1000.0
         rn = subprocess.run(
-            [md_sim, "--load-state", st_path, "--equil", "0", "--steps", str(steps_bench),
+            [md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", st_path, "--equil", "0", "--steps", str(steps_bench),
              "--print-every", str(steps_bench)], capture_output=True, text=True, check=True).stdout
         tn = float(re.search(r"wall_s=([0-9.eE+-]+)", rn).group(1)) * 1000.0
         nl_info = re.search(r"rebuilds=(\d+).*cells_per_side=(\d+)", rn)

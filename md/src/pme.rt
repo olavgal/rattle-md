@@ -35,6 +35,9 @@ const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390;
 /// Default real-space Ewald relative tolerance (`erfc(alpha * rc) = 1e-5`, which agrees with GROMACS).
 pub const DEFAULT_PME_RTOL: f64 = 1.0e-5;
 
+/// Default maximum distance in nm between PME grid points for water (GROMACS `fourierspacing = 0.12`).
+pub const DEFAULT_FOURIER_SPACING_NM: f64 = 0.12;
+
 /// Parameters for SPME electrostatics with the order-4 B-spline.
 #[derive(Clone, Copy)]
 pub struct PmeParams {
@@ -64,6 +67,20 @@ impl PmeParams {
         let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
         let alpha = solve_alpha_from_rtol(cutoff, tol);
         let raw_k = (alpha * box_len / 0.42).ceil() as usize;
+        let k = next_smooth_even(if raw_k < 8 { 8 } else { raw_k });
+        PmeParams {
+            alpha,
+            grid_n: k,
+            coulomb_const,
+        }
+    }
+
+    /// This method selects `alpha` from `erfc(alpha * cutoff) = rtol` as `auto` does. The grid count `K` is the
+    /// smallest 5-smooth multiple of 2 with `L / K <= spacing`, as GROMACS `fourierspacing` (`K >= 8`).
+    pub fn auto_spacing(box_len: f64, cutoff: f64, rtol: f64, coulomb_const: f64, spacing: f64) -> PmeParams {
+        let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
+        let alpha = solve_alpha_from_rtol(cutoff, tol);
+        let raw_k = (box_len / spacing).ceil() as usize;
         let k = next_smooth_even(if raw_k < 8 { 8 } else { raw_k });
         PmeParams {
             alpha,

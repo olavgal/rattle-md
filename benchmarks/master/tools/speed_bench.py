@@ -82,14 +82,14 @@ def water(bench):
 # ----------------------------------------------------------------------------- engines (return us per step)
 def rattle(bench, engine, threads, cpus):
     n = STEPS["rattle"][bench]
-    out = run([CFG["md_sim"], "--load-state", state(bench), *water(bench), "--equil", "0", "--steps", str(n),
+    out = run([CFG["md_sim"], "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state(bench), *water(bench), "--equil", "0", "--steps", str(n),
                "--print-every", str(n), "--engine", engine, "--threads", str(threads)], cpus)
     return 1e6 * float(re.search(r"wall_s=([0-9.eE+-]+)", out).group(1)) / n
 
 
 def rattle_gpu(bench, cpus):
     n = STEPS["rattle-gpu"][bench]
-    out = run([CFG["md_gpu"], "--spv-dir", CFG["spv"], "--load-state", state(bench), *water(bench), "--equil", "0",
+    out = run([CFG["md_gpu"], "--comm-every", "0", "--spv-dir", CFG["spv"], "--load-state", state(bench), *water(bench), "--equil", "0",
                "--steps", str(n), "--print-every", str(n)], cpus)
     return 1e6 * float(re.search(r"wall_s=([0-9.eE+-]+)", out).group(1)) / n
 

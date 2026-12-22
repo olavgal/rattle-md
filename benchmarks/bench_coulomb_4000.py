@@ -55,7 +55,7 @@ def bench_rattle_coulomb(md_sim, state_path, engine, steps, extra_args=None, rep
     de = 0.0
     for _ in range(reps):
         cmd = [
-            md_sim, "--load-state", state_path, "--equil", "0", "--steps", str(steps),
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state_path, "--equil", "0", "--steps", str(steps),
             "--print-every", str(steps), "--engine", engine,
             "--pme-grid", str(PME_GRID), "--pme-alpha", f"{PME_ALPHA:.12f}",
         ] + (extra_args or [])
@@ -287,7 +287,7 @@ def main():
     if not os.path.exists(st_path):
         print("\nEquilibrating 4,000-atom charged LJ molten salt (q=+/-1.0, rho*=0.7, T*=2.0)...")
         subprocess.run([
-            md_sim, "--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.005",
             "--charge", "1.0", "--pme-grid", str(PME_GRID), "--pme-alpha", f"{PME_ALPHA:.12f}",
             "--equil", "200", "--steps", "0", "--seed", "42", "--dump-state", st_path,
         ], capture_output=True, text=True, check=True)

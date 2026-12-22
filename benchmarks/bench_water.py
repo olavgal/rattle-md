@@ -134,7 +134,7 @@ def bench_rattle_water(md_sim, state_path, model, engine, steps, pme_grid, extra
     last_out = ""
     for _ in range(reps):
         cmd = [
-            md_sim, "--load-state", state_path, "--water", model,
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--load-state", state_path, "--water", model,
             "--equil", "0", "--steps", str(steps), "--print-every", str(steps),
             "--engine", engine, "--pme-grid", str(pme_grid),
         ] + (extra_args or [])
@@ -602,7 +602,7 @@ def run_benchmark_case(md_sim, model: str, n_side: int, equil_steps: int, prod_s
     print(f"Equilibrating {n_mol} {model} waters ({equil_steps} NVT steps at 300 K)...")
     t_eq = time.perf_counter()
     eq_res = subprocess.run(
-        [md_sim, "--water", model, "--molecules-side", str(n_side),
+        [md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--water", model, "--molecules-side", str(n_side), "--cutoff", "0.9",
          "--equil", str(equil_steps), "--tau", "0.02", "--steps", "0",
          "--print-every", str(max(1, equil_steps // 2)),
          "--pme-grid", str(pme_grid), "--dump-state", state_path],
@@ -686,7 +686,7 @@ def compare_all_water_models(md_sim):
         equil = 400 if spec["rigid"] else 800
         steps = 500
         res = b4k.pinned_run([
-            md_sim, "--water", model, "--molecules-side", "8",
+            md_sim, "--comm-every", "0", "--engine", "nlist", "--threads", "1", "--water", model, "--molecules-side", "8", "--cutoff", "0.9",
             "--equil", str(equil), "--tau", "0.02", "--steps", str(steps),
             "--print-every", str(steps), "--engine", "cluster-f32", "--pme-grid", "24",
         ])
