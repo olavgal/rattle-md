@@ -42,6 +42,7 @@ struct Config {
     gpu_index: Option<usize>,
     validate: bool,
     profile: bool,
+    profile_split: bool,
     state_charges: bool,
     comm_every: usize,
 }
@@ -81,6 +82,7 @@ impl Config {
             gpu_index: None,
             validate: false,
             profile: false,
+            profile_split: false,
             state_charges: false,
             comm_every: 100,
         }
@@ -157,6 +159,12 @@ fn parse_args() -> Result<Config, String> {
         }
         if flag == "--profile" {
             cfg.profile = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--profile-split" {
+            cfg.profile = true;
+            cfg.profile_split = true;
             i += 1;
             continue;
         }
@@ -446,7 +454,7 @@ fn main() {
     print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm());
     let e0 = m0.total_energy;
     if cfg.profile {
-        gpu.enable_profiling().unwrap_or_else(|e| {
+        gpu.enable_profiling(cfg.profile_split).unwrap_or_else(|e| {
             eprintln!("GPU profile failed: {e}");
             std::process::exit(1);
         });
@@ -567,4 +575,9 @@ fn print_profile(
     }
     println!("# {:<36} {gpu_us:>10.2}", "sum of the GPU parts");
     println!("# {:<36} {wall_us:>10.2}", "wall time per step (with host)");
+    println!(
+        "# {:<36} {:>10.2}",
+        "host and gaps (wall minus GPU)",
+        wall_us - gpu_us
+    );
 }

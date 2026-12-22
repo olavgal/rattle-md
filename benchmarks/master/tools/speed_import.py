@@ -32,6 +32,11 @@ def main():
                 m[kind].setdefault(r["row"], {})[r["bench"]] = r["us_per_step"]  # the last result counts
             else:
                 m[kind].setdefault(r["row"], {}).setdefault(r["bench"], {})[str(r["threads"])] = r["us_per_step"]
+            if "note" in r:
+                m.setdefault("row_notes", {})[r["row"]] = {"note": r["note"]}
+            if "paired_f32_us_per_step" in r:
+                m["row_notes"][r["row"]].setdefault("paired_f32", {}).setdefault(r["bench"], {})[str(r["threads"])] = \
+                    r["paired_f32_us_per_step"]
             if "platform" in r and r["row"].startswith("OpenMM GPU"):
                 m["platform"]["OpenMM GPU"] = r["platform"]
     for f in sorted(glob.glob(os.path.join(HERE, "machines", "*.json"))):

@@ -21,7 +21,6 @@
   "OpenMM GPU single": "fails: GPU job time-outs (OpenCL, xe driver)",
   "OpenMM GPU mixed": "fails: GPU job time-outs (OpenCL, xe driver)",
   "OpenMM GPU double": "fails: GPU job time-outs (OpenCL, xe driver)",
-  "HOOMD-blue GPU": "no Intel GPU support",
-  "rattle cluster-f32 mixed": "other test: see the --precision mixed table"
+  "HOOMD-blue GPU": "no Intel GPU support"
  }
 }

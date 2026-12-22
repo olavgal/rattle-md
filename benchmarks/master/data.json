@@ -12728,6 +12728,20 @@
       "spcfw": {
        "1": 65667.1
       }
+     },
+     "rattle cluster-f32 mixed": {
+      "lj": {
+       "1": 295.75,
+       "4": 110.74
+      },
+      "spce": {
+       "1": 1503.92,
+       "4": 496.75
+      },
+      "spcfw": {
+       "1": 1328.0,
+       "4": 396.86
+      }
      }
     },
     "gpu_rows": {
@@ -12760,8 +12774,15 @@
     "platform": {
      "OpenMM GPU": "CUDA"
     },
-    "failed_rows": {
-     "rattle cluster-f32 mixed": "other test: see the --precision mixed table"
+    "row_notes": {
+     "rattle cluster-f32 mixed": {
+      "note": "measured on 2026-12-22 (commit 5669120), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
+      "paired_f32": {
+       "spcfw": {
+        "4": 389.8
+       }
+      }
+     }
     }
    },
    "258V": {
@@ -12887,6 +12908,20 @@
       "spcfw": {
        "1": 67149.8
       }
+     },
+     "rattle cluster-f32 mixed": {
+      "lj": {
+       "1": 287.6,
+       "4": 122.05
+      },
+      "spce": {
+       "1": 1369.91,
+       "4": 533.65
+      },
+      "spcfw": {
+       "1": 1252.99,
+       "4": 433.35
+      }
      }
     },
     "gpu_rows": {
@@ -12897,12 +12932,21 @@
      }
     },
     "platform": {},
+    "row_notes": {
+     "rattle cluster-f32 mixed": {
+      "note": "measured on 2026-12-22 (commit 5669120), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
+      "paired_f32": {
+       "spcfw": {
+        "4": 428.47
+       }
+      }
+     }
+    },
     "failed_rows": {
      "OpenMM GPU single": "fails: GPU job time-outs (OpenCL, xe driver)",
      "OpenMM GPU mixed": "fails: GPU job time-outs (OpenCL, xe driver)",
      "OpenMM GPU double": "fails: GPU job time-outs (OpenCL, xe driver)",
-     "HOOMD-blue GPU": "no Intel GPU support",
-     "rattle cluster-f32 mixed": "other test: see the --precision mixed table"
+     "HOOMD-blue GPU": "no Intel GPU support"
     }
    },
    "275HX": {
@@ -13028,6 +13072,20 @@
       "spcfw": {
        "1": 60801.7
       }
+     },
+     "rattle cluster-f32 mixed": {
+      "lj": {
+       "1": 271.23,
+       "4": 96.81
+      },
+      "spce": {
+       "1": 1301.38,
+       "4": 440.46
+      },
+      "spcfw": {
+       "1": 1147.81,
+       "4": 352.31
+      }
      }
     },
     "gpu_rows": {
@@ -13059,6 +13117,16 @@
     },
     "platform": {
      "OpenMM GPU": "CUDA"
+    },
+    "row_notes": {
+     "rattle cluster-f32 mixed": {
+      "note": "measured on 2026-12-22 (commit 5669120), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
+      "paired_f32": {
+       "spcfw": {
+        "4": 351.25
+       }
+      }
+     }
     }
    },
    "285": {
@@ -15208,21 +15276,240 @@
     },
     "drift": {}
    },
+   "275HX": {
+    "cpu": "Core Ultra 9 275HX",
+    "gpu": "RTX 5090 Laptop GPU",
+    "driver": "620.85.02",
+    "cuda": "13.5",
+    "speed": {
+     "rattle-vulkan": {
+      "lj_1x": 14.47,
+      "spce_1x": 72.97,
+      "spcfw_1x": 49.59,
+      "lj_2x": 42.83,
+      "lj_3x": 120.57,
+      "spce_2x": 230.22,
+      "spce_3x": 628.16
+     },
+     "gromacs-vv": {
+      "lj_1x": 90.15,
+      "spce_1x": 303.89,
+      "spcfw_1x": 109.42,
+      "lj_2x": 398.92,
+      "lj_3x": 814.55,
+      "spce_2x": 704.03,
+      "spce_3x": 1553.76
+     },
+     "gromacs-lf": {
+      "lj_1x": 30.23,
+      "spce_1x": 48.75,
+      "spcfw_1x": 41.36,
+      "lj_2x": 118.61,
+      "lj_3x": 360.17,
+      "spce_2x": 237.46,
+      "spce_3x": 956.99
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_1x": 87.3,
+      "spce_1x": 241.17,
+      "spcfw_1x": 154.97,
+      "lj_2x": 941.62,
+      "lj_3x": 4177.1,
+      "spce_2x": 2772.12,
+      "spce_3x": 7604.63
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": 52.29,
+      "spce_1x": 163.97,
+      "spcfw_1x": 98.16,
+      "lj_2x": 656.26,
+      "lj_3x": 3392.2,
+      "spce_2x": 1052.04,
+      "spce_3x": 1548.01
+     },
+     "openmm-single": {
+      "lj_1x": 50.88,
+      "spce_1x": 68.01,
+      "spcfw_1x": 54.85,
+      "lj_2x": 99.06,
+      "lj_3x": 305.52,
+      "spce_2x": 143.15,
+      "spce_3x": 380.53
+     },
+     "openmm-mixed": {
+      "lj_1x": 54.05,
+      "spce_1x": 69.16,
+      "spcfw_1x": 53.15,
+      "lj_2x": 103.21,
+      "lj_3x": 312.08,
+      "spce_2x": 312.64,
+      "spce_3x": 419.68
+     },
+     "lammps-kokkos": {
+      "lj_1x": 248.72,
+      "spce_1x": 2119.69,
+      "spcfw_1x": 2023.2,
+      "lj_2x": 622.72,
+      "lj_3x": 1110.98,
+      "spce_2x": 4477.23,
+      "spce_3x": 8557.4
+     },
+     "lammps-gpu": {
+      "lj_1x": 200.46,
+      "spce_1x": 6037.66,
+      "spcfw_1x": 3572.75,
+      "lj_2x": 1522.25,
+      "lj_3x": 2774.45,
+      "spce_2x": 30796.53,
+      "spce_3x": 84382.0
+     }
+    },
+    "memory": {
+     "rattle-vulkan": {
+      "spce_1x": [
+       86.0,
+       18.0
+      ],
+      "spce_2x": [
+       97.4,
+       40.0
+      ],
+      "spce_3x": [
+       126.9,
+       100.0
+      ]
+     },
+     "gromacs-vv": {
+      "spce_1x": [
+       242.3,
+       272.0
+      ],
+      "spce_2x": [
+       253.6,
+       282.0
+      ],
+      "spce_3x": [
+       281.9,
+       312.0
+      ]
+     },
+     "gromacs-lf": {
+      "spce_1x": [
+       243.4,
+       276.0
+      ],
+      "spce_2x": [
+       253.5,
+       286.0
+      ],
+      "spce_3x": [
+       286.1,
+       318.0
+      ]
+     },
+     "openmm-single": {
+      "spce_1x": [
+       536.6,
+       468.0
+      ],
+      "spce_2x": [
+       527.4,
+       290.0
+      ],
+      "spce_3x": [
+       544.4,
+       312.0
+      ]
+     },
+     "openmm-mixed": {
+      "spce_1x": [
+       540.9,
+       290.0
+      ],
+      "spce_2x": [
+       525.2,
+       280.0
+      ],
+      "spce_3x": [
+       547.3,
+       478.0
+      ]
+     },
+     "lammps-kokkos": {
+      "spce_1x": [
+       379.9,
+       348.0
+      ],
+      "spce_2x": [
+       429.7,
+       480.0
+      ],
+      "spce_3x": [
+       508.5,
+       716.0
+      ]
+     },
+     "lammps-gpu": {
+      "spce_1x": [
+       207.9,
+       280.0
+      ],
+      "spce_2x": [
+       285.5,
+       430.0
+      ],
+      "spce_3x": [
+       478.2,
+       824.0
+      ]
+     }
+    },
+    "notes": {
+     "gromacs-vv": {
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm",
+      "spce_3x": "nstlist 100, rlist 1.083 nm"
+     },
+     "gromacs-lf": {
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm",
+      "spce_3x": "nstlist 100, rlist 1.083 nm"
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm",
+      "spce_2x": "nstlist 10, rlist 1.050 nm",
+      "spce_3x": "nstlist 10, rlist 1.050 nm"
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm",
+      "spce_2x": "nstlist 10, rlist 1.050 nm",
+      "spce_3x": "nstlist 10, rlist 1.050 nm"
+     }
+    },
+    "drift": {}
+   },
    "285": {
     "cpu": "Core Ultra 9 285",
     "gpu": "RTX 5070",
     "driver": "580.196.07",
     "cuda": "13.0",
     "speed": {
-     "rattle-vulkan": {
-      "lj_2x": 44.14,
-      "lj_1x": 17.95,
-      "spce_1x": 80.03,
-      "spcfw_1x": 54.47,
-      "lj_3x": 110.97,
-      "spce_2x": 243.58,
-      "spce_3x": 719.07
-     },
      "gromacs-vv": {
       "lj_2x": 221.69,
       "lj_1x": 56.78,
@@ -15294,6 +15581,15 @@
       "lj_3x": 1379.91,
       "spce_2x": 4092.53,
       "spce_3x": 12033.07
+     },
+     "rattle-vulkan": {
+      "lj_1x": 18.07,
+      "spce_1x": 78.31,
+      "spcfw_1x": 54.53,
+      "lj_2x": 44.71,
+      "lj_3x": 111.62,
+      "spce_2x": 231.21,
+      "spce_3x": 686.3
      }
     },
     "memory": {
@@ -15501,6 +15797,1185 @@
     0.2,
     1.9,
     0.0
+   ]
+  }
+ },
+ "gpu_profile": {
+  "note": "md_gpu --profile-split: a Vulkan timestamp after each pass, and a barrier between the passes that otherwise operate at the same time (these barriers add about 4 us each). Mean over 1000 steps; the pair-list parts are the time of the rebuilds (each 10 steps) divided by the steps. 'Host and gaps': wall time minus the sum of the GPU parts. SPC/E 2 fs and SPC/Fw 0.5 fs, cut-off 0.9 nm, PME grid 32/64/96 for 1x/2x/3x boxes; LJ 4000 and 108000 atoms. One host thread (CPU 0).",
+  "groups": [
+   "Pair forces",
+   "Pair list",
+   "Water pack and PME spread",
+   "FFT",
+   "PME gather",
+   "Bonds and exclusions",
+   "Integration and SETTLE",
+   "Host and gaps"
+  ],
+  "variants": {
+   "v0": "before (5669120)",
+   "v1": "v0 + f32 SETTLE, and one pass for the half step, the drift and SETTLE",
+   "v2": "v1 + spread sequence: the same site of adjacent molecules",
+   "v3": "v2 + water pair list: cut-off + 2 d_OH + 0.005 nm (was cut-off + 0.25 nm)",
+   "v4p1": "v3 + pair forces in parts at the same time as the FFT passes, 1 part",
+   "v4p2": "v4 with 2 parts",
+   "v4p4": "v4 with 4 parts",
+   "f": "this commit: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"
+  },
+  "machines": {
+   "285": {
+    "gpu": "RTX 5070 (12 GB), NVIDIA driver 580.196.07",
+    "host": "Core Ultra 9 285, one host thread on CPU 0",
+    "before": "commit 5669120 and the profile code of this commit (md_gpu --profile-split)",
+    "after": "this commit",
+    "split": {
+     "before": {
+      "lj_3x": {
+       "parts": {
+        "kick + drift": 5.17,
+        "position sync": 5.16,
+        "pair forces": 51.17,
+        "cell list": 1.84,
+        "cell sort": 0.81,
+        "neighbor list build": 44.18,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 51.17,
+        "Pair list": 46.83,
+        "Water pack and PME spread": 5.16,
+        "FFT": 0.0,
+        "PME gather": 0.0,
+        "Bonds and exclusions": 0.0,
+        "Integration and SETTLE": 5.17,
+        "Host and gaps": 3.47
+       },
+       "gpu_us": 108.33,
+       "wall_us": 111.8,
+       "atoms": 108000
+      },
+      "spce_1x": {
+       "parts": {
+        "kick + drift": 2.45,
+        "SETTLE positions": 14.72,
+        "water pack": 3.68,
+        "PME spread": 8.18,
+        "pair forces": 18.45,
+        "FFT pass 0": 4.07,
+        "bonds and exclusions": 4.13,
+        "FFT pass 1": 4.07,
+        "FFT pass 2": 6.16,
+        "FFT pass 3": 4.11,
+        "FFT pass 4": 4.09,
+        "PME gather": 4.53,
+        "SETTLE velocities": 11.35,
+        "cell list": 1.22,
+        "cell sort": 0.41,
+        "neighbor list build": 1.7
+       },
+       "groups": {
+        "Pair forces": 18.45,
+        "Pair list": 3.33,
+        "Water pack and PME spread": 11.86,
+        "FFT": 22.5,
+        "PME gather": 4.53,
+        "Bonds and exclusions": 4.13,
+        "Integration and SETTLE": 28.52,
+        "Host and gaps": 1.39
+       },
+       "gpu_us": 93.31,
+       "wall_us": 94.7,
+       "atoms": 3000
+      },
+      "spce_2x": {
+       "parts": {
+        "kick + drift": 4.08,
+        "SETTLE positions": 26.6,
+        "water pack": 3.68,
+        "PME spread": 30.53,
+        "pair forces": 92.05,
+        "FFT pass 0": 10.22,
+        "bonds and exclusions": 4.11,
+        "FFT pass 1": 8.01,
+        "FFT pass 2": 10.89,
+        "FFT pass 3": 8.18,
+        "FFT pass 4": 10.21,
+        "PME gather": 13.05,
+        "SETTLE velocities": 18.6,
+        "cell list": 1.43,
+        "cell sort": 0.41,
+        "neighbor list build": 19.19
+       },
+       "groups": {
+        "Pair forces": 92.05,
+        "Pair list": 21.03,
+        "Water pack and PME spread": 34.21,
+        "FFT": 47.51,
+        "PME gather": 13.05,
+        "Bonds and exclusions": 4.11,
+        "Integration and SETTLE": 49.28,
+        "Host and gaps": 4.92
+       },
+       "gpu_us": 261.22,
+       "wall_us": 266.15,
+       "atoms": 24000
+      },
+      "spce_3x": {
+       "parts": {
+        "kick + drift": 6.12,
+        "SETTLE positions": 61.4,
+        "water pack": 5.5,
+        "PME spread": 98.41,
+        "pair forces": 292.23,
+        "FFT pass 0": 26.59,
+        "bonds and exclusions": 8.19,
+        "FFT pass 1": 16.4,
+        "FFT pass 2": 30.75,
+        "FFT pass 3": 16.37,
+        "FFT pass 4": 23.02,
+        "PME gather": 40.9,
+        "SETTLE velocities": 44.46,
+        "cell list": 1.9,
+        "cell sort": 0.61,
+        "neighbor list build": 53.45
+       },
+       "groups": {
+        "Pair forces": 292.23,
+        "Pair list": 55.96,
+        "Water pack and PME spread": 103.91,
+        "FFT": 113.13,
+        "PME gather": 40.9,
+        "Bonds and exclusions": 8.19,
+        "Integration and SETTLE": 111.98,
+        "Host and gaps": 5.43
+       },
+       "gpu_us": 726.32,
+       "wall_us": 731.75,
+       "atoms": 81000
+      },
+      "spcfw_1x": {
+       "parts": {
+        "kick + drift": 2.33,
+        "water pack": 2.19,
+        "PME spread": 8.19,
+        "pair forces": 18.0,
+        "FFT pass 0": 4.06,
+        "bonds and exclusions": 4.12,
+        "FFT pass 1": 4.07,
+        "FFT pass 2": 6.14,
+        "FFT pass 3": 4.1,
+        "FFT pass 4": 4.09,
+        "PME gather": 4.43,
+        "cell list": 1.23,
+        "cell sort": 0.41,
+        "neighbor list build": 1.68,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 18.0,
+        "Pair list": 3.32,
+        "Water pack and PME spread": 10.38,
+        "FFT": 22.46,
+        "PME gather": 4.43,
+        "Bonds and exclusions": 4.12,
+        "Integration and SETTLE": 2.33,
+        "Host and gaps": 1.2
+       },
+       "gpu_us": 65.05,
+       "wall_us": 66.24,
+       "atoms": 3000
+      },
+      "spcfw_2x": {
+       "parts": {
+        "kick + drift": 3.12,
+        "water pack": 3.68,
+        "PME spread": 30.38,
+        "pair forces": 90.86,
+        "FFT pass 0": 10.21,
+        "bonds and exclusions": 4.1,
+        "FFT pass 1": 6.56,
+        "FFT pass 2": 10.35,
+        "FFT pass 3": 8.17,
+        "FFT pass 4": 9.67,
+        "PME gather": 12.34,
+        "cell list": 1.43,
+        "cell sort": 0.41,
+        "neighbor list build": 19.32,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 90.86,
+        "Pair list": 21.16,
+        "Water pack and PME spread": 34.06,
+        "FFT": 44.96,
+        "PME gather": 12.34,
+        "Bonds and exclusions": 4.1,
+        "Integration and SETTLE": 3.12,
+        "Host and gaps": 2.26
+       },
+       "gpu_us": 210.6,
+       "wall_us": 212.85,
+       "atoms": 24000
+      },
+      "spcfw_3x": {
+       "parts": {
+        "kick + drift": 5.08,
+        "water pack": 4.72,
+        "PME spread": 98.03,
+        "pair forces": 290.28,
+        "FFT pass 0": 24.62,
+        "bonds and exclusions": 6.27,
+        "FFT pass 1": 14.68,
+        "FFT pass 2": 29.91,
+        "FFT pass 3": 15.24,
+        "FFT pass 4": 22.66,
+        "PME gather": 38.93,
+        "cell list": 1.85,
+        "cell sort": 0.61,
+        "neighbor list build": 53.2,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 290.28,
+        "Pair list": 55.66,
+        "Water pack and PME spread": 102.75,
+        "FFT": 107.11,
+        "PME gather": 38.93,
+        "Bonds and exclusions": 6.27,
+        "Integration and SETTLE": 5.08,
+        "Host and gaps": 4.81
+       },
+       "gpu_us": 606.08,
+       "wall_us": 610.89,
+       "atoms": 81000
+      }
+     },
+     "after": {
+      "lj_1x": {
+       "parts": {
+        "kick + drift": 2.25,
+        "position sync": 1.9,
+        "pair forces": 9.99,
+        "cell list": 1.43,
+        "cell sort": 0.41,
+        "neighbor list build": 3.32,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 9.99,
+        "Pair list": 5.16,
+        "Water pack and PME spread": 1.9,
+        "FFT": 0.0,
+        "PME gather": 0.0,
+        "Bonds and exclusions": 0.0,
+        "Integration and SETTLE": 2.25,
+        "Host and gaps": 0.53
+       },
+       "gpu_us": 19.3,
+       "wall_us": 19.84,
+       "atoms": 4000
+      },
+      "lj_3x": {
+       "parts": {
+        "kick + drift": 5.91,
+        "position sync": 5.47,
+        "pair forces": 51.22,
+        "cell list": 1.85,
+        "cell sort": 0.81,
+        "neighbor list build": 44.29,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 51.22,
+        "Pair list": 46.95,
+        "Water pack and PME spread": 5.47,
+        "FFT": 0.0,
+        "PME gather": 0.0,
+        "Bonds and exclusions": 0.0,
+        "Integration and SETTLE": 5.91,
+        "Host and gaps": 3.8
+       },
+       "gpu_us": 109.54,
+       "wall_us": 113.34,
+       "atoms": 108000
+      },
+      "spce_1x": {
+       "parts": {
+        "kick + drift": 2.42,
+        "SETTLE positions": 14.67,
+        "water pack": 3.68,
+        "PME spread": 8.18,
+        "pair forces": 16.42,
+        "FFT pass 0": 4.08,
+        "bonds and exclusions": 4.13,
+        "FFT pass 1": 4.07,
+        "FFT pass 2": 6.15,
+        "FFT pass 3": 4.1,
+        "FFT pass 4": 4.09,
+        "PME gather": 4.48,
+        "SETTLE velocities": 11.33,
+        "cell list": 1.22,
+        "cell sort": 0.41,
+        "neighbor list build": 1.64
+       },
+       "groups": {
+        "Pair forces": 16.42,
+        "Pair list": 3.27,
+        "Water pack and PME spread": 11.86,
+        "FFT": 22.49,
+        "PME gather": 4.48,
+        "Bonds and exclusions": 4.13,
+        "Integration and SETTLE": 28.42,
+        "Host and gaps": 1.41
+       },
+       "gpu_us": 91.07,
+       "wall_us": 92.48,
+       "atoms": 3000
+      },
+      "spce_2x": {
+       "parts": {
+        "kick + drift": 4.08,
+        "SETTLE positions": 26.61,
+        "water pack": 3.68,
+        "PME spread": 30.51,
+        "pair forces": 84.07,
+        "FFT pass 0": 10.22,
+        "bonds and exclusions": 4.09,
+        "FFT pass 1": 8.12,
+        "FFT pass 2": 10.85,
+        "FFT pass 3": 8.18,
+        "FFT pass 4": 10.23,
+        "PME gather": 12.97,
+        "SETTLE velocities": 18.63,
+        "cell list": 1.43,
+        "cell sort": 0.41,
+        "neighbor list build": 12.61
+       },
+       "groups": {
+        "Pair forces": 84.07,
+        "Pair list": 14.45,
+        "Water pack and PME spread": 34.19,
+        "FFT": 47.6,
+        "PME gather": 12.97,
+        "Bonds and exclusions": 4.09,
+        "Integration and SETTLE": 49.32,
+        "Host and gaps": 1.81
+       },
+       "gpu_us": 246.7,
+       "wall_us": 248.5,
+       "atoms": 24000
+      },
+      "spce_3x": {
+       "parts": {
+        "kick + drift": 6.13,
+        "SETTLE positions": 61.41,
+        "water pack": 5.51,
+        "PME spread": 98.1,
+        "pair forces": 263.67,
+        "FFT pass 0": 26.62,
+        "bonds and exclusions": 8.19,
+        "FFT pass 1": 16.39,
+        "FFT pass 2": 30.01,
+        "FFT pass 3": 16.39,
+        "FFT pass 4": 23.0,
+        "PME gather": 40.78,
+        "SETTLE velocities": 44.3,
+        "cell list": 1.91,
+        "cell sort": 0.61,
+        "neighbor list build": 49.69
+       },
+       "groups": {
+        "Pair forces": 263.67,
+        "Pair list": 52.21,
+        "Water pack and PME spread": 103.61,
+        "FFT": 112.41,
+        "PME gather": 40.78,
+        "Bonds and exclusions": 8.19,
+        "Integration and SETTLE": 111.84,
+        "Host and gaps": 5.12
+       },
+       "gpu_us": 692.72,
+       "wall_us": 697.84,
+       "atoms": 81000
+      },
+      "spcfw_1x": {
+       "parts": {
+        "kick + drift": 2.3,
+        "water pack": 2.18,
+        "PME spread": 8.18,
+        "pair forces": 18.17,
+        "FFT pass 0": 4.07,
+        "bonds and exclusions": 4.12,
+        "FFT pass 1": 4.07,
+        "FFT pass 2": 6.14,
+        "FFT pass 3": 4.1,
+        "FFT pass 4": 4.09,
+        "PME gather": 4.41,
+        "cell list": 1.23,
+        "cell sort": 0.41,
+        "neighbor list build": 1.67,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 18.17,
+        "Pair list": 3.31,
+        "Water pack and PME spread": 10.36,
+        "FFT": 22.47,
+        "PME gather": 4.41,
+        "Bonds and exclusions": 4.12,
+        "Integration and SETTLE": 2.3,
+        "Host and gaps": 1.15
+       },
+       "gpu_us": 65.12,
+       "wall_us": 66.27,
+       "atoms": 3000
+      },
+      "spcfw_2x": {
+       "parts": {
+        "kick + drift": 4.07,
+        "water pack": 3.68,
+        "PME spread": 30.46,
+        "pair forces": 91.01,
+        "FFT pass 0": 10.21,
+        "bonds and exclusions": 4.09,
+        "FFT pass 1": 6.58,
+        "FFT pass 2": 10.34,
+        "FFT pass 3": 8.17,
+        "FFT pass 4": 9.89,
+        "PME gather": 12.33,
+        "cell list": 1.43,
+        "cell sort": 0.41,
+        "neighbor list build": 19.3,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 91.01,
+        "Pair list": 21.14,
+        "Water pack and PME spread": 34.14,
+        "FFT": 45.19,
+        "PME gather": 12.33,
+        "Bonds and exclusions": 4.09,
+        "Integration and SETTLE": 4.07,
+        "Host and gaps": 2.03
+       },
+       "gpu_us": 211.99,
+       "wall_us": 214.02,
+       "atoms": 24000
+      },
+      "spcfw_3x": {
+       "parts": {
+        "kick + drift": 6.12,
+        "water pack": 5.43,
+        "PME spread": 98.25,
+        "pair forces": 291.23,
+        "FFT pass 0": 25.21,
+        "bonds and exclusions": 6.26,
+        "FFT pass 1": 14.75,
+        "FFT pass 2": 29.42,
+        "FFT pass 3": 15.34,
+        "FFT pass 4": 22.74,
+        "PME gather": 38.89,
+        "cell list": 1.85,
+        "cell sort": 0.61,
+        "neighbor list build": 53.34,
+        "final half kick": 0.0
+       },
+       "groups": {
+        "Pair forces": 291.23,
+        "Pair list": 55.8,
+        "Water pack and PME spread": 103.68,
+        "FFT": 107.46,
+        "PME gather": 38.89,
+        "Bonds and exclusions": 6.26,
+        "Integration and SETTLE": 6.12,
+        "Host and gaps": 5.13
+       },
+       "gpu_us": 609.44,
+       "wall_us": 614.57,
+       "atoms": 81000
+      }
+     }
+    },
+    "ab": {
+     "spce_1x": {
+      "v0": {
+       "gpu_us": 81.82,
+       "wall_us": 83.02
+      },
+      "v1": {
+       "gpu_us": 60.97,
+       "wall_us": 62.14
+      },
+      "v2": {
+       "gpu_us": 60.95,
+       "wall_us": 62.07
+      },
+      "v3": {
+       "gpu_us": 58.87,
+       "wall_us": 59.99
+      },
+      "v4p4": {
+       "gpu_us": 86.2,
+       "wall_us": 87.64
+      }
+     },
+     "spce_3x": {
+      "v0": {
+       "gpu_us": 711.28,
+       "wall_us": 716.18
+      },
+      "v1": {
+       "gpu_us": 614.84,
+       "wall_us": 619.95
+      },
+      "v2": {
+       "gpu_us": 623.3,
+       "wall_us": 628.11
+      },
+      "v3": {
+       "gpu_us": 590.3,
+       "wall_us": 595.1
+      },
+      "v4p4": {
+       "gpu_us": 617.12,
+       "wall_us": 622.06
+      }
+     },
+     "spcfw_1x": {
+      "v0": {
+       "gpu_us": 54.89,
+       "wall_us": 55.91
+      },
+      "v1": {
+       "gpu_us": 54.75,
+       "wall_us": 55.82
+      },
+      "v2": {
+       "gpu_us": 54.76,
+       "wall_us": 55.87
+      },
+      "v3": {
+       "gpu_us": 54.81,
+       "wall_us": 55.81
+      },
+      "v4p4": {
+       "gpu_us": 80.55,
+       "wall_us": 82.03
+      }
+     },
+     "spcfw_3x": {
+      "v0": {
+       "gpu_us": 595.75,
+       "wall_us": 598.86
+      },
+      "v1": {
+       "gpu_us": 596.31,
+       "wall_us": 601.33
+      },
+      "v2": {
+       "gpu_us": 604.51,
+       "wall_us": 609.49
+      },
+      "v3": {
+       "gpu_us": 604.52,
+       "wall_us": 609.51
+      },
+      "v4p4": {
+       "gpu_us": 631.93,
+       "wall_us": 636.78
+      }
+     }
+    },
+    "speed_default": {
+     "spce_1x": {
+      "v0": 80.32,
+      "f": 78.28
+     },
+     "spce_2x": {
+      "v0": 243.47,
+      "f": 229.67
+     },
+     "spce_3x": {
+      "v0": 716.11,
+      "f": 680.52
+     },
+     "spcfw_1x": {
+      "v0": 54.48,
+      "f": 54.49
+     },
+     "spcfw_2x": {
+      "v0": 194.74,
+      "f": 194.74
+     },
+     "spcfw_3x": {
+      "v0": 599.43,
+      "f": 599.57
+     },
+     "lj_1x": {
+      "v0": 18.26,
+      "f": 18.16
+     },
+     "lj_3x": {
+      "v0": 111.96,
+      "f": 112.68
+     }
+    },
+    "validate": {
+     "spce": {
+      "v0": {
+       "vir_rel": 1.216e-06,
+       "force_rel_rms": 3.508e-06,
+       "settle_max_doh_nm": 3.675e-07,
+       "settle_max_dhh_nm": 2.409e-07
+      },
+      "v3": {
+       "vir_rel": 1.215e-06,
+       "force_rel_rms": 3.513e-06,
+       "settle_max_doh_nm": 3.103e-07,
+       "settle_max_dhh_nm": 3.928e-07
+      },
+      "v4p4": {
+       "vir_rel": 1.212e-06,
+       "force_rel_rms": 3.51e-06,
+       "settle_max_doh_nm": 3.304e-07,
+       "settle_max_dhh_nm": 4.877e-07
+      },
+      "f": {
+       "vir_rel": 1.211e-06,
+       "force_rel_rms": 3.509e-06,
+       "settle_max_doh_nm": 2.711e-07,
+       "settle_max_dhh_nm": 2.453e-07
+      }
+     },
+     "spcfw": {
+      "v0": {
+       "vir_rel": 7.05e-06,
+       "force_rel_rms": 5.029e-06
+      },
+      "v3": {
+       "vir_rel": 7.056e-06,
+       "force_rel_rms": 5.03e-06
+      },
+      "v4p4": {
+       "vir_rel": 6.999e-06,
+       "force_rel_rms": 5.03e-06
+      },
+      "f": {
+       "vir_rel": 7.029e-06,
+       "force_rel_rms": 5.032e-06
+      }
+     }
+    },
+    "ab_speed_default": {
+     "spce_1x": {
+      "v0": 80.34,
+      "v3": 58.75,
+      "v4p1": 58.71,
+      "v4p2": 66.92,
+      "v4p4": 82.28
+     },
+     "spce_2x": {
+      "v0": 243.44,
+      "v3": 190.69,
+      "v4p1": 190.62,
+      "v4p2": 192.31,
+      "v4p4": 199.94
+     },
+     "spce_3x": {
+      "v0": 716.56,
+      "v3": 591.86,
+      "v4p1": 592.81,
+      "v4p2": 600.29,
+      "v4p4": 618.32
+     },
+     "spcfw_1x": {
+      "v0": 54.51,
+      "v3": 54.47,
+      "v4p1": 54.5,
+      "v4p2": 60.8,
+      "v4p4": 79.2
+     },
+     "spcfw_2x": {
+      "v0": 195.1,
+      "v3": 197.15,
+      "v4p1": 197.2,
+      "v4p2": 198.84,
+      "v4p4": 206.72
+     },
+     "spcfw_3x": {
+      "v0": 598.73,
+      "v3": 607.4,
+      "v4p1": 607.69,
+      "v4p2": 616.15,
+      "v4p4": 634.68
+     }
+    },
+    "drift": {
+     "note": "NVE from the same 1x start state, Etot every 1 ps (SPC/E, 2 fs, 10 ns) or every 1 ps (SPC/Fw, 0.5 fs, 2 ns); drift_fit of tools/gpu_import.py. Units: kJ/mol/ps per atom. v0: commit 5669120. v3: the f32 SETTLE (not in this commit). f: this commit.",
+     "spce_10ns": {
+      "v0": [
+       -1.19e-07,
+       8.7e-08
+      ],
+      "v3": [
+       4.37e-05,
+       1.8e-05
+      ],
+      "f": [
+       4.67e-08,
+       9.9e-08
+      ]
+     },
+     "spcfw_2ns": {
+      "v0": [
+       1.67e-06,
+       1.5e-06
+      ],
+      "v3": [
+       1.17e-07,
+       1.5e-06
+      ]
+     }
+    }
+   }
+  }
+ },
+ "f64_fft": {
+  "note": "rattle cluster-f64 before and after the 4-lane (AVX2) FFT lines in PmeGridF64, and GROMACS double (CPU, -nb cpu -pme cpu), the same machine and start states. MD loop time per step in us, best of 3; the old and new rattle binaries run one after the other. The forces and trajectories of the two rattle builds are bit-identical (300-step runs, 1 and 2 threads, grids 30 to 40).",
+  "machines": {
+   "285": [
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spce",
+     "atoms": 3000,
+     "threads": 1,
+     "us_per_step": 2729.41,
+     "all": [
+      2760.9,
+      2729.41,
+      2741.78
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spce",
+     "atoms": 3000,
+     "threads": 1,
+     "us_per_step": 2350.39,
+     "all": [
+      2350.39,
+      2355.09,
+      2356.98
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spce",
+     "atoms": 3000,
+     "threads": 1,
+     "us_per_step": 2413.95,
+     "all": [
+      2413.95,
+      2427.27,
+      2422.54
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spce",
+     "atoms": 3000,
+     "threads": 4,
+     "us_per_step": 983.76,
+     "all": [
+      983.76,
+      997.41,
+      990.69
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spce",
+     "atoms": 3000,
+     "threads": 4,
+     "us_per_step": 785.92,
+     "all": [
+      789.14,
+      785.92,
+      801.71
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spce",
+     "atoms": 3000,
+     "threads": 4,
+     "us_per_step": 881.83,
+     "all": [
+      891.72,
+      881.83,
+      886.83
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spce",
+     "atoms": 24000,
+     "threads": 1,
+     "us_per_step": 22873.67,
+     "all": [
+      22954.41,
+      22887.62,
+      22873.67
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spce",
+     "atoms": 24000,
+     "threads": 1,
+     "us_per_step": 19670.45,
+     "all": [
+      19670.45,
+      19683.55,
+      19828.09
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spce",
+     "atoms": 24000,
+     "threads": 1,
+     "us_per_step": 18817.38,
+     "all": [
+      18817.38,
+      18848.17,
+      18846.11
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spce",
+     "atoms": 24000,
+     "threads": 4,
+     "us_per_step": 7428.35,
+     "all": [
+      7428.35,
+      7455.76,
+      7434.62
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spce",
+     "atoms": 24000,
+     "threads": 4,
+     "us_per_step": 6412.43,
+     "all": [
+      6432.21,
+      6430.87,
+      6412.43
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spce",
+     "atoms": 24000,
+     "threads": 4,
+     "us_per_step": 5638.21,
+     "all": [
+      5702.78,
+      5698.83,
+      5638.21
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spce",
+     "atoms": 81000,
+     "threads": 1,
+     "us_per_step": 85099.13,
+     "all": [
+      85395.03,
+      85099.13,
+      85312.47
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spce",
+     "atoms": 81000,
+     "threads": 1,
+     "us_per_step": 74526.83,
+     "all": [
+      74834.3,
+      74526.83,
+      74681.97
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spce",
+     "atoms": 81000,
+     "threads": 1,
+     "us_per_step": 65256.8,
+     "all": [
+      65256.8,
+      65553.87,
+      65529.01
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spce",
+     "atoms": 81000,
+     "threads": 4,
+     "us_per_step": 28517.31,
+     "all": [
+      28517.31,
+      28545.01,
+      28600.55
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spce",
+     "atoms": 81000,
+     "threads": 4,
+     "us_per_step": 25428.92,
+     "all": [
+      25449.36,
+      25428.92,
+      25463.12
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spce",
+     "atoms": 81000,
+     "threads": 4,
+     "us_per_step": 19730.53,
+     "all": [
+      19910.13,
+      19746.31,
+      19730.53
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spcfw",
+     "atoms": 3000,
+     "threads": 1,
+     "us_per_step": 2479.64,
+     "all": [
+      2479.64,
+      2479.76,
+      2480.99
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spcfw",
+     "atoms": 3000,
+     "threads": 1,
+     "us_per_step": 2091.73,
+     "all": [
+      2091.73,
+      2170.31,
+      2094.99
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spcfw",
+     "atoms": 3000,
+     "threads": 1,
+     "us_per_step": 2422.2,
+     "all": [
+      2429.01,
+      2422.2,
+      2425.47
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spcfw",
+     "atoms": 3000,
+     "threads": 4,
+     "us_per_step": 805.43,
+     "all": [
+      805.43,
+      805.79,
+      805.68
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spcfw",
+     "atoms": 3000,
+     "threads": 4,
+     "us_per_step": 647.3,
+     "all": [
+      647.3,
+      671.62,
+      651.59
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spcfw",
+     "atoms": 3000,
+     "threads": 4,
+     "us_per_step": 894.15,
+     "all": [
+      910.28,
+      898.91,
+      894.15
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spcfw",
+     "atoms": 24000,
+     "threads": 1,
+     "us_per_step": 20269.29,
+     "all": [
+      20271.15,
+      20269.29,
+      20300.74
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spcfw",
+     "atoms": 24000,
+     "threads": 1,
+     "us_per_step": 17000.78,
+     "all": [
+      17014.77,
+      17019.19,
+      17000.78
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spcfw",
+     "atoms": 24000,
+     "threads": 1,
+     "us_per_step": 18798.96,
+     "all": [
+      18856.39,
+      18798.96,
+      18815.33
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spcfw",
+     "atoms": 24000,
+     "threads": 4,
+     "us_per_step": 6094.76,
+     "all": [
+      6131.9,
+      6094.76,
+      6123.7
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spcfw",
+     "atoms": 24000,
+     "threads": 4,
+     "us_per_step": 5139.57,
+     "all": [
+      5144.62,
+      5162.73,
+      5139.57
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spcfw",
+     "atoms": 24000,
+     "threads": 4,
+     "us_per_step": 5651.49,
+     "all": [
+      5829.17,
+      5651.49,
+      5734.01
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spcfw",
+     "atoms": 81000,
+     "threads": 1,
+     "us_per_step": 74772.1,
+     "all": [
+      74772.1,
+      74916.33,
+      74979.17
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spcfw",
+     "atoms": 81000,
+     "threads": 1,
+     "us_per_step": 64252.27,
+     "all": [
+      64252.27,
+      65757.47,
+      64270.53
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spcfw",
+     "atoms": 81000,
+     "threads": 1,
+     "us_per_step": 64962.41,
+     "all": [
+      65256.8,
+      64962.41,
+      65454.55
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 old FFT",
+     "system": "spcfw",
+     "atoms": 81000,
+     "threads": 4,
+     "us_per_step": 23813.47,
+     "all": [
+      23924.18,
+      23943.54,
+      23813.47
+     ]
+    },
+    {
+     "row": "rattle cluster-f64 4-lane FFT",
+     "system": "spcfw",
+     "atoms": 81000,
+     "threads": 4,
+     "us_per_step": 20624.95,
+     "all": [
+      20624.95,
+      20807.65,
+      20709.7
+     ]
+    },
+    {
+     "row": "GROMACS double",
+     "system": "spcfw",
+     "atoms": 81000,
+     "threads": 4,
+     "us_per_step": 19726.03,
+     "all": [
+      19726.03,
+      19735.04,
+      19726.03
+     ]
+    }
    ]
   }
  }

@@ -426,8 +426,8 @@ impl FftPlanF64 {
 
     /// This method calculates a 1D complex DFT on `(re, im)` with scratch buffers `(wre, wim)` of
     /// length `n`. Pass `dir = -1.0` for the forward DFT and `dir = +1.0` for the inverse DFT
-    /// (before you divide by `n`).
-    #[inline]
+    /// (before you divide by `n`). Only the tests use it, as a check of `exec_v4`.
+    #[cfg(test)]
     fn exec(&self, re: &mut [f64], im: &mut [f64], wre: &mut [f64], wim: &mut [f64], dir: f64) {
         if self.n <= 1 {
             return;
@@ -448,7 +448,7 @@ impl FftPlanF64 {
         }
     }
 
-    #[inline]
+    #[cfg(test)]
     fn stage(
         st: &StageF64,
         sr: &[f64],
@@ -651,6 +651,193 @@ impl FftPlanF64 {
                         di[ob2 + k] = m2i + r2i;
                         dr[ob3 + k] = m2r - r2r;
                         di[ob3 + k] = m2i - r2i;
+                    }
+                }
+            }
+        }
+    }
+
+    /// This method calculates 4 1D complex DFTs of length `n` at the same time, one in each `V4` lane.
+    /// It uses the same operations as `exec` in the same sequence, thus each lane gets the same bits as `exec`.
+    #[inline]
+    fn exec_v4(&self, re: &mut [V4], im: &mut [V4], wre: &mut [V4], wim: &mut [V4], dir: f64) {
+        if self.n <= 1 {
+            return;
+        }
+        let s = -dir;
+        let mut in_main = true;
+        for st in &self.stages {
+            if in_main {
+                Self::stage_v4(st, re, im, wre, wim, s, dir);
+            } else {
+                Self::stage_v4(st, wre, wim, re, im, s, dir);
+            }
+            in_main = !in_main;
+        }
+        if !in_main {
+            re[..self.n].copy_from_slice(&wre[..self.n]);
+            im[..self.n].copy_from_slice(&wim[..self.n]);
+        }
+    }
+
+    /// Complex product `b * w` with the operations of the scalar `stage`.
+    #[inline(always)]
+    fn cmul_v4(br: V4, bi: V4, wr: V4, wi: V4) -> (V4, V4) {
+        (br.mul(wr).sub(bi.mul(wi)), br.mul(wi).add(bi.mul(wr)))
+    }
+
+    #[inline]
+    fn stage_v4(st: &StageF64, sr: &[V4], si: &[V4], dr: &mut [V4], di: &mut [V4], s: f64, dir: f64) {
+        let m = st.m;
+        let q = st.q;
+        let qm = q * m;
+        let tw = |p: usize, k: usize| (V4::splat(st.tw_re[p * m + k]), V4::splat(s * st.tw_im[p * m + k]));
+        match st.radix {
+            Radix64::R2 => {
+                let rm = 2 * m;
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ob0 = j * rm;
+                    let ob1 = ob0 + m;
+                    for k in 0..m {
+                        let (w1r, w1i) = tw(0, k);
+                        let (a1r, a1i) = Self::cmul_v4(sr[ib1 + k], si[ib1 + k], w1r, w1i);
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        dr[ob0 + k] = a0r.add(a1r);
+                        di[ob0 + k] = a0i.add(a1i);
+                        dr[ob1 + k] = a0r.sub(a1r);
+                        di[ob1 + k] = a0i.sub(a1i);
+                    }
+                }
+            }
+            Radix64::R4 => {
+                let rm = 4 * m;
+                let ndir = V4::splat(-dir);
+                let pdir = V4::splat(dir);
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ib3 = ib2 + qm;
+                    let ob0 = j * rm;
+                    for k in 0..m {
+                        let (w1r, w1i) = tw(0, k);
+                        let (w2r, w2i) = tw(1, k);
+                        let (w3r, w3i) = tw(2, k);
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let (a1r, a1i) = Self::cmul_v4(sr[ib1 + k], si[ib1 + k], w1r, w1i);
+                        let (a2r, a2i) = Self::cmul_v4(sr[ib2 + k], si[ib2 + k], w2r, w2i);
+                        let (a3r, a3i) = Self::cmul_v4(sr[ib3 + k], si[ib3 + k], w3r, w3i);
+                        let t0r = a0r.add(a2r);
+                        let t0i = a0i.add(a2i);
+                        let t1r = a0r.sub(a2r);
+                        let t1i = a0i.sub(a2i);
+                        let t2r = a1r.add(a3r);
+                        let t2i = a1i.add(a3i);
+                        let t3r = ndir.mul(a1i.sub(a3i));
+                        let t3i = pdir.mul(a1r.sub(a3r));
+                        dr[ob0 + k] = t0r.add(t2r);
+                        di[ob0 + k] = t0i.add(t2i);
+                        dr[ob0 + m + k] = t1r.add(t3r);
+                        di[ob0 + m + k] = t1i.add(t3i);
+                        dr[ob0 + 2 * m + k] = t0r.sub(t2r);
+                        di[ob0 + 2 * m + k] = t0i.sub(t2i);
+                        dr[ob0 + 3 * m + k] = t1r.sub(t3r);
+                        di[ob0 + 3 * m + k] = t1i.sub(t3i);
+                    }
+                }
+            }
+            Radix64::R3 => {
+                let rm = 3 * m;
+                let c3 = V4::splat(-0.5_f64);
+                let s3 = dir * 0.86602540378443864676_f64;
+                let ps3 = V4::splat(s3);
+                let ns3 = V4::splat(-s3);
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ob0 = j * rm;
+                    for k in 0..m {
+                        let (w1r, w1i) = tw(0, k);
+                        let (w2r, w2i) = tw(1, k);
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let (a1r, a1i) = Self::cmul_v4(sr[ib1 + k], si[ib1 + k], w1r, w1i);
+                        let (a2r, a2i) = Self::cmul_v4(sr[ib2 + k], si[ib2 + k], w2r, w2i);
+                        let sum_r = a1r.add(a2r);
+                        let sum_i = a1i.add(a2i);
+                        let dif_r = a1r.sub(a2r);
+                        let dif_i = a1i.sub(a2i);
+                        let mid_r = a0r.add(c3.mul(sum_r));
+                        let mid_i = a0i.add(c3.mul(sum_i));
+                        let rot_r = ns3.mul(dif_i);
+                        let rot_i = ps3.mul(dif_r);
+                        dr[ob0 + k] = a0r.add(sum_r);
+                        di[ob0 + k] = a0i.add(sum_i);
+                        dr[ob0 + m + k] = mid_r.add(rot_r);
+                        di[ob0 + m + k] = mid_i.add(rot_i);
+                        dr[ob0 + 2 * m + k] = mid_r.sub(rot_r);
+                        di[ob0 + 2 * m + k] = mid_i.sub(rot_i);
+                    }
+                }
+            }
+            Radix64::R5 => {
+                let rm = 5 * m;
+                let c51 = V4::splat(0.30901699437494742410_f64);
+                let c52 = V4::splat(-0.80901699437494742410_f64);
+                let s51 = dir * 0.95105651629515357212_f64;
+                let s52 = dir * 0.58778525229247312917_f64;
+                let (ps51, ns51) = (V4::splat(s51), V4::splat(-s51));
+                let (ps52, ns52) = (V4::splat(s52), V4::splat(-s52));
+                for j in 0..q {
+                    let ib0 = j * m;
+                    let ib1 = ib0 + qm;
+                    let ib2 = ib1 + qm;
+                    let ib3 = ib2 + qm;
+                    let ib4 = ib3 + qm;
+                    let ob0 = j * rm;
+                    for k in 0..m {
+                        let (w1r, w1i) = tw(0, k);
+                        let (w2r, w2i) = tw(1, k);
+                        let (w3r, w3i) = tw(2, k);
+                        let (w4r, w4i) = tw(3, k);
+                        let a0r = sr[ib0 + k];
+                        let a0i = si[ib0 + k];
+                        let (a1r, a1i) = Self::cmul_v4(sr[ib1 + k], si[ib1 + k], w1r, w1i);
+                        let (a2r, a2i) = Self::cmul_v4(sr[ib2 + k], si[ib2 + k], w2r, w2i);
+                        let (a3r, a3i) = Self::cmul_v4(sr[ib3 + k], si[ib3 + k], w3r, w3i);
+                        let (a4r, a4i) = Self::cmul_v4(sr[ib4 + k], si[ib4 + k], w4r, w4i);
+                        let s14r = a1r.add(a4r);
+                        let s14i = a1i.add(a4i);
+                        let d14r = a1r.sub(a4r);
+                        let d14i = a1i.sub(a4i);
+                        let s23r = a2r.add(a3r);
+                        let s23i = a2i.add(a3i);
+                        let d23r = a2r.sub(a3r);
+                        let d23i = a2i.sub(a3i);
+                        dr[ob0 + k] = a0r.add(s14r).add(s23r);
+                        di[ob0 + k] = a0i.add(s14i).add(s23i);
+                        // `-(x + y) = (-x) - y` and `-(x - y) = (-x) + y` in IEEE arithmetic: the bits stay the same.
+                        let m1r = a0r.add(c51.mul(s14r)).add(c52.mul(s23r));
+                        let m1i = a0i.add(c51.mul(s14i)).add(c52.mul(s23i));
+                        let r1r = ns51.mul(d14i).sub(ps52.mul(d23i));
+                        let r1i = ps51.mul(d14r).add(ps52.mul(d23r));
+                        dr[ob0 + m + k] = m1r.add(r1r);
+                        di[ob0 + m + k] = m1i.add(r1i);
+                        dr[ob0 + 4 * m + k] = m1r.sub(r1r);
+                        di[ob0 + 4 * m + k] = m1i.sub(r1i);
+                        let m2r = a0r.add(c52.mul(s14r)).add(c51.mul(s23r));
+                        let m2i = a0i.add(c52.mul(s14i)).add(c51.mul(s23i));
+                        let r2r = ns52.mul(d14i).add(ps51.mul(d23i));
+                        let r2i = ps52.mul(d14r).sub(ps51.mul(d23r));
+                        dr[ob0 + 2 * m + k] = m2r.add(r2r);
+                        di[ob0 + 2 * m + k] = m2i.add(r2i);
+                        dr[ob0 + 3 * m + k] = m2r.sub(r2r);
+                        di[ob0 + 3 * m + k] = m2i.sub(r2i);
                     }
                 }
             }
@@ -1091,6 +1278,48 @@ fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
 // Double-precision 3D SPME solver for `System` (`all-pairs` and `nlist`) and `ClusterSystemF64`
 // =================================================================================================
 
+/// Four FFT lines of length `n`, one in each `V4` lane, and the work buffers of `FftPlanF64::exec_v4`.
+pub struct V4Lines {
+    re: Vec<V4>,
+    im: Vec<V4>,
+    wre: Vec<V4>,
+    wim: Vec<V4>,
+}
+
+impl V4Lines {
+    fn new(n: usize) -> V4Lines {
+        V4Lines { re: vec![V4::zero(); n], im: vec![V4::zero(); n], wre: vec![V4::zero(); n], wim: vec![V4::zero(); n] }
+    }
+}
+
+/// Puts `s[off..off + w]` into the lanes `0..w` (`w <= 4`). The other lanes get the value zero.
+#[inline(always)]
+fn load_v4(s: &[f64], off: usize, w: usize) -> V4 {
+    if w == 4 {
+        V4::from_slice(&s[off..off + 4])
+    } else {
+        let mut a = [0.0_f64; 4];
+        a[..w].copy_from_slice(&s[off..off + w]);
+        V4::from_array(a)
+    }
+}
+
+/// Writes the lanes `0..w` (`w <= 4`) of `v` to `d[off..off + w]`.
+#[inline(always)]
+fn store_v4(v: V4, d: &mut [f64], off: usize, w: usize) {
+    if w == 4 {
+        v.store_slice(&mut d[off..off + 4]);
+    } else {
+        d[off..off + w].copy_from_slice(&v.to_array()[..w]);
+    }
+}
+
+/// Multiplies each lane by `-1`. This keeps the sign of zero, as the scalar `-x`.
+#[inline(always)]
+fn neg_v4(v: V4) -> V4 {
+    V4::splat(-1.0_f64).mul(v)
+}
+
 pub struct PmeGridF64 {
     pub pme: PmeParams,
     box_len: f64,
@@ -1112,11 +1341,8 @@ pub struct PmeGridF64 {
     // 1D FFT stages: half-length `M = k / 2` for Z-axis `R2C`/`C2R`, full length `k` for `X` and `Y`.
     plan_half: FftPlanF64,
     plan_full: FftPlanF64,
-    // Scratch buffers shared across steps.
-    buf_re: Vec<f64>,
-    buf_im: Vec<f64>,
-    wrk_re: Vec<f64>,
-    wrk_im: Vec<f64>,
+    // Scratch buffers for 4 FFT lines at a time, shared across steps.
+    lines: V4Lines,
     // Cached B-spline values and index values for each atom during a step.
     atom_idx: Vec<[usize; 3]>,
     atom_wx: Vec<[f64; 4]>,
@@ -1196,10 +1422,7 @@ impl PmeGridF64 {
             r2c_sin,
             plan_half: FftPlanF64::new(m),
             plan_full: FftPlanF64::new(k),
-            buf_re: vec![0.0_f64; k],
-            buf_im: vec![0.0_f64; k],
-            wrk_re: vec![0.0_f64; k],
-            wrk_im: vec![0.0_f64; k],
+            lines: V4Lines::new(k),
             atom_idx: Vec::new(),
             atom_wx: Vec::new(),
             atom_wy: Vec::new(),
@@ -1227,23 +1450,162 @@ impl PmeGridF64 {
             -self.pme.coulomb_const * (PI / (2.0 * self.pme.alpha * self.pme.alpha * vol)) * sum_q * sum_q;
     }
 
+    /// Forward `Z`-axis `R2C` FFT of the 4 rows `real[src[b]..src[b] + k]` into `out[dst[b]..dst[b] + kh]`.
+    /// Only the lanes `b < w` are written. The result has the same bits as the scalar method.
+    #[inline]
+    fn r2c_rows_v4(
+        &self,
+        real: &[f64],
+        src: [usize; 4],
+        w: usize,
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        dst: [usize; 4],
+        v: &mut V4Lines,
+    ) {
+        let k = self.k;
+        let m = k / 2;
+        let half_m = m / 2;
+        for n in 0..m {
+            v.re[n] = V4::from_array(core::array::from_fn(|b| real[src[b] + 2 * n]));
+            v.im[n] = V4::from_array(core::array::from_fn(|b| real[src[b] + 2 * n + 1]));
+        }
+        self.plan_half.exec_v4(&mut v.re[..m], &mut v.im[..m], &mut v.wre[..m], &mut v.wim[..m], -1.0);
+        let put = |out: &mut [f64], j: usize, x: V4| {
+            let a = x.to_array();
+            for b in 0..w {
+                out[dst[b] + j] = a[b];
+            }
+        };
+        let z0r = v.re[0];
+        let z0i = v.im[0];
+        put(out_re, 0, z0r.add(z0i));
+        put(out_im, 0, V4::zero());
+        put(out_re, m, z0r.sub(z0i));
+        put(out_im, m, V4::zero());
+        let half = V4::splat(0.5_f64);
+        let nhalf = V4::splat(-0.5_f64);
+        for j in 1..=half_m {
+            let jp = m - j;
+            let ar = v.re[j];
+            let ai = v.im[j];
+            let br = v.re[jp];
+            let bi = neg_v4(v.im[jp]);
+            let er = half.mul(ar.add(br));
+            let ei = half.mul(ai.add(bi));
+            let or = half.mul(ai.sub(bi));
+            let oi = nhalf.mul(ar.sub(br));
+            let wr = V4::splat(self.r2c_cos[j]);
+            let wi = V4::splat(-self.r2c_sin[j]);
+            let wor = wr.mul(or).sub(wi.mul(oi));
+            let woi = wr.mul(oi).add(wi.mul(or));
+            put(out_re, j, er.add(wor));
+            put(out_im, j, ei.add(woi));
+            put(out_re, jp, er.sub(wor));
+            put(out_im, jp, neg_v4(ei.sub(woi)));
+        }
+    }
+
+    /// Inverse `Z`-axis `C2R` FFT of the 4 rows `inp[src[b]..src[b] + kh]` into `real[dst[b]..dst[b] + k + 3]`,
+    /// with the periodic `Z` halo. Only the lanes `b < w` are written. The result has the same bits as the scalar method.
+    #[inline]
+    fn c2r_rows_v4(
+        &self,
+        inp_re: &[f64],
+        inp_im: &[f64],
+        src: [usize; 4],
+        w: usize,
+        real: &mut [f64],
+        dst: [usize; 4],
+        v: &mut V4Lines,
+    ) {
+        let k = self.k;
+        let m = k / 2;
+        let half_m = m / 2;
+        let get = |inp: &[f64], j: usize| V4::from_array(core::array::from_fn(|b| inp[src[b] + j]));
+        let x0 = get(inp_re, 0);
+        let xm = get(inp_re, m);
+        v.re[0] = x0.add(xm);
+        v.im[0] = x0.sub(xm);
+        for j in 1..=half_m {
+            let jp = m - j;
+            let pr = get(inp_re, j);
+            let pi = get(inp_im, j);
+            let qr = get(inp_re, jp);
+            let qi = neg_v4(get(inp_im, jp));
+            let er = pr.add(qr);
+            let ei = pi.add(qi);
+            let dr = pr.sub(qr);
+            let di = pi.sub(qi);
+            let wr = V4::splat(self.r2c_cos[j]);
+            let wi = V4::splat(self.r2c_sin[j]);
+            let or = dr.mul(wr).sub(di.mul(wi));
+            let oi = dr.mul(wi).add(di.mul(wr));
+            // `Z'[j] = E + i * O` and `Z'[m - j] = (E - i * O)*`
+            v.re[j] = er.sub(oi);
+            v.im[j] = ei.add(or);
+            v.re[jp] = er.add(oi);
+            v.im[jp] = neg_v4(ei.sub(or));
+        }
+        self.plan_half.exec_v4(&mut v.re[..m], &mut v.im[..m], &mut v.wre[..m], &mut v.wim[..m], 1.0);
+        for n in 0..m {
+            let a = v.re[n].to_array();
+            let c = v.im[n].to_array();
+            for b in 0..w {
+                real[dst[b] + 2 * n] = a[b];
+                real[dst[b] + 2 * n + 1] = c[b];
+            }
+        }
+        for b in 0..w {
+            let d = dst[b];
+            real[d + k] = real[d];
+            real[d + k + 1] = real[d + 1];
+            real[d + k + 2] = real[d + 2];
+        }
+    }
+
+    /// Calculates the complex FFT of the `k` lines `x[base + i * stride + iz0 + c]` (`i = 0..k`) for the columns `c < w`.
+    /// The result goes to the same positions.
+    #[inline]
+    fn lines_v4(&self, re: &mut [f64], im: &mut [f64], base: usize, stride: usize, iz0: usize, w: usize, dir: f64, v: &mut V4Lines) {
+        let k = self.k;
+        for i in 0..k {
+            let o = base + i * stride + iz0;
+            v.re[i] = load_v4(re, o, w);
+            v.im[i] = load_v4(im, o, w);
+        }
+        self.plan_full.exec_v4(&mut v.re[..k], &mut v.im[..k], &mut v.wre[..k], &mut v.wim[..k], dir);
+        for i in 0..k {
+            let o = base + i * stride + iz0;
+            store_v4(v.re[i], re, o, w);
+            store_v4(v.im[i], im, o, w);
+        }
+    }
+
     /// Calculates the 3D `R2C` FFT, k-space product, and `C2R` inverse FFT on `self.real_grid`
     /// after charge spread and halo sum. This function gives `(e_recip + e_self + e_bg, w_recip + e_bg)`.
+    /// The FFTs operate on 4 lines at a time in `V4` lanes.
     fn solve_grid(&mut self) -> (f64, f64) {
         let k = self.k;
         let m = k / 2;
         let kh = self.kh;
-
-        // Step 1: Fold the periodic halo `[k..k+3]` back into `[0..3]` along `Z`, `Y`, and `X`.
         let sy = self.stride_y;
         let sx = self.stride_x;
+        let plane = k * kh;
+        // Move the buffers out of `self`. Then the methods of `self` can use them as arguments.
+        let mut real = core::mem::take(&mut self.real_grid);
+        let mut fre = core::mem::take(&mut self.freq_re);
+        let mut fim = core::mem::take(&mut self.freq_im);
+        let mut v = core::mem::replace(&mut self.lines, V4Lines::new(0));
+
+        // Step 1: Fold the periodic halo `[k..k+3]` back into `[0..3]` along `Z`, `Y`, and `X`.
         for ix in 0..(k + 3) {
             let bx = ix * sx;
             for iy in 0..(k + 3) {
                 let b = bx + iy * sy;
-                self.real_grid[b] += self.real_grid[b + k];
-                self.real_grid[b + 1] += self.real_grid[b + k + 1];
-                self.real_grid[b + 2] += self.real_grid[b + k + 2];
+                real[b] += real[b + k];
+                real[b + 1] += real[b + k + 1];
+                real[b + 2] += real[b + k + 2];
             }
         }
         for ix in 0..(k + 3) {
@@ -1252,7 +1614,7 @@ impl PmeGridF64 {
                 let dst = bx + dy * sy;
                 let src = bx + (k + dy) * sy;
                 for iz in 0..k {
-                    self.real_grid[dst + iz] += self.real_grid[src + iz];
+                    real[dst + iz] += real[src + iz];
                 }
             }
         }
@@ -1263,103 +1625,32 @@ impl PmeGridF64 {
                 let dst = dst_x + iy * sy;
                 let src = src_x + iy * sy;
                 for iz in 0..k {
-                    self.real_grid[dst + iz] += self.real_grid[src + iz];
+                    real[dst + iz] += real[src + iz];
                 }
             }
         }
 
-        // Step 2: Calculate the forward Z-axis `R2C` FFT from `real_grid[ix, iy, 0..k]` to `freq[ix, iy, 0..kh]`.
+        // Step 2: Forward `Z`-axis `R2C` FFT from `real[ix, iy, 0..k]` to `freq[ix, iy, 0..kh]`, 4 rows at a time.
         for ix in 0..k {
-            let bx = ix * sx;
-            for iy in 0..k {
-                let src = bx + iy * sy;
-                for n in 0..m {
-                    self.buf_re[n] = self.real_grid[src + 2 * n];
-                    self.buf_im[n] = self.real_grid[src + 2 * n + 1];
-                }
-                self.plan_half.exec(
-                    &mut self.buf_re[..m],
-                    &mut self.buf_im[..m],
-                    &mut self.wrk_re[..m],
-                    &mut self.wrk_im[..m],
-                    -1.0,
-                );
-                let out = (ix * k + iy) * kh;
-                let z0r = self.buf_re[0];
-                let z0i = self.buf_im[0];
-                self.freq_re[out] = z0r + z0i;
-                self.freq_im[out] = 0.0;
-                self.freq_re[out + m] = z0r - z0i;
-                self.freq_im[out + m] = 0.0;
-                let half_m = m / 2;
-                for j in 1..=half_m {
-                    let jp = m - j;
-                    let ar = self.buf_re[j];
-                    let ai = self.buf_im[j];
-                    let br = self.buf_re[jp];
-                    let bi = -self.buf_im[jp];
-                    let er = 0.5 * (ar + br);
-                    let ei = 0.5 * (ai + bi);
-                    let or = 0.5 * (ai - bi);
-                    let oi = -0.5 * (ar - br);
-                    let wr = self.r2c_cos[j];
-                    let wi = -self.r2c_sin[j];
-                    let wor = wr * or - wi * oi;
-                    let woi = wr * oi + wi * or;
-                    self.freq_re[out + j] = er + wor;
-                    self.freq_im[out + j] = ei + woi;
-                    self.freq_re[out + jp] = er - wor;
-                    self.freq_im[out + jp] = -(ei - woi);
-                }
+            let mut iy0 = 0usize;
+            while iy0 < k {
+                let w = (k - iy0).min(4);
+                let src = core::array::from_fn(|b| ix * sx + (iy0 + b.min(w - 1)) * sy);
+                let dst = core::array::from_fn(|b| (ix * k + iy0 + b.min(w - 1)) * kh);
+                self.r2c_rows_v4(&real, src, w, &mut fre, &mut fim, dst, &mut v);
+                iy0 += 4;
             }
         }
 
-        // Step 3: Calculate the forward Y-axis complex FFT.
+        // Steps 3 and 4: Forward `Y`-axis and `X`-axis complex FFTs, 4 `iz` columns at a time.
         for ix in 0..k {
-            let bx = ix * k * kh;
-            for iz in 0..kh {
-                for iy in 0..k {
-                    let idx = bx + iy * kh + iz;
-                    self.buf_re[iy] = self.freq_re[idx];
-                    self.buf_im[iy] = self.freq_im[idx];
-                }
-                self.plan_full.exec(
-                    &mut self.buf_re,
-                    &mut self.buf_im,
-                    &mut self.wrk_re,
-                    &mut self.wrk_im,
-                    -1.0,
-                );
-                for iy in 0..k {
-                    let idx = bx + iy * kh + iz;
-                    self.freq_re[idx] = self.buf_re[iy];
-                    self.freq_im[idx] = self.buf_im[iy];
-                }
+            for iz0 in (0..kh).step_by(4) {
+                self.lines_v4(&mut fre, &mut fim, ix * plane, kh, iz0, (kh - iz0).min(4), -1.0, &mut v);
             }
         }
-
-        // Step 4: Calculate the forward X-axis complex FFT.
-        let plane = k * kh;
         for iy in 0..k {
-            for iz in 0..kh {
-                let off = iy * kh + iz;
-                for ix in 0..k {
-                    let idx = ix * plane + off;
-                    self.buf_re[ix] = self.freq_re[idx];
-                    self.buf_im[ix] = self.freq_im[idx];
-                }
-                self.plan_full.exec(
-                    &mut self.buf_re,
-                    &mut self.buf_im,
-                    &mut self.wrk_re,
-                    &mut self.wrk_im,
-                    -1.0,
-                );
-                for ix in 0..k {
-                    let idx = ix * plane + off;
-                    self.freq_re[idx] = self.buf_re[ix];
-                    self.freq_im[idx] = self.buf_im[ix];
-                }
+            for iz0 in (0..kh).step_by(4) {
+                self.lines_v4(&mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), -1.0, &mut v);
             }
         }
 
@@ -1372,120 +1663,46 @@ impl PmeGridF64 {
                 for iz in 0..kh {
                     let idx = row + iz;
                     let g = self.g_table[idx];
-                    let re = self.freq_re[idx];
-                    let im = self.freq_im[idx];
+                    let re = fre[idx];
+                    let im = fim[idx];
                     let mult = if iz == 0 || iz == m { 0.5 } else { 1.0 };
                     let term = mult * g * (re * re + im * im);
                     e_recip += term;
                     w_recip += term * self.vir_factor[idx];
-                    self.freq_re[idx] = re * g;
-                    self.freq_im[idx] = im * g;
+                    fre[idx] = re * g;
+                    fim[idx] = im * g;
                 }
             }
         }
 
-        // Step 6: Calculate the inverse X-axis complex FFT.
+        // Steps 6 and 7: Inverse `X`-axis and `Y`-axis complex FFTs.
         for iy in 0..k {
-            for iz in 0..kh {
-                let off = iy * kh + iz;
-                for ix in 0..k {
-                    let idx = ix * plane + off;
-                    self.buf_re[ix] = self.freq_re[idx];
-                    self.buf_im[ix] = self.freq_im[idx];
-                }
-                self.plan_full.exec(
-                    &mut self.buf_re,
-                    &mut self.buf_im,
-                    &mut self.wrk_re,
-                    &mut self.wrk_im,
-                    1.0,
-                );
-                for ix in 0..k {
-                    let idx = ix * plane + off;
-                    self.freq_re[idx] = self.buf_re[ix];
-                    self.freq_im[idx] = self.buf_im[ix];
-                }
+            for iz0 in (0..kh).step_by(4) {
+                self.lines_v4(&mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), 1.0, &mut v);
             }
         }
-
-        // Step 7: Calculate the inverse Y-axis complex FFT.
         for ix in 0..k {
-            let bx = ix * k * kh;
-            for iz in 0..kh {
-                for iy in 0..k {
-                    let idx = bx + iy * kh + iz;
-                    self.buf_re[iy] = self.freq_re[idx];
-                    self.buf_im[iy] = self.freq_im[idx];
-                }
-                self.plan_full.exec(
-                    &mut self.buf_re,
-                    &mut self.buf_im,
-                    &mut self.wrk_re,
-                    &mut self.wrk_im,
-                    1.0,
-                );
-                for iy in 0..k {
-                    let idx = bx + iy * kh + iz;
-                    self.freq_re[idx] = self.buf_re[iy];
-                    self.freq_im[idx] = self.buf_im[iy];
-                }
+            for iz0 in (0..kh).step_by(4) {
+                self.lines_v4(&mut fre, &mut fim, ix * plane, kh, iz0, (kh - iz0).min(4), 1.0, &mut v);
             }
         }
 
-        // Step 8: Calculate the inverse Z-axis `C2R` FFT from `freq[ix, iy, 0..kh]` to `real_grid[ix, iy, 0..k]`.
+        // Step 8: Inverse `Z`-axis `C2R` FFT from `freq[ix, iy, 0..kh]` to `real[ix, iy, 0..k + 3]`, and the `Y` halo.
         for ix in 0..k {
             let bx = ix * sx;
-            for iy in 0..k {
-                let inp = (ix * k + iy) * kh;
-                let x0 = self.freq_re[inp];
-                let xm = self.freq_re[inp + m];
-                self.buf_re[0] = x0 + xm;
-                self.buf_im[0] = x0 - xm;
-                let half_m = m / 2;
-                for j in 1..=half_m {
-                    let jp = m - j;
-                    let pr = self.freq_re[inp + j];
-                    let pi = self.freq_im[inp + j];
-                    let qr = self.freq_re[inp + jp];
-                    let qi = -self.freq_im[inp + jp];
-                    let er = pr + qr;
-                    let ei = pi + qi;
-                    let dr = pr - qr;
-                    let di = pi - qi;
-                    let wr = self.r2c_cos[j];
-                    let wi = self.r2c_sin[j]; // `W* = cos + i * sin`
-                    let or = dr * wr - di * wi;
-                    let oi = dr * wi + di * wr;
-                    // `Z'[j] = E + i * O = (er - oi, ei + or)`
-                    // `Z'[m - j] = (E - i * O)* = (er + oi, -(ei - or))`
-                    self.buf_re[j] = er - oi;
-                    self.buf_im[j] = ei + or;
-                    self.buf_re[jp] = er + oi;
-                    self.buf_im[jp] = -(ei - or);
-                }
-                self.plan_half.exec(
-                    &mut self.buf_re[..m],
-                    &mut self.buf_im[..m],
-                    &mut self.wrk_re[..m],
-                    &mut self.wrk_im[..m],
-                    1.0,
-                );
-                let dst = bx + iy * sy;
-                for n in 0..m {
-                    self.real_grid[dst + 2 * n] = self.buf_re[n];
-                    self.real_grid[dst + 2 * n + 1] = self.buf_im[n];
-                }
-                // Write the periodic Z halo `[0..3]` into `[k..k+3]`.
-                self.real_grid[dst + k] = self.real_grid[dst];
-                self.real_grid[dst + k + 1] = self.real_grid[dst + 1];
-                self.real_grid[dst + k + 2] = self.real_grid[dst + 2];
+            let mut iy0 = 0usize;
+            while iy0 < k {
+                let w = (k - iy0).min(4);
+                let src = core::array::from_fn(|b| (ix * k + iy0 + b.min(w - 1)) * kh);
+                let dst = core::array::from_fn(|b| bx + (iy0 + b.min(w - 1)) * sy);
+                self.c2r_rows_v4(&fre, &fim, src, w, &mut real, dst, &mut v);
+                iy0 += 4;
             }
-            // Write the periodic Y halo `[0..3]` into `[k..k+3]`.
             for dy in 0..3 {
                 let src = bx + dy * sy;
                 let dst = bx + (k + dy) * sy;
                 for iz in 0..(k + 3) {
-                    self.real_grid[dst + iz] = self.real_grid[src + iz];
+                    real[dst + iz] = real[src + iz];
                 }
             }
         }
@@ -1497,11 +1714,15 @@ impl PmeGridF64 {
                 let src = src_x + iy * sy;
                 let dst = dst_x + iy * sy;
                 for iz in 0..(k + 3) {
-                    self.real_grid[dst + iz] = self.real_grid[src + iz];
+                    real[dst + iz] = real[src + iz];
                 }
             }
         }
 
+        self.real_grid = real;
+        self.freq_re = fre;
+        self.freq_im = fim;
+        self.lines = v;
         (e_recip + self.e_self + self.e_bg, w_recip + self.e_bg)
     }
 
@@ -1768,10 +1989,7 @@ impl PmeGridF64 {
             real_slab: vec![0.0_f64; self.stride_x],
             tmp_re: vec![0.0_f64; k * self.kh],
             tmp_im: vec![0.0_f64; k * self.kh],
-            buf_re: vec![0.0_f64; k],
-            buf_im: vec![0.0_f64; k],
-            wrk_re: vec![0.0_f64; k],
-            wrk_im: vec![0.0_f64; k],
+            lines: V4Lines::new(k),
         }
     }
 
@@ -1854,8 +2072,6 @@ impl PmeGridF64 {
         out_im: &mut [f64],
     ) {
         let k = self.k;
-        let m = k / 2;
-        let half_m = m / 2;
         let kh = self.kh;
         let sy = self.stride_y;
         let sx = self.stride_x;
@@ -1892,53 +2108,31 @@ impl PmeGridF64 {
             }
         }
 
-        // `Z`-axis `R2C` FFT of each `iy` row into `tmp[iy][0..kh]`.
-        for iy in 0..k {
-            let src = iy * sy;
-            for n in 0..m {
-                scr.buf_re[n] = scr.real_slab[src + 2 * n];
-                scr.buf_im[n] = scr.real_slab[src + 2 * n + 1];
-            }
-            self.plan_half.exec(&mut scr.buf_re[..m], &mut scr.buf_im[..m], &mut scr.wrk_re[..m], &mut scr.wrk_im[..m], -1.0);
-            let out = iy * kh;
-            let z0r = scr.buf_re[0];
-            let z0i = scr.buf_im[0];
-            scr.tmp_re[out] = z0r + z0i;
-            scr.tmp_im[out] = 0.0;
-            scr.tmp_re[out + m] = z0r - z0i;
-            scr.tmp_im[out + m] = 0.0;
-            for j in 1..=half_m {
-                let jp = m - j;
-                let ar = scr.buf_re[j];
-                let ai = scr.buf_im[j];
-                let br = scr.buf_re[jp];
-                let bi = -scr.buf_im[jp];
-                let er = 0.5 * (ar + br);
-                let ei = 0.5 * (ai + bi);
-                let or = 0.5 * (ai - bi);
-                let oi = -0.5 * (ar - br);
-                let wr = self.r2c_cos[j];
-                let wi = -self.r2c_sin[j];
-                let wor = wr * or - wi * oi;
-                let woi = wr * oi + wi * or;
-                scr.tmp_re[out + j] = er + wor;
-                scr.tmp_im[out + j] = ei + woi;
-                scr.tmp_re[out + jp] = er - wor;
-                scr.tmp_im[out + jp] = -(ei - woi);
-            }
+        // `Z`-axis `R2C` FFT of each `iy` row into `tmp[iy][0..kh]`, for 4 rows at the same time.
+        let mut iy0 = 0usize;
+        while iy0 < k {
+            let w = (k - iy0).min(4);
+            let src = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * sy);
+            let dst = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * kh);
+            self.r2c_rows_v4(&scr.real_slab, src, w, &mut scr.tmp_re, &mut scr.tmp_im, dst, &mut scr.lines);
+            iy0 += 4;
         }
 
-        // Forward `Y`-axis FFT of each `iz` column.
-        for iz in 0..kh {
+        // Forward `Y`-axis FFT of the `iz` columns, 4 columns at a time.
+        let v = &mut scr.lines;
+        let mut iz0 = 0usize;
+        while iz0 < kh {
+            let w = (kh - iz0).min(4);
             for iy in 0..k {
-                scr.buf_re[iy] = scr.tmp_re[iy * kh + iz];
-                scr.buf_im[iy] = scr.tmp_im[iy * kh + iz];
+                v.re[iy] = load_v4(&scr.tmp_re, iy * kh + iz0, w);
+                v.im[iy] = load_v4(&scr.tmp_im, iy * kh + iz0, w);
             }
-            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, -1.0);
+            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, -1.0);
             for iy in 0..k {
-                out_re[iy * kh + iz] = scr.buf_re[iy];
-                out_im[iy * kh + iz] = scr.buf_im[iy];
+                store_v4(v.re[iy], out_re, iy * kh + iz0, w);
+                store_v4(v.im[iy], out_im, iy * kh + iz0, w);
             }
+            iz0 += 4;
         }
     }
 
@@ -1955,23 +2149,27 @@ impl PmeGridF64 {
     ) {
         let k = self.k;
         let kh = self.kh;
-        for iz in 0..kh {
-            let row = iy * kh + iz;
+        let v = &mut scr.lines;
+        let mut iz0 = 0usize;
+        while iz0 < kh {
+            let w = (kh - iz0).min(4);
+            let row = iy * kh + iz0;
             for ix in 0..k {
-                scr.buf_re[ix] = planes_re[ix][row];
-                scr.buf_im[ix] = planes_im[ix][row];
+                v.re[ix] = load_v4(planes_re[ix], row, w);
+                v.im[ix] = load_v4(planes_im[ix], row, w);
             }
-            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, -1.0);
+            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, -1.0);
             for ix in 0..k {
-                let g = self.g_table[(ix * k + iy) * kh + iz];
-                scr.buf_re[ix] *= g;
-                scr.buf_im[ix] *= g;
+                let g = load_v4(&self.g_table, (ix * k + iy) * kh + iz0, w);
+                v.re[ix] = v.re[ix].mul(g);
+                v.im[ix] = v.im[ix].mul(g);
             }
-            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, 1.0);
+            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, 1.0);
             for ix in 0..k {
-                out_re[ix * kh + iz] = scr.buf_re[ix];
-                out_im[ix * kh + iz] = scr.buf_im[ix];
+                store_v4(v.re[ix], out_re, ix * kh + iz0, w);
+                store_v4(v.im[ix], out_im, ix * kh + iz0, w);
             }
+            iz0 += 4;
         }
     }
 
@@ -1986,58 +2184,35 @@ impl PmeGridF64 {
         out_real_slab: &mut [f64],
     ) {
         let k = self.k;
-        let m = k / 2;
-        let half_m = m / 2;
         let kh = self.kh;
         let sy = self.stride_y;
 
-        for iz in 0..kh {
-            let row = ix * kh + iz;
+        // Inverse `Y`-axis FFT of the `iz` columns, 4 columns at a time.
+        let v = &mut scr.lines;
+        let mut iz0 = 0usize;
+        while iz0 < kh {
+            let w = (kh - iz0).min(4);
+            let row = ix * kh + iz0;
             for iy in 0..k {
-                scr.buf_re[iy] = planes2_re[iy][row];
-                scr.buf_im[iy] = planes2_im[iy][row];
+                v.re[iy] = load_v4(planes2_re[iy], row, w);
+                v.im[iy] = load_v4(planes2_im[iy], row, w);
             }
-            self.plan_full.exec(&mut scr.buf_re, &mut scr.buf_im, &mut scr.wrk_re, &mut scr.wrk_im, 1.0);
+            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, 1.0);
             for iy in 0..k {
-                scr.tmp_re[iy * kh + iz] = scr.buf_re[iy];
-                scr.tmp_im[iy * kh + iz] = scr.buf_im[iy];
+                store_v4(v.re[iy], &mut scr.tmp_re, iy * kh + iz0, w);
+                store_v4(v.im[iy], &mut scr.tmp_im, iy * kh + iz0, w);
             }
+            iz0 += 4;
         }
 
-        for iy in 0..k {
-            let inp = iy * kh;
-            let x0 = scr.tmp_re[inp];
-            let xm = scr.tmp_re[inp + m];
-            scr.buf_re[0] = x0 + xm;
-            scr.buf_im[0] = x0 - xm;
-            for j in 1..=half_m {
-                let jp = m - j;
-                let pr = scr.tmp_re[inp + j];
-                let pi = scr.tmp_im[inp + j];
-                let qr = scr.tmp_re[inp + jp];
-                let qi = -scr.tmp_im[inp + jp];
-                let er = pr + qr;
-                let ei = pi + qi;
-                let dr = pr - qr;
-                let di = pi - qi;
-                let wr = self.r2c_cos[j];
-                let wi = self.r2c_sin[j];
-                let or = dr * wr - di * wi;
-                let oi = dr * wi + di * wr;
-                scr.buf_re[j] = er - oi;
-                scr.buf_im[j] = ei + or;
-                scr.buf_re[jp] = er + oi;
-                scr.buf_im[jp] = -(ei - or);
-            }
-            self.plan_half.exec(&mut scr.buf_re[..m], &mut scr.buf_im[..m], &mut scr.wrk_re[..m], &mut scr.wrk_im[..m], 1.0);
-            let dst = iy * sy;
-            for n in 0..m {
-                out_real_slab[dst + 2 * n] = scr.buf_re[n];
-                out_real_slab[dst + 2 * n + 1] = scr.buf_im[n];
-            }
-            out_real_slab[dst + k] = out_real_slab[dst];
-            out_real_slab[dst + k + 1] = out_real_slab[dst + 1];
-            out_real_slab[dst + k + 2] = out_real_slab[dst + 2];
+        // Inverse `Z`-axis `C2R` FFT of the `iy` rows, 4 rows at a time.
+        let mut iy0 = 0usize;
+        while iy0 < k {
+            let w = (k - iy0).min(4);
+            let src = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * kh);
+            let dst = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * sy);
+            self.c2r_rows_v4(&scr.tmp_re, &scr.tmp_im, src, w, out_real_slab, dst, &mut scr.lines);
+            iy0 += 4;
         }
         for dy in 0..3 {
             let src = dy * sy;
@@ -2117,10 +2292,7 @@ pub struct PmeWorkerScratchF64 {
     pub real_slab: Vec<f64>,
     pub tmp_re: Vec<f64>,
     pub tmp_im: Vec<f64>,
-    pub buf_re: Vec<f64>,
-    pub buf_im: Vec<f64>,
-    pub wrk_re: Vec<f64>,
-    pub wrk_im: Vec<f64>,
+    pub lines: V4Lines,
 }
 
 // =================================================================================================
@@ -3405,6 +3577,41 @@ mod tests {
             for j in 0..n {
                 assert!((out_re[j] / (n as f64) - re[j]).abs() < 1e-12, "n={n} roundtrip re");
                 assert!((out_im[j] / (n as f64) - im[j]).abs() < 1e-12, "n={n} roundtrip im");
+            }
+        }
+    }
+
+    #[test]
+    fn fft_v4_lanes_match_scalar_fft_bit_for_bit() {
+        for &n in &[2usize, 3, 4, 5, 6, 8, 12, 16, 18, 20, 24, 30, 32, 36, 40, 48, 60, 64, 96, 100] {
+            let plan = FftPlanF64::new(n);
+            let mut rng = Rng::new(300 + n as u64);
+            let mut lanes_re = [vec![0.0_f64; n], vec![0.0_f64; n], vec![0.0_f64; n], vec![0.0_f64; n]];
+            let mut lanes_im = lanes_re.clone();
+            for b in 0..4 {
+                for i in 0..n {
+                    lanes_re[b][i] = rng.next_unit_open_zero() - 0.5;
+                    lanes_im[b][i] = rng.next_unit_open_zero() - 0.5;
+                }
+            }
+            for dir in [-1.0_f64, 1.0] {
+                let mut v = V4Lines::new(n);
+                for i in 0..n {
+                    v.re[i] = V4::from_array(core::array::from_fn(|b| lanes_re[b][i]));
+                    v.im[i] = V4::from_array(core::array::from_fn(|b| lanes_im[b][i]));
+                }
+                plan.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, dir);
+                for b in 0..4 {
+                    let mut re = lanes_re[b].clone();
+                    let mut im = lanes_im[b].clone();
+                    let mut wre = vec![0.0_f64; n];
+                    let mut wim = vec![0.0_f64; n];
+                    plan.exec(&mut re, &mut im, &mut wre, &mut wim, dir);
+                    for i in 0..n {
+                        assert_eq!(v.re[i].to_array()[b].to_bits(), re[i].to_bits(), "n={n} dir={dir} lane={b} i={i} re");
+                        assert_eq!(v.im[i].to_array()[b].to_bits(), im[i].to_bits(), "n={n} dir={dir} lane={b} i={i} im");
+                    }
+                }
             }
         }
     }

@@ -660,3 +660,40 @@ if "gpu_compare" in D:
     h, lab = axes[0][0].get_legend_handles_labels()
     fig.legend(h, lab, loc="outside lower center", ncol=4, fontsize=6.5)
     save(fig, "gpu_compare", "Time per MD step of the GPU engines against system size")
+
+# ---- GPU step profile: before and after ---------------------------------------------------------------------------------
+if "gpu_profile" in D:
+    GPR = D["gpu_profile"]
+    GCOL = [C["rattle f32"], C["rattle f64"], C["rattle GPU"], C["GROMACS"], C["LAMMPS"], C["OpenMM"], VIOLET, "#a3a3a3"]
+    for mach, M in GPR["machines"].items():
+        vers = [v for v in ("before", "after") if v in M["split"]]
+        fig, axes = plt.subplots(3, 1, figsize=(W, 1.0 + 0.62 * 2 * len(vers) * 3 / 2), layout="constrained")
+        for pi, (ax, mult) in enumerate(zip(axes, (1, 2, 3))):
+            rows = [(s, v) for s in ("spce", "spcfw") for v in vers]
+            y = list(range(len(rows) - 1, -1, -1))
+            labels, top = [], 0.0
+            for yi, (sysn, ver) in zip(y, rows):
+                r = M["split"][ver][f"{sysn}_{mult}x"]
+                left = 0.0
+                for g, c in zip(GPR["groups"], GCOL):
+                    w = max(r["groups"][g], 0.0)
+                    if w <= 0:
+                        continue
+                    ax.barh(yi, w, left=left, height=0.66, color=c, edgecolor="white", lw=0.8, zorder=2)
+                    left += w
+                top = max(top, left)
+                ax.text(left, yi, f"  {left:.0f}", ha="left", va="center", fontsize=6.5, color=INK)
+                labels.append(f"{'SPC/E' if sysn == 'spce' else 'SPC/Fw'}, {ver}")
+            ax.set_yticks(y, labels)
+            ax.set_xlim(0, top * 1.12)
+            ax.grid(axis="x", color=GRID, lw=0.5)
+            ax.set_axisbelow(True)
+            rows_axis(ax)
+            n_at = M["split"][vers[0]][f"spce_{mult}x"]["atoms"]
+            n_txt = f"{n_at:,}".replace(",", "\u2009")
+            title(ax, "abc"[pi], f"{n_txt} atoms, PME grid {32 * mult}$^3$")
+            if pi == 2:
+                ax.set_xlabel("Time per step, sum of the GPU passes and the host time (µs)")
+        fig.legend(handles=[Patch(color=c, label=g) for c, g in zip(GCOL, GPR["groups"])], loc="outside lower center",
+                   ncols=4, handlelength=1.0)
+        save(fig, f"gpu_profile_{mach}", f"Step profile of rattle Vulkan, {M['gpu'].split(',')[0]}")

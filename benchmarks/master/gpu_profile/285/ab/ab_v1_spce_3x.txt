@@ -1,0 +1,24 @@
+# Vulkan GPU MD (NVIDIA GeForce RTX 5070, discrete-VRAM) | N=81000 L=9.3222 rc=0.900 dt=0.002 skin=0.120 nstlist=10 batch=50
+NVE        0    0.000 202697.442840 -1246191.092156 -1043493.649316 300.97963 29576.60126     1.38e2
+NVE     1000    2.000 202374.706497 -1245865.936548 -1043491.230051 300.50041  339.14837     1.38e2
+
+# NVE summary (1000 steps, means of 1 samples): <KE*>=202374.706497 <PE*>=-1245865.936548 <T*>=300.50041 <P*>=339.14837 max|dE/E0|=2.318e-6 |P_cm|=1.378e2 wall_s=0.619950
+
+# GPU profile (1000 steps, timestamp period 1 ns, 64 valid bits)
+# part                                    us/step   share    times
+# kick + drift + SETTLE positions           14.54    2.4%     1000
+# water pack + PME spread                   89.10   14.5%      900
+# pair forces + FFT pass 0                 310.29   50.5%     1000
+# bonds and exclusions + FFT pass 1         19.14    3.1%     1000
+# FFT pass 2                                30.48    5.0%     1000
+# FFT pass 3                                15.42    2.5%     1000
+# FFT pass 4                                22.64    3.7%     1000
+# PME gather                                39.16    6.4%     1000
+# SETTLE velocities                          6.93    1.1%     1000
+# cell list                                  1.86    0.3%      100
+# cell sort                                  0.61    0.1%      100
+# neighbor list build                       53.41    8.7%      100
+# PME spread                                11.26    1.8%      100
+# sum of the GPU parts                     614.84
+# wall time per step (with host)           619.95
+# host and gaps (wall minus GPU)             5.11

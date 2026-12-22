@@ -282,6 +282,8 @@ struct GpuProfiler {
     // For each part: the name, the sum of the GPU time in ns, and the number of times.
     totals: RefCell<Vec<(&'static str, f64, u64)>>,
     steps: Cell<u64>,
+    // With `true`, a timestamp and a barrier also go between two passes that can operate at the same time.
+    split: bool,
 }
 
 /// The GPU profile of the steps after the equilibration. For each part, it has the name, the mean time for one
@@ -365,6 +367,10 @@ pub struct VulkanMdSystem {
     dt: f64,
     cutoff: f64,
     skin: f64,
+    // Water: the list and the kernel compare the oxygen-oxygen distance with `cutoff` plus this distance (nm).
+    // For rigid water, each hydrogen atom is at `d_oh` from its oxygen atom. Thus, for a site pair in `cutoff`,
+    // the oxygen-oxygen distance is less than `cutoff + 2 d_oh`.
+    water_margin: f64,
     c6: f32,
     c12: f32,
     e6: f32,
@@ -576,8 +582,10 @@ impl VulkanMdSystem {
         // Calculate dimensions of the cell grid and the Verlet neighbor list (by molecule for 3-site water; if not, by atom).
         let n_items = if use_water_mol { n_mol } else { n_atoms };
         let n_items_pad = ((n_items + 127) / 128) * 128;
+        // Flexible water: the oxygen-hydrogen length is not constant. Thus this distance is larger.
+        let water_margin = if is_rigid { 2.0 * d_oh + 0.005 } else { 0.25 };
         let rlist = if use_water_mol {
-            (cutoff + 0.25 + skin).min(0.49 * box_len)
+            (cutoff + water_margin + skin).min(0.49 * box_len)
         } else {
             (cutoff + skin).min(0.49 * box_len)
         };
@@ -1208,6 +1216,7 @@ impl VulkanMdSystem {
                 dt,
                 cutoff,
                 skin,
+                water_margin,
                 c6,
                 c12,
                 e6,
@@ -1261,8 +1270,10 @@ impl VulkanMdSystem {
         }
     }
 
-    /// Starts the GPU profile: a timestamp before each full barrier of the next `run_nve` steps.
-    pub fn enable_profiling(&mut self) -> Result<(), String> {
+    /// Starts the GPU profile: a timestamp before each full barrier of the next `run_nve` steps. With `split`, a
+    /// barrier also goes between two passes that can operate at the same time. Thus each pass has a time. The
+    /// barriers make the step slower; the sum of the parts is then larger than the time of a step without `split`.
+    pub fn enable_profiling(&mut self, split: bool) -> Result<(), String> {
         if self.profiler.is_some() {
             return Ok(());
         }
@@ -1272,8 +1283,8 @@ impl VulkanMdSystem {
                 self.device_name, self.timestamp_valid_bits, self.timestamp_period_ns
             ));
         }
-        // At most 13 timestamps for each step, and one at the start of each batch.
-        let capacity = (self.batch_steps * 16 + 8) as u32;
+        // At most 16 timestamps for each step, and one at the start of each batch.
+        let capacity = (self.batch_steps * 20 + 8) as u32;
         let ci = VkQueryPoolCreateInfo {
             sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             pNext: ptr::null(),
@@ -1298,6 +1309,7 @@ impl VulkanMdSystem {
             labels: RefCell::new([Vec::new(), Vec::new()]),
             totals: RefCell::new(Vec::new()),
             steps: Cell::new(0),
+            split,
         });
         Ok(())
     }
@@ -1360,6 +1372,21 @@ impl VulkanMdSystem {
                 }
                 p.labels.borrow_mut()[slot].push(label);
                 p.next[slot].set(i + 1);
+            }
+        }
+    }
+
+    /// Gives `true` if the profile puts a barrier between two passes that can operate at the same time.
+    fn profile_split(&self) -> bool {
+        self.profiler.as_ref().is_some_and(|p| p.split)
+    }
+
+    /// With the option `split`: the end of the part `label`, and a barrier. Without the option: no command.
+    unsafe fn split_mark(&self, label: &'static str) {
+        if self.profile_split() {
+            unsafe {
+                self.mark(label);
+                self.barrier_compute();
             }
         }
     }
@@ -1518,7 +1545,7 @@ impl VulkanMdSystem {
         let l = self.box_len as f32;
         let inv_l = (1.0 / self.box_len) as f32;
         let rlist = if self.use_water_mol {
-            (self.cutoff + 0.25 + self.skin).min(0.49 * self.box_len) as f32
+            (self.cutoff + self.water_margin + self.skin).min(0.49 * self.box_len) as f32
         } else {
             (self.cutoff + self.skin).min(0.49 * self.box_len) as f32
         };
@@ -1686,6 +1713,11 @@ impl VulkanMdSystem {
                     );
                 }
                 if self.has_coul {
+                    self.split_mark(if self.use_water_mol {
+                        "water pack"
+                    } else {
+                        "position sync"
+                    });
                     self.dispatch(
                         &self.p_pme_spread,
                         &PcPmeSpread {
@@ -1698,6 +1730,7 @@ impl VulkanMdSystem {
                     );
                 }
                 self.mark(match (self.use_water_mol, self.has_coul) {
+                    _ if self.has_coul && self.profile_split() => "PME spread",
                     (true, true) => "water pack + PME spread",
                     (true, false) => "water pack",
                     (false, true) => "position sync + PME spread",
@@ -1734,7 +1767,7 @@ impl VulkanMdSystem {
 
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
-                let r_oo_max = (self.cutoff + 0.25) as f32;
+                let r_oo_max = (self.cutoff + self.water_margin) as f32;
                 let wg_water_nb = self.n_mol.div_ceil(128 >> self.lanes_log2) as u32;
                 self.dispatch(
                     &self.p_water_nb,
@@ -1787,6 +1820,7 @@ impl VulkanMdSystem {
                 );
             }
             if self.has_coul {
+                self.split_mark("pair forces");
                 self.dispatch_2d(
                     &self.p_pme_fft,
                     &PcPmeFft {
@@ -1803,7 +1837,9 @@ impl VulkanMdSystem {
                     gy,
                 );
             }
-            self.mark(if self.has_coul {
+            self.mark(if self.has_coul && self.profile_split() {
+                "FFT pass 0"
+            } else if self.has_coul {
                 "pair forces + FFT pass 0"
             } else {
                 "pair forces"
@@ -1843,6 +1879,9 @@ impl VulkanMdSystem {
                 );
             }
             if self.has_coul {
+                if run_bonded {
+                    self.split_mark("bonds and exclusions");
+                }
                 self.dispatch_2d(
                     &self.p_pme_fft,
                     &PcPmeFft {
@@ -1858,7 +1897,7 @@ impl VulkanMdSystem {
                     gx_modes[1],
                     gy,
                 );
-                self.mark(if run_bonded {
+                self.mark(if run_bonded && !self.profile_split() {
                     "bonds and exclusions + FFT pass 1"
                 } else {
                     "FFT pass 1"

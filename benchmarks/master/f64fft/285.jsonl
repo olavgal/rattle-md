@@ -1,0 +1,36 @@
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spce", "atoms": 3000, "mult": 1, "threads": 1, "steps": 1000, "us_per_step": 2729.41, "all": [2760.9, 2729.41, 2741.78]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spce", "atoms": 3000, "mult": 1, "threads": 1, "steps": 1000, "us_per_step": 2350.39, "all": [2350.39, 2355.09, 2356.98]}
+{"machine": "285", "row": "GROMACS double", "system": "spce", "atoms": 3000, "mult": 1, "threads": 1, "steps": 1000, "us_per_step": 2413.95, "all": [2413.95, 2427.27, 2422.54]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spce", "atoms": 3000, "mult": 1, "threads": 4, "steps": 3000, "us_per_step": 983.76, "all": [983.76, 997.41, 990.69]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spce", "atoms": 3000, "mult": 1, "threads": 4, "steps": 3000, "us_per_step": 785.92, "all": [789.14, 785.92, 801.71]}
+{"machine": "285", "row": "GROMACS double", "system": "spce", "atoms": 3000, "mult": 1, "threads": 4, "steps": 3000, "us_per_step": 881.83, "all": [891.72, 881.83, 886.83]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spce", "atoms": 24000, "mult": 2, "threads": 1, "steps": 120, "us_per_step": 22873.67, "all": [22954.41, 22887.62, 22873.67]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spce", "atoms": 24000, "mult": 2, "threads": 1, "steps": 120, "us_per_step": 19670.45, "all": [19670.45, 19683.55, 19828.09]}
+{"machine": "285", "row": "GROMACS double", "system": "spce", "atoms": 24000, "mult": 2, "threads": 1, "steps": 120, "us_per_step": 18817.38, "all": [18817.38, 18848.17, 18846.11]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spce", "atoms": 24000, "mult": 2, "threads": 4, "steps": 370, "us_per_step": 7428.35, "all": [7428.35, 7455.76, 7434.62]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spce", "atoms": 24000, "mult": 2, "threads": 4, "steps": 370, "us_per_step": 6412.43, "all": [6432.21, 6430.87, 6412.43]}
+{"machine": "285", "row": "GROMACS double", "system": "spce", "atoms": 24000, "mult": 2, "threads": 4, "steps": 370, "us_per_step": 5638.21, "all": [5702.78, 5698.83, 5638.21]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spce", "atoms": 81000, "mult": 3, "threads": 1, "steps": 30, "us_per_step": 85099.13, "all": [85395.03, 85099.13, 85312.47]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spce", "atoms": 81000, "mult": 3, "threads": 1, "steps": 30, "us_per_step": 74526.83, "all": [74834.3, 74526.83, 74681.97]}
+{"machine": "285", "row": "GROMACS double", "system": "spce", "atoms": 81000, "mult": 3, "threads": 1, "steps": 30, "us_per_step": 65256.8, "all": [65256.8, 65553.87, 65529.01]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spce", "atoms": 81000, "mult": 3, "threads": 4, "steps": 110, "us_per_step": 28517.31, "all": [28517.31, 28545.01, 28600.55]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spce", "atoms": 81000, "mult": 3, "threads": 4, "steps": 110, "us_per_step": 25428.92, "all": [25449.36, 25428.92, 25463.12]}
+{"machine": "285", "row": "GROMACS double", "system": "spce", "atoms": 81000, "mult": 3, "threads": 4, "steps": 110, "us_per_step": 19730.53, "all": [19910.13, 19746.31, 19730.53]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spcfw", "atoms": 3000, "mult": 1, "threads": 1, "steps": 1000, "us_per_step": 2479.64, "all": [2479.64, 2479.76, 2480.99]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spcfw", "atoms": 3000, "mult": 1, "threads": 1, "steps": 1000, "us_per_step": 2091.73, "all": [2091.73, 2170.31, 2094.99]}
+{"machine": "285", "row": "GROMACS double", "system": "spcfw", "atoms": 3000, "mult": 1, "threads": 1, "steps": 1000, "us_per_step": 2422.2, "all": [2429.01, 2422.2, 2425.47]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spcfw", "atoms": 3000, "mult": 1, "threads": 4, "steps": 3000, "us_per_step": 805.43, "all": [805.43, 805.79, 805.68]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spcfw", "atoms": 3000, "mult": 1, "threads": 4, "steps": 3000, "us_per_step": 647.3, "all": [647.3, 671.62, 651.59]}
+{"machine": "285", "row": "GROMACS double", "system": "spcfw", "atoms": 3000, "mult": 1, "threads": 4, "steps": 3000, "us_per_step": 894.15, "all": [910.28, 898.91, 894.15]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spcfw", "atoms": 24000, "mult": 2, "threads": 1, "steps": 120, "us_per_step": 20269.29, "all": [20271.15, 20269.29, 20300.74]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spcfw", "atoms": 24000, "mult": 2, "threads": 1, "steps": 120, "us_per_step": 17000.78, "all": [17014.77, 17019.19, 17000.78]}
+{"machine": "285", "row": "GROMACS double", "system": "spcfw", "atoms": 24000, "mult": 2, "threads": 1, "steps": 120, "us_per_step": 18798.96, "all": [18856.39, 18798.96, 18815.33]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spcfw", "atoms": 24000, "mult": 2, "threads": 4, "steps": 370, "us_per_step": 6094.76, "all": [6131.9, 6094.76, 6123.7]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spcfw", "atoms": 24000, "mult": 2, "threads": 4, "steps": 370, "us_per_step": 5139.57, "all": [5144.62, 5162.73, 5139.57]}
+{"machine": "285", "row": "GROMACS double", "system": "spcfw", "atoms": 24000, "mult": 2, "threads": 4, "steps": 370, "us_per_step": 5651.49, "all": [5829.17, 5651.49, 5734.01]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spcfw", "atoms": 81000, "mult": 3, "threads": 1, "steps": 30, "us_per_step": 74772.1, "all": [74772.1, 74916.33, 74979.17]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spcfw", "atoms": 81000, "mult": 3, "threads": 1, "steps": 30, "us_per_step": 64252.27, "all": [64252.27, 65757.47, 64270.53]}
+{"machine": "285", "row": "GROMACS double", "system": "spcfw", "atoms": 81000, "mult": 3, "threads": 1, "steps": 30, "us_per_step": 64962.41, "all": [65256.8, 64962.41, 65454.55]}
+{"machine": "285", "row": "rattle cluster-f64 old FFT", "system": "spcfw", "atoms": 81000, "mult": 3, "threads": 4, "steps": 110, "us_per_step": 23813.47, "all": [23924.18, 23943.54, 23813.47]}
+{"machine": "285", "row": "rattle cluster-f64 4-lane FFT", "system": "spcfw", "atoms": 81000, "mult": 3, "threads": 4, "steps": 110, "us_per_step": 20624.95, "all": [20624.95, 20807.65, 20709.7]}
+{"machine": "285", "row": "GROMACS double", "system": "spcfw", "atoms": 81000, "mult": 3, "threads": 4, "steps": 110, "us_per_step": 19726.03, "all": [19726.03, 19735.04, 19726.03]}

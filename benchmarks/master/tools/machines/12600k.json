@@ -17,8 +17,5 @@
  "openmm_gpu_platform": "CUDA",
  "hoomd_gpu": true,
  "note": "Paths relative to benchmarks/master/tools; ~/rattle-bench: BASE of tools/setup_machine.sh. The CPU sets: one thread on each P-core.",
- "openmm_gpu_py": "~/rattle-bench/envs/ommgpu/bin/python",
- "failed_rows": {
-  "rattle cluster-f32 mixed": "other test: see the --precision mixed table"
- }
+ "openmm_gpu_py": "~/rattle-bench/envs/ommgpu/bin/python"
 }
