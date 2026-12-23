@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The `rattle-md` CI script does static checks, compiles all binaries, and validates physics.
 
-The script does six checks:
+The script does seven checks:
 
 1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
 2. `antt`: Examine `md/specs` and `md/proofs` with the `antt` binary. The script does not do this check when the `antt` binary or the Rattle toolchain source is not available.
@@ -9,6 +9,7 @@ The script does six checks:
 4. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
 5. `test`: Operate all unit tests in the `md` crate.
 6. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
+7. `proof`: Prove `md`, its tests and `md_sim` with the Rattle compiler and `bazel`. The script does not do this check when `bazel` or the compiler is not available.
 """
 
 import argparse
@@ -485,7 +486,7 @@ def do_antt(build_dir: str) -> None:
         print(f"  ERROR: `antt check` gave exit status {res.returncode}", file=sys.stderr)
         sys.exit(1)
     print("  antt check of specs and proofs with models of the compiler modules: OK")
-    print("  NOTE: This check does not prove the contracts. Only the Rattle compiler can prove the contracts.")
+    print("  NOTE: This check does not prove the contracts. The `proof` check does that.")
 
 
 def do_typecheck(build_dir: str) -> tuple[str, str]:
@@ -1095,11 +1096,41 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
         sys.exit(1)
 
 
+def do_proof() -> None:
+    """Prove the `md` crate, its tests and `md_sim`. The proofs stay in a cache, thus only the first check is slow."""
+    print("\n=== [PROOF] Proofs of md, its tests and md_sim with the Rattle compiler ===", flush=True)
+    with open(os.path.join(ROOT, "MODULE.bazel"), encoding="utf-8") as f:
+        toolchain = os.path.join(ROOT, re.search(r'^\s*path = "([^"]+)"', f.read(), re.M).group(1))
+    if not os.path.exists(os.path.join(toolchain, "build", "rattle")):
+        print("  SKIPPED: The Rattle compiler `build/rattle` not found in the toolchain path of `MODULE.bazel`.")
+        return
+    bazel = shutil.which("bazel") or os.path.expanduser("~/.local/bin/bazel")
+    if not os.path.exists(bazel):
+        print("  SKIPPED: `bazel` not found. Add `bazel` to `PATH`.")
+        return
+    cache = os.environ.get("PROOF_CACHE", os.path.expanduser("~/.cache/rattle-md-bazel"))
+    jobs = str(max(1, min(4, len(os.sched_getaffinity(0)))))
+    startup = [bazel, f"--output_base={cache}", "--host_jvm_args=-Xmx1g"]
+    # These flags keep the code tree clean: `bazel` makes no lock file and no links in it.
+    flags = [
+        "--lockfile_mode=off", "--symlink_prefix=/", "--color=no", "--curses=no", "--show_progress_rate_limit=60",
+        "--verbose_failures=false", f"--jobs={jobs}", f"--local_resources=cpu={jobs}", "--local_resources=memory=12000",
+    ]
+    try:
+        res = subprocess.run([*startup, "build", *flags, "//md", "//md:md.tests", "//sim:md_sim"], cwd=ROOT)
+    finally:
+        subprocess.run([*startup, "shutdown"], cwd=ROOT, check=False)
+    if res.returncode != 0:
+        print(f"  ERROR: The proofs failed. `bazel` gave exit status {res.returncode}", file=sys.stderr)
+        sys.exit(1)
+    print("  Proofs of md, its tests and md_sim: OK")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CI checks for rattle-md")
     parser.add_argument(
         "--check",
-        choices=["style", "antt", "typecheck", "consistency", "test", "energy", "all"],
+        choices=["style", "antt", "typecheck", "consistency", "test", "energy", "proof", "all"],
         default="all",
     )
     args = parser.parse_args()
@@ -1119,6 +1150,8 @@ def main() -> None:
             do_unit_tests(build_dir)
         if args.check in ("energy", "all"):
             do_energy_tests(build_dir, md_sim=md_sim)
+        if args.check in ("proof", "all"):
+            do_proof()
     finally:
         shutil.rmtree(build_dir, ignore_errors=True)
 
