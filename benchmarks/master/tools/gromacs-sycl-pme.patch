@@ -1,0 +1,7 @@
+GROMACS 2026.3, SYCL build, Arc 140V: the PME spread and gather kernels for more than 23000 atoms (ThreadsPerAtom::Order)
+stop with UR_RESULT_ERROR_DEVICE_LOST. This limit keeps the kernels of the smaller systems (ThreadsPerAtom::OrderSquared).
+--- a/src/gromacs/ewald/pme_gpu_types_host.h
++++ b/src/gromacs/ewald/pme_gpu_types_host.h
+@@ -239 +239 @@
+-    int minParticleCountToRecalculateSplines = 23000;
++    int minParticleCountToRecalculateSplines = 100000000;

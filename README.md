@@ -69,6 +69,8 @@ The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) reco
 | **4,096 Rigid SPC/E Water** (12k at, 200 st) | 1188.9 | 464.5 | 418.9 | **160.7** | **7.40x** | **2.61x** | **215.1 ns/day** |
 | **8,000 Rigid SPC/E Water** (24k at, 200 st) | 2373.9 | 938.2 | 817.7 | **283.3** | **8.38x** | **2.89x** | **122.0 ns/day** |
 
+GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README.md#gromacs-sycl-on-the-arc-140v)). Rattle is faster for the three LJ systems (`1.1x` to `1.8x`) and for water with 3,000 atoms (`1.2x`). GROMACS `md` is faster for water with 24,000 atoms (`1.3x`) and 81,000 atoms (`1.1x`).
+
 ### 3. Precision Validation
 
 - **Water validation** ([`benchmarks/bench_water.py`](benchmarks/bench_water.py)): Step-0 potential energies agree with GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025 to `1.9e-5`–`5.5e-5` relative. This parity holds for rigid `SPC/E` and flexible `SPC/Fw`, and `cluster-f64` agrees with `all-pairs` to `< 1e-11`.
@@ -92,7 +94,7 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 | 2 M NaCl, Madrid-2019 + TIP4P/2005 | – | – | – | – | – |
 
 - **Rattle is faster**: On 4 CPU threads, Rattle is the fastest engine for cold water and for 4,000 hot LJ atoms. On the GPU, it is the fastest for the two hot LJ systems.
-- **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`.
+- **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`. With `--skin 0.63`, the time decreases from 92.8 to 76.5, and the speed is `1.28x`.
 - **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for water on the GPU (`md`), and on 1 thread with its default buffer.
 - **Pair lists**: The tests compared the lists with all pairs. They found 0 pairs that were not in the list and 0 double pairs, and no GPU list was too small.
 - **Energy drift**: Three simulations of 2 ns show no drift in cold water with `f32`, `--precision mixed`, or the GPU. No slope is larger than 1.3 times its error.

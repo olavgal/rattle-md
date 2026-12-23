@@ -6,8 +6,9 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MASTER = os.path.join(HERE, "..")
-# Per machine: CPU, GPU, NVIDIA driver, CUDA of the GROMACS and LAMMPS builds.
-HW = {"12600K": ("Core i5-12600K", "RTX 3060 Ti", "620.85.02", "13.5"),
+# Per machine: CPU, GPU, GPU driver, CUDA of the GROMACS and LAMMPS builds (258V: SYCL, no CUDA).
+HW = {"258V": ("Core Ultra 7 258V", "Arc 140V", "Mesa 26.3.1 (Vulkan), compute-runtime 26.44.40734.8 (SYCL)", None),
+      "12600K": ("Core i5-12600K", "RTX 3060 Ti", "620.85.02", "13.5"),
       "275HX": ("Core Ultra 9 275HX", "RTX 5090 Laptop GPU", "620.85.02", "13.5"),
       "285": ("Core Ultra 9 285", "RTX 5070", "580.196.07", "13.0")}
 ATOMS = {"lj": 4000, "spce": 3000, "spcfw": 3000}
@@ -54,7 +55,9 @@ def main():
                   "md-vv: the update stays on the CPU; md: leap-frog with -update gpu and CUDA graphs. GROMACS "
                   "nstlist 100 with dynamic pruning is the GPU default of mdrun; nstlist 10 is the pair list of the "
                   "CPU runs. memory: peak host RSS (MB) and peak GPU memory of the process (nvidia-smi, MB, with "
-                  "the CUDA or Vulkan context)."),
+                  "the CUDA or Vulkan context). 258V: GROMACS SYCL build (oneAPI 2026.3, MKL FFT, cluster size 8, no graphs); "
+                  "SPC/E 2x and 3x with tools/gromacs-sycl-pme.patch, because the usual build stops with a lost device; "
+                  "'pairs': rattle and GROMACS md one after the other, 5 times."),
          "rows": ROWS, "atoms_1x": ATOMS, "machines": {}}
     for f in sorted(glob.glob(os.path.join(MASTER, "gpu", "*.jsonl"))):
         for line in open(f):
@@ -74,6 +77,7 @@ def main():
                 if os.path.exists(ef):
                     m["drift"] = {"engine": "GROMACS mixed, md-vv, -nb gpu -pme gpu", "dt_fs": 2, "steps": r["steps"],
                                   "every": r["every"], **drift_fit(json.load(open(ef)))}
+    G["machines"]["258V"]["pairs"] = json.load(open(os.path.join(MASTER, "gpu", "258v_pairs.json")))
     D["gpu_compare"] = G
     json.dump(D, open(path, "w"), indent=1, ensure_ascii=False)
     for k, m in G["machines"].items():

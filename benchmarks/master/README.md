@@ -100,6 +100,7 @@ The row `--precision mixed`: a later run (22 December 2026, commit `5669120`). `
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
 | rattle Vulkan, f32 | 48.2 | 190 | 179 |
+| GROMACS 2026.3 SYCL, mixed | see [GROMACS SYCL on the Arc 140V](#gromacs-sycl-on-the-arc-140v) | see there | see there |
 | OpenMM 8.6.1, single | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) |
 | OpenMM 8.6.1, mixed | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) |
 | OpenMM 8.6.1, double | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) | fails: GPU job time-outs (OpenCL, xe driver) |
@@ -647,6 +648,44 @@ RTX 3060 Ti:
 - The GPU value comes from samples. A short peak can fall between two samples (for example OpenMM mixed on the RTX 3060 Ti: 248 MB at 24 000 atoms, 200 MB at 81 000 atoms).
 
 Drift of GROMACS on the GPU: md-vv, `-nb gpu -pme gpu`, SPC/E, 2 fs, 199 ps, the `.mdp` file of the CPU runs, RTX 5070. The slope is −3.9e-5 ± 1.6e-5 kJ/mol/ps per atom, with D = 0.39 (kJ/mol)²/ps. GROMACS mixed on the CPU gives −3.99e-5 ± 0.02e-5 (Figure 14). Thus GROMACS on the GPU has the same drift as GROMACS on the CPU.
+
+### GROMACS SYCL on the Arc 140V
+
+Core Ultra 7 258V, one host thread, `tools/gpu_bench.py` with the same settings as above. GROMACS 2026.3, SYCL build: oneAPI 2026.3, MKL FFT, `GMX_GPU_NB_CLUSTER_SIZE=8` and `GMX_GPU_NB_NUM_CLUSTER_PER_CELL_X=1` (the values of the GROMACS manual for this GPU), Intel compute-runtime 26.44.40734.8. Forces at step 0 or 200 against the GROMACS CPU build: relative RMS difference 1.6e-6 to 3.1e-6.
+
+Time per step (µs), best of 3:
+
+<div align="center">
+
+| Engine | LJ 4 000 | LJ 32 000 | LJ 108 000 | SPC/E 3 000 | SPC/E 24 000 (\*) | SPC/E 81 000 (\*) | SPC/Fw 3 000 |
+|---|---|---|---|---|---|---|---|
+| rattle Vulkan, f32 | 50.4 | 325 | 1 120 | 210 | 1 189 | 3 783 | 186 |
+| GROMACS mixed, md-vv | 123 | 471 | 1 508 | 435 | 1 509 | 3 898 | 384 |
+| GROMACS mixed, md, update on GPU | 92.6 | 393 | 1 222 | 237 | 928 | 3 615 | 214 |
+| GROMACS mixed, md-vv, nstlist 10 | 132 | 648 | 2 155 | 566 | – | – | 488 |
+| GROMACS mixed, md, update on GPU, nstlist 10 | 114 | 592 | 1 876 | 296 | – | – | 300 |
+
+</div>
+
+(\*) GROMACS with [`tools/gromacs-sycl-pme.patch`](tools/gromacs-sycl-pme.patch). The usual build stops there with `UR_RESULT_ERROR_DEVICE_LOST`. GROMACS uses other PME spread and gather kernels for more than 23 000 atoms, and these kernels fail on this GPU and driver. The patch changes only this limit. The rows with `nstlist` 10 were not measured with the patch.
+
+rattle and GROMACS md one after the other, 5 times, median (µs):
+
+<div align="center">
+
+| System | rattle Vulkan | GROMACS md | GROMACS / rattle |
+|---|---|---|---|
+| SPC/E 3 000 | 206 | 242 | 1.18 |
+| SPC/Fw 3 000 | 193 | 221 | 1.15 |
+| SPC/E 81 000 | 3 941 | 3 626 | 0.92 |
+
+</div>
+
+- rattle is the fastest engine for LJ at the three sizes, and for the two small water systems. For LJ, GROMACS md needs 1.8, 1.2 and 1.1 times the time of rattle.
+- GROMACS md is faster for large water systems: 22 % less time at 24 000 atoms, and 8 % less at 81 000 atoms.
+- GROMACS md-vv is slower than rattle in all systems except SPC/E with 81 000 atoms, where the two are almost equal.
+- The rattle times for LJ are longer than in [Scaling with system size](#scaling-with-system-size). Those times are from before the exact pair list.
+- CUDA graphs have no equivalent in this build. OpenMM fails on this GPU (see Figure 2).
 
 ### GPU step profile, RTX 5070
 
@@ -1432,7 +1471,7 @@ Time per step in µs, best of 3, MD loop only. In each cell: reference → stres
 | rattle cluster-f32 mixed | 1176 → 1146 | 243 → 315 | 1907 → 2411 |
 | rattle cluster-f64 | 2351 → 2273 | 363 → 483 | 3008 → 3878 |
 | GROMACS mixed | 1182 → 1168 | 258 → 291 | 2034 → 2276 |
-| GROMACS mixed, default buffer | 903 → 895 | 216 → 253 | – → 2003 |
+| GROMACS mixed, default buffer | 903 → 895 | 216 → 253 | 1708 → 2003 |
 | GROMACS double | 2413 → 2392 | 468 → 546 | 3748 → 4322 |
 | OpenMM CPU | 5201 → 5004 | 1240 → 1501 | 9960 → 12 162 |
 | **CPU, 4 threads** | | | |
@@ -1440,7 +1479,7 @@ Time per step in µs, best of 3, MD loop only. In each cell: reference → stres
 | rattle cluster-f32 mixed | 422 → 410 | 95.4 → 120 | 702 → 881 |
 | rattle cluster-f64 | 777 → 749 | 159 → 200 | 1251 → 1573 |
 | GROMACS mixed | 544 → 544 | 135 → 135 | 683 → 745 |
-| GROMACS mixed, default buffer | 429 → 415 | 125 → 128 | – → 677 |
+| GROMACS mixed, default buffer | 429 → 415 | 125 → 128 | 576 → 677 |
 | GROMACS double | 879 → 891 | 193 → 220 | 1182 → 1310 |
 | OpenMM CPU | 2105 → 2026 | 546 → 647 | 4336 → 5503 |
 
@@ -1465,7 +1504,17 @@ Steps between two new lists. For the CPU: outer list / prune of the inner list, 
 </div>
 
 - Hot LJ, 32 000 atoms: the GPU examines the list each 3 steps, and each check makes a new list. This is the primary cause of the longer step.
-- GPU, hot LJ with 4000 atoms: a buffer of 0.45 σ or 0.8 σ gives 29.2 µs, against 31.4 µs with the default 0.63 σ. The default values are best at T\* = 2.
+- The default GPU buffers are best at T\* = 2, but not at T\* = 4. The best list settings for hot LJ (10 000 steps, best of 3, 0 list errors):
+
+<div align="center">
+
+| Atoms | Default (buffer, steps between checks) | Best | Gain |
+|---|---|---|---|
+| 4000 | 31.4 µs (0.63 σ, 4) | 29.1 µs (0.45 σ, 4) | 7 % |
+| 32 000 | 92.9 µs (0.45 σ, 3) | 76.5 µs (0.63 σ, 3) | 18 % |
+
+</div>
+
 - With a buffer of 0.3 σ and a check each 4 steps, hot atoms move too far. `md_gpu` then stops with an error, as specified.
 - Cold water: an outer buffer of 0.31 nm gives the same interval as 0.35 nm at 299 K (18.4 and 18.3 steps). This is 11 % less, the same as the ratio of the thermal speeds.
 - On the GPU, 0.10 nm at 238 K gives 15.7 steps, and 0.112 nm at 299 K gives 14.9 steps.

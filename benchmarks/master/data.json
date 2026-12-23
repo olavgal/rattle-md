@@ -15382,7 +15382,7 @@
   }
  },
  "gpu_compare": {
-  "note": "benchmarks/master/tools/gpu_bench.py: NVE, the same states, cut-offs, PME grid (32, 64, 96 for 1x, 2x, 3x) and alpha for all engines; one host thread on one P-core; MD loop time only, best of 3, microseconds per step. Keys of speed: engine -> system_size -> time, size 1x, 2x or 3x (atoms: size^3 times 4000 LJ or 3000 SPC/E). GROMACS 2026.3 (CUDA build, mixed precision; GROMACS has no double precision on GPUs), OpenMM 8.6.1 CUDA, LAMMPS 22Jul2025 (KOKKOS with Kokkos 4.7.02 and cuFFT; GPU package with FFTW3 and PPPM 'diff ik', because pppm/gpu has no 'diff ad'). GROMACS md-vv: the update stays on the CPU; md: leap-frog with -update gpu and CUDA graphs. GROMACS nstlist 100 with dynamic pruning is the GPU default of mdrun; nstlist 10 is the pair list of the CPU runs. memory: peak host RSS (MB) and peak GPU memory of the process (nvidia-smi, MB, with the CUDA or Vulkan context).",
+  "note": "benchmarks/master/tools/gpu_bench.py: NVE, the same states, cut-offs, PME grid (32, 64, 96 for 1x, 2x, 3x) and alpha for all engines; one host thread on one P-core; MD loop time only, best of 3, microseconds per step. Keys of speed: engine -> system_size -> time, size 1x, 2x or 3x (atoms: size^3 times 4000 LJ or 3000 SPC/E). GROMACS 2026.3 (CUDA build, mixed precision; GROMACS has no double precision on GPUs), OpenMM 8.6.1 CUDA, LAMMPS 22Jul2025 (KOKKOS with Kokkos 4.7.02 and cuFFT; GPU package with FFTW3 and PPPM 'diff ik', because pppm/gpu has no 'diff ad'). GROMACS md-vv: the update stays on the CPU; md: leap-frog with -update gpu and CUDA graphs. GROMACS nstlist 100 with dynamic pruning is the GPU default of mdrun; nstlist 10 is the pair list of the CPU runs. memory: peak host RSS (MB) and peak GPU memory of the process (nvidia-smi, MB, with the CUDA or Vulkan context). 258V: GROMACS SYCL build (oneAPI 2026.3, MKL FFT, cluster size 8, no graphs); SPC/E 2x and 3x with tools/gromacs-sycl-pme.patch, because the usual build stops with a lost device; 'pairs': rattle and GROMACS md one after the other, 5 times.",
   "rows": [
    [
     "rattle-vulkan",
@@ -15654,6 +15654,135 @@
      }
     },
     "drift": {}
+   },
+   "258V": {
+    "cpu": "Core Ultra 7 258V",
+    "gpu": "Arc 140V",
+    "driver": "Mesa 26.3.1 (Vulkan), compute-runtime 26.44.40734.8 (SYCL)",
+    "cuda": null,
+    "speed": {
+     "rattle-vulkan": {
+      "lj_1x": 50.42,
+      "spce_1x": 209.97,
+      "spcfw_1x": 185.92,
+      "lj_2x": 325.44,
+      "lj_3x": 1120.17,
+      "spce_2x": 1188.55,
+      "spce_3x": 3782.69
+     },
+     "gromacs-vv": {
+      "lj_1x": 123.48,
+      "spce_1x": 434.55,
+      "spcfw_1x": 383.65,
+      "lj_2x": 471.11,
+      "lj_3x": 1508.48,
+      "spce_2x": 1508.84,
+      "spce_3x": 3898.21
+     },
+     "gromacs-lf": {
+      "lj_1x": 92.64,
+      "spce_1x": 237.0,
+      "spcfw_1x": 214.34,
+      "lj_2x": 392.75,
+      "lj_3x": 1221.73,
+      "spce_2x": 927.62,
+      "spce_3x": 3614.99
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_1x": 131.59,
+      "spce_1x": 566.35,
+      "spcfw_1x": 487.57,
+      "lj_2x": 647.68,
+      "lj_3x": 2155.25
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": 113.91,
+      "spce_1x": 295.55,
+      "spcfw_1x": 300.37,
+      "lj_2x": 591.64,
+      "lj_3x": 1876.02
+     }
+    },
+    "memory": {},
+    "notes": {
+     "gromacs-vv": {
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm, tools/gromacs-sycl-pme.patch",
+      "spce_3x": "nstlist 100, rlist 1.083 nm, tools/gromacs-sycl-pme.patch"
+     },
+     "gromacs-lf": {
+      "lj_1x": "nstlist 100, rlist 4.633 nm",
+      "spce_1x": "nstlist 100, rlist 1.083 nm",
+      "spcfw_1x": "nstlist 100, rlist 1.013 nm",
+      "lj_2x": "nstlist 100, rlist 4.650 nm",
+      "lj_3x": "nstlist 100, rlist 4.641 nm",
+      "spce_2x": "nstlist 100, rlist 1.082 nm, tools/gromacs-sycl-pme.patch",
+      "spce_3x": "nstlist 100, rlist 1.083 nm, tools/gromacs-sycl-pme.patch"
+     },
+     "gromacs-vv-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm"
+     },
+     "gromacs-lf-nstlist10": {
+      "lj_1x": "nstlist 10, rlist 2.800 nm",
+      "spce_1x": "nstlist 10, rlist 1.050 nm",
+      "spcfw_1x": "nstlist 10, rlist 1.050 nm",
+      "lj_2x": "nstlist 10, rlist 2.800 nm",
+      "lj_3x": "nstlist 10, rlist 2.800 nm"
+     }
+    },
+    "drift": {},
+    "pairs": {
+     "spce_1x_rattle": [
+      209.99,
+      206.0,
+      203.81,
+      204.05,
+      205.46
+     ],
+     "spce_1x_lf": [
+      242.25,
+      242.4,
+      238.83,
+      247.91,
+      246.8
+     ],
+     "spcfw_1x_rattle": [
+      192.88,
+      195.19,
+      194.89,
+      192.37,
+      191.41
+     ],
+     "spcfw_1x_lf": [
+      213.89,
+      214.85,
+      220.9,
+      232.87,
+      236.54
+     ],
+     "spce_3x_rattle": [
+      3940.85,
+      3960.96,
+      3917.79,
+      3955.25,
+      3899.57
+     ],
+     "spce_3x_lf": [
+      3612.57,
+      3626.37,
+      3647.11,
+      3638.74,
+      3610.53
+     ]
+    }
    },
    "275HX": {
     "cpu": "Core Ultra 9 275HX",
@@ -20364,6 +20493,14 @@
          "4": 2.0
         },
         "4": 4335.89
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 1708.48,
+        "spread_percent": {
+         "1": 1.7,
+         "4": 0.3
+        },
+        "4": 576.25
        }
       },
       "gpu": {
@@ -20628,6 +20765,20 @@
       "1.0 1": 37.13,
       "1.0 2": 30.08,
       "1.0 4": 26.7
+     },
+     "gpu hot4k, more steps": {
+      "0.45 4": 29.13,
+      "0.63 4": 31.37,
+      "0.8 4": 29.15,
+      "0.45 3": 33.15,
+      "0.63 3": 29.64
+     },
+     "gpu hot32k, more steps": {
+      "0.45 4": 77.22,
+      "0.63 4": 92.4,
+      "0.8 4": 78.34,
+      "0.45 3": 92.87,
+      "0.63 3": 76.53
      }
     },
     "steps_per_list_against_buffer": {
