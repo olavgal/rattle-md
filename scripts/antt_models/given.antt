@@ -1,6 +1,6 @@
 -- The file is a model of the `Rattle.md.crate.given` module.
 --
--- The Rattle compiler makes the `Rattle.md.crate.given` module from `md/src/system.rt`. The `antt`
+-- The Rattle compiler makes the `Rattle.md.crate.given` module from `md/src`. The `antt`
 -- binary cannot make this module. The `antt` check in `scripts/ci_check.py` uses this file as a
 -- replacement.
 --
@@ -14,7 +14,7 @@
 --
 -- The check shows that each loop invariant in `md/proofs/Invariants.antt` has a correct type. The
 -- check does not prove the loop invariants. Only the Rattle compiler can prove the loop invariants.
--- When you make a change to a loop in `md/src/system.rt`, make the same change to this model.
+-- When you make a change to a loop with an invariant in `md/src`, make the same change to this model.
 
 from Prim.Native.Nat use ℕ
 from Rattle.md.types use vec3-Vec3 as Vec3
@@ -432,3 +432,37 @@ pub record apply_berendsen_thermostat-thermo_loop-measure : Type 0 where
 pub record system-impl-System-apply_berendsen_thermostat-given {𝓁 κ} : Type (κ + 1) where
   pub thermo_loop : apply_berendsen_thermostat-thermo_loop → Type κ
   pub thermo_loop-measure : apply_berendsen_thermostat-thermo_loop-measure → ℕ
+
+-- The `ClusterSystem` type is a model of `ClusterSystemF32` and `ClusterSystemF64`. It gives only the number of atoms.
+pub record ClusterSystem : Type 0 where
+  pub n : ℕ
+
+-- All loops of the `*_by_original_id(&self) -> Vec<Vec3>` functions have these values.
+pub record by_original_id-loop : Type 0 where
+  pub self : RefValue ClusterSystem
+  pub out : List Vec3
+
+pub record cluster-impl-ClusterSystemF32-forces_by_original_id-given {𝓁 κ} : Type (κ + 1) where
+  pub by_cluster : by_original_id-loop → Type κ
+  pub by_lane : by_original_id-loop → Type κ
+
+pub record cluster-impl-ClusterSystemF32-positions_by_original_id-given {𝓁 κ} : Type (κ + 1) where
+  pub by_master : by_original_id-loop → Type κ
+  pub by_cluster : by_original_id-loop → Type κ
+  pub by_lane : by_original_id-loop → Type κ
+
+pub record cluster-impl-ClusterSystemF32-velocities_by_original_id-given {𝓁 κ} : Type (κ + 1) where
+  pub by_cluster : by_original_id-loop → Type κ
+  pub by_lane : by_original_id-loop → Type κ
+
+pub record cluster-impl-ClusterSystemF64-forces_by_original_id-given {𝓁 κ} : Type (κ + 1) where
+  pub by_cluster : by_original_id-loop → Type κ
+  pub by_lane : by_original_id-loop → Type κ
+
+pub record cluster-impl-ClusterSystemF64-positions_by_original_id-given {𝓁 κ} : Type (κ + 1) where
+  pub by_cluster : by_original_id-loop → Type κ
+  pub by_lane : by_original_id-loop → Type κ
+
+pub record cluster-impl-ClusterSystemF64-velocities_by_original_id-given {𝓁 κ} : Type (κ + 1) where
+  pub by_cluster : by_original_id-loop → Type κ
+  pub by_lane : by_original_id-loop → Type κ

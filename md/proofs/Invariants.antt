@@ -1,4 +1,4 @@
--- Loop invariants and termination functions apply to `md::system` loops.
+-- Loop invariants and termination functions apply to the loops of `md::system` and of three functions in `md::cluster`.
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
@@ -267,4 +267,47 @@ system-impl-System-apply_berendsen_thermostat = record {
       × (length now.self.old.atom_energy ≡ length now.self.old.positions)
       × (length now.self.old.atom_virial ≡ length now.self.old.positions);
   thermo_loop-measure = λ now. now.n - now.i;
+}
+
+abbrev pub cluster-impl-ClusterSystemF32-forces_by_original_id {𝓁} :
+    given.cluster-impl-ClusterSystemF32-forces_by_original_id-given {𝓁, _}
+cluster-impl-ClusterSystemF32-forces_by_original_id = record {
+  by_cluster = λ now. length now.out ≡ now.self.now.n;
+  by_lane = λ now. length now.out ≡ now.self.now.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF32-positions_by_original_id {𝓁} :
+    given.cluster-impl-ClusterSystemF32-positions_by_original_id-given {𝓁, _}
+cluster-impl-ClusterSystemF32-positions_by_original_id = record {
+  by_master = λ now. length now.out ≡ now.self.now.n;
+  by_cluster = λ now. length now.out ≡ now.self.now.n;
+  by_lane = λ now. length now.out ≡ now.self.now.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF32-velocities_by_original_id {𝓁} :
+    given.cluster-impl-ClusterSystemF32-velocities_by_original_id-given {𝓁, _}
+cluster-impl-ClusterSystemF32-velocities_by_original_id = record {
+  by_cluster = λ now. length now.out ≡ now.self.now.n;
+  by_lane = λ now. length now.out ≡ now.self.now.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF64-forces_by_original_id {𝓁} :
+    given.cluster-impl-ClusterSystemF64-forces_by_original_id-given {𝓁, _}
+cluster-impl-ClusterSystemF64-forces_by_original_id = record {
+  by_cluster = λ now. length now.out ≡ now.self.now.n;
+  by_lane = λ now. length now.out ≡ now.self.now.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF64-positions_by_original_id {𝓁} :
+    given.cluster-impl-ClusterSystemF64-positions_by_original_id-given {𝓁, _}
+cluster-impl-ClusterSystemF64-positions_by_original_id = record {
+  by_cluster = λ now. length now.out ≡ now.self.now.n;
+  by_lane = λ now. length now.out ≡ now.self.now.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF64-velocities_by_original_id {𝓁} :
+    given.cluster-impl-ClusterSystemF64-velocities_by_original_id-given {𝓁, _}
+cluster-impl-ClusterSystemF64-velocities_by_original_id = record {
+  by_cluster = λ now. length now.out ≡ now.self.now.n;
+  by_lane = λ now. length now.out ≡ now.self.now.n;
 }

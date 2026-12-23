@@ -714,7 +714,9 @@ impl ClusterSystemF32 {
         self.settle_out_scratch = out;
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.n }
+    {
         self.n
     }
 
@@ -786,10 +788,12 @@ impl ClusterSystemF32 {
         v_cm
     }
 
-    pub fn forces_by_original_id(&self) -> Vec<Vec3> {
+    pub fn forces_by_original_id(&self) -> Vec<Vec3>
+        ensures { length result ≡ self.now.n }
+    {
         let mut out = vec![ZERO; self.n];
-        for jc in 0..self.n_jclusters {
-            for k in 0..8 {
+        'by_cluster: for jc in 0..self.n_jclusters {
+            'by_lane: for k in 0..8 {
                 if self.orig_id[jc * 8 + k] != usize::MAX {
                     let id = self.orig_id[jc * 8 + k];
                     out[id] = Vec3::new(
@@ -803,18 +807,20 @@ impl ClusterSystemF32 {
         out
     }
 
-    pub fn positions_by_original_id(&self) -> Vec<Vec3> {
+    pub fn positions_by_original_id(&self) -> Vec<Vec3>
+        ensures { length result ≡ self.now.n }
+    {
         let mut out = vec![ZERO; self.n];
         if self.mixed {
-            for (sl, &a) in self.orig_id.iter().enumerate() {
+            'by_master: for (sl, &a) in self.orig_id.iter().enumerate() {
                 if a != usize::MAX {
                     out[a] = Vec3::new(self.mx[sl], self.my[sl], self.mz[sl]);
                 }
             }
             return out;
         }
-        for jc in 0..self.n_jclusters {
-            for k in 0..8 {
+        'by_cluster: for jc in 0..self.n_jclusters {
+            'by_lane: for k in 0..8 {
                 if self.orig_id[jc * 8 + k] != usize::MAX {
                     let id = self.orig_id[jc * 8 + k];
                     out[id] = Vec3::new(
@@ -829,10 +835,12 @@ impl ClusterSystemF32 {
     }
 
     /// `velocities_by_original_id` gives the velocities in the atom sequence of the start state.
-    pub fn velocities_by_original_id(&self) -> Vec<Vec3> {
+    pub fn velocities_by_original_id(&self) -> Vec<Vec3>
+        ensures { length result ≡ self.now.n }
+    {
         let mut out = vec![ZERO; self.n];
-        for jc in 0..self.n_jclusters {
-            for k in 0..8 {
+        'by_cluster: for jc in 0..self.n_jclusters {
+            'by_lane: for k in 0..8 {
                 if self.orig_id[jc * 8 + k] != usize::MAX {
                     let id = self.orig_id[jc * 8 + k];
                     out[id] = Vec3::new(
@@ -5588,7 +5596,9 @@ impl ClusterSystemF64 {
         sim
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.n }
+    {
         self.n
     }
 
@@ -5651,10 +5661,12 @@ impl ClusterSystemF64 {
         v_cm
     }
 
-    pub fn forces_by_original_id(&self) -> Vec<Vec3> {
+    pub fn forces_by_original_id(&self) -> Vec<Vec3>
+        ensures { length result ≡ self.now.n }
+    {
         let mut out = vec![ZERO; self.n];
-        for c in 0..self.n_clusters {
-            for k in 0..4 {
+        'by_cluster: for c in 0..self.n_clusters {
+            'by_lane: for k in 0..4 {
                 if self.orig_id[c * 4 + k] != usize::MAX {
                     let id = self.orig_id[c * 4 + k];
                     out[id] = Vec3::new(self.fx[c].0[k], self.fy[c].0[k], self.fz[c].0[k]);
@@ -5664,10 +5676,12 @@ impl ClusterSystemF64 {
         out
     }
 
-    pub fn positions_by_original_id(&self) -> Vec<Vec3> {
+    pub fn positions_by_original_id(&self) -> Vec<Vec3>
+        ensures { length result ≡ self.now.n }
+    {
         let mut out = vec![ZERO; self.n];
-        for c in 0..self.n_clusters {
-            for k in 0..4 {
+        'by_cluster: for c in 0..self.n_clusters {
+            'by_lane: for k in 0..4 {
                 if self.orig_id[c * 4 + k] != usize::MAX {
                     let id = self.orig_id[c * 4 + k];
                     out[id] = Vec3::new(self.x[c].0[k], self.y[c].0[k], self.z[c].0[k]);
@@ -5678,10 +5692,12 @@ impl ClusterSystemF64 {
     }
 
     /// `velocities_by_original_id` gives the velocities in the atom sequence of the start state.
-    pub fn velocities_by_original_id(&self) -> Vec<Vec3> {
+    pub fn velocities_by_original_id(&self) -> Vec<Vec3>
+        ensures { length result ≡ self.now.n }
+    {
         let mut out = vec![ZERO; self.n];
-        for c in 0..self.n_clusters {
-            for k in 0..4 {
+        'by_cluster: for c in 0..self.n_clusters {
+            'by_lane: for k in 0..4 {
                 if self.orig_id[c * 4 + k] != usize::MAX {
                     let id = self.orig_id[c * 4 + k];
                     out[id] = Vec3::new(self.vx[c].0[k], self.vy[c].0[k], self.vz[c].0[k]);
