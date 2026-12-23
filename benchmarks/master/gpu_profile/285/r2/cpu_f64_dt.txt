@@ -1,0 +1,9 @@
+spce 0.002 1 wall_s=7.157361 outer_rebuilds=25 inner_prunes=74 
+spce 0.0005 1 wall_s=6.253261 outer_rebuilds=7 inner_prunes=20 
+spcfw 0.0005 1 wall_s=5.731111 outer_rebuilds=6 inner_prunes=21 
+spce 0.002 2 wall_s=7.160984 outer_rebuilds=25 inner_prunes=74 
+spce 0.0005 2 wall_s=6.273331 outer_rebuilds=7 inner_prunes=20 
+spcfw 0.0005 2 wall_s=5.720067 outer_rebuilds=6 inner_prunes=21 
+spce 0.002 3 wall_s=7.196411 outer_rebuilds=25 inner_prunes=74 
+spce 0.0005 3 wall_s=6.256818 outer_rebuilds=7 inner_prunes=20 
+spcfw 0.0005 3 wall_s=5.715664 outer_rebuilds=6 inner_prunes=21 

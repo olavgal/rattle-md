@@ -1,0 +1,43 @@
+{
+ "before": "p of r2: 113abbf, one SETTLE pass, 3 FFT passes, SETTLE values from the host; a new pair list each 10 steps (p)",
+ "after": "this commit (q): the GPU makes a new pair list before an item moves more than half of the skin; the list center of a molecule is not the oxygen atom; thin cells; the passes of the list operate at the same time as the PME passes",
+ "old_code_nstlist_5": {
+  "lj_1x": 22.85,
+  "lj_2x": 63.0,
+  "lj_3x": 158.82
+ },
+ "hit_rate_old": {
+  "spce": 53.8,
+  "spcfw": 47.7
+ },
+ "lj_3x_old_missed_pairs": "2 list entries missed in 40 steps (108000 atoms, a new list each 10 steps, skin 0.4)",
+ "tested_not_used": {
+  "unit": "us per step, 81000 atoms (LJ: 108000), best of 2 or 3",
+  "two lists, prune pass": {
+   "spce": 642.75,
+   "spcfw": 540.9,
+   "lj": 233.07
+  },
+  "Morton sequence of the cells / sequence by row (two lists)": {
+   "spce": [
+    702.33,
+    692.47
+   ],
+   "spcfw": [
+    581.59,
+    572.98
+   ],
+   "lj": [
+    355.42,
+    347.28
+   ]
+  },
+  "buffer for each item from its speed": {
+   "spce": 627.1,
+   "spcfw": 538.92,
+   "lj": 154.52
+  }
+ },
+ "gpu": "RTX 5070 (12 GB), NVIDIA driver 580.196.07",
+ "host": "Core Ultra 9 285, one host thread on CPU 0"
+}

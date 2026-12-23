@@ -418,17 +418,21 @@ save(fig, "memory_scaling", "Peak memory against system size")
 # ---- integrators for water at equal cost ------------------------------------------------------------------------------------
 IW = D["integrators_water"]["data"]
 SCHEMES = (("vv", "Velocity Verlet (1 force evaluation per step)", C["rattle f32"], "o"),
-           ("omf2", r"Two-stage minimum-error scheme, $\lambda$ = 0.1932 (2 force evaluations per step)", C["rattle f64"], "s"))
+           ("omf2", r"Two-stage minimum-error scheme, $\lambda$ = 0.1932 (2 force evaluations per step)", C["rattle f64"], "s"),
+           ("vvp", "Processed velocity Verlet (1 force evaluation per step)", VIOLET, "D"),
+           ("losask", "Processed 3-stage LoSaSk (3 force evaluations per step)", C["LAMMPS"], "^"))
 fig, axes = plt.subplots(2, 2, figsize=(W, 4.1), sharex="col", layout="constrained")
 for col, (sysk, name) in enumerate((("spce", "SPC/E (rigid, SETTLE)"), ("spcfw", "SPC/Fw (flexible)"))):
     for key, lab, c, m in SCHEMES:
-        rows = [r for r in IW[f"{sysk}:{key}"] if r["fluct"] < 12]
+        rows = [r for r in IW[f"{sysk}:{key}"] if r.get("fluct", 99) < 12 and r.get("processor", 7) == 7]
         xs = [r["evals_per_ps"] for r in rows]
         a = axes[0, col]
         a.plot(xs, [r["fluct"] for r in rows], color=c, marker=m, ms=4, mec="white", mew=0.5, label=lab, zorder=3)
         for r in rows:
-            a.annotate(f"{r['dt_fs']:g} fs", (r["evals_per_ps"], r["fluct"]), xytext=(4, 2), textcoords="offset points",
-                       fontsize=6, color=INK2)
+            # Labels that touch another label or line go below the marker.
+            low = key == "vvp" or (sysk, key, r["dt_fs"]) in (("spcfw", "vv", 1.0), ("spcfw", "losask", 2.0))
+            a.annotate(f"{r['dt_fs']:g} fs", (r["evals_per_ps"], r["fluct"]), xytext=((-5, 3) if (sysk, key) == ("spcfw", "vvp") else (-3, -9)) if low else (4, 2),
+                       textcoords="offset points", ha="right" if low and key != "vv" else "left", fontsize=6, color=INK2)
         axes[1, col].errorbar(xs, [r["u_bias_per_molecule"] * 1000 for r in rows], yerr=[r["u_bias_se"] * 1000 for r in rows],
                               color=c, marker=m, ms=4, mec="white", mew=0.5, elinewidth=0.8, capsize=1.8, zorder=3)
     xt = [200, 300, 500, 1000, 2000] if sysk == "spce" else [1000, 2000, 4000]
@@ -666,14 +670,17 @@ if "gpu_profile" in D:
     GPR = D["gpu_profile"]
     GCOL = [C["rattle f32"], C["rattle f64"], C["rattle GPU"], C["GROMACS"], C["LAMMPS"], C["OpenMM"], VIOLET, "#a3a3a3"]
     for mach, M in GPR["machines"].items():
-        vers = [v for v in ("before", "after") if v in M["split"]]
+        # The newest pair of versions: 113abbf (in `r2`) and this commit (in `r3`) when they are there.
+        split, names = (({"h": M["r2"]["split"]["h"], "q": M["r3"]["split"]["q"]}, {"h": "before", "q": "after"}) if "r3" in M
+                        else (M["split"], {"before": "before", "after": "after"}))
+        vers = [v for v in names if v in split]
         fig, axes = plt.subplots(3, 1, figsize=(W, 1.0 + 0.62 * 2 * len(vers) * 3 / 2), layout="constrained")
         for pi, (ax, mult) in enumerate(zip(axes, (1, 2, 3))):
             rows = [(s, v) for s in ("spce", "spcfw") for v in vers]
             y = list(range(len(rows) - 1, -1, -1))
             labels, top = [], 0.0
             for yi, (sysn, ver) in zip(y, rows):
-                r = M["split"][ver][f"{sysn}_{mult}x"]
+                r = split[ver][f"{sysn}_{mult}x"]
                 left = 0.0
                 for g, c in zip(GPR["groups"], GCOL):
                     w = max(r["groups"][g], 0.0)
@@ -683,13 +690,13 @@ if "gpu_profile" in D:
                     left += w
                 top = max(top, left)
                 ax.text(left, yi, f"  {left:.0f}", ha="left", va="center", fontsize=6.5, color=INK)
-                labels.append(f"{'SPC/E' if sysn == 'spce' else 'SPC/Fw'}, {ver}")
+                labels.append(f"{'SPC/E' if sysn == 'spce' else 'SPC/Fw'}, {names[ver]}")
             ax.set_yticks(y, labels)
             ax.set_xlim(0, top * 1.12)
             ax.grid(axis="x", color=GRID, lw=0.5)
             ax.set_axisbelow(True)
             rows_axis(ax)
-            n_at = M["split"][vers[0]][f"spce_{mult}x"]["atoms"]
+            n_at = split[vers[0]][f"spce_{mult}x"]["atoms"]
             n_txt = f"{n_at:,}".replace(",", "\u2009")
             title(ax, "abc"[pi], f"{n_txt} atoms, PME grid {32 * mult}$^3$")
             if pi == 2:

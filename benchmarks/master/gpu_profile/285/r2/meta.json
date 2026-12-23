@@ -1,0 +1,8 @@
+{
+ "before": "113abbf (h)",
+ "after": "p: n, and the host calculates the constant f64 values of SETTLE one time",
+ "s": "113abbf with one pass for the SETTLE velocities, the half-step velocity integration, the drift and the SETTLE positions (all SETTLE operations in f64)",
+ "n": "s, and the FFT passes 1 to 3 in one pass for grids up to 64^3",
+ "gpu": "RTX 5070 (12 GB), NVIDIA driver 580.196.07",
+ "host": "Core Ultra 9 285, one host thread on CPU 0"
+}

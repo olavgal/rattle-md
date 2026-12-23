@@ -7,12 +7,14 @@ layout(std430, set = 0, binding = 5) writeonly buffer SortedPosQ { vec4 sorted_p
 layout(std430, set = 0, binding = 6) writeonly buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
 layout(std430, set = 0, binding = 9) readonly buffer AtomCellSlot { uvec2 atom_cell_slot[]; };
+layout(std430, set = 0, binding = 17) writeonly buffer ListRef { vec4 list_ref[]; };
 
 layout(push_constant) uniform PC {
     uint n_atoms;
     float box_len;
     float inv_box_len;
-    uint pad;
+    float steps_check;
+    float move_max;
 } pc;
 
 void main() {
@@ -25,6 +27,7 @@ void main() {
     vec3 s = pq.xyz * pc.inv_box_len;
     vec3 w = (s - floor(s)) * pc.box_len;
     sorted_pos_q[dst] = vec4(w, pq.w);
+    list_ref[dst] = vec4(w, 0.0);
     uvec4 m = atom_meta[i];
     sorted_meta[dst] = uvec4(i, m.x, m.y, cs.x); // Fields: `(orig_id, atype, mol_id, cell_id)`.
 }

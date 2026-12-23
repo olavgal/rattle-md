@@ -77,6 +77,7 @@ pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x0000_0008;
 pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
 pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
+pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 0x0000_0100;
 
 pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 
@@ -88,6 +89,7 @@ pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x0000_0002
 pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
 
+pub const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: VkFlags = 0x0000_0002;
 pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
 pub const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
@@ -97,6 +99,7 @@ pub const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
 pub const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
 pub const VK_QUERY_RESULT_64_BIT: VkFlags = 0x1;
 pub const VK_QUERY_RESULT_WAIT_BIT: VkFlags = 0x2;
+pub const VK_ACCESS_INDIRECT_COMMAND_READ_BIT: VkFlags = 0x0000_0001;
 pub const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 pub const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 pub const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
@@ -645,6 +648,11 @@ unsafe extern "C" {
         groupCountX: u32,
         groupCountY: u32,
         groupCountZ: u32,
+    );
+    pub fn vkCmdDispatchIndirect(
+        commandBuffer: VkCommandBuffer,
+        buffer: VkBuffer,
+        offset: VkDeviceSize,
     );
     pub fn vkCmdFillBuffer(
         commandBuffer: VkCommandBuffer,

@@ -19,7 +19,7 @@ layout(push_constant) uniform PC {
     float box_len;
     float inv_box_len;
     float rc2;
-    float r2_oo_max;
+    float r2_center_max;
     float c6;
     float c12;
     float e6;
@@ -93,7 +93,8 @@ void main() {
     bool add_vir = (pc.flags & 8u) != 0u;
 
     if (valid) {
-        uint bi = 3u * s;
+        uint bi = 4u * s;
+        vec3 ci = sorted_pos_q[bi + 3u].xyz;
         vec3 oi = sorted_pos_q[bi].xyz;
         vec3 h1i = sorted_pos_q[bi + 1u].xyz;
         vec3 h2i = sorted_pos_q[bi + 2u].xyz;
@@ -101,15 +102,17 @@ void main() {
         uint cnt = nlist_count[s];
         for (uint k = ly; k < cnt; k += lanes) {
             uint mj = nlist_idx[k * pc.n_mol_pad + s];
-            uint bj = 3u * mj;
+            uint bj = 4u * mj;
+
+            // With a center distance larger than this value, all site pairs are at a larger distance than the cut-off distance.
+            vec3 dc = ci - sorted_pos_q[bj + 3u].xyz;
+            vec3 shift = -pc.box_len * round(dc * pc.inv_box_len);
+            dc += shift;
+            if (dot(dc, dc) >= pc.r2_center_max) continue;
+
             vec3 oj = sorted_pos_q[bj].xyz;
-
-            vec3 droo = oi - oj;
-            vec3 shift = -pc.box_len * round(droo * pc.inv_box_len);
-            droo += shift;
+            vec3 droo = (oi - oj) + shift;
             float r2_oo = dot(droo, droo);
-            if (r2_oo >= pc.r2_oo_max) continue;
-
             if (r2_oo < pc.rc2) {
                 float inv_r = inversesqrt(r2_oo);
                 float inv_r2 = inv_r * inv_r;

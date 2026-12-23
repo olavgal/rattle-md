@@ -31,6 +31,7 @@ struct Config {
     skin: f64,
     skin_set: bool,
     nstlist: usize,
+    check_list: usize,
     batch_steps: usize,
     seed: u64,
     charge: f64,
@@ -68,9 +69,10 @@ impl Config {
             print_every: 1000,
             load_state: None,
             spv_dir: PathBuf::from("/tmp/rattle-md-bench/spv"),
-            skin: 0.40,
+            skin: 0.45,
             skin_set: false,
-            nstlist: 10,
+            nstlist: 0,
+            check_list: 0,
             batch_steps: 50,
             seed: 42,
             charge: 0.0,
@@ -217,6 +219,7 @@ fn parse_args() -> Result<Config, String> {
                 cfg.skin = val.parse().map_err(|_| "bad --skin")?;
                 cfg.skin_set = true;
             }
+            "--check-list" => cfg.check_list = val.parse().map_err(|_| "bad --check-list")?,
             "--nstlist" => cfg.nstlist = val.parse().map_err(|_| "bad --nstlist")?,
             "--batch" => cfg.batch_steps = val.parse().map_err(|_| "bad --batch")?,
             "--seed" => cfg.seed = val.parse().map_err(|_| "bad --seed")?,
@@ -251,7 +254,7 @@ fn parse_args() -> Result<Config, String> {
             cfg.tau = 0.1;
         }
         if !cfg.skin_set {
-            cfg.skin = 0.12;
+            cfg.skin = if spec.rigid { 0.08 } else { 0.045 };
         }
         if !cfg.coulomb_const_set {
             cfg.coulomb_const = KE_KJ_NM_MOL_E2;
@@ -276,7 +279,7 @@ fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64) {
 }
 
 fn main() {
-    let cfg = match parse_args() {
+    let mut cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
@@ -400,6 +403,20 @@ fn main() {
         (0.0, 0.0, Vec::new())
     };
 
+    // Default list values: the best times on an RTX 5070. In a small system, a list check uses a large part of the step time.
+    // Thus a small system has a larger `skin` and more steps between two checks.
+    let small = system.len() / if cfg.water.is_some() { 3 } else { 1 } <= 4000;
+    if !cfg.skin_set && small {
+        cfg.skin *= 1.4;
+    }
+    if cfg.nstlist == 0 {
+        cfg.nstlist = match cfg.water {
+            None => 3 + small as usize,
+            Some(w) if w.spec().rigid => 1 + small as usize,
+            Some(_) => 2 + 2 * small as usize,
+        };
+    }
+
     let mut gpu = VulkanMdSystem::from_system_on_device(
         &system,
         &cfg.spv_dir,
@@ -449,6 +466,16 @@ fn main() {
             "# VALIDATE step-0 vs CPU f64: PE_gpu={:.6} PE_cpu={:.6} (rel={:.3e}) vir_rel={:.3e} force_rel_rms={:.3e}",
             m0.potential_energy, cpu_pe0, pe_rel, vir_rel, f_rel_rms
         );
+    }
+
+    if cfg.check_list > 0 {
+        check_list(&mut gpu, system.len(), p.box_len, p.cutoff, cfg.check_list).unwrap_or_else(
+            |e| {
+                eprintln!("pair list check failed: {e}");
+                std::process::exit(1);
+            },
+        );
+        return;
     }
 
     print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm());
@@ -544,9 +571,121 @@ fn main() {
             elapsed_s,
         );
     }
+    if let Ok((lists, n)) = gpu.list_stats() {
+        println!("# Pair list: {n} steps, {lists} new lists, 0 errors");
+    }
     if let Some(prof) = gpu.profile() {
         print_profile(&prof, gpu.timestamp_properties(), elapsed_s, cfg.prod_steps);
     }
+}
+
+/// Compares the list of the force kernel with all pairs, for `steps` steps (`--check-list`).
+/// If the distance of a pair is less than `cutoff`, each of the two items must have the other item in its list one time.
+fn check_list(
+    gpu: &mut VulkanMdSystem,
+    n_atoms: usize,
+    box_len: f64,
+    cutoff: f64,
+    steps: usize,
+) -> Result<(), String> {
+    let mut list = gpu.neighbor_list()?;
+    let n = list.len();
+    let sites = n_atoms / n;
+    // If a site pair is nearer than `cutoff`, the first atoms of the two items are nearer than `reach`.
+    let reach = cutoff + if sites > 1 { 0.35 } else { 0.0 };
+    let nc = match (box_len / reach) as usize {
+        nc if nc < 3 => 1,
+        nc => nc,
+    };
+    let (center_w, r_center) = gpu.list_center();
+    let mut calculated = 0u64;
+    let (mut pairs, mut missed, mut double, mut entries) = (0u64, 0u64, 0u64, 0u64);
+    let mut wraps = 0u64;
+    let mut before = gpu.positions();
+    for k in 0..steps {
+        // In the last half of the test, 6 steps in one batch come before each examined step. In a batch, the passes of the list
+        // operate at the same time as the passes of the next step.
+        if 2 * k >= steps {
+            gpu.run_nve(6)?;
+            list = gpu.neighbor_list()?;
+            before = gpu.positions();
+        }
+        // The pair forces of a step use the list from the end of the step before, or a new list from the same step.
+        let lists = gpu.list_stats()?.0;
+        gpu.run_nve(1)?;
+        let after = gpu.neighbor_list()?;
+        if gpu.list_before_forces() && gpu.list_stats()?.0 != lists {
+            list = after.clone();
+        }
+        let pos = gpu.positions();
+        for i in 0..n_atoms {
+            let d = pos[i] - before[i];
+            wraps += (d.norm() > 0.5 * box_len) as u64;
+        }
+        let cell = |p: Vec3| {
+            [p.x, p.y, p.z]
+                .map(|x| (((x / box_len).rem_euclid(1.0) * nc as f64) as usize).min(nc - 1))
+        };
+        let mut cells = vec![Vec::new(); nc * nc * nc];
+        for i in 0..n {
+            let c = cell(pos[sites * i]);
+            cells[(c[0] * nc + c[1]) * nc + c[2]].push(i);
+        }
+        let center = |i: usize| {
+            let o = pos[sites * i];
+            (1..sites).fold(o, |c, k| {
+                c + (pos[sites * i + k] - o).min_image(box_len) * center_w
+            })
+        };
+        let mut seen = vec![0u32; n];
+        for i in 0..n {
+            for &j in &list[i] {
+                seen[j as usize] += 1;
+                double += (seen[j as usize] > 1 || j as usize == i) as u64;
+            }
+            entries += list[i].len() as u64;
+            let c = cell(pos[sites * i]);
+            let near_cells = (0..27)
+                .map(|k| [k / 9, k / 3 % 3, k % 3])
+                .map(|d| (0..3).fold(0, |a, x| a * nc + (c[x] + d[x] + nc - 1) % nc));
+            let all = if nc < 3 { 0..1 } else { 0..27 };
+            let near_cells: Vec<usize> = near_cells.take(all.end).collect();
+            for j in near_cells.iter().flat_map(|&c| cells[c].iter().copied()) {
+                if j == i {
+                    continue;
+                }
+                let far = (pos[sites * i] - pos[sites * j]).min_image(box_len).norm();
+                if far > reach {
+                    continue;
+                }
+                let near = (0..sites * sites)
+                    .filter(|k| {
+                        let d = pos[sites * i + k / sites] - pos[sites * j + k % sites];
+                        d.min_image(box_len).norm_sq() < cutoff * cutoff
+                    })
+                    .count();
+                pairs += near as u64;
+                let d = (center(i) - center(j)).min_image(box_len);
+                calculated += (d.norm() < r_center) as u64 * (sites * sites) as u64;
+                let near = near > 0;
+                missed += (near && seen[j] == 0) as u64;
+            }
+            for &j in &list[i] {
+                seen[j as usize] = 0;
+            }
+        }
+        before = pos;
+        list = after;
+    }
+    let lists = gpu.list_stats()?.0;
+    let hit = 100.0 * pairs as f64 / calculated.max(1) as f64;
+    println!(
+        "# LIST CHECK {steps} examined steps, {n} items: {pairs} site pairs in the cut-off ({hit:.1} % of the calculated pairs), {entries} list entries, {missed} missed, {double} double, {wraps} boundary wraps, {lists} new lists"
+    );
+    if missed + double > 0 {
+        return Err(format!("{missed} missed pairs, {double} double pairs"));
+    }
+    Ok(())
 }
 
 /// Writes the mean GPU time of each part of one step (`--profile`).

@@ -13,6 +13,8 @@ layout(push_constant) uniform PC {
     float r0;
     float kb;
     float theta0;
+    float sin0; // `sin(theta0)` and `cos(theta0)`, from the host.
+    float cos0;
     float ktheta;
     float coul_ke;
     float alpha;
@@ -98,9 +100,13 @@ void main() {
         vec3 u = d1 * inv_r1;
         vec3 v = d2 * inv_r2;
         float cth = clamp(dot(u, v), -0.9999999, 0.9999999);
-        float th = acos(cth);
-        float dth = th - pc.theta0;
-        float sth = max(sqrt(max(1.0 - cth * cth, 0.0)), 1e-12);
+        float sth = max(length(cross(u, v)), 1e-12);
+        // `acos` has a large error on some GPUs (`2e-4` on an Intel GPU). Thus the difference `dth = theta - theta0` comes
+        // from `x = sin(dth)`, with a polynomial for `asin(x)`. The error is less than `1e-7` for a difference of 0.4 or less.
+        float x = sth * pc.cos0 - cth * pc.sin0;
+        float x2 = x * x;
+        float dth = x + x * x2 * fma(fma(fma(fma(0.022372159, x2, 0.030381944), x2, 0.044642857), x2, 0.075), x2, 0.16666667);
+        if (cth * pc.cos0 + sth * pc.sin0 < 0.9) dth = acos(cth) - pc.theta0;
         float c = (pc.ktheta * dth) / sth;
         vec3 fa1 = (v - cth * u) * (c * inv_r1);
         vec3 fa2 = (u - cth * v) * (c * inv_r2);

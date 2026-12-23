@@ -777,6 +777,11 @@ def check_vulkan_shader_abi() -> list[str]:
                 fields.append((mf.group(2), mf.group(1)))
         rust_structs[sname] = fields
 
+    m_bufs = re.search(r"const N_BUFS: usize = (\d+);", vmd)
+    if not m_bufs:
+        return ["gpu/src/vulkan_md.rs: missing `const N_BUFS`"]
+    n_bufs = int(m_bufs.group(1))
+
     binding_names: dict[int, tuple[str, str]] = {}
     shaders = sorted(glob.glob(os.path.join(ROOT, "gpu", "shaders", "*.comp")))
     for sp in shaders:
@@ -784,15 +789,15 @@ def check_vulkan_shader_abi() -> list[str]:
         stem = os.path.splitext(base)[0]
         txt = open(sp, encoding="utf-8").read()
 
-        # Make sure all SSBO bindings stay in range `0..16` and keep one name for each index.
+        # Make sure all SSBO bindings stay in range `0..N_BUFS` and keep one name for each index.
         for bm in re.finditer(
             r"layout\s*\([^)]*binding\s*=\s*(\d+)[^)]*\)\s*(?:readonly\s+|writeonly\s+)?buffer\s+(\w+)",
             txt,
         ):
             idx = int(bm.group(1))
             bname = bm.group(2)
-            if not (0 <= idx < 16):
-                errors.append(f"gpu/shaders/{base}: binding {idx} outside 0..16")
+            if not (0 <= idx < n_bufs):
+                errors.append(f"gpu/shaders/{base}: binding {idx} outside 0..{n_bufs}")
             elif idx in binding_names and binding_names[idx][0] != bname:
                 prev_name, prev_file = binding_names[idx]
                 errors.append(
@@ -1045,7 +1050,7 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
 
     checks = [
         ("Zero-unsafe boundary (md/src + sim/src)", check_zero_unsafe_boundary),
-        ("Vulkan shader <-> Rust ABI parity (14 shaders)", check_vulkan_shader_abi),
+        ("Vulkan shader <-> Rust ABI parity (16 shaders)", check_vulkan_shader_abi),
         ("simd_ops.rt <-> AVX2 shim API parity", check_simd_shim_parity),
         ("Modules, README links, CLI flags & strip_rattle", check_modules_docs_and_cli),
         ("Water model constants parity (6 models)", check_water_model_parity),

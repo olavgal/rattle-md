@@ -43,6 +43,11 @@ fn lanes_log2(n_items: usize) -> u32 {
     l
 }
 
+/// The number of buffers and of the values in `list_state` (see `list_state.comp`).
+const N_BUFS: usize = 18;
+const LIST_PASSES: usize = 6;
+const LIST_STATE_LEN: usize = 40;
+
 fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
     let mut b2 = vec![0.0_f64; k];
     for j in 0..k {
@@ -118,6 +123,8 @@ struct PcCellCount {
     stride: u32,
     box_len: f32,
     inv_box_len: f32,
+    center_w: f32,
+    nz: u32,
 }
 
 #[repr(C)]
@@ -135,7 +142,8 @@ struct PcCellScatter {
     n_atoms: u32,
     box_len: f32,
     inv_box_len: f32,
-    pad: u32,
+    steps_check: f32,
+    move_max: f32,
 }
 
 #[repr(C)]
@@ -145,6 +153,9 @@ struct PcWaterPack {
     mode: u32,
     box_len: f32,
     inv_box_len: f32,
+    center_w: f32,
+    steps_check: f32,
+    move_max: f32,
 }
 
 #[repr(C)]
@@ -154,11 +165,23 @@ struct PcNlistBuild {
     n_pad: u32,
     nc: u32,
     max_nbr: u32,
-    stride: u32,
     box_len: f32,
     inv_box_len: f32,
     rlist_sq: f32,
     lanes_log2: u32,
+    nz: u32,
+    reach: i32,
+    reach_z: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcListState {
+    wg_items: u32,
+    n_blocks: u32,
+    wg_list: u32,
+    can_rebuild: u32,
+    site_max: f32,
 }
 
 #[repr(C)]
@@ -170,7 +193,7 @@ struct PcWaterNb {
     box_len: f32,
     inv_box_len: f32,
     rc2: f32,
-    r2_oo_max: f32,
+    r2_center_max: f32,
     c6: f32,
     c12: f32,
     e6: f32,
@@ -216,6 +239,8 @@ struct PcBondedExcl {
     r0: f32,
     kb: f32,
     theta0: f32,
+    sin0: f32,
+    cos0: f32,
     ktheta: f32,
     coul_ke: f32,
     alpha: f32,
@@ -230,6 +255,20 @@ struct PcPmeSpread {
     k_grid: u32,
     inv_box_len: f32,
     q_fixed_scale: f32,
+}
+
+/// Push constants of `pme_fft_plane.comp`: the same layout as `PcPmeFft`, with `n_ev` in the position of `mode`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcPmeFftPlane {
+    k_grid: u32,
+    n_ev: u32,
+    n_stages: u32,
+    compute_energy: u32,
+    inv_q_fixed: f32,
+    f0: u32,
+    f1: u32,
+    ev_offset: u32,
 }
 
 #[repr(C)]
@@ -299,13 +338,21 @@ struct PcSettle {
     n_mol: u32,
     mode: u32,
     compute_vir: u32,
-    pad0: u32,
+    dt: f32,
     box_len: f64,
-    dt: f64,
+    inv_dt: f64,
     m_o: f64,
     m_h: f64,
+    inv_mo: f64,
+    inv_mh: f64,
+    inv_mtot: f64,
     d_oh: f64,
     d_hh: f64,
+    inv_doh: f64,
+    inv_dhh: f64,
+    ra: f64,
+    inv_ra: f64,
+    inv_det: f64,
 }
 
 pub struct VulkanMdSystem {
@@ -324,23 +371,25 @@ pub struct VulkanMdSystem {
     desc_set: VkDescriptorSet,
     device_name: String,
 
-    // Sixteen SSBO buffers and an optional host staging buffer for `DEVICE_LOCAL` VRAM on discrete GPUs.
+    // The SSBO buffers and an optional host staging buffer for `DEVICE_LOCAL` VRAM on discrete GPUs.
     bufs: Vec<GpuBuffer>,
     staging: Option<GpuBuffer>,
     is_discrete: bool,
 
-    // Fourteen GPU shader pipelines.
+    // The GPU shader pipelines.
     p_cell_count: ComputePipe,
     p_cell_prefix: ComputePipe,
     p_cell_scatter: ComputePipe,
     p_sync_pos: ComputePipe,
     p_water_pack: ComputePipe,
     p_nlist_build: ComputePipe,
+    p_list_state: ComputePipe,
     p_nb_forces: ComputePipe,
     p_water_nb: ComputePipe,
     p_bonded_excl: ComputePipe,
     p_pme_spread: ComputePipe,
     p_pme_fft: ComputePipe,
+    p_pme_fft_plane: ComputePipe,
     p_pme_gather: ComputePipe,
     p_vv_step: ComputePipe,
     p_settle: ComputePipe,
@@ -357,20 +406,34 @@ pub struct VulkanMdSystem {
     n_blocks: usize,
     block_base: usize,
     max_nbr: usize,
+    // Cells along Z. `nlist_build.comp` examines the cells from `-reach` to `+reach` (X, Y) and `-reach_z` to `+reach_z`.
+    nz: usize,
+    reach: i32,
+    reach_z: i32,
+    // Steps between two list checks. At a check, the GPU makes a new list only if the displacements are too large.
     nstlist: usize,
+    // The next pass of the list (see `list_pass`).
+    list_next: Cell<usize>,
     batch_steps: usize,
     step_counter: usize,
     // Lanes for each item in `nlist_build` and `water_nb` (`1 << lanes_log2`).
     lanes_log2: u32,
+    // Lanes for each item in the passes that make the lists.
+    lanes_list: u32,
 
     box_len: f64,
     dt: f64,
     cutoff: f64,
-    skin: f64,
-    // Water: the list and the kernel compare the oxygen-oxygen distance with `cutoff` plus this distance (nm).
-    // For rigid water, each hydrogen atom is at `d_oh` from its oxygen atom. Thus, for a site pair in `cutoff`,
-    // the oxygen-oxygen distance is less than `cutoff + 2 d_oh`.
-    water_margin: f64,
+    // The list distance.
+    r_list: f64,
+    // The largest permitted displacement of an item: half the difference between `r_list` and `r_center`. The GPU makes a new
+    // list before an item moves more. Thus the list always has all pairs with a distance less than `r_center`.
+    move_max: f64,
+    // `cutoff`, and for water plus two times the largest distance `site_max` from an atom to the list center.
+    r_center: f64,
+    site_max: f64,
+    // The list center of a molecule is `O + center_w (d1 + d2)`: the point between the hydrogen atoms for 0.5.
+    center_w: f64,
     c6: f32,
     c12: f32,
     e6: f32,
@@ -390,6 +453,8 @@ pub struct VulkanMdSystem {
     pme_ev_offset: usize,
     pme_ev_count: usize,
     fft_n_stages: u32,
+    /// With `fft_plane`, `pme_fft_plane.comp` does the FFT passes 1, 2 and 3 in one pass (grids with `K <= 64`).
+    fft_plane: bool,
     fft_f0: u32,
     fft_f1: u32,
     e_self_bg: f64,
@@ -582,21 +647,52 @@ impl VulkanMdSystem {
         // Calculate dimensions of the cell grid and the Verlet neighbor list (by molecule for 3-site water; if not, by atom).
         let n_items = if use_water_mol { n_mol } else { n_atoms };
         let n_items_pad = ((n_items + 127) / 128) * 128;
-        // Flexible water: the oxygen-hydrogen length is not constant. Thus this distance is larger.
-        let water_margin = if is_rigid { 2.0 * d_oh + 0.005 } else { 0.25 };
-        let rlist = if use_water_mol {
-            (cutoff + water_margin + skin).min(0.49 * box_len)
+        // The list center is between the oxygen atom and the point between the hydrogen atoms. With the oxygen atom as
+        // the center, the list distance is larger. The point between the hydrogen atoms moves faster when the molecule turns.
+        let center_w = if use_water_mol { 0.25 } else { 0.0 };
+        // The largest distance from an atom to the list center. The bonds of flexible water change their length,
+        // thus its value is larger. The GPU makes sure at each step that no atom is at a larger distance.
+        let site_max = if !use_water_mol {
+            0.0
         } else {
-            (cutoff + skin).min(0.49 * box_len)
+            // The hydrogen atoms are at `height` from the oxygen atom along the axis of the molecule.
+            let height = (d_oh * d_oh - 0.25 * d_hh * d_hh).sqrt();
+            let c = 2.0 * center_w * height;
+            let site = c.max((0.25 * d_hh * d_hh + (height - c) * (height - c)).sqrt());
+            site + if is_rigid { 0.0025 } else { 0.0238 }
         };
-        let nc_raw = (box_len / rlist).floor() as usize;
-        let nc = if nc_raw < 3 { 1 } else { nc_raw.min(40) };
-        let n_cells = nc * nc * nc;
+        let r_center = cutoff + 2.0 * site_max;
+        let r_list = (r_center + skin).min(0.49 * box_len);
+        // With thin cells, `nlist_build.comp` examines a smaller volume. Water: 2 cells along X and Y have the list distance.
+        // Atoms: 1 cell, because the pair forces are faster if adjacent items are near each other in all directions.
+        // `cell_prefix.comp` can use 65,536 cells or less.
+        let cells = |k: f64, max: usize| ((box_len / r_list * k).floor() as usize).min(max);
+        let want = if use_water_mol { 2 } else { 1 };
+        let reach = if cells(want as f64, 64) > 2 * want {
+            want
+        } else {
+            1
+        };
+        let nc = if cells(1.0, 64) < 3 {
+            1
+        } else {
+            cells(reach as f64, 64)
+        };
+        let (nc, nz, reach) = if nc < 3 {
+            (1, 1, 1)
+        } else {
+            (nc, cells(4.0, 65_536 / (nc * nc)), reach as i32)
+        };
+        let reach_z = (r_list * nz as f64 / box_len).ceil() as i32;
+        let n_cells = nc * nc * nz;
         let n_blocks = ((n_cells + 255) / 256).max(1);
         let block_base = n_cells + 1;
         let rho_items = (n_items as f64) / (box_len * box_len * box_len);
-        let avg_nbr = rho_items * (4.0 / 3.0) * PI * rlist.powi(3);
-        let max_nbr = ((((avg_nbr * 1.65) as usize) + 96 + 63) / 64) * 64;
+        let max_of = |r: f64| {
+            let avg = rho_items * (4.0 / 3.0) * PI * r.powi(3);
+            (((avg * 1.65) as usize + 96 + 63) / 64) * 64
+        };
+        let max_nbr = max_of(r_list);
 
         let masses = if let Some(t) = topo {
             t.masses.clone()
@@ -718,11 +814,16 @@ impl VulkanMdSystem {
             let qf_idx =
                 qf_idx.ok_or_else(|| "No Vulkan compute queue family found".to_string())?;
             let timestamp_valid_bits = qfs[qf_idx as usize].timestampValidBits;
-            let timestamp_period_ns = {
+            let (timestamp_period_ns, max_shared) = {
                 let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
                 vkGetPhysicalDeviceProperties(chosen_phys, &mut props);
-                props.timestamp_period() as f64
+                (
+                    props.timestamp_period() as f64,
+                    props.max_compute_shared_memory_size(),
+                )
             };
+            // The shared memory of `pme_fft_plane.comp`: one `64 x 65` plane and 512 energy entries, 8 bytes each.
+            let fft_plane = has_coul && pme_k <= 64 && max_shared >= (64 * 65 + 512) * 8;
 
             let prio = 1.0_f32;
             let q_ci = VkDeviceQueueCreateInfo {
@@ -796,6 +897,7 @@ impl VulkanMdSystem {
                     flags: 0,
                     size: sz,
                     usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                        | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
                         | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                         | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                     sharingMode: VK_SHARING_MODE_EXCLUSIVE,
@@ -857,34 +959,41 @@ impl VulkanMdSystem {
                 })
             };
 
-            // Allocate all 16 SSBO buffers (`DEVICE_LOCAL` VRAM on discrete GPUs, unified memory on shared-memory GPUs).
+            // Allocate all SSBO buffers (`DEVICE_LOCAL` VRAM on discrete GPUs, unified memory on shared-memory GPUs).
             let k3 = pme_k * pme_k * pme_k;
             let k_half3 = pme_kh * pme_k * pme_k;
+            let item_stride = if use_water_mol { 4 } else { 1 };
             let buf_sizes = [
-                n_pad * 16,                         // 0: `pos_q`.
-                n_pad * 16,                         // 1: `vel_im`.
-                n_pad * 16,                         // 2: `force_pe`.
-                n_pad * 16,                         // 3: `old_pos_vir`.
-                n_pad * 16,                         // 4: `atom_meta`.
-                n_pad * 16,                         // 5: `sorted_pos_q`.
-                n_pad * 16,                         // 6: `sorted_meta`.
-                (n_cells + 4) * 4,                  // 7: `cell_counts`.
-                (block_base + n_blocks + 4) * 4,    // 8: `cell_offsets` and chunk sum tail.
-                n_items_pad * 8,                    // 9: `atom_cell_slot`.
-                n_items_pad * 4,                    // 10: `nlist_count`.
-                n_items_pad * max_nbr * 4,          // 11: `nlist_idx` (transposed SoA).
-                k3 * 4,                             // 12: `pme_q_i32`.
-                k3 * 8,                             // 13: `pme_fft_a`.
+                n_pad * 16,                                       // 0: `pos_q`.
+                n_pad * 16,                                       // 1: `vel_im`.
+                n_pad * 16,                                       // 2: `force_pe`.
+                n_pad * 16,                                       // 3: `old_pos_vir`.
+                n_pad * 16,                                       // 4: `atom_meta`.
+                (n_pad * 16).max(n_items_pad * item_stride * 16), // 5: `sorted_pos_q`.
+                n_pad * 16,                                       // 6: `sorted_meta`.
+                (n_cells + 4) * 4,                                // 7: `cell_counts`.
+                (block_base + n_blocks + 4) * 4, // 8: `cell_offsets` and chunk sum tail.
+                n_items_pad * 8,                 // 9: `atom_cell_slot`.
+                n_items_pad * 4,                 // 10: `nlist_count`.
+                n_items_pad * max_nbr * 4,       // 11: `nlist_idx` (transposed SoA).
+                k3 * 4,                          // 12: `pme_q_i32`.
+                k3 * 8,                          // 13: `pme_fft_a`.
                 (pme_ev_offset + pme_ev_count) * 8, // 14: `pme_fft_b` and energy-virial tail.
-                k_half3 * 8,                        // 15: `pme_g_table` (half of Z-axis).
+                k_half3 * 8,                     // 15: `pme_g_table` (half of Z-axis).
+                LIST_STATE_LEN * 4, // 16: `list_state` and the number of groups for the list passes.
+                n_items_pad * 16,   // 17: `list_ref`: the list center and the buffer of each item.
             ];
             let use_staging = is_discrete || std::env::var("RATTLE_GPU_FORCE_STAGING").is_ok();
-            let mut bufs = Vec::with_capacity(16);
+            let mut bufs = Vec::with_capacity(N_BUFS);
             for &sz in &buf_sizes {
                 bufs.push(create_buf(sz, use_staging)?);
             }
             let staging = if use_staging {
-                let stage_sz = (n_pad * 16).max(k_half3 * 8).max(pme_ev_count * 8).max(64);
+                let stage_sz = (n_pad * 16)
+                    .max(n_items_pad * max_nbr * 4)
+                    .max(k_half3 * 8)
+                    .max(pme_ev_count * 8)
+                    .max(64);
                 Some(create_buf(stage_sz, false)?)
             } else {
                 None
@@ -954,8 +1063,8 @@ impl VulkanMdSystem {
                 }
             }
 
-            // Make a unified descriptor layout for all 16 SSBO buffers.
-            let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..16u32)
+            // Make a unified descriptor layout for all SSBO buffers.
+            let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..N_BUFS as u32)
                 .map(|b| VkDescriptorSetLayoutBinding {
                     binding: b,
                     descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -968,7 +1077,7 @@ impl VulkanMdSystem {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                 pNext: ptr::null(),
                 flags: 0,
-                bindingCount: 16,
+                bindingCount: N_BUFS as u32,
                 pBindings: bindings.as_ptr(),
             };
             let mut desc_layout: VkDescriptorSetLayout = 0;
@@ -979,7 +1088,7 @@ impl VulkanMdSystem {
 
             let pool_size = VkDescriptorPoolSize {
                 typ: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptorCount: 16,
+                descriptorCount: N_BUFS as u32,
             };
             let dp_ci = VkDescriptorPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1016,7 +1125,7 @@ impl VulkanMdSystem {
                     range: b.size,
                 })
                 .collect();
-            let writes: Vec<VkWriteDescriptorSet> = (0..16u32)
+            let writes: Vec<VkWriteDescriptorSet> = (0..N_BUFS as u32)
                 .map(|i| VkWriteDescriptorSet {
                     sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                     pNext: ptr::null(),
@@ -1030,7 +1139,7 @@ impl VulkanMdSystem {
                     pTexelBufferView: ptr::null(),
                 })
                 .collect();
-            vkUpdateDescriptorSets(device, 16, writes.as_ptr(), 0, ptr::null());
+            vkUpdateDescriptorSets(device, N_BUFS as u32, writes.as_ptr(), 0, ptr::null());
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
@@ -1119,12 +1228,15 @@ impl VulkanMdSystem {
             let p_water_pack = load_pipe("water_pack", std::mem::size_of::<PcWaterPack>() as u32)?;
             let p_nlist_build =
                 load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
+            let p_list_state = load_pipe("list_state", std::mem::size_of::<PcListState>() as u32)?;
             let p_nb_forces = load_pipe("nb_forces", std::mem::size_of::<PcNbForces>() as u32)?;
             let p_water_nb = load_pipe("water_nb", std::mem::size_of::<PcWaterNb>() as u32)?;
             let p_bonded_excl =
                 load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
             let p_pme_spread = load_pipe("pme_spread", std::mem::size_of::<PcPmeSpread>() as u32)?;
             let p_pme_fft = load_pipe("pme_fft", std::mem::size_of::<PcPmeFft>() as u32)?;
+            let p_pme_fft_plane =
+                load_pipe("pme_fft_plane", std::mem::size_of::<PcPmeFftPlane>() as u32)?;
             let p_pme_gather = load_pipe("pme_gather", std::mem::size_of::<PcPmeGather>() as u32)?;
             let p_vv_step = load_pipe("vv_step", std::mem::size_of::<PcVvStep>() as u32)?;
             let p_settle = load_pipe("settle", std::mem::size_of::<PcSettle>() as u32)?;
@@ -1189,11 +1301,13 @@ impl VulkanMdSystem {
                 p_sync_pos,
                 p_water_pack,
                 p_nlist_build,
+                p_list_state,
                 p_nb_forces,
                 p_water_nb,
                 p_bonded_excl,
                 p_pme_spread,
                 p_pme_fft,
+                p_pme_fft_plane,
                 p_pme_gather,
                 p_vv_step,
                 p_settle,
@@ -1208,15 +1322,23 @@ impl VulkanMdSystem {
                 n_blocks,
                 block_base,
                 max_nbr,
+                nz,
+                reach,
+                reach_z,
                 nstlist: nstlist.max(1),
+                list_next: Cell::new(LIST_PASSES),
                 batch_steps: batch_steps.max(1),
                 step_counter: 0,
                 lanes_log2: lanes_log2(n_items),
+                lanes_list: lanes_log2(8 * n_items),
                 box_len,
                 dt,
                 cutoff,
-                skin,
-                water_margin,
+                r_list,
+                move_max: 0.5 * (r_list - r_center),
+                r_center,
+                site_max,
+                center_w,
                 c6,
                 c12,
                 e6,
@@ -1235,6 +1357,7 @@ impl VulkanMdSystem {
                 pme_ev_offset,
                 pme_ev_count,
                 fft_n_stages,
+                fft_plane,
                 fft_f0,
                 fft_f1,
                 e_self_bg,
@@ -1265,7 +1388,7 @@ impl VulkanMdSystem {
                 gpu.upload_buf(15, &init_gtab)?;
             }
             // Make the initial cell list, neighbor list, and initial forces.
-            let _ = gpu.evaluate_forces_and_metrics(true, false)?;
+            let _ = gpu.evaluate_forces_and_metrics(false)?;
             Ok(gpu)
         }
     }
@@ -1440,17 +1563,31 @@ impl VulkanMdSystem {
     }
 
     unsafe fn barrier_compute(&self) {
+        unsafe { self.barrier_to(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0) }
+    }
+
+    /// `barrier_compute`, and the dispatches after it can also read the number of groups from a buffer.
+    unsafe fn barrier_indirect(&self) {
+        unsafe {
+            self.barrier_to(
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            )
+        }
+    }
+
+    unsafe fn barrier_to(&self, dst_stage: VkFlags, dst_access: VkFlags) {
         let mb = VkMemoryBarrier {
             sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             pNext: ptr::null(),
             srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT,
-            dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | dst_access,
         };
         unsafe {
             vkCmdPipelineBarrier(
                 self.cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                dst_stage,
                 0,
                 1,
                 &mb,
@@ -1485,29 +1622,6 @@ impl VulkanMdSystem {
         }
     }
 
-    unsafe fn barrier_compute_to_transfer(&self) {
-        let mb = VkMemoryBarrier {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            pNext: ptr::null(),
-            srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-            dstAccessMask: VK_ACCESS_TRANSFER_WRITE_BIT,
-        };
-        unsafe {
-            vkCmdPipelineBarrier(
-                self.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0,
-                1,
-                &mb,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-            );
-        }
-    }
-
     unsafe fn dispatch<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32) {
         unsafe {
             self.dispatch_2d(pipe, pc, gx, 1);
@@ -1515,6 +1629,28 @@ impl VulkanMdSystem {
     }
 
     unsafe fn dispatch_2d<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32, gy: u32) {
+        unsafe {
+            self.bind(pipe, pc);
+            vkCmdDispatch(self.cmd_buf, gx, gy, 1);
+        }
+    }
+
+    /// Dispatches `gx` groups, or with `arg` the number of groups in the arguments `arg` of `list_state`.
+    unsafe fn dispatch_list<T>(&self, pipe: &ComputePipe, pc: &T, gx: u32, arg: Option<usize>) {
+        unsafe {
+            self.bind(pipe, pc);
+            match arg {
+                None => vkCmdDispatch(self.cmd_buf, gx, 1, 1),
+                Some(a) => vkCmdDispatchIndirect(
+                    self.cmd_buf,
+                    self.bufs[16].buffer,
+                    (12 * a) as VkDeviceSize,
+                ),
+            }
+        }
+    }
+
+    unsafe fn bind<T>(&self, pipe: &ComputePipe, pc: &T) {
         unsafe {
             vkCmdBindPipeline(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
             vkCmdBindDescriptorSets(
@@ -1535,75 +1671,84 @@ impl VulkanMdSystem {
                 std::mem::size_of::<T>() as u32,
                 pc as *const T as *const c_void,
             );
-            vkCmdDispatch(self.cmd_buf, gx, gy, 1);
         }
     }
 
-    unsafe fn record_rebuild_nlist(&self) {
+    /// The number of steps that a list check includes when it examines the displacements. With PME, the check makes the list of the next
+    /// step. Without PME, it makes the list of the same step.
+    fn steps_check(&self) -> f32 {
+        (self.nstlist - !self.has_coul as usize) as f32
+    }
+
+    /// The number of workgroups for the passes with lanes for each item.
+    fn wg_list(&self) -> u32 {
+        self.n_items.div_ceil(128 >> self.lanes_list) as u32
+    }
+
+    /// Records the next pass that makes a new list. The passes are:
+    /// - 0: count the items of each cell.
+    /// - 1 to 3: calculate the start of each cell in memory.
+    /// - 4: write the sequence of the items and their positions at this step.
+    /// - 5: write the neighbors.
+    ///
+    /// With `always`, the pass operates. If not, `list_state.comp` gave the number of groups, which can be 0.
+    /// These passes do not use the data of PME, bonds or SETTLE. Thus `record_forces` puts each pass at the same time as a
+    /// pass of PME, and most of these passes do not add a barrier.
+    unsafe fn list_pass(&self, always: bool) {
         let wg_items = ((self.n_items + 127) / 128) as u32;
         let stride = if self.use_water_mol { 3u32 } else { 1u32 };
         let l = self.box_len as f32;
         let inv_l = (1.0 / self.box_len) as f32;
-        let rlist = if self.use_water_mol {
-            (self.cutoff + self.water_margin + self.skin).min(0.49 * self.box_len) as f32
+        let go = |arg: usize| if always { None } else { Some(arg) };
+        let pass = self.list_next.get();
+        if pass >= LIST_PASSES {
+            return;
+        }
+        self.list_next.set(if pass == 2 && self.n_blocks <= 1 {
+            4
         } else {
-            (self.cutoff + self.skin).min(0.49 * self.box_len) as f32
-        };
+            pass + 1
+        });
 
         unsafe {
-            self.barrier_compute_to_transfer();
-            vkCmdFillBuffer(
-                self.cmd_buf,
-                self.bufs[7].buffer,
-                0,
-                (self.n_cells * 4) as VkDeviceSize,
-                0,
-            );
-            self.barrier_transfer_to_compute();
-
-            self.dispatch(
-                &self.p_cell_count,
-                &PcCellCount {
-                    n_items: self.n_items as u32,
-                    nc: self.nc as u32,
-                    stride,
-                    box_len: l,
-                    inv_box_len: inv_l,
-                },
-                wg_items,
-            );
-            self.barrier_compute();
-
-            // Two-stage prefix sum on the GPU.
-            self.dispatch(
-                &self.p_cell_prefix,
-                &PcCellPrefix {
-                    n_cells: self.n_cells as u32,
-                    n_blocks: self.n_blocks as u32,
-                    mode: 0,
-                    block_base: self.block_base as u32,
-                },
-                self.n_blocks as u32,
-            );
-            self.barrier_compute();
-
-            self.dispatch(
-                &self.p_cell_prefix,
-                &PcCellPrefix {
-                    n_cells: self.n_cells as u32,
-                    n_blocks: self.n_blocks as u32,
-                    mode: 1,
-                    block_base: self.block_base as u32,
-                },
-                1,
-            );
-            if self.n_blocks <= 1 {
-                self.mark("cell list");
-            }
-            self.barrier_compute();
-
-            if self.n_blocks > 1 {
-                self.dispatch(
+            match pass {
+                0 => self.dispatch_list(
+                    &self.p_cell_count,
+                    &PcCellCount {
+                        n_items: self.n_items as u32,
+                        nc: self.nc as u32,
+                        stride,
+                        box_len: l,
+                        inv_box_len: inv_l,
+                        center_w: self.center_w as f32,
+                        nz: self.nz as u32,
+                    },
+                    wg_items,
+                    go(0),
+                ),
+                1 => self.dispatch_list(
+                    &self.p_cell_prefix,
+                    &PcCellPrefix {
+                        n_cells: self.n_cells as u32,
+                        n_blocks: self.n_blocks as u32,
+                        mode: 0,
+                        block_base: self.block_base as u32,
+                    },
+                    self.n_blocks as u32,
+                    go(1),
+                ),
+                2 => self.dispatch_list(
+                    &self.p_cell_prefix,
+                    &PcCellPrefix {
+                        n_cells: self.n_cells as u32,
+                        n_blocks: self.n_blocks as u32,
+                        mode: 1,
+                        block_base: self.block_base as u32,
+                    },
+                    1,
+                    go(2),
+                ),
+                3 => self.dispatch_list(
                     &self.p_cell_prefix,
                     &PcCellPrefix {
                         n_cells: self.n_cells as u32,
@@ -1612,58 +1757,99 @@ impl VulkanMdSystem {
                         block_base: self.block_base as u32,
                     },
                     self.n_blocks as u32,
-                );
-                self.mark("cell list");
-                self.barrier_compute();
-            }
-
-            if self.use_water_mol {
-                self.dispatch(
-                    &self.p_water_pack,
-                    &PcWaterPack {
-                        n_mol: self.n_mol as u32,
-                        mode: 0,
+                    go(3),
+                ),
+                4 => {
+                    if self.use_water_mol {
+                        self.dispatch_list(
+                            &self.p_water_pack,
+                            &PcWaterPack {
+                                n_mol: self.n_mol as u32,
+                                mode: 0,
+                                box_len: l,
+                                inv_box_len: inv_l,
+                                center_w: self.center_w as f32,
+                                steps_check: self.steps_check(),
+                                move_max: self.move_max as f32,
+                            },
+                            wg_items,
+                            go(4),
+                        );
+                    } else {
+                        self.dispatch_list(
+                            &self.p_cell_scatter,
+                            &PcCellScatter {
+                                n_atoms: self.n_atoms as u32,
+                                box_len: l,
+                                inv_box_len: inv_l,
+                                steps_check: self.steps_check(),
+                                move_max: self.move_max as f32,
+                            },
+                            wg_items,
+                            go(4),
+                        );
+                    }
+                }
+                _ => self.dispatch_list(
+                    &self.p_nlist_build,
+                    &PcNlistBuild {
+                        n_items: self.n_items as u32,
+                        n_pad: self.n_items_pad as u32,
+                        nc: self.nc as u32,
+                        max_nbr: self.max_nbr as u32,
                         box_len: l,
                         inv_box_len: inv_l,
+                        rlist_sq: (self.r_list * self.r_list) as f32,
+                        lanes_log2: self.lanes_list,
+                        nz: self.nz as u32,
+                        reach: self.reach,
+                        reach_z: self.reach_z,
                     },
-                    wg_items,
-                );
-            } else {
-                self.dispatch(
-                    &self.p_cell_scatter,
-                    &PcCellScatter {
-                        n_atoms: self.n_atoms as u32,
-                        box_len: l,
-                        inv_box_len: inv_l,
-                        pad: 0,
-                    },
-                    wg_items,
-                );
+                    self.wg_list(),
+                    go(5),
+                ),
             }
-            self.mark("cell sort");
-            self.barrier_compute();
-
-            self.dispatch(
-                &self.p_nlist_build,
-                &PcNlistBuild {
-                    n_items: self.n_items as u32,
-                    n_pad: self.n_items_pad as u32,
-                    nc: self.nc as u32,
-                    max_nbr: self.max_nbr as u32,
-                    stride,
-                    box_len: l,
-                    inv_box_len: inv_l,
-                    rlist_sq: rlist * rlist,
-                    lanes_log2: self.lanes_log2,
-                },
-                self.n_items.div_ceil(128 >> self.lanes_log2) as u32,
-            );
-            self.mark("neighbor list build");
-            self.barrier_compute();
+            self.split_mark(match pass {
+                0..=3 => "cell list",
+                4 => "cell sort",
+                _ => "neighbor list build",
+            });
         }
     }
 
-    unsafe fn record_forces(&self, rebuild_nl: bool, compute_energy: bool, add_vir: bool) {
+    /// Records `list_state.comp`. `can_rebuild`: 0 = no list check; 1 = a new list for the next step; 2 = a new list for this step.
+    unsafe fn examine_moves(&self, can_rebuild: u32) {
+        unsafe {
+            self.dispatch(
+                &self.p_list_state,
+                &PcListState {
+                    wg_items: self.n_items.div_ceil(128) as u32,
+                    n_blocks: self.n_blocks as u32,
+                    wg_list: self.wg_list(),
+                    can_rebuild,
+                    site_max: self.site_max as f32 + 1.0e-6,
+                },
+                1,
+            );
+        }
+    }
+
+    /// Records the passes of the list before pass `end`, with a barrier after each pass.
+    unsafe fn list_passes_until(&self, end: usize, always: bool) {
+        while self.list_next.get() < end {
+            unsafe {
+                self.list_pass(always);
+                self.mark("list passes");
+                self.barrier_compute();
+            }
+        }
+    }
+
+    /// Records the forces of one step. The values of `list`:
+    /// - `Some(true)`: make a new list first.
+    /// - `Some(false)`: examine the displacements of this step, and make a new list if it is necessary.
+    /// - `None`: no list check.
+    unsafe fn record_forces(&self, list: Option<bool>, compute_energy: bool, add_vir: bool) {
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let wg_mol = ((self.n_mol + 127) / 128) as u32;
         let l = self.box_len as f32;
@@ -1672,23 +1858,11 @@ impl VulkanMdSystem {
         unsafe {
             // Stage A: sync sorted positions while PME charge spread operates at the same time.
             // The two shaders only read `pos_q`; previous PME Mode 0 cleared `pme_q_i32`.
-            if rebuild_nl {
-                self.record_rebuild_nlist();
-                if self.has_coul {
-                    self.dispatch(
-                        &self.p_pme_spread,
-                        &PcPmeSpread {
-                            n_atoms: self.n_atoms as u32,
-                            k_grid: self.pme_k as u32,
-                            inv_box_len: inv_l,
-                            q_fixed_scale: Q_FIXED_SCALE,
-                        },
-                        wg_atoms,
-                    );
-                    self.mark("PME spread");
-                    self.barrier_compute();
-                }
-            } else {
+            if list == Some(true) {
+                self.list_next.set(0);
+                self.list_passes_until(LIST_PASSES, true);
+            }
+            {
                 if self.use_water_mol {
                     self.dispatch(
                         &self.p_water_pack,
@@ -1697,6 +1871,9 @@ impl VulkanMdSystem {
                             mode: 1,
                             box_len: l,
                             inv_box_len: inv_l,
+                            center_w: self.center_w as f32,
+                            steps_check: self.steps_check(),
+                            move_max: self.move_max as f32,
                         },
                         wg_mol,
                     );
@@ -1707,7 +1884,8 @@ impl VulkanMdSystem {
                             n_atoms: self.n_atoms as u32,
                             box_len: l,
                             inv_box_len: inv_l,
-                            pad: 0,
+                            steps_check: self.steps_check(),
+                            move_max: self.move_max as f32,
                         },
                         wg_atoms,
                     );
@@ -1739,6 +1917,16 @@ impl VulkanMdSystem {
                 self.barrier_compute();
             }
 
+            // Without PME, there are no passes that can operate at the same time as the passes of the list. Then the check and the
+            // new list come before the pair forces. Thus the GPU can use each list for one more step.
+            let early = list == Some(false) && !self.has_coul;
+            if early {
+                self.examine_moves(2);
+                self.barrier_indirect();
+                self.list_next.set(if self.n_cells > 1 { 0 } else { 4 });
+                self.list_passes_until(LIST_PASSES, false);
+            }
+
             let mut flags = 0u32;
             if self.has_coul {
                 flags |= 1;
@@ -1767,7 +1955,7 @@ impl VulkanMdSystem {
 
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
-                let r_oo_max = (self.cutoff + self.water_margin) as f32;
+                let r_center = self.r_center as f32;
                 let wg_water_nb = self.n_mol.div_ceil(128 >> self.lanes_log2) as u32;
                 self.dispatch(
                     &self.p_water_nb,
@@ -1778,7 +1966,7 @@ impl VulkanMdSystem {
                         box_len: l,
                         inv_box_len: inv_l,
                         rc2: (self.cutoff * self.cutoff) as f32,
-                        r2_oo_max: r_oo_max * r_oo_max,
+                        r2_center_max: r_center * r_center,
                         c6: self.c6,
                         c12: self.c12,
                         e6: self.e6,
@@ -1819,6 +2007,10 @@ impl VulkanMdSystem {
                     wg_nb,
                 );
             }
+            // At the same time, one thread examines the displacements of this step.
+            if !early {
+                self.examine_moves((list == Some(false)) as u32);
+            }
             if self.has_coul {
                 self.split_mark("pair forces");
                 self.dispatch_2d(
@@ -1844,7 +2036,14 @@ impl VulkanMdSystem {
             } else {
                 "pair forces"
             });
-            self.barrier_compute();
+            self.barrier_indirect();
+            if list == Some(false) && !early {
+                // With one cell, the sequence of the items is always the same. Thus the passes that count are not necessary.
+                self.list_next.set(if self.n_cells > 1 { 0 } else { 4 });
+            }
+            if self.has_coul {
+                self.list_pass(false);
+            }
 
             // Stage C: calculate bonds and PME exclusions at the same time as PME FFT Mode 1 (forward Y-axis pass).
             let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
@@ -1869,6 +2068,8 @@ impl VulkanMdSystem {
                         r0: self.r0,
                         kb: self.kb_bond,
                         theta0: self.theta0,
+                        sin0: (self.theta0 as f64).sin() as f32,
+                        cos0: (self.theta0 as f64).cos() as f32,
                         ktheta: self.ktheta,
                         coul_ke,
                         alpha,
@@ -1882,29 +2083,33 @@ impl VulkanMdSystem {
                 if run_bonded {
                     self.split_mark("bonds and exclusions");
                 }
-                self.dispatch_2d(
-                    &self.p_pme_fft,
-                    &PcPmeFft {
-                        k_grid: k,
-                        mode: 1,
-                        n_stages: self.fft_n_stages,
-                        compute_energy: 0,
-                        inv_q_fixed: INV_Q_FIXED_SCALE,
-                        f0: self.fft_f0,
-                        f1: self.fft_f1,
-                        ev_offset: self.pme_ev_offset as u32,
-                    },
-                    gx_modes[1],
-                    gy,
-                );
-                self.mark(if run_bonded && !self.profile_split() {
-                    "bonds and exclusions + FFT pass 1"
-                } else {
-                    "FFT pass 1"
-                });
-                self.barrier_compute();
-
-                for mode in 2u32..5u32 {
+                if self.fft_plane {
+                    self.dispatch(
+                        &self.p_pme_fft_plane,
+                        &PcPmeFftPlane {
+                            k_grid: k,
+                            n_ev: gy,
+                            n_stages: self.fft_n_stages,
+                            compute_energy: compute_energy as u32,
+                            inv_q_fixed: INV_Q_FIXED_SCALE,
+                            f0: self.fft_f0,
+                            f1: self.fft_f1,
+                            ev_offset: self.pme_ev_offset as u32,
+                        },
+                        kh,
+                    );
+                    self.mark(if run_bonded && !self.profile_split() {
+                        "bonds and exclusions + FFT passes 1, 2, 3"
+                    } else {
+                        "FFT passes 1, 2, 3"
+                    });
+                    self.barrier_compute();
+                }
+                let modes: &[u32] = if self.fft_plane { &[4] } else { &[1, 2, 3, 4] };
+                for &mode in modes {
+                    if mode > 1 {
+                        self.list_pass(false);
+                    }
                     self.dispatch_2d(
                         &self.p_pme_fft,
                         &PcPmeFft {
@@ -1920,10 +2125,19 @@ impl VulkanMdSystem {
                         gx_modes[mode as usize],
                         gy,
                     );
-                    self.mark(["FFT pass 2", "FFT pass 3", "FFT pass 4"][mode as usize - 2]);
+                    self.mark(match mode {
+                        1 if run_bonded && !self.profile_split() => {
+                            "bonds and exclusions + FFT pass 1"
+                        }
+                        1 => "FFT pass 1",
+                        2 => "FFT pass 2",
+                        3 => "FFT pass 3",
+                        _ => "FFT pass 4",
+                    });
                     self.barrier_compute();
                 }
 
+                self.list_pass(false);
                 self.dispatch(
                     &self.p_pme_gather,
                     &PcPmeGather {
@@ -1940,6 +2154,45 @@ impl VulkanMdSystem {
                 self.mark("bonds and exclusions");
                 self.barrier_compute();
             }
+            // The last pass operates at the same time as the first pass of the next step.
+            self.list_passes_until(LIST_PASSES - 1, false);
+        }
+    }
+
+    /// Push constants of `settle.comp`. SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
+    /// A different value gives an energy drift.
+    fn settle_pc(&self, mode: u32, compute_vir: bool, dt_f32: f32) -> PcSettle {
+        let (m_o, m_h, d_oh, d_hh) = (self.m_o, self.m_h, self.d_oh, self.d_hh);
+        let (inv_mo, inv_mh) = (1.0 / m_o, 1.0 / m_h);
+        let inv_mtot = 1.0 / (m_o + 2.0 * m_h);
+        let rc = 0.5 * d_hh;
+        let ra = (d_oh * d_oh - rc * rc).max(1e-18).sqrt() * 2.0 * m_h * inv_mtot;
+        // The matrix `[[a, b, c], [b, a, c], [c, c, d]]` of the velocity constraints, as in `settle.comp`.
+        let sin_half = rc / d_oh;
+        let a = inv_mo + inv_mh;
+        let b = (1.0 - 2.0 * sin_half * sin_half) * inv_mo;
+        let c = sin_half * inv_mh;
+        let d = 2.0 * inv_mh;
+        let det = a * (a * d - c * c) + b * (c * c - b * d) + c * (b * c - a * c);
+        PcSettle {
+            n_mol: self.n_mol as u32,
+            mode,
+            compute_vir: compute_vir as u32,
+            dt: dt_f32,
+            box_len: self.box_len,
+            inv_dt: 1.0 / dt_f32 as f64,
+            m_o,
+            m_h,
+            inv_mo,
+            inv_mh,
+            inv_mtot,
+            d_oh,
+            d_hh,
+            inv_doh: 1.0 / d_oh,
+            inv_dhh: 1.0 / d_hh,
+            ra,
+            inv_ra: 1.0 / ra,
+            inv_det: 1.0 / det,
         }
     }
 
@@ -2137,17 +2390,51 @@ impl VulkanMdSystem {
         }
     }
 
-    pub fn evaluate_forces_and_metrics(
-        &mut self,
-        rebuild_nl: bool,
-        add_vir: bool,
-    ) -> Result<StepMetrics, String> {
+    pub fn evaluate_forces_and_metrics(&mut self, add_vir: bool) -> Result<StepMetrics, String> {
         unsafe {
             self.begin_cmd()?;
-            self.record_forces(rebuild_nl, true, add_vir);
+            self.record_forces(Some(true), true, add_vir);
             self.submit_and_wait()?;
         }
         Ok(self.read_metrics())
+    }
+
+    /// The number of lists and steps from the start. If an item moved too far for its list, or a list was
+    /// too small, some pairs can be missing. Then the function gives an error, thus `run_nve` stops.
+    pub fn list_stats(&self) -> Result<(u32, u32), String> {
+        let s = self.download_buf::<u32>(16, 0, LIST_STATE_LEN)?;
+        if s[31] != 0 || s[32] != 0 {
+            return Err(format!(
+                "pair list: {} steps with a displacement that is too large, {} lists that are too small (use a larger --skin or a smaller --nstlist)",
+                s[31], s[32]
+            ));
+        }
+        Ok((s[29], s[33]))
+    }
+
+    /// The position of the list center in a molecule (`center_w`) and the largest center distance for a site pair in the cut-off.
+    pub fn list_center(&self) -> (f64, f64) {
+        (self.center_w, self.r_center)
+    }
+
+    /// `true` if a new list comes before the pair forces of the same step (see `record_forces`).
+    pub fn list_before_forces(&self) -> bool {
+        !self.has_coul
+    }
+
+    /// The pair list in the numbers of the atoms or the molecules: the neighbors of each item.
+    pub fn neighbor_list(&self) -> Result<Vec<Vec<u32>>, String> {
+        let n = self.n_items;
+        let meta = self.download_buf::<[u32; 4]>(6, 0, n)?;
+        let cnt = self.download_buf::<u32>(10, 0, n)?;
+        let idx = self.download_buf::<u32>(11, 0, self.n_items_pad * self.max_nbr)?;
+        let mut out = vec![Vec::new(); n];
+        for s in 0..n {
+            out[meta[s][0] as usize] = (0..cnt[s] as usize)
+                .map(|k| meta[idx[k * self.n_items_pad + s] as usize][0])
+                .collect();
+        }
+        Ok(out)
     }
 
     pub fn metrics(&self) -> StepMetrics {
@@ -2243,68 +2530,38 @@ impl VulkanMdSystem {
                     let is_first = s_global == 1;
                     let is_last = s_global == steps;
                     self.step_counter += 1;
-                    let do_rebuild = (self.step_counter % self.nstlist) == 0;
+                    let check = (self.step_counter % self.nstlist == 0).then_some(false);
 
+                    self.list_pass(false);
                     if self.is_rigid {
-                        self.dispatch(
-                            &self.p_vv_step,
-                            &PcVvStep {
-                                n_atoms: self.n_atoms as u32,
-                                mode: 0,
-                                save_old: 1,
-                                kick_dt: hdt_f32,
-                                drift_dt: dt_f32,
-                                box_len: 0.0,
-                                inv_box_len: 0.0,
-                            },
-                            wg_atoms,
-                        );
-                        self.mark("kick + drift");
-                        self.barrier_compute();
-
+                        // One pass for each molecule does SETTLE velocities of the step before, then the half-step velocity integration,
+                        // the drift and SETTLE positions. The first step of `run_nve` does not do the SETTLE velocities part.
                         self.dispatch(
                             &self.p_settle,
-                            &PcSettle {
-                                n_mol: self.n_mol as u32,
-                                mode: 0,
-                                compute_vir: if is_last { 1 } else { 0 },
-                                pad0: 0,
-                                box_len: self.box_len,
-                                // SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
-                                // A different value gives an energy drift.
-                                dt: dt_f32 as f64,
-                                m_o: self.m_o,
-                                m_h: self.m_h,
-                                d_oh: self.d_oh,
-                                d_hh: self.d_hh,
-                            },
+                            &self.settle_pc(if is_first { 0 } else { 2 }, is_last, dt_f32),
                             wg_mol,
                         );
-                        self.mark("SETTLE positions");
+                        self.mark(if is_first {
+                            "kick, drift, SETTLE positions"
+                        } else {
+                            "SETTLE, kick, drift"
+                        });
                         self.barrier_compute();
 
-                        self.record_forces(do_rebuild, is_last, is_last);
+                        self.record_forces(check, is_last, is_last);
+                        if is_last {
+                            self.list_passes_until(LIST_PASSES, false);
+                        }
 
-                        self.dispatch(
-                            &self.p_settle,
-                            &PcSettle {
-                                n_mol: self.n_mol as u32,
-                                mode: 1,
-                                compute_vir: if is_last { 1 } else { 0 },
-                                pad0: 0,
-                                box_len: self.box_len,
-                                // SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
-                                // A different value gives an energy drift.
-                                dt: dt_f32 as f64,
-                                m_o: self.m_o,
-                                m_h: self.m_h,
-                                d_oh: self.d_oh,
-                                d_hh: self.d_hh,
-                            },
-                            wg_mol,
-                        );
-                        self.mark("SETTLE velocities");
-                        self.barrier_compute();
+                        if is_last {
+                            self.dispatch(
+                                &self.p_settle,
+                                &self.settle_pc(1, is_last, dt_f32),
+                                wg_mol,
+                            );
+                            self.mark("SETTLE velocities");
+                            self.barrier_compute();
+                        }
                     } else {
                         let kdt = if is_first { hdt_f32 } else { dt_f32 };
                         self.dispatch(
@@ -2323,7 +2580,10 @@ impl VulkanMdSystem {
                         self.mark("kick + drift");
                         self.barrier_compute();
 
-                        self.record_forces(do_rebuild, is_last, false);
+                        self.record_forces(check, is_last, false);
+                        if is_last {
+                            self.list_passes_until(LIST_PASSES, false);
+                        }
 
                         if is_last {
                             self.dispatch(
@@ -2359,6 +2619,7 @@ impl VulkanMdSystem {
             }
         }
         (self.cmd_buf, self.fence) = self.slots[0];
+        self.list_stats()?;
         Ok(self.read_metrics())
     }
 }
@@ -2381,11 +2642,13 @@ impl Drop for VulkanMdSystem {
                 &self.p_sync_pos,
                 &self.p_water_pack,
                 &self.p_nlist_build,
+                &self.p_list_state,
                 &self.p_nb_forces,
                 &self.p_water_nb,
                 &self.p_bonded_excl,
                 &self.p_pme_spread,
                 &self.p_pme_fft,
+                &self.p_pme_fft_plane,
                 &self.p_pme_gather,
                 &self.p_vv_step,
                 &self.p_settle,

@@ -15,7 +15,7 @@
 {"machine": "285", "row": "OpenMM CPU", "bench": "lj", "threads": 4, "us_per_step": 522.9, "all": [522.9, 528.25, 524.83], "platform": "CPU"}
 {"machine": "285", "row": "OpenMM Reference", "bench": "lj", "threads": 1, "us_per_step": 23663.83, "all": [23741.81, 23744.17, 23663.83], "platform": "Reference"}
 {"machine": "285", "row": "HOOMD-blue CPU", "bench": "lj", "threads": 1, "us_per_step": 2006.0, "all": [2006.0, 2006.4, 2009.4]}
-{"machine": "285", "row": "rattle Vulkan", "bench": "lj", "threads": 0, "us_per_step": 17.9, "all": [17.9, 17.95, 17.9]}
+{"machine": "285", "row": "rattle Vulkan", "bench": "lj", "threads": 0, "us_per_step": 24.65, "all": [24.65, 24.69, 24.72], "note": "gpu/285.jsonl: the GPU code after 113abbf"}
 {"machine": "285", "row": "OpenMM GPU single", "bench": "lj", "threads": 0, "us_per_step": 55.9, "all": [55.99, 55.9, 55.91], "platform": "CUDA"}
 {"machine": "285", "row": "OpenMM GPU mixed", "bench": "lj", "threads": 0, "us_per_step": 57.03, "all": [57.09, 57.05, 57.03], "platform": "CUDA"}
 {"machine": "285", "row": "OpenMM GPU double", "bench": "lj", "threads": 0, "us_per_step": 573.16, "all": [573.84, 573.16, 573.22], "platform": "CUDA"}
@@ -37,7 +37,7 @@
 {"machine": "285", "row": "OpenMM CPU", "bench": "spce", "threads": 4, "us_per_step": 2092.43, "all": [2092.43, 2102.89, 2093.17], "platform": "CPU"}
 {"machine": "285", "row": "OpenMM Reference", "bench": "spce", "threads": 1, "us_per_step": 60009.89, "all": [60009.89, 60267.34, 60084.05], "platform": "Reference"}
 {"machine": "285", "row": "HOOMD-blue CPU", "bench": "spce", "threads": 1, "us_per_step": 37959.4, "all": [37967.1, 38189.5, 37959.4]}
-{"machine": "285", "row": "rattle Vulkan", "bench": "spce", "threads": 0, "us_per_step": 79.9, "all": [79.94, 79.9, 79.92]}
+{"machine": "285", "row": "rattle Vulkan", "bench": "spce", "threads": 0, "us_per_step": 66.66, "all": [66.69, 66.73, 66.66], "note": "gpu/285.jsonl: the GPU code after 113abbf"}
 {"machine": "285", "row": "OpenMM GPU single", "bench": "spce", "threads": 0, "us_per_step": 74.12, "all": [74.21, 74.12, 74.17], "platform": "CUDA"}
 {"machine": "285", "row": "OpenMM GPU mixed", "bench": "spce", "threads": 0, "us_per_step": 86.8, "all": [86.8, 86.8, 86.84], "platform": "CUDA"}
 {"machine": "285", "row": "OpenMM GPU double", "bench": "spce", "threads": 0, "us_per_step": 2553.82, "all": [2553.88, 2554.16, 2553.82], "platform": "CUDA"}
@@ -59,7 +59,7 @@
 {"machine": "285", "row": "OpenMM CPU", "bench": "spcfw", "threads": 4, "us_per_step": 1947.78, "all": [1962.21, 1947.78, 1960.33], "platform": "CPU"}
 {"machine": "285", "row": "OpenMM Reference", "bench": "spcfw", "threads": 1, "us_per_step": 61446.54, "all": [61446.54, 61457.46, 61557.84], "platform": "Reference"}
 {"machine": "285", "row": "HOOMD-blue CPU", "bench": "spcfw", "threads": 1, "us_per_step": 27840.8, "all": [27850.8, 27877.3, 27840.8]}
-{"machine": "285", "row": "rattle Vulkan", "bench": "spcfw", "threads": 0, "us_per_step": 54.39, "all": [54.39, 54.45, 54.46]}
+{"machine": "285", "row": "rattle Vulkan", "bench": "spcfw", "threads": 0, "us_per_step": 47.93, "all": [47.93, 47.97, 47.93], "note": "gpu/285.jsonl: the GPU code after 113abbf"}
 {"machine": "285", "row": "OpenMM GPU single", "bench": "spcfw", "threads": 0, "us_per_step": 72.43, "all": [72.48, 72.46, 72.43], "platform": "CUDA"}
 {"machine": "285", "row": "OpenMM GPU mixed", "bench": "spcfw", "threads": 0, "us_per_step": 74.67, "all": [74.69, 74.68, 74.67], "platform": "CUDA"}
 {"machine": "285", "row": "OpenMM GPU double", "bench": "spcfw", "threads": 0, "us_per_step": 2551.28, "all": [2551.28, 2551.44, 2551.53], "platform": "CUDA"}

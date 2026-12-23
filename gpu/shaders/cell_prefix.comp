@@ -1,7 +1,7 @@
 #version 450
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 7) readonly buffer CellCounts { uint cell_counts[]; };
+layout(std430, set = 0, binding = 7) buffer CellCounts { uint cell_counts[]; };
 layout(std430, set = 0, binding = 8) buffer CellOffsets { uint cell_offsets[]; };
 
 layout(push_constant) uniform PC {
@@ -50,6 +50,7 @@ void main() {
         scan256(lid);
         if (gid < pc.n_cells) {
             cell_offsets[gid] = s_data[lid];
+            cell_counts[gid] = 0u; // `cell_count.comp` starts from 0 for the subsequent list.
         }
         if (lid == 255u) {
             cell_offsets[pc.block_base + wg] = s_data[255u] + val;

@@ -1,0 +1,43 @@
+#version 450
+// One thread. Reads the largest values of this step and writes the number of groups for the passes that make a new list.
+// A new list is necessary if an item can use all its buffer before the subsequent step with a list check.
+// It also counts the steps in which an item moved more than its buffer. This count must be 0; if not, the host stops.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+// The values of `ls`:
+// - 0 to 17: the number of groups for 6 passes.
+// - 24 to 27: the largest values of this step (see `check` in `water_pack.comp`).
+// - 28: the largest step (`f32`). 29: new lists. 31: steps with an error. 32: lists that are too small. 33: steps.
+layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
+
+layout(push_constant) uniform PC {
+    uint wg_items;
+    uint n_blocks;
+    uint wg_list;
+    uint can_rebuild; // 0: no list check. 1: a new list for the next step. 2: a new list for this step.
+    float site_max;
+} pc;
+
+void put(uint i, bool on, uint gx) {
+    ls[3u * i] = on ? gx : 0u;
+    ls[3u * i + 1u] = 1u;
+    ls[3u * i + 2u] = 1u;
+}
+
+void main() {
+    bool rebuild = pc.can_rebuild != 0u && ls[25] != 0u;
+    // With a new list for this step, the pair forces do not use the list before it. Then a large displacement is not an error.
+    bool error = (ls[24] != 0u && !(rebuild && pc.can_rebuild == 2u)) || sqrt(uintBitsToFloat(ls[27])) > pc.site_max;
+    // The step after a new list shows no displacement. Thus the largest step becomes smaller slowly.
+    ls[28] = floatBitsToUint(max(sqrt(uintBitsToFloat(ls[26])), 0.95 * uintBitsToFloat(ls[28])));
+    for (uint i = 24u; i < 28u; i++) ls[i] = 0u;
+    ls[33] += 1u;
+    if (error) ls[31] += 1u;
+    if (rebuild) ls[29] += 1u;
+    put(0u, rebuild, pc.wg_items);
+    put(1u, rebuild, pc.n_blocks);
+    put(2u, rebuild, 1u);
+    put(3u, rebuild, pc.n_blocks);
+    put(4u, rebuild, pc.wg_items);
+    put(5u, rebuild, pc.wg_list);
+}

@@ -1,0 +1,9 @@
+lj 1x # LIST CHECK 200 examined steps, 4000 items: 36229100 site pairs in the cut-off (100.0 % of the calculated pairs), 71208656 list entries, 0 missed, 0 double, 726 boundary wraps, 100 new lists
+spce 1x # LIST CHECK 200 examined steps, 1000 items: 181529504 site pairs in the cut-off (57.9 % of the calculated pairs), 46882256 list entries, 0 missed, 0 double, 336 boundary wraps, 53 new lists
+spcfw 1x # LIST CHECK 200 examined steps, 1000 items: 181588132 site pairs in the cut-off (51.9 % of the calculated pairs), 45858460 list entries, 0 missed, 0 double, 303 boundary wraps, 29 new lists
+spce 2x # LIST CHECK 200 examined steps, 8000 items: 1451943390 site pairs in the cut-off (57.9 % of the calculated pairs), 345533148 list entries, 0 missed, 0 double, 1404 boundary wraps, 95 new lists
+spcfw 2x # LIST CHECK 200 examined steps, 8000 items: 1452214334 site pairs in the cut-off (51.9 % of the calculated pairs), 350381406 list entries, 0 missed, 0 double, 1218 boundary wraps, 47 new lists
+lj 2x # LIST CHECK 60 examined steps, 32000 items: 86948618 site pairs in the cut-off (100.0 % of the calculated pairs), 142236976 list entries, 0 missed, 0 double, 1041 boundary wraps, 40 new lists
+lj 3x # LIST CHECK 40 examined steps, 108000 items: 195603396 site pairs in the cut-off (100.0 % of the calculated pairs), 320081202 list entries, 0 missed, 0 double, 1651 boundary wraps, 26 new lists
+spce 3x # LIST CHECK 40 examined steps, 27000 items: 980039986 site pairs in the cut-off (57.9 % of the calculated pairs), 233280366 list entries, 0 missed, 0 double, 672 boundary wraps, 21 new lists
+spcfw 3x # LIST CHECK 40 examined steps, 27000 items: 980117662 site pairs in the cut-off (51.9 % of the calculated pairs), 236511722 list entries, 0 missed, 0 double, 774 boundary wraps, 9 new lists

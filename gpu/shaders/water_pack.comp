@@ -1,50 +1,101 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Writes the molecules in the sequence of the list. Each molecule has 4 values: O, H1, H2 and the list center.
+// The list center is `O + center_w (d1 + d2)`. With `center_w = 0.5`, it is the point between the two hydrogen atoms.
+// The largest distance from an atom to the center is then smaller than with the oxygen atom as the center.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
-layout(std430, set = 0, binding = 5) writeonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 6) buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
 layout(std430, set = 0, binding = 9) readonly buffer AtomCellSlot { uvec2 atom_cell_slot[]; };
+layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
+layout(std430, set = 0, binding = 17) buffer ListRef { vec4 list_ref[]; };
 
 layout(push_constant) uniform PC {
     uint n_mol;
-    uint mode; // Mode `0`: scatter after `cell_prefix`. Mode `1`: sync sorted positions directly.
+    uint mode; // Mode `0`: scatter after `cell_prefix`. Mode `1`: write the positions again and measure the displacements.
     float box_len;
     float inv_box_len;
+    float center_w;
+    float steps_check;
+    float move_max;
 } pc;
+
+// Keeps the largest value of each part of `v`:
+// - `x`: the displacement above `move_max` (an error).
+// - `y`: the displacement above `move_max` before the subsequent list check.
+// - `z`: the square of the last step. `w`: the square of the distance from an atom to the list center.
+void write_max(vec4 v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) {
+        // For positive values, the bits of an `f32` have the same sequence as the values.
+        uvec4 u = floatBitsToUint(v);
+        atomicMax(ls[24], u.x);
+        atomicMax(ls[25], u.y);
+        atomicMax(ls[26], u.z);
+        atomicMax(ls[27], u.w);
+    }
+}
+
+float move2(vec3 a, vec3 b) {
+    vec3 d = a - b;
+    d -= pc.box_len * round(d * pc.inv_box_len);
+    return dot(d, d);
+}
+
+// The displacement of an item from its position `ref` in the list, against the largest permitted value `move_max`.
+vec4 check(vec3 now, vec3 last, vec3 ref, float site2) {
+    float d = sqrt(move2(now, ref));
+    float step2 = move2(now, last);
+    // The displacement until the subsequent list check. The speed of an item can also increase during these steps.
+    float next = pc.steps_check * (1.1 * sqrt(step2) + 0.2 * uintBitsToFloat(ls[28]));
+    return vec4(max(d - pc.move_max, 0.0), max(d + next - pc.move_max, 0.0), step2, site2);
+}
 
 void main() {
     uint tid = gl_GlobalInvocationID.x;
-    if (tid >= pc.n_mol) return;
+    vec4 m = vec4(0.0);
+    if (tid < pc.n_mol) {
+        uint orig_m;
+        uint dst_m;
+        if (pc.mode == 0u) {
+            orig_m = tid;
+            uvec2 cs = atom_cell_slot[orig_m];
+            dst_m = cell_offsets[cs.x] + cs.y;
+            sorted_meta[dst_m] = uvec4(orig_m, 0u, orig_m, cs.x);
+        } else {
+            dst_m = tid;
+            orig_m = sorted_meta[dst_m].x;
+        }
 
-    uint orig_m;
-    uint dst_m;
-    if (pc.mode == 0u) {
-        orig_m = tid;
-        uvec2 cs = atom_cell_slot[orig_m];
-        dst_m = cell_offsets[cs.x] + cs.y;
-        sorted_meta[dst_m] = uvec4(orig_m, 0u, orig_m, cs.x);
-    } else {
-        dst_m = tid;
-        orig_m = sorted_meta[dst_m].x;
+        uint io = 3u * orig_m;
+        vec4 po = pos_q[io];
+        vec4 p1 = pos_q[io + 1u];
+        vec4 p2 = pos_q[io + 2u];
+
+        // Wrap oxygen into `[0, L)` and keep `H1` and `H2` in the same periodic image as oxygen.
+        vec3 f = po.xyz * pc.inv_box_len;
+        vec3 ow = (f - floor(f)) * pc.box_len;
+        vec3 d1 = p1.xyz - po.xyz;
+        d1 -= pc.box_len * round(d1 * pc.inv_box_len);
+        vec3 d2 = p2.xyz - po.xyz;
+        d2 -= pc.box_len * round(d2 * pc.inv_box_len);
+        vec3 dc = pc.center_w * (d1 + d2);
+        vec3 c = ow + dc;
+
+        uint b = 4u * dst_m;
+        if (pc.mode == 1u) {
+            float site2 = max(dot(dc, dc), max(dot(d1 - dc, d1 - dc), dot(d2 - dc, d2 - dc)));
+            m = check(c, sorted_pos_q[b + 3u].xyz, list_ref[dst_m].xyz, site2);
+        } else {
+            list_ref[dst_m] = vec4(c, 0.0);
+        }
+        sorted_pos_q[b] = vec4(ow, po.w);
+        sorted_pos_q[b + 1u] = vec4(ow + d1, p1.w);
+        sorted_pos_q[b + 2u] = vec4(ow + d2, p2.w);
+        sorted_pos_q[b + 3u] = vec4(c, 0.0);
     }
-
-    uint io = 3u * orig_m;
-    vec4 po = pos_q[io];
-    vec4 p1 = pos_q[io + 1u];
-    vec4 p2 = pos_q[io + 2u];
-
-    // Wrap oxygen into `[0, L)` and keep `H1` and `H2` in the same periodic image as oxygen.
-    vec3 f = po.xyz * pc.inv_box_len;
-    vec3 ow = (f - floor(f)) * pc.box_len;
-    vec3 d1 = p1.xyz - po.xyz;
-    d1 -= pc.box_len * round(d1 * pc.inv_box_len);
-    vec3 d2 = p2.xyz - po.xyz;
-    d2 -= pc.box_len * round(d2 * pc.inv_box_len);
-
-    uint out_base = 3u * dst_m;
-    sorted_pos_q[out_base] = vec4(ow, po.w);
-    sorted_pos_q[out_base + 1u] = vec4(ow + d1, p1.w);
-    sorted_pos_q[out_base + 2u] = vec4(ow + d2, p2.w);
+    if (pc.mode == 1u) write_max(m);
 }

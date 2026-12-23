@@ -1,0 +1,9 @@
+spce 1x skin=0.112 nstlist=2 # Pair list: 5001 steps, 336 new lists, 0 errors
+spce 2x skin=0.080 nstlist=1 # Pair list: 2001 steps, 240 new lists, 0 errors
+spce 3x skin=0.080 nstlist=1 # Pair list: 1001 steps, 131 new lists, 0 errors
+spcfw 1x skin=0.063 nstlist=4 # Pair list: 5001 steps, 178 new lists, 0 errors
+spcfw 2x skin=0.045 nstlist=2 # Pair list: 2001 steps, 119 new lists, 0 errors
+spcfw 3x skin=0.045 nstlist=2 # Pair list: 1001 steps, 63 new lists, 0 errors
+lj 1x skin=0.630 nstlist=4 # Pair list: 5001 steps, 628 new lists, 0 errors
+lj 2x skin=0.450 nstlist=3 # Pair list: 2001 steps, 337 new lists, 0 errors
+lj 3x skin=0.450 nstlist=3 # Pair list: 1001 steps, 174 new lists, 0 errors

@@ -123,8 +123,8 @@ def main():
     print("  PART 1: VULKAN GPU ACCURACY VALIDATION vs CPU f64 REFERENCE")
     print("=" * 104)
     val_cases = [
-        ("4k Neutral LJ", ["--load-state", os.path.join(WORK, "mc_lj4000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--skin", "0.55", "--nstlist", "18", "--validate"]),
-        ("4k Charged LJ PME", ["--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--charge", "0.7", "--equil", "50", "--steps", "1000", "--print-every", "1000", "--skin", "0.55", "--nstlist", "15", "--validate"]),
+        ("4k Neutral LJ", ["--load-state", os.path.join(WORK, "mc_lj4000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--validate"]),
+        ("4k Charged LJ PME", ["--cells", "10", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--charge", "0.7", "--equil", "50", "--steps", "1000", "--print-every", "1000", "--validate"]),
         ("1k Rigid SPC/E H2O", ["--water", "spce", "--load-state", os.path.join(WORK, "water_spce_1000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--pme-grid", "32", "--validate"]),
         ("1k Flex SPC/Fw H2O", ["--water", "spcfw", "--load-state", os.path.join(WORK, "water_spcfw_1000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--pme-grid", "32", "--validate"]),
     ]
@@ -164,16 +164,16 @@ def main():
     cases = [
         ("4,000 LJ (1000 st)", 4000, 1000, None,
          ["--load-state", os.path.join(WORK, "mc_lj4000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000"],
-         ["--load-state", os.path.join(WORK, "mc_lj4000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--skin", "0.55", "--nstlist", "18"]),
+         ["--load-state", os.path.join(WORK, "mc_lj4000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000"]),
         ("32,000 LJ (200 st)", 32000, 200, None,
          ["--load-state", st_lj32, "--equil", "0", "--steps", "200", "--print-every", "200"],
-         ["--load-state", st_lj32, "--equil", "0", "--steps", "200", "--print-every", "200", "--skin", "0.55", "--nstlist", "18"]),
+         ["--load-state", st_lj32, "--equil", "0", "--steps", "200", "--print-every", "200"]),
         ("108,000 LJ (100 st)", 108000, 100, None,
          ["--load-state", st_lj108, "--equil", "0", "--steps", "100", "--print-every", "100"],
-         ["--load-state", st_lj108, "--equil", "0", "--steps", "100", "--print-every", "100", "--skin", "0.55", "--nstlist", "18"]),
+         ["--load-state", st_lj108, "--equil", "0", "--steps", "100", "--print-every", "100"]),
         ("4,000 Charged LJ PME (1000 st)", 4000, 1000, None,
          ["--load-state", st_c4k, "--equil", "0", "--steps", "1000", "--print-every", "1000"],
-         ["--load-state", st_c4k, "--equil", "0", "--steps", "1000", "--print-every", "1000", "--skin", "0.55", "--nstlist", "15"]),
+         ["--load-state", st_c4k, "--equil", "0", "--steps", "1000", "--print-every", "1000"]),
         ("1,000 Rigid SPC/E (3k at, 1000st)", 3000, 1000, 0.002,
          ["--water", "spce", "--load-state", os.path.join(WORK, "water_spce_1000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--pme-grid", "32"],
          ["--water", "spce", "--load-state", os.path.join(WORK, "water_spce_1000.state"), "--equil", "0", "--steps", "1000", "--print-every", "1000", "--pme-grid", "32"]),

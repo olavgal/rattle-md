@@ -1,76 +1,72 @@
 #version 450
 // Each workgroup has 128 threads: `128 / L` adjacent items with `L` lanes each (`L = 1 << lanes_log2`).
-// - Lane `ly` of an item examines the items `ly`, `ly + L`, `ly + 2L` of each cell range, with a step of `L`.
+// - The items of the near cells are one sequence. Lane `ly` examines the items `ly`, `ly + L`, `ly + 2L` of it.
 // - Pass 1 counts the neighbors of each lane. A prefix sum of the lanes gives the start of each lane in the list.
 // - Pass 2 examines the same items again and writes the neighbors. For one cell list, the list is always the same.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
 layout(std430, set = 0, binding = 10) writeonly buffer NlistCount { uint nlist_count[]; };
 layout(std430, set = 0, binding = 11) writeonly buffer NlistIdx { uint nlist_idx[]; };
+layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
+layout(std430, set = 0, binding = 17) readonly buffer ListRef { vec4 list_ref[]; };
 
 layout(push_constant) uniform PC {
-    uint n_items;   // `n_atoms` (`stride=1`) or `n_mol` (`stride=3`).
+    uint n_items;   // `n_atoms`  or `n_mol`.
     uint n_pad;
     uint nc;
     uint max_nbr;
-    uint stride;    // 1 or 3.
     float box_len;
     float inv_box_len;
     float rlist_sq;
     uint lanes_log2;
+    uint nz;        // Cells along the Z-axis. The cells are thin along this axis.
+    int reach;      // The cells from `-reach` to `+reach` along the X-axis and the Y-axis contain all neighbors.
+    int reach_z;    // The cells from `-reach_z` to `+reach_z` contain all neighbors.
 } pc;
 
 shared uint s_cnt[128];
 
-// Examines item `j` for item `s`. If `j` is a neighbor, writes it at `pos` (pass 2 only) and increments `pos`.
-uint visit(uint s, vec3 pi, uint j, bool write, uint pos) {
-    if (j == s) return pos;
-    vec3 dr = pi - sorted_pos_q[j * pc.stride].xyz;
-    dr -= pc.box_len * round(dr * pc.inv_box_len);
-    if (dot(dr, dr) < pc.rlist_sq) {
-        if (write && pos < pc.max_nbr) {
-            nlist_idx[pos * pc.n_pad + s] = j;
+// The items of the cells `z0` to `z1 - 1` of one row of cells. These items are adjacent in memory.
+// `phase` counts the items of all rows. Thus the lanes get the same number of items, with a difference of one or less.
+// With `write` (pass 2), writes each neighbor at `pos`.
+uint scan_run(uint s, vec3 pi, uint row, int z0, int z1, uint ly, uint lanes, bool write, uint pos, inout uint phase) {
+    uint jb = cell_offsets[row + uint(z0)];
+    uint je = cell_offsets[row + uint(z1)];
+    for (uint j = jb + ((ly - phase) & (lanes - 1u)); j < je; j += lanes) {
+        vec3 dr = pi - list_ref[j].xyz;
+        dr -= pc.box_len * round(dr * pc.inv_box_len);
+        if (j != s && dot(dr, dr) < pc.rlist_sq) {
+            if (write && pos < pc.max_nbr) nlist_idx[pos * pc.n_pad + s] = j;
+            pos++;
         }
-        pos++;
     }
+    phase += je - jb;
     return pos;
 }
 
 // Examines all the items of lane `ly` of item `s` and gives `pos` after the last neighbor.
 uint scan(uint s, vec3 pi, uint cid, uint ly, uint lanes, bool write, uint pos) {
-    if (pc.nc < 3u) {
-        for (uint j = ly; j < pc.n_items; j += lanes) {
-            pos = visit(s, pi, j, write, pos);
-        }
-        return pos;
-    }
-    uint nci = pc.nc;
-    int cz = int(cid % nci);
-    uint tmp = cid / nci;
-    int cy = int(tmp % nci);
-    int cx = int(tmp / nci);
-    int nci_i = int(nci);
+    uint phase = 0u;
+    if (pc.nc < 3u) return scan_run(s, pi, 0u, 0, 1, ly, lanes, write, pos, phase);
+    int nc = int(pc.nc);
+    int nz = int(pc.nz);
+    int cz = int(cid % pc.nz);
+    uint tmp = cid / pc.nz;
+    int cy = int(tmp % pc.nc);
+    int cx = int(tmp / pc.nc);
+    int z0 = cz - pc.reach_z;
+    int z1 = cz + pc.reach_z + 1;
 
-    for (int dx = -1; dx <= 1; dx++) {
-        int nx = cx + dx;
-        if (nx < 0) nx += nci_i; else if (nx >= nci_i) nx -= nci_i;
-        uint ox = uint(nx) * nci;
-        for (int dy = -1; dy <= 1; dy++) {
-            int ny = cy + dy;
-            if (ny < 0) ny += nci_i; else if (ny >= nci_i) ny -= nci_i;
-            uint oxy = (ox + uint(ny)) * nci;
-            for (int dz = -1; dz <= 1; dz++) {
-                int nz = cz + dz;
-                if (nz < 0) nz += nci_i; else if (nz >= nci_i) nz -= nci_i;
-                uint nc_id = oxy + uint(nz);
-                uint je = cell_offsets[nc_id + 1u];
-                for (uint j = cell_offsets[nc_id] + ly; j < je; j += lanes) {
-                    pos = visit(s, pi, j, write, pos);
-                }
-            }
+    for (int dx = -pc.reach; dx <= pc.reach; dx++) {
+        uint nx = uint((cx + dx + nc) % nc);
+        for (int dy = -pc.reach; dy <= pc.reach; dy++) {
+            uint row = (nx * pc.nc + uint((cy + dy + nc) % nc)) * pc.nz;
+            // At the box boundary, the cells are in two parts of the row.
+            pos = scan_run(s, pi, row, max(z0, 0), min(z1, nz), ly, lanes, write, pos, phase);
+            if (z0 < 0) pos = scan_run(s, pi, row, z0 + nz, nz, ly, lanes, write, pos, phase);
+            if (z1 > nz) pos = scan_run(s, pi, row, 0, z1 - nz, ly, lanes, write, pos, phase);
         }
     }
     return pos;
@@ -88,7 +84,7 @@ void main() {
     vec3 pi = vec3(0.0);
     uint cid = 0u;
     if (valid) {
-        pi = sorted_pos_q[s * pc.stride].xyz;
+        pi = list_ref[s].xyz;
         cid = sorted_meta[s].w;
     }
 
@@ -105,7 +101,10 @@ void main() {
             s_cnt[k] = acc;
             acc += c;
         }
-        if (valid) nlist_count[s] = min(acc, pc.max_nbr);
+        if (valid) {
+            nlist_count[s] = min(acc, pc.max_nbr);
+            if (acc > pc.max_nbr) atomicAdd(ls[32], 1u); // The list is too small: the host stops with an error.
+        }
     }
     barrier();
 

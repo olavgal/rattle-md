@@ -11,17 +11,28 @@ layout(push_constant) uniform PC {
     uint stride;    // 1 or 3.
     float box_len;
     float inv_box_len;
+    float center_w;
+    uint nz;
 } pc;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n_items) return;
 
-    vec3 p = pos_q[i * pc.stride].xyz;
+    uint b = i * pc.stride;
+    vec3 p = pos_q[b].xyz;
+    if (pc.stride == 3u) {
+        // Water: the cell comes from the list center of the molecule (see `water_pack.comp`).
+        vec3 d1 = pos_q[b + 1u].xyz - p;
+        vec3 d2 = pos_q[b + 2u].xyz - p;
+        d1 -= pc.box_len * round(d1 * pc.inv_box_len);
+        d2 -= pc.box_len * round(d2 * pc.inv_box_len);
+        p += pc.center_w * (d1 + d2);
+    }
     vec3 s = p * pc.inv_box_len;
-    vec3 w = (s - floor(s)) * float(pc.nc);
-    uvec3 c = clamp(uvec3(w), uvec3(0u), uvec3(pc.nc - 1u));
-    uint cid = (c.x * pc.nc + c.y) * pc.nc + c.z;
+    uvec3 n = uvec3(pc.nc, pc.nc, pc.nz);
+    uvec3 c = min(uvec3((s - floor(s)) * vec3(n)), n - 1u);
+    uint cid = (c.x * pc.nc + c.y) * pc.nz + c.z;
     uint slot = atomicAdd(cell_counts[cid], 1u);
     atom_cell_slot[i] = uvec2(cid, slot);
 }

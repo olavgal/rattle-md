@@ -9,15 +9,27 @@ layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 
 layout(push_constant) uniform PC {
     uint n_mol;
-    uint mode;        // Mode `0`: SETTLE positions and velocity correction. Mode `1`: half-step velocity integration and SETTLE constraints.
+    // Mode `0`: half-step velocity integration, drift and SETTLE positions.
+    // Mode `1`: half-step velocity integration and SETTLE velocities.
+    // Mode `2`: Mode `1` of the step before, then Mode `0`. One pass does the two parts, because the result for a molecule is not related to the other molecules.
+    uint mode;
     uint compute_vir; // Value `1` on output steps.
-    uint pad0;
+    float dt;         // The time step of the drift. SETTLE uses the same value.
+    // The host calculates these `f64` values one time. These operations are slow in `f64` on a GPU.
     double box_len;
-    double dt;
+    double inv_dt;
     double m_o;
     double m_h;
+    double inv_mo;
+    double inv_mh;
+    double inv_mtot;
     double d_oh;
     double d_hh;
+    double inv_doh;
+    double inv_dhh;
+    double ra;        // Distance from the oxygen atom to the center of mass.
+    double inv_ra;
+    double inv_det;   // The value `1 / det(M)` of the velocity constraints (see `M` below).
 } pc;
 
 dvec3 min_image_d(dvec3 d, double L) {
@@ -28,187 +40,233 @@ dvec3 min_image_d(dvec3 d, double L) {
     return d;
 }
 
+// Half-step velocity integration with analytical RATTLE and SETTLE velocity constraints, then the wrap into the box.
+// The `f32` velocities and positions go into `v[]` and `r[]`. The function writes them to memory only when `store` has the value `true`.
+void settle_velocities(uint io, bool store, inout vec3 v[3], inout vec3 r[3]) {
+    uint i1 = io + 1u;
+    uint i2 = io + 2u;
+    double L = pc.box_len;
+    double rc = 0.5 * pc.d_hh;
+    double hdt = 0.5 * double(pc.dt);
+    double inv_mo = pc.inv_mo;
+    double inv_mh = pc.inv_mh;
+
+    dvec3 vo = dvec3(v[0]) + dvec3(force_pe[io].xyz) * (hdt * inv_mo);
+    dvec3 v1 = dvec3(v[1]) + dvec3(force_pe[i1].xyz) * (hdt * inv_mh);
+    dvec3 v2 = dvec3(v[2]) + dvec3(force_pe[i2].xyz) * (hdt * inv_mh);
+
+    dvec3 ro = dvec3(r[0]);
+    dvec3 r1 = dvec3(r[1]);
+    dvec3 r2 = dvec3(r[2]);
+
+    dvec3 e1r = min_image_d(r1 - ro, L);
+    dvec3 e2r = min_image_d(r2 - ro, L);
+    dvec3 e1 = e1r * pc.inv_doh;
+    dvec3 e2 = e2r * pc.inv_doh;
+    dvec3 e3 = (e2r - e1r) * pc.inv_dhh;
+
+    double g0 = dot(e1, v1 - vo);
+    double g1 = dot(e2, v2 - vo);
+    double g2 = dot(e3, v2 - v1);
+
+    double sin_half = rc * pc.inv_doh;
+    double cos_th = 1.0 - 2.0 * sin_half * sin_half;
+    double a = inv_mo + inv_mh;
+    double b = cos_th * inv_mo;
+    double c = sin_half * inv_mh;
+    double d = 2.0 * inv_mh;
+
+    // Invert the symmetric matrix `M = [[a, b, c], [b, a, c], [c, c, d]]`.
+    double c00 = a * d - c * c;
+    double c01 = c * c - b * d;
+    double c02 = b * c - a * c;
+    double c22 = a * a - b * b;
+    double inv_det = pc.inv_det;
+
+    double ft0 = (c00 * g0 + c01 * g1 + c02 * g2) * inv_det;
+    double ft1 = (c01 * g0 + c00 * g1 + c02 * g2) * inv_det;
+    double ft2 = (c02 * g0 + c02 * g1 + c22 * g2) * inv_det;
+
+    vo += (e1 * ft0 + e2 * ft1) * inv_mo;
+    v1 += (e3 * ft2 - e1 * ft0) * inv_mh;
+    v2 -= (e2 * ft1 + e3 * ft2) * inv_mh;
+
+    v[0] = vec3(vo);
+    v[1] = vec3(v1);
+    v[2] = vec3(v2);
+
+    // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
+    // The three atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
+    // The oxygen atom moves much less than `L` in one step, thus the wrap is `-L`, 0 or `L`.
+    dvec3 wsh = L * (dvec3(greaterThanEqual(ro, dvec3(L))) - dvec3(lessThan(ro, dvec3(0.0))));
+    bool wrapped = wsh.x != 0.0 || wsh.y != 0.0 || wsh.z != 0.0;
+    if (wrapped) {
+        r[0] = vec3(ro - wsh);
+        r[1] = vec3(r1 - wsh);
+        r[2] = vec3(r2 - wsh);
+    }
+
+    if (store) {
+        vel_im[io].xyz = v[0];
+        vel_im[i1].xyz = v[1];
+        vel_im[i2].xyz = v[2];
+        if (wrapped) {
+            pos_q[io].xyz = r[0];
+            pos_q[i1].xyz = r[1];
+            pos_q[i2].xyz = r[2];
+        }
+        if (pc.compute_vir != 0u) {
+            double w_dt = -(pc.d_oh * (ft0 + ft1) + pc.d_hh * ft2);
+            old_pos_vir[io].w += float(w_dt * pc.inv_dt);
+        }
+    }
+}
+
+// Half-step velocity integration and drift in `f32` (the same operations as `vv_step.comp`), then the analytical
+// Miyamoto-Kollman (1992) SETTLE position constraint in `f64`.
+void settle_positions(uint io, vec3 v[3], vec3 r[3]) {
+    uint i1 = io + 1u;
+    uint i2 = io + 2u;
+    double L = pc.box_len;
+    double m_o = pc.m_o;
+    double m_h = pc.m_h;
+    double rc = 0.5 * pc.d_hh;
+    double ra = pc.ra;
+    double rb = 0.5 * ra * m_o * pc.inv_mh;
+
+    // SETTLE must use the same time step as the drift of the `f32` positions.
+    float dt_f = pc.dt;
+    float kick_dt = 0.5 * dt_f;
+    vec3 vn[3];
+    vec3 rn[3];
+    for (uint k = 0u; k < 3u; k++) {
+        float hk = kick_dt * vel_im[io + k].w;
+        vn[k] = v[k] + force_pe[io + k].xyz * hk;
+        rn[k] = r[k] + vn[k] * dt_f;
+    }
+
+    dvec3 ro0 = dvec3(r[0]);
+    dvec3 r10 = dvec3(r[1]);
+    dvec3 r20 = dvec3(r[2]);
+    dvec3 ro1 = dvec3(rn[0]);
+    dvec3 r11 = dvec3(rn[1]);
+    dvec3 r21 = dvec3(rn[2]);
+
+    dvec3 d10 = min_image_d(r10 - ro0, L);
+    dvec3 d20 = min_image_d(r20 - ro0, L);
+    dvec3 sh1 = r10 - (ro0 + d10);
+    dvec3 sh2 = r20 - (ro0 + d20);
+
+    dvec3 r11u = r11 - sh1;
+    dvec3 r21u = r21 - sh2;
+
+    dvec3 com1 = (m_o * ro1 + m_h * (r11u + r21u)) * pc.inv_mtot;
+    dvec3 a1 = ro1 - com1;
+    dvec3 b1 = r11u - com1;
+    dvec3 c1 = r21u - com1;
+
+    dvec3 zp = normalize(cross(d10, d20));
+    dvec3 xp_r = cross(a1, zp);
+    double xp_n2 = dot(xp_r, xp_r);
+    if (xp_n2 < 1e-24) {
+        xp_r = cross(b1 - c1, zp);
+        xp_n2 = dot(xp_r, xp_r);
+    }
+    dvec3 xp = xp_r * inversesqrt(max(xp_n2, 1e-30));
+    dvec3 yp = cross(zp, xp);
+
+    double xb0 = dot(xp, d10);
+    double yb0 = dot(yp, d10);
+    double xc0 = dot(xp, d20);
+    double yc0 = dot(yp, d20);
+
+    double za1 = dot(zp, a1);
+    double xb1 = dot(xp, b1);
+    double yb1 = dot(yp, b1);
+    double zb1 = dot(zp, b1);
+    double xc1 = dot(xp, c1);
+    double yc1 = dot(yp, c1);
+    double zc1 = dot(zp, c1);
+
+    double sin_phi = clamp(za1 * pc.inv_ra, -1.0, 1.0);
+    double cos_phi = sqrt(max(1.0 - sin_phi * sin_phi, 1e-30));
+    double sin_psi = clamp((zb1 - zc1) * pc.inv_dhh / cos_phi, -1.0, 1.0);
+    double cos_psi = sqrt(max(1.0 - sin_psi * sin_psi, 0.0));
+
+    double ya2 = ra * cos_phi;
+    double xb2 = -rc * cos_psi;
+    double yb2 = -rb * cos_phi - rc * sin_psi * sin_phi;
+    double yc2 = -rb * cos_phi + rc * sin_psi * sin_phi;
+
+    double al = xb2 * (xb0 - xc0) + yb0 * yb2 + yc0 * yc2;
+    double be = xb2 * (yc0 - yb0) + xb0 * yb2 + xc0 * yc2;
+    double ga = xb0 * yb1 - yb0 * xb1 + xc0 * yc1 - yc0 * xc1;
+
+    double a2b2 = al * al + be * be;
+    double disc = sqrt(max(a2b2 - ga * ga, 0.0));
+    double inv_a2b2 = 1.0 / max(a2b2, 1e-30);
+    double sin_th = (al * ga - be * disc) * inv_a2b2;
+    double cos_th = (be * ga + al * disc) * inv_a2b2;
+
+    double xa3 = -ya2 * sin_th;
+    double ya3 = ya2 * cos_th;
+    double xb3 = xb2 * cos_th - yb2 * sin_th;
+    double yb3 = xb2 * sin_th + yb2 * cos_th;
+    double xc3 = -xb2 * cos_th - yc2 * sin_th;
+    double yc3 = -xb2 * sin_th + yc2 * cos_th;
+
+    dvec3 a3 = xp * xa3 + yp * ya3 + zp * za1;
+    dvec3 b3 = xp * xb3 + yp * yb3 + zp * zb1;
+    dvec3 c3 = xp * xc3 + yp * yc3 + zp * zc1;
+
+    dvec3 ron = com1 + a3;
+    dvec3 r1nu = com1 + b3;
+    dvec3 r2nu = com1 + c3;
+
+    dvec3 dro = ron - ro1;
+    dvec3 dr1 = r1nu - r11u;
+    dvec3 dr2 = r2nu - r21u;
+
+    double inv_dt = pc.inv_dt;
+    vel_im[io].xyz = vn[0] + vec3(dro * inv_dt);
+    vel_im[i1].xyz = vn[1] + vec3(dr1 * inv_dt);
+    vel_im[i2].xyz = vn[2] + vec3(dr2 * inv_dt);
+
+    pos_q[io].xyz = vec3(ron);
+    pos_q[i1].xyz = vec3(r1nu + sh1);
+    pos_q[i2].xyz = vec3(r2nu + sh2);
+
+    if (pc.compute_vir != 0u) {
+        dvec3 com0 = (m_o * ro0 + m_h * ((ro0 + d10) + (ro0 + d20))) * pc.inv_mtot;
+        dvec3 o0 = ro0 - com0;
+        dvec3 h10 = o0 + d10;
+        dvec3 h20 = o0 + d20;
+        double w_dt2 = m_o * dot(o0, dro) + m_h * (dot(h10, dr1) + dot(h20, dr2));
+        // This pass is the first pass of the step that writes the virial. Thus it writes the value, and does not add.
+        old_pos_vir[io].w = float(w_dt2 * inv_dt * inv_dt);
+        old_pos_vir[i1].w = 0.0;
+        old_pos_vir[i2].w = 0.0;
+    }
+}
+
 void main() {
     uint m = gl_GlobalInvocationID.x;
     if (m >= pc.n_mol) return;
 
     uint io = 3u * m;
-    uint i1 = io + 1u;
-    uint i2 = io + 2u;
+    vec3 v[3];
+    vec3 r[3];
+    for (uint k = 0u; k < 3u; k++) {
+        v[k] = vel_im[io + k].xyz;
+        r[k] = pos_q[io + k].xyz;
+    }
 
-    double L = pc.box_len;
-    double dt = pc.dt;
-    double m_o = pc.m_o;
-    double m_h = pc.m_h;
-    double m_tot = m_o + 2.0 * m_h;
-    double rc = 0.5 * pc.d_hh;
-    double h = sqrt(max(pc.d_oh * pc.d_oh - rc * rc, 1e-18));
-    double ra = h * (2.0 * m_h / m_tot);
-    double rb = h - ra;
-
-    if (pc.mode == 0u) {
-        // Analytical Miyamoto-Kollman (1992) SETTLE position constraint.
-        dvec3 ro0 = dvec3(old_pos_vir[io].xyz);
-        dvec3 r10 = dvec3(old_pos_vir[i1].xyz);
-        dvec3 r20 = dvec3(old_pos_vir[i2].xyz);
-        dvec3 ro1 = dvec3(pos_q[io].xyz);
-        dvec3 r11 = dvec3(pos_q[i1].xyz);
-        dvec3 r21 = dvec3(pos_q[i2].xyz);
-
-        dvec3 d10 = min_image_d(r10 - ro0, L);
-        dvec3 d20 = min_image_d(r20 - ro0, L);
-        dvec3 sh1 = r10 - (ro0 + d10);
-        dvec3 sh2 = r20 - (ro0 + d20);
-
-        dvec3 r11u = r11 - sh1;
-        dvec3 r21u = r21 - sh2;
-
-        dvec3 com1 = (m_o * ro1 + m_h * (r11u + r21u)) / m_tot;
-        dvec3 a1 = ro1 - com1;
-        dvec3 b1 = r11u - com1;
-        dvec3 c1 = r21u - com1;
-
-        dvec3 zp = normalize(cross(d10, d20));
-        dvec3 xp_r = cross(a1, zp);
-        double xp_n2 = dot(xp_r, xp_r);
-        if (xp_n2 < 1e-24) {
-            xp_r = cross(b1 - c1, zp);
-            xp_n2 = dot(xp_r, xp_r);
-        }
-        dvec3 xp = xp_r * inversesqrt(max(xp_n2, 1e-30));
-        dvec3 yp = cross(zp, xp);
-
-        double xb0 = dot(xp, d10);
-        double yb0 = dot(yp, d10);
-        double xc0 = dot(xp, d20);
-        double yc0 = dot(yp, d20);
-
-        double za1 = dot(zp, a1);
-        double xb1 = dot(xp, b1);
-        double yb1 = dot(yp, b1);
-        double zb1 = dot(zp, b1);
-        double xc1 = dot(xp, c1);
-        double yc1 = dot(yp, c1);
-        double zc1 = dot(zp, c1);
-
-        double sin_phi = clamp(za1 / ra, -1.0, 1.0);
-        double cos_phi = sqrt(max(1.0 - sin_phi * sin_phi, 1e-30));
-        double sin_psi = clamp((zb1 - zc1) / (2.0 * rc * cos_phi), -1.0, 1.0);
-        double cos_psi = sqrt(max(1.0 - sin_psi * sin_psi, 0.0));
-
-        double ya2 = ra * cos_phi;
-        double xb2 = -rc * cos_psi;
-        double yb2 = -rb * cos_phi - rc * sin_psi * sin_phi;
-        double yc2 = -rb * cos_phi + rc * sin_psi * sin_phi;
-
-        double al = xb2 * (xb0 - xc0) + yb0 * yb2 + yc0 * yc2;
-        double be = xb2 * (yc0 - yb0) + xb0 * yb2 + xc0 * yc2;
-        double ga = xb0 * yb1 - yb0 * xb1 + xc0 * yc1 - yc0 * xc1;
-
-        double a2b2 = al * al + be * be;
-        double disc = sqrt(max(a2b2 - ga * ga, 0.0));
-        double inv_a2b2 = 1.0 / max(a2b2, 1e-30);
-        double sin_th = (al * ga - be * disc) * inv_a2b2;
-        double cos_th = (be * ga + al * disc) * inv_a2b2;
-
-        double xa3 = -ya2 * sin_th;
-        double ya3 = ya2 * cos_th;
-        double xb3 = xb2 * cos_th - yb2 * sin_th;
-        double yb3 = xb2 * sin_th + yb2 * cos_th;
-        double xc3 = -xb2 * cos_th - yc2 * sin_th;
-        double yc3 = -xb2 * sin_th + yc2 * cos_th;
-
-        dvec3 a3 = xp * xa3 + yp * ya3 + zp * za1;
-        dvec3 b3 = xp * xb3 + yp * yb3 + zp * zb1;
-        dvec3 c3 = xp * xc3 + yp * yc3 + zp * zc1;
-
-        dvec3 ron = com1 + a3;
-        dvec3 r1nu = com1 + b3;
-        dvec3 r2nu = com1 + c3;
-
-        dvec3 dro = ron - ro1;
-        dvec3 dr1 = r1nu - r11u;
-        dvec3 dr2 = r2nu - r21u;
-
-        double inv_dt = 1.0 / dt;
-        vel_im[io].xyz += vec3(dro * inv_dt);
-        vel_im[i1].xyz += vec3(dr1 * inv_dt);
-        vel_im[i2].xyz += vec3(dr2 * inv_dt);
-
-        pos_q[io].xyz = vec3(ron);
-        pos_q[i1].xyz = vec3(r1nu + sh1);
-        pos_q[i2].xyz = vec3(r2nu + sh2);
-
-        if (pc.compute_vir != 0u) {
-            dvec3 com0 = (m_o * ro0 + m_h * ((ro0 + d10) + (ro0 + d20))) / m_tot;
-            dvec3 o0 = ro0 - com0;
-            dvec3 h10 = o0 + d10;
-            dvec3 h20 = o0 + d20;
-            double w_dt2 = m_o * dot(o0, dro) + m_h * (dot(h10, dr1) + dot(h20, dr2));
-            old_pos_vir[io].w += float(w_dt2 * inv_dt * inv_dt);
-        }
+    if (pc.mode == 1u) {
+        settle_velocities(io, true, v, r);
     } else {
-        // Half-step velocity integration with analytical RATTLE and SETTLE velocity constraints.
-        double hdt = 0.5 * dt;
-        double inv_mo = 1.0 / m_o;
-        double inv_mh = 1.0 / m_h;
-
-        dvec3 vo = dvec3(vel_im[io].xyz) + dvec3(force_pe[io].xyz) * (hdt * inv_mo);
-        dvec3 v1 = dvec3(vel_im[i1].xyz) + dvec3(force_pe[i1].xyz) * (hdt * inv_mh);
-        dvec3 v2 = dvec3(vel_im[i2].xyz) + dvec3(force_pe[i2].xyz) * (hdt * inv_mh);
-
-        dvec3 ro = dvec3(pos_q[io].xyz);
-        dvec3 r1 = dvec3(pos_q[i1].xyz);
-        dvec3 r2 = dvec3(pos_q[i2].xyz);
-
-        dvec3 e1r = min_image_d(r1 - ro, L);
-        dvec3 e2r = min_image_d(r2 - ro, L);
-        dvec3 e1 = e1r / pc.d_oh;
-        dvec3 e2 = e2r / pc.d_oh;
-        dvec3 e3 = (e2r - e1r) / pc.d_hh;
-
-        double g0 = dot(e1, v1 - vo);
-        double g1 = dot(e2, v2 - vo);
-        double g2 = dot(e3, v2 - v1);
-
-        double sin_half = rc / pc.d_oh;
-        double cos_th = 1.0 - 2.0 * sin_half * sin_half;
-        double a = inv_mo + inv_mh;
-        double b = cos_th * inv_mo;
-        double c = sin_half * inv_mh;
-        double d = 2.0 * inv_mh;
-
-        // Invert the symmetric matrix `M = [[a, b, c], [b, a, c], [c, c, d]]`.
-        double c00 = a * d - c * c;
-        double c01 = c * c - b * d;
-        double c02 = b * c - a * c;
-        double c22 = a * a - b * b;
-        double inv_det = 1.0 / (a * c00 + b * c01 + c * c02);
-
-        double ft0 = (c00 * g0 + c01 * g1 + c02 * g2) * inv_det;
-        double ft1 = (c01 * g0 + c00 * g1 + c02 * g2) * inv_det;
-        double ft2 = (c02 * g0 + c02 * g1 + c22 * g2) * inv_det;
-
-        vo += (e1 * ft0 + e2 * ft1) * inv_mo;
-        v1 += (e3 * ft2 - e1 * ft0) * inv_mh;
-        v2 -= (e2 * ft1 + e3 * ft2) * inv_mh;
-
-        vel_im[io].xyz = vec3(vo);
-        vel_im[i1].xyz = vec3(v1);
-        vel_im[i2].xyz = vec3(v2);
-
-        // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
-        // The three atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
-        dvec3 wsh = L * floor(ro / L);
-        if (wsh.x != 0.0 || wsh.y != 0.0 || wsh.z != 0.0) {
-            pos_q[io].xyz = vec3(ro - wsh);
-            pos_q[i1].xyz = vec3(r1 - wsh);
-            pos_q[i2].xyz = vec3(r2 - wsh);
+        if (pc.mode == 2u) {
+            settle_velocities(io, false, v, r);
         }
-
-        if (pc.compute_vir != 0u) {
-            double w_dt = -(pc.d_oh * (ft0 + ft1) + pc.d_hh * ft2);
-            old_pos_vir[io].w += float(w_dt / dt);
-        }
+        settle_positions(io, v, r);
     }
 }

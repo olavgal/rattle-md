@@ -1,0 +1,7 @@
+# Vulkan GPU MD (NVIDIA GeForce RTX 5070, discrete-VRAM) | N=24000 L=6.2148 rc=0.900 dt=0.002 skin=0.120 nstlist=10 batch=50
+# VALIDATE step-0 vs CPU f64: PE_gpu=-368872.986546 PE_cpu=-368872.847009 (rel=3.783e-7) vir_rel=9.827e-7 force_rel_rms=6.137e-6
+NVE        0    0.000  59700.700812 -368872.986546 -309172.285733 299.19970 29523.07077     6.75e1
+NVE      200    0.400  59651.703039 -368830.187430 -309178.484391 298.95413  243.41423     6.33e1
+# VALIDATE SETTLE geometry: max|dOH-r0|=5.795e-7 nm max|dHH-d0|=6.010e-7 nm
+
+# NVE summary (200 steps, means of 1 samples): <KE*>=59651.703039 <PE*>=-368830.187430 <T*>=298.95413 <P*>=243.41423 max|dE/E0|=2.005e-5 |P_cm|=6.327e1 wall_s=0.042874

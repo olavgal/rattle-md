@@ -3,16 +3,23 @@
 
 Input files (the output of md_gpu --profile / --profile-split and of tools/f64fft_bench.py):
   gpu_profile/<machine>/before/profile-split_<sys>_<m>x.txt   the GPU code before the changes (5669120 + profile code)
-  gpu_profile/<machine>/after/profile-split_<sys>_<m>x.txt    the GPU code of this commit
+  gpu_profile/<machine>/after/profile-split_<sys>_<m>x.txt    the GPU code of 113abbf
   gpu_profile/<machine>/ab/ab_<variant>_<sys>_<m>x.txt         --profile of each variant (see VARIANTS)
   gpu_profile/<machine>/{ab/,}speed_default.txt               time per step without the profile: "sys mx variant rep us"
   gpu_profile/<machine>/{ab/,}validate_<variant>_<sys>.txt    md_gpu --validate
+  gpu_profile/<machine>/r2/                                    the changes after 113abbf (one SETTLE pass, 3 FFT passes):
+      meta.json, <variant>_profile-split_<sys>_<m>x.txt, speed_default_job*.txt, validate_<variant>_<sys>[_2x].txt,
+      drift_<variant>_<name>.json ({"t_ps": [...], "etot": [...]}), cpu_f64_dt.txt (cluster-f64: time and list updates)
+  gpu_profile/<machine>/r3/                                    the pair list from the displacements: meta.json,
+      <variant>_profile-split_*, speed_default.txt, lists.txt, list_check.txt, validate_q_*, drift_q_*.json
   f64fft/<machine>.jsonl                                       tools/f64fft_bench.py
 """
 import glob
 import json
 import os
 import re
+
+from gpu_import import drift_fit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MASTER = os.path.join(HERE, "..")
@@ -21,20 +28,20 @@ ATOMS = {"lj": 4000, "spce": 3000, "spcfw": 3000}
 # split mode files, which this tool reads.
 GROUPS = [
     ("Pair forces", ("pair forces",)),
-    ("Pair list", ("cell list", "cell sort", "neighbor list build")),
+    ("Pair list", ("cell list", "cell sort", "neighbor list build", "list passes")),
     ("Water pack and PME spread", ("water pack", "position sync", "PME spread")),
-    ("FFT", ("FFT pass 0", "FFT pass 1", "FFT pass 2", "FFT pass 3", "FFT pass 4")),
+    ("FFT", ("FFT pass 0", "FFT pass 1", "FFT pass 2", "FFT pass 3", "FFT pass 4", "FFT passes 1, 2, 3")),
     ("PME gather", ("PME gather",)),
     ("Bonds and exclusions", ("bonds and exclusions",)),
     ("Integration and SETTLE", ("kick + drift", "SETTLE positions", "SETTLE velocities", "kick + drift + SETTLE positions",
-                                "final half kick")),
+                                "final half kick", "kick, drift, SETTLE positions", "SETTLE, kick, drift")),
 ]
 VARIANTS = {"v0": "before (5669120)", "v1": "v0 + f32 SETTLE, and one pass for the half step, the drift and SETTLE",
             "v2": "v1 + spread sequence: the same site of adjacent molecules",
             "v3": "v2 + water pair list: cut-off + 2 d_OH + 0.005 nm (was cut-off + 0.25 nm)",
             "v4p1": "v3 + pair forces in parts at the same time as the FFT passes, 1 part",
             "v4p2": "v4 with 2 parts", "v4p4": "v4 with 4 parts",
-            "f": "this commit: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"}
+            "f": "113abbf: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"}
 
 
 def parse_profile(path):
@@ -60,6 +67,61 @@ def parse_profile(path):
 def name_of(path):
     m = re.search(r"_(lj|spce|spcfw)_(\d)x\.txt$", path)
     return m.group(1), int(m.group(2))
+
+
+def round2(d):
+    """The r2 folder: 113abbf (h), one f64 SETTLE pass (s), one pass for the FFT passes 1 to 3 (n),
+    and the constant SETTLE values from the host (p)."""
+    R = dict(json.load(open(os.path.join(d, "meta.json"))), split={}, speed_default={}, validate={}, drift={}, cpu_f64_dt={})
+    for f in sorted(glob.glob(os.path.join(d, "?_profile-split_*.txt"))):
+        sysname, m = name_of(f)
+        R["split"].setdefault(os.path.basename(f)[0], {})[f"{sysname}_{m}x"] = dict(parse_profile(f), atoms=ATOMS[sysname] * m ** 3)
+    for f in sorted(glob.glob(os.path.join(d, "speed_default_job*.txt"))):  # each job: all its variants, one after the other
+        job = re.search(r"(job\d+)", f).group(1)
+        for line in open(f):
+            sysname, mx, v, _, us = line.split()
+            e = R["speed_default"].setdefault(job, {}).setdefault(f"{sysname}_{mx}", {})
+            e.setdefault(v, []).append(round(float(us), 2))
+    for f in sorted(glob.glob(os.path.join(d, "validate_*.txt"))):
+        v, sysname, m = re.search(r"validate_(\w)_(spce|spcfw)(?:_(\d)x)?\.txt$", f).groups()
+        R["validate"].setdefault(f"{sysname}_{m or 1}x", {})[v] = {
+            k: float(x) for k, x in re.findall(r"(force_rel_rms|vir_rel)=([0-9.eE+-]+)", open(f).read())}
+    for f in sorted(glob.glob(os.path.join(d, "drift_*.json"))):
+        R["drift"][os.path.basename(f)[6:-5]] = drift_fit(json.load(open(f)))
+    for line in open(os.path.join(d, "cpu_f64_dt.txt")):
+        w = line.split()
+        kv = dict(x.split("=") for x in w[3:])
+        e = R["cpu_f64_dt"].setdefault(f"{w[0]}_dt{w[1]}", {"us_per_step": [], "steps": 300, "atoms": 81000, "threads": 4})
+        e["us_per_step"].append(round(float(kv["wall_s"]) / 300 * 1e6, 1))
+        e.update(outer_rebuilds=int(kv["outer_rebuilds"]), inner_prunes=int(kv["inner_prunes"]))
+    return R
+
+
+def round3(d):
+    """The r3 folder: the pair list from the displacements. p = before (r2), q = after."""
+    R = dict(json.load(open(os.path.join(d, "meta.json"))), split={}, speed_default={}, validate={}, drift={}, lists={}, list_check={})
+    for f in sorted(glob.glob(os.path.join(d, "?_profile-split_*.txt"))):
+        sysname, m = name_of(f)
+        R["split"].setdefault(os.path.basename(f)[0], {})[f"{sysname}_{m}x"] = dict(parse_profile(f), atoms=ATOMS[sysname] * m ** 3)
+    for line in open(os.path.join(d, "speed_default.txt")):
+        sysname, mx, v, _, us = line.split()
+        R["speed_default"].setdefault(f"{sysname}_{mx}", {}).setdefault(v, []).append(round(float(us), 2))
+    for line in open(os.path.join(d, "lists.txt")):
+        w = line.split()
+        skin, check, steps, lists = re.search(r"skin=([0-9.]+) nstlist=(\d+) .*: (\d+) steps, (\d+) new", line).groups()
+        R["lists"][f"{w[0]}_{w[1]}"] = {"skin": float(skin), "steps_between_checks": int(check),
+                                        "steps_per_list": round(int(steps) / int(lists), 1)}
+    for line in open(os.path.join(d, "list_check.txt")):
+        w = line.split()
+        n = [float(x) for x in re.search(r"CHECK (\d+) .*?(\d+) items: (\d+) .*?\(([0-9.]+) %.*?(\d+) list entries, (\d+) missed, (\d+) double, (\d+) bound",
+                                         line).groups()]
+        R["list_check"][f"{w[0]}_{w[1]}"] = dict(zip(("steps", "items", "site_pairs", "hit_rate_percent", "entries", "missed", "double", "wraps"), n))
+    for f in sorted(glob.glob(os.path.join(d, "validate_q_*.txt"))):
+        R["validate"][os.path.basename(f)[11:-4]] = {
+            k: float(x) for k, x in re.findall(r"(force_rel_rms|vir_rel)=([0-9.eE+-]+)", open(f).read())}
+    for f in sorted(glob.glob(os.path.join(d, "drift_*.json"))):
+        R["drift"][os.path.basename(f)[6:-5]] = drift_fit(json.load(open(f)))
+    return R
 
 
 def main():
@@ -105,6 +167,10 @@ def main():
         dj = os.path.join(mdir, "drift.json")
         if os.path.exists(dj):
             M["drift"] = json.load(open(dj))
+        if os.path.exists(os.path.join(mdir, "r2", "meta.json")):
+            M["r2"] = round2(os.path.join(mdir, "r2"))
+        if os.path.exists(os.path.join(mdir, "r3", "meta.json")):
+            M["r3"] = round3(os.path.join(mdir, "r3"))
         gp["machines"][mach] = M
     D["gpu_profile"] = gp
 
