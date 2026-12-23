@@ -275,9 +275,10 @@ fn parse_args() -> Result<Config, String> {
     Ok(cfg)
 }
 
-fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64) {
+/// `t_half` is the temperature from the mean kinetic energy of the two adjacent half steps, as in GROMACS `md`.
+fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64) {
     println!(
-        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e}",
+        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
         ke = m.kinetic_energy,
         pe = m.potential_energy,
         etot = m.total_energy,
@@ -500,7 +501,8 @@ fn main() {
         return;
     }
 
-    print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm());
+    let t_half0 = system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
+    print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm(), t_half0);
     let e0 = m0.total_energy;
     if cfg.profile {
         gpu.enable_profiling(cfg.profile_split).unwrap_or_else(|e| {
@@ -519,7 +521,7 @@ fn main() {
     let mut done = 0usize;
     let mut max_abs_de = 0.0_f64;
     // The GPU gives the metrics at the end of each chunk. The summary gives the means of these samples.
-    let mut sums = [0.0_f64; 4];
+    let mut sums = [0.0_f64; 5];
     let mut n_samples = 0_usize;
     while done < cfg.prod_steps {
         // Stop at the next log row, the next removal of the center-of-mass velocity, or the last step.
@@ -546,6 +548,9 @@ fn main() {
         sums[1] += m_last.potential_energy;
         sums[2] += m_last.temperature;
         sums[3] += m_last.pressure;
+        let t_half =
+            system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
+        sums[4] += t_half;
         n_samples += 1;
         let de = (m_last.total_energy - e0).abs();
         if de > max_abs_de {
@@ -569,6 +574,7 @@ fn main() {
             (done as f64) * p.dt,
             m_last,
             gpu.total_momentum().norm(),
+            t_half,
         );
     }
     let elapsed_s = t_start.elapsed().as_secs_f64();
@@ -601,7 +607,7 @@ fn main() {
         let rel_drift = max_abs_de / e0.abs().max(1.0);
         println!();
         println!(
-            "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+            "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
             cfg.prod_steps,
             n_samples,
             sums[0] / n_samples as f64,
@@ -611,6 +617,7 @@ fn main() {
             rel_drift,
             gpu.total_momentum().norm(),
             elapsed_s,
+            sums[4] / n_samples as f64,
         );
     }
     if let Ok((lists, n)) = gpu.list_stats() {

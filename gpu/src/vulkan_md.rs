@@ -2610,6 +2610,15 @@ impl VulkanMdSystem {
             .collect()
     }
 
+    pub fn velocities(&self) -> Vec<Vec3> {
+        let v = self
+            .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
+            .expect("download vel_im");
+        v.iter()
+            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
+            .collect()
+    }
+
     /// The forces and energies of the atoms. For 4-site water, the force on each virtual site goes to its three atoms.
     fn download_forces(&self) -> Vec<[f32; 4]> {
         let mut f = self

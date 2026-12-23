@@ -5,15 +5,21 @@ transport.py run LOG TRAJ N_WATER N_PAIRS L SITES DT_FRAME   one run: D of water
 transport.py fit RUNS.jsonl T_REF T_SHIFT                    all runs: D at T_REF for each box, then D for an infinite box and the viscosity
 transport.py density N_WATER N_PAIRS RC T_SHIFT LOG:L [LOG:L ...]     density of the solution at 1 bar and 298.15 K, from NVE runs at different densities
 
-T_SHIFT (K) is added to the temperatures of rattle. Rattle calculates the temperature from the velocities at full steps. GROMACS `md`
-uses the mean kinetic energy of the two half steps, which is larger at a time step of 2 fs. T_SHIFT is the difference of the two
-temperatures at the same mean potential energy.
+GROMACS `md` calculates the temperature from the mean kinetic energy of the two half steps. The last column of a rattle log (`T_half`) has
+the same definition, and this tool uses it. Use T_SHIFT = 0 for these logs. Older logs have only the temperature of the full steps, which
+is lower at a time step of 2 fs. For them, T_SHIFT (K) is the difference of the two temperatures. The tool adds T_SHIFT to all temperatures.
 """
 import json, math, sys
 import numpy as np
 
 KB = 1.380649e-23
 XI = 2.837297
+
+
+def nve_rows(log):
+    """The NVE rows without row 0: step, time, KE, PE, E, T, P. T is `T_half` if the log has this column."""
+    rows = [[float(v) for v in l.split()[1:]] for l in open(log) if l.startswith("NVE")][1:]
+    return np.array([r[:5] + [r[8] if len(r) > 8 else r[5], r[6]] for r in rows])
 
 
 def msd(x):
@@ -32,7 +38,7 @@ def one(log, traj, nw, npairs, box, sites, dt):
     natoms = sites * nw + 2 * npairs
     raw = np.memmap(traj, dtype="<f4", mode="r")
     x = raw[: raw.size // (3 * natoms) * 3 * natoms].reshape(-1, natoms, 3)
-    rows = np.array([[float(v) for v in l.split()[1:8]] for l in open(log) if l.startswith("NVE")])[1:]
+    rows = nve_rows(log)
     res = dict(n_water=nw, n_pairs=npairs, box=box, frames=len(x), ps=len(x) * dt, T=rows[:, 5].mean(), P=rows[:, 6].mean(),
                E_slope=float(np.polyfit(rows[:, 1], rows[:, 4], 1)[0]))
     groups = {"water": slice(0, sites * nw, sites)}
@@ -108,7 +114,7 @@ def density(nw, npairs, rc, shift, runs):
     pts = []
     for run in runs:
         log, box = run.rsplit(":", 1)
-        r = np.array([[float(v) for v in l.split()[1:8]] for l in open(log) if l.startswith("NVE")])[1:]
+        r = nve_rows(log)
         err = np.std([b.mean() for b in np.array_split(r[:, 6], 20)], ddof=1) / 20**0.5
         pts.append((mass / 602.214 / float(box) ** 3, r[:, 5].mean() + shift, r[:, 6].mean(), err))
         print("rho %.5f  T %.2f  P %.1f +- %.1f" % pts[-1], file=sys.stderr)

@@ -119,6 +119,19 @@ system-impl-System-kinetic_energy = record {
   ke_loop-measure = λ now. now.n - now.i;
 }
 
+abbrev pub system-impl-System-half_step_temperature {𝓁} :
+    given.system-impl-System-half_step_temperature-given {𝓁, _}
+system-impl-System-half_step_temperature = record {
+  half_free = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.now.velocities)
+      × (length now.r.now ≡ now.n) × (length now.v.now ≡ now.n) × (length now.f.now ≡ now.n);
+  half_free-measure = λ now. now.n - now.i;
+  half_rigid = λ now.
+      (now.n ≡ length now.self.now.velocities)
+      × (length now.r.now ≡ now.n) × (length now.v.now ≡ now.n) × (length now.f.now ≡ now.n);
+}
+
 abbrev pub system-impl-System-rescale_temperature {𝓁} :
     given.system-impl-System-rescale_temperature-given {𝓁, _}
 system-impl-System-rescale_temperature = record {

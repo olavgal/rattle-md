@@ -1549,7 +1549,7 @@ The published values are from arXiv 2512.22571 (r_c = 1.0 nm, 4440 molecules, Gr
 
 **Density at 1 bar:** 1.0725 ± 0.0002 g/cm³, from 10 NVE runs at 3 densities and an analytic tail correction of −321 bar. Constant-pressure MD with GROMACS gives 1.0727 ± 0.0005 g/cm³ (4 ns).
 
-**The temperature scale is important.** Rattle calculates the temperature from the velocities at full steps. GROMACS `md` uses the mean kinetic energy of the two half steps. For the same mean potential energy at 2 fs, the temperature of rattle is 2.3 K lower for the solution and 2.5 K lower for pure water. All values in this section use the scale of GROMACS. Without this correction, D is 5 % too large in comparison with GROMACS. With it, the two programs agree for the same small box:
+**The temperature scale is important.** Rattle calculates the temperature from the velocities at full steps. GROMACS `md` uses the mean kinetic energy of the two half steps. For the same mean potential energy at 2 fs, the temperature of rattle is 2.3 K lower for the solution and 2.5 K lower for pure water. The logs of `md_sim` and `md_gpu` now also give the temperature with the definition of GROMACS, in the last column (`T_half`). It is 2.4 K higher than `T` for the solution and 2.5 K higher for pure water. All values in this section use the scale of GROMACS. Without this correction, D is 5 % too large in comparison with GROMACS. With it, the two programs agree for the same small box:
 
 <div align="center">
 

@@ -519,9 +519,10 @@ fn next_stop(done: usize, last: usize, print_every: usize, comm_every: usize) ->
     next.min(last)
 }
 
-fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64) {
+/// `t_half` is the temperature from the mean kinetic energy of the two adjacent half steps, as in GROMACS `md`.
+fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64) {
     println!(
-        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e}",
+        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
         ke = m.kinetic_energy,
         pe = m.potential_energy,
         etot = m.total_energy,
@@ -699,8 +700,8 @@ fn main() {
             describe_forces(&system, scalar_forces),
         );
         println!(
-            "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
-            "phase", "step", "t(ps)", "KE(kJ/mol)", "PE(kJ/mol)", "Etot(kJ/mol)", "T(K)", "P(bar)", "|P_cm|"
+            "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10} {:>10}",
+            "phase", "step", "t(ps)", "KE(kJ/mol)", "PE(kJ/mol)", "Etot(kJ/mol)", "T(K)", "P(bar)", "|P_cm|", "T_half(K)"
         );
     } else {
         println!(
@@ -712,8 +713,8 @@ fn main() {
             describe_forces(&system, scalar_forces),
         );
         println!(
-            "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10}",
-            "phase", "step", "t*", "KE*", "PE*", "E_tot*", "T*", "P*", "|P_cm|"
+            "{:<5} {:>6} {:>8} {:>13} {:>13} {:>13} {:>9} {:>10} {:>10} {:>10}",
+            "phase", "step", "t*", "KE*", "PE*", "E_tot*", "T*", "P*", "|P_cm|", "T_half*"
         );
     }
 
@@ -721,10 +722,11 @@ fn main() {
     let mut step = 1;
     while step <= cfg.equil_steps {
         let m = system.step_velocity_verlet();
+        let t_half = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
         system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
         if step % cfg.print_every == 0 || step == cfg.equil_steps {
             let t = (step as f64) * p.dt;
-            print_row("NVT", step, t, m, system.total_momentum().norm());
+            print_row("NVT", step, t, m, system.total_momentum().norm(), t_half);
         }
         step += 1;
     }
@@ -755,13 +757,14 @@ fn main() {
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
             let m0_c = cl.metrics();
-            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm());
+            let t_half0 = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0);
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
             let mut max_abs_de = 0.0_f64;
             // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
-            let mut sums = [0.0_f64; 4];
+            let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
             while done < cfg.prod_steps {
                 let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
@@ -779,8 +782,10 @@ fn main() {
                 sums[1] += m_last.potential_energy;
                 sums[2] += m_last.temperature;
                 sums[3] += m_last.pressure;
+                let t_half = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
+                sums[4] += t_half;
                 n_samples += 1;
-                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm());
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half);
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
             if cfg.prod_steps > 0 {
@@ -788,7 +793,7 @@ fn main() {
                 let rel_drift = max_abs_de / e0.abs().max(1.0);
                 println!();
                 println!(
-                    "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+                    "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
                     cfg.prod_steps,
                     n_samples,
                     sums[0] / n_samples as f64,
@@ -798,6 +803,7 @@ fn main() {
                     rel_drift,
                     cl.total_momentum().norm(),
                     elapsed_s,
+                    sums[4] / n_samples as f64,
                 );
                 println!(
                     "# ClusterF32 4x8: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2} integrator={} precision={}",
@@ -823,13 +829,14 @@ fn main() {
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
             let m0_c = cl.metrics();
-            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm());
+            let t_half0 = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0);
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
             let mut max_abs_de = 0.0_f64;
             // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
-            let mut sums = [0.0_f64; 4];
+            let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
             while done < cfg.prod_steps {
                 let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
@@ -847,8 +854,10 @@ fn main() {
                 sums[1] += m_last.potential_energy;
                 sums[2] += m_last.temperature;
                 sums[3] += m_last.pressure;
+                let t_half = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
+                sums[4] += t_half;
                 n_samples += 1;
-                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm());
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half);
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
             if cfg.prod_steps > 0 {
@@ -856,7 +865,7 @@ fn main() {
                 let rel_drift = max_abs_de / e0.abs().max(1.0);
                 println!();
                 println!(
-                    "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+                    "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
                     cfg.prod_steps,
                     n_samples,
                     sums[0] / n_samples as f64,
@@ -866,6 +875,7 @@ fn main() {
                     rel_drift,
                     cl.total_momentum().norm(),
                     elapsed_s,
+                    sums[4] / n_samples as f64,
                 );
                 println!(
                     "# ClusterF64 4x4: threads={} outer_rebuilds={} inner_prunes={} tiles={}/{} clusters={} skins={:.2}/{:.2}",
@@ -904,7 +914,8 @@ fn main() {
         pressure: p0,
         virial: vir0,
     };
-    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm());
+    let t_half0 = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
+    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm(), t_half0);
 
     let t_start = Instant::now();
     let e0 = m0.total_energy;
@@ -913,6 +924,7 @@ fn main() {
     let mut sum_pe = 0.0;
     let mut sum_temp = 0.0;
     let mut sum_press = 0.0;
+    let mut sum_t_half = 0.0;
 
     let mut prod = 1;
     while prod <= cfg.prod_steps {
@@ -928,10 +940,12 @@ fn main() {
         sum_pe += m.potential_energy;
         sum_temp += m.temperature;
         sum_press += m.pressure;
+        let t_half = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
+        sum_t_half += t_half;
 
         if prod % cfg.print_every == 0 || prod == cfg.prod_steps {
             let t = (prod as f64) * p.dt;
-            print_row("NVE", prod, t, m, system.total_momentum().norm());
+            print_row("NVE", prod, t, m, system.total_momentum().norm(), t_half);
         }
 
         if let Some(ref mut file) = xyz_file {
@@ -959,7 +973,7 @@ fn main() {
         let rel_drift = max_abs_de / e0.abs().max(1.0);
         println!();
         println!(
-            "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6}",
+            "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
             cfg.prod_steps,
             sum_ke / denom,
             sum_pe / denom,
@@ -968,6 +982,7 @@ fn main() {
             rel_drift,
             system.total_momentum().norm(),
             elapsed_s,
+            sum_t_half / denom,
         );
         if let Some(nl) = system.neighbor_list() {
             println!(

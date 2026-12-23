@@ -575,6 +575,50 @@ impl System {
         (2.0 * self.kinetic_energy()) / (self.kb() * (self.n_dof() as f64))
     }
 
+    /// The kinetic temperature from the mean of the kinetic energies at the two adjacent half steps, `t - dt/2` and
+    /// `t + dt/2`. This is the temperature that GROMACS `md` gives.
+    ///
+    /// `r`, `v` and `f` are the positions, velocities and forces of all atoms at the full step `t`. They can come from all engines.
+    /// The mean is `K(t) + 0.5 * sum_i m_i * |dv_i|^2`. `dv` is the change of the velocity in the half step after `t`,
+    /// together with the constraint forces. The constraint forces do no work at the time `t`, thus the
+    /// sum of the `v . dv` values of the two half steps is zero.
+    #[total]
+    pub fn half_step_temperature(&self, r: &[Vec3], v: &[Vec3], f: &[Vec3]) -> f64 {
+        let n = self.velocities.len();
+        if n <= 1 || r.len() != n || v.len() != n || f.len() != n {
+            return 0.0;
+        }
+        let dt = self.params.dt;
+        let mut sum = 0.0_f64;
+        let mut i = 0;
+        'half_free: while i < n {
+            let dv = f[i] * (0.5 * dt * self.inv_mass_of(i));
+            sum += self.mass_of(i) * (v[i].norm_sq() + dv.norm_sq());
+            i += 1;
+        }
+        if let Some(topo) = self.topology.as_ref() {
+            'half_rigid: for t in &topo.settles {
+                let sp = &topo.settle_params[t.param_idx];
+                let (hm_o, hm_h) = (0.5 * dt / sp.m_o, 0.5 * dt / sp.m_h);
+                // The positions after the next step, without and with the constraints.
+                let r_o = r[t.o] + (v[t.o] + f[t.o] * hm_o) * dt;
+                let r_h1 = r[t.h1] + (v[t.h1] + f[t.h1] * hm_h) * dt;
+                let r_h2 = r[t.h2] + (v[t.h2] + f[t.h2] * hm_h) * dt;
+                let (c_o, c_h1, c_h2, _) = settle_positions_one(
+                    sp, r[t.o], r[t.h1], r[t.h2], r_o, r_h1, r_h2, self.params.box_len,
+                );
+                let inv_dt = 1.0 / dt;
+                let (a_o, a_h1, a_h2) = (f[t.o] * hm_o, f[t.h1] * hm_h, f[t.h2] * hm_h);
+                let d_o = a_o + (c_o - r_o) * inv_dt;
+                let d_h1 = a_h1 + (c_h1 - r_h1) * inv_dt;
+                let d_h2 = a_h2 + (c_h2 - r_h2) * inv_dt;
+                sum += sp.m_o * (d_o.norm_sq() - a_o.norm_sq())
+                    + sp.m_h * (d_h1.norm_sq() - a_h1.norm_sq() + d_h2.norm_sq() - a_h2.norm_sq());
+            }
+        }
+        sum / (self.kb() * (self.n_dof() as f64))
+    }
+
     /// `rescale_temperature` rescales all velocities equally to agree with `target_temp` when
     /// `N > 1` and `T > 0`.
     #[total]
@@ -1145,6 +1189,45 @@ mod tests {
     }
 
     /// `brute_neighbors` finds the sorted neighbors of each atom across all pairs.
+    /// The temperature of the half step between the positions `a` and `b`, from the displacements.
+    fn temperature_between(sys: &System, a: &[Vec3], b: &[Vec3]) -> f64 {
+        let p = sys.params();
+        let mut mv2 = 0.0;
+        for i in 0..a.len() {
+            mv2 += sys.mass_of(i) * ((b[i] - a[i]).min_image(p.box_len) * (1.0 / p.dt)).norm_sq();
+        }
+        mv2 / (sys.kb() * sys.n_dof() as f64)
+    }
+
+    #[test]
+    fn half_step_temperature_is_the_mean_of_the_two_half_steps() {
+        let lj = System::fcc_lattice(3, 0.8, 1.0, 0.005, 7).ok().unwrap();
+        let water = System::water_box(WaterModel::Tip4p2005, 6, 0.997, 300.0, 0.002, 0.8, 7).ok().unwrap();
+        // For LJ, the two half steps have the same force, thus the value is accurate. For rigid water, the constraint
+        // forces of the two half steps are different, but the mean of this difference is approximately zero.
+        for (mut sys, tol_one, tol_mean) in [(lj, 1.0e-9, 1.0e-9), (water, 0.3, 0.05)] {
+            for _ in 0..50 {
+                sys.step_velocity_verlet();
+            }
+            let steps = 40;
+            let (mut mean, mut shift) = (0.0, 0.0);
+            let mut before = sys.positions().to_vec();
+            sys.step_velocity_verlet();
+            for _ in 0..steps {
+                let now = sys.positions().to_vec();
+                let t_half = sys.half_step_temperature(&now, sys.velocities(), sys.forces());
+                shift += (t_half - sys.instantaneous_temperature()) / steps as f64;
+                sys.step_velocity_verlet();
+                let t_ref = 0.5 * (temperature_between(&sys, &before, &now) + temperature_between(&sys, &now, sys.positions()));
+                assert!((t_half - t_ref).abs() < tol_one, "{t_half} {t_ref}");
+                mean += (t_half - t_ref) / steps as f64;
+                before = now;
+            }
+            assert!(mean.abs() < tol_mean, "mean difference {mean}");
+            assert!(shift > 20.0 * mean.abs(), "shift {shift}, mean difference {mean}");
+        }
+    }
+
     fn brute_neighbors(positions: &[Vec3], box_len: f64, r_list: f64) -> Vec<Vec<usize>> {
         let mut all = Vec::new();
         for i in 0..positions.len() {
