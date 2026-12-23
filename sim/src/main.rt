@@ -618,6 +618,10 @@ fn main() {
                 eprintln!("error: {err}");
                 std::process::exit(1);
             });
+            if q_vec.len() != system.len() {
+                eprintln!("charge vector length mismatch");
+                std::process::exit(1);
+            }
             if scalar_forces {
                 system.set_topology_and_pme(topo, q_vec, pme);
             } else {
@@ -814,7 +818,12 @@ fn main() {
             }
             if let Some(ref path) = cfg.dump_final {
                 // The scalar system gets the state of the cluster engine. It calculates the forces and writes the state.
-                system.set_positions_and_velocities(cl.positions_by_original_id(), cl.velocities_by_original_id());
+                let (r, v) = (cl.positions_by_original_id(), cl.velocities_by_original_id());
+                if r.len() != system.len() || v.len() != system.len() {
+                    eprintln!("the cluster engine gave an incorrect number of atoms");
+                    std::process::exit(1);
+                }
+                system.set_positions_and_velocities(r, v);
                 if let Err(err) = dump_state_file(path, &mut system) {
                     eprintln!("failed to dump final state: {err}");
                     std::process::exit(1);
@@ -885,7 +894,12 @@ fn main() {
             }
             if let Some(ref path) = cfg.dump_final {
                 // The scalar system gets the state of the cluster engine. It calculates the forces and writes the state.
-                system.set_positions_and_velocities(cl.positions_by_original_id(), cl.velocities_by_original_id());
+                let (r, v) = (cl.positions_by_original_id(), cl.velocities_by_original_id());
+                if r.len() != system.len() || v.len() != system.len() {
+                    eprintln!("the cluster engine gave an incorrect number of atoms");
+                    std::process::exit(1);
+                }
+                system.set_positions_and_velocities(r, v);
                 if let Err(err) = dump_state_file(path, &mut system) {
                     eprintln!("failed to dump final state: {err}");
                     std::process::exit(1);

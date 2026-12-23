@@ -32,7 +32,7 @@ Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd
 
 The benchmark suite measured all times on an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
 
-> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) does not compile this code at this time. The cause is in `md/src/cluster.rt`: it has macros in other macros, and the compiler cannot use these. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
+> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. The results are equal. All benchmark results here are from `rustc`. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
 
 ### 1. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
@@ -152,11 +152,19 @@ python3 scripts/run_ci_local.py
 
 ## Rattle Proof Structure
 
-> [!WARNING]
-> The contracts and the ghost invariants have no proof at this time, because the Rattle compiler does not compile `md/src/cluster.rt`. The CI script examines the `.antt` files with the `antt` tool. For this, it uses a model of the modules that the compiler makes (`scripts/antt_models/`). This check finds errors in the files, but it does not prove the contracts. The `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, `pme.rt`, and `topology.rt` modules do not have contracts at this time. The Vulkan GPU FFI in `gpu/` stays out of the Rattle proof boundary.
+> [!NOTE]
+> The Rattle compiler (toolchain version `3237c14`) proves the `md` crate, its tests, and `md_sim`. There are no added axioms. The proof shows that the code has no memory errors and that the contracts are correct. The primary contracts give these properties: all atom arrays keep one length, and some operations keep the same positions or velocities. The `#[total]` functions always stop and do not cause a panic. The proof does not show that the physics is correct. The tests and the benchmarks examine the physics. The `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, `pme.rt`, and `topology.rt` modules do not have `ensures` clauses. For these modules, the proof applies only to memory errors and the `#[total]` functions. The proof does not apply to the result of `rustc` or to the Vulkan code in `gpu/`.
+
+To do the proofs, put the Rattle toolchain at the path in `MODULE.bazel`, with its compiler in `build/rattle`. The first time, the command also proves the standard library. This uses approximately 720 s on 4 CPU cores.
+
+```bash
+bazel build //md //sim:md_sim
+```
+
+The CI script does the same proofs (`python3 scripts/ci_check.py --check proof`) when `bazel` and the compiler are available. If not, it examines the `.antt` files only with the `antt` tool and a model of the modules that the compiler makes (`scripts/antt_models/`).
 
 - The `md/src/lib.rt` module applies `#![targets("x86_64-linux")]` and `#![total(derives)]` across the core physics library.
 - The `md/src/vec3.rt` module adds operator contracts (`md/specs/Operators.antt`) for `IEEE-754 binary64` arithmetic on `Vec3`.
 - The `md/src/system.rt` module adds `ghost` struct invariants and `ensures` clauses for particle counts and FCC lattice dimensions.
-- The `md/proofs/Invariants.antt` and `md/proofs/Lib.antt` files give loop invariants and termination functions for AnTT.
+- The `md/proofs/Invariants.antt` file gives loop invariants and termination functions. The `md/proofs/Lib.antt` and `sim/proofs/Lib.antt` files give the proof tactic.
 - A subsequent frontend with a local `LLM` will parse prose input and make reproducible simulation options.

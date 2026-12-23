@@ -1988,6 +1988,36 @@ impl ClusterSystemF32 {
             }
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
+            macro_rules! finish_coul_i {
+                ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let mask = $r2.lt(rc2_v);
+                    let inv_r = $r2.rsqrt();
+                    let v = $r2.mul(a2_16_v).min(one_v);
+                    let fs = if !$q {
+                        let inv_r2 = mask.mask_zero($r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    } else if !WATER_LJ || $do_lj {
+                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                        let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        fs_lj.add(fs_coul)
+                    } else {
+                        let inv_r2 = inv_r.mul(inv_r);
+                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                        mask.mask_zero($qi.mul($qj).mul(fc))
+                    };
+                    $fxi = $dx.fmadd(fs, $fxi);
+                    $fyi = $dy.fmadd(fs, $fyi);
+                    $fzi = $dz.fmadd(fs, $fzi);
+                    $fxj = $dx.fnmadd(fs, $fxj);
+                    $fyj = $dy.fnmadd(fs, $fyj);
+                    $fzj = $dz.fnmadd(fs, $fzj);
+                };
+            }
             macro_rules! run_inter_slab {
                 ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
@@ -2029,40 +2059,10 @@ impl ClusterSystemF32 {
                             let mut fyj = V8::from_array(self.fy[jc].0);
                             let mut fzj = V8::from_array(self.fz[jc].0);
 
-                            macro_rules! finish_coul_i {
-                                ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                    let (c6j, c12j) = if $rows { self.lj_row(jc, ti[$k]) } else { (c6j, c12j) };
-                                    let mask = $r2.lt(rc2_v);
-                                    let inv_r = $r2.rsqrt();
-                                    let v = $r2.mul(a2_16_v).min(one_v);
-                                    let fs = if !$q {
-                                        let inv_r2 = mask.mask_zero($r2.rcp());
-                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                    } else if !WATER_LJ || $do_lj {
-                                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                                        let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
-                                        fs_lj.add(fs_coul)
-                                    } else {
-                                        let inv_r2 = inv_r.mul(inv_r);
-                                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                                        mask.mask_zero($qi.mul(qj).mul(fc))
-                                    };
-                                    $fxi = $dx.fmadd(fs, $fxi);
-                                    $fyi = $dy.fmadd(fs, $fyi);
-                                    $fzi = $dz.fmadd(fs, $fzi);
-                                    fxj = $dx.fnmadd(fs, fxj);
-                                    fyj = $dy.fnmadd(fs, fyj);
-                                    fzj = $dz.fnmadd(fs, fzj);
-                                };
-                            }
-                            finish_coul_i!(0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
-                            finish_coul_i!(1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
-                            finish_coul_i!(2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
-                            finish_coul_i!(3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
+                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
+                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
+                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
+                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
 
                             self.fx[jc] = F32x8(fxj.to_array());
                             self.fy[jc] = F32x8(fyj.to_array());
@@ -3504,6 +3504,53 @@ impl ClusterSystemF32 {
             let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
+            macro_rules! fin_c {
+                ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let mask = $r2.lt(rc2_v);
+                    let inv_r = $r2.rsqrt();
+                    let v = $r2.mul(a2_16_v).min(one_v);
+                    let fs = if !$q {
+                        let inv_r2 = mask.mask_zero($r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    } else if !WATER_LJ || $do_lj {
+                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                        let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                    } else {
+                        let inv_r2 = inv_r.mul(inv_r);
+                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                        mask.mask_zero($qi.mul($qj).mul(fc))
+                    };
+                    $fxi = $dx.fmadd(fs, $fxi);
+                    $fyi = $dy.fmadd(fs, $fyi);
+                    $fzi = $dz.fmadd(fs, $fzi);
+                    $fxj = $dx.fnmadd(fs, $fxj);
+                    $fyj = $dy.fnmadd(fs, $fyj);
+                    $fzj = $dz.fnmadd(fs, $fzj);
+                };
+            }
+            macro_rules! fin_lj {
+                ($xj:ident, $yj:ident, $zj:ident, $fxj:ident, $fyj:ident, $fzj:ident, $xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    let dx = V8::splat($xi).sub($xj);
+                    let dy = V8::splat($yi).sub($yj);
+                    let dz = V8::splat($zi).sub($zj);
+                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                    let mask = r2.lt(rc2_v);
+                    let inv_r2 = mask.mask_zero(r2.rcp());
+                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                    let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                    $fxi = dx.fmadd(fs, $fxi);
+                    $fyi = dy.fmadd(fs, $fyi);
+                    $fzi = dz.fmadd(fs, $fzi);
+                    $fxj = dx.fnmadd(fs, $fxj);
+                    $fyj = dy.fnmadd(fs, $fyj);
+                    $fzj = dz.fnmadd(fs, $fzj);
+                };
+            }
             macro_rules! run_mt_slab {
                 ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
@@ -3539,39 +3586,10 @@ impl ClusterSystemF32 {
                             let mut fyj = V8::from_array(out_fy[jc].0);
                             let mut fzj = V8::from_array(out_fz[jc].0);
 
-                            macro_rules! fin_c {
-                                ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                    let (c6j, c12j) = if $rows { self.lj_row(jc, ti[$k]) } else { (c6j, c12j) };
-                                    let mask = $r2.lt(rc2_v);
-                                    let inv_r = $r2.rsqrt();
-                                    let v = $r2.mul(a2_16_v).min(one_v);
-                                    let fs = if !$q {
-                                        let inv_r2 = mask.mask_zero($r2.rcp());
-                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                    } else if !WATER_LJ || $do_lj {
-                                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                                        let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                                    } else {
-                                        let inv_r2 = inv_r.mul(inv_r);
-                                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                                        mask.mask_zero($qi.mul(qj).mul(fc))
-                                    };
-                                    $fxi = $dx.fmadd(fs, $fxi);
-                                    $fyi = $dy.fmadd(fs, $fyi);
-                                    $fzi = $dz.fmadd(fs, $fzi);
-                                    fxj = $dx.fnmadd(fs, fxj);
-                                    fyj = $dy.fnmadd(fs, fyj);
-                                    fzj = $dz.fnmadd(fs, fzj);
-                                };
-                            }
-                            fin_c!(0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
-                            fin_c!(1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
-                            fin_c!(2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
-                            fin_c!(3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
+                            fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
+                            fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
+                            fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
+                            fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
                             out_fx[jc] = F32x8(fxj.to_array());
                             out_fy[jc] = F32x8(fyj.to_array());
                             out_fz[jc] = F32x8(fzj.to_array());
@@ -3579,28 +3597,10 @@ impl ClusterSystemF32 {
                             let mut fxj = V8::from_array(out_fx[jc].0);
                             let mut fyj = V8::from_array(out_fy[jc].0);
                             let mut fzj = V8::from_array(out_fz[jc].0);
-                            macro_rules! fin_lj {
-                                ($xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                    let dx = V8::splat($xi).sub(xj);
-                                    let dy = V8::splat($yi).sub(yj);
-                                    let dz = V8::splat($zi).sub(zj);
-                                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                                    let mask = r2.lt(rc2_v);
-                                    let inv_r2 = mask.mask_zero(r2.rcp());
-                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                    let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
-                                    $fxi = dx.fmadd(fs, $fxi);
-                                    $fyi = dy.fmadd(fs, $fyi);
-                                    $fzi = dz.fmadd(fs, $fzi);
-                                    fxj = dx.fnmadd(fs, fxj);
-                                    fyj = dy.fnmadd(fs, fyj);
-                                    fzj = dz.fnmadd(fs, fzj);
-                                };
-                            }
-                            fin_lj!(xi0, yi0, zi0, fxi0, fyi0, fzi0);
-                            fin_lj!(xi1, yi1, zi1, fxi1, fyi1, fzi1);
-                            fin_lj!(xi2, yi2, zi2, fxi2, fyi2, fzi2);
-                            fin_lj!(xi3, yi3, zi3, fxi3, fyi3, fzi3);
+                            fin_lj!(xj, yj, zj, fxj, fyj, fzj, xi0, yi0, zi0, fxi0, fyi0, fzi0);
+                            fin_lj!(xj, yj, zj, fxj, fyj, fzj, xi1, yi1, zi1, fxi1, fyi1, fzi1);
+                            fin_lj!(xj, yj, zj, fxj, fyj, fzj, xi2, yi2, zi2, fxi2, fyi2, fzi2);
+                            fin_lj!(xj, yj, zj, fxj, fyj, fzj, xi3, yi3, zi3, fxi3, fyi3, fzi3);
                             out_fx[jc] = F32x8(fxj.to_array());
                             out_fy[jc] = F32x8(fyj.to_array());
                             out_fz[jc] = F32x8(fzj.to_array());
@@ -3688,6 +3688,37 @@ impl ClusterSystemF32 {
             let out_start = w.outer_j_tmp.len() as u32;
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
+            macro_rules! fin_p {
+                ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let mask = $r2.lt(rc2_v);
+                    let fs = if COUL && $q {
+                        let inv_r = $r2.rsqrt();
+                        let v = $r2.mul(a2_16_v).min(one_v);
+                        if !WATER_LJ || $do_lj {
+                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                            let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                        } else {
+                            let inv_r2 = inv_r.mul(inv_r);
+                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
+                            mask.mask_zero($qi.mul($qj).mul(fc))
+                        }
+                    } else {
+                        let inv_r2 = mask.mask_zero($r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    };
+                    $fxi = $dx.fmadd(fs, $fxi);
+                    $fyi = $dy.fmadd(fs, $fyi);
+                    $fzi = $dz.fmadd(fs, $fzi);
+                    $fxj = $dx.fnmadd(fs, $fxj);
+                    $fyj = $dy.fnmadd(fs, $fyj);
+                    $fzj = $dz.fnmadd(fs, $fzj);
+                };
+            }
             macro_rules! run_mt_prune {
                 ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
@@ -3732,41 +3763,10 @@ impl ClusterSystemF32 {
                                 let mut fyj = V8::from_array(w.fy[jc].0);
                                 let mut fzj = V8::from_array(w.fz[jc].0);
 
-                                macro_rules! fin_p {
-                                    ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                        let (c6j, c12j) = if $rows { self.lj_row(jc, ti[$k]) } else { (c6j, c12j) };
-                                        let mask = $r2.lt(rc2_v);
-                                        let fs = if COUL && $q {
-                                            let inv_r = $r2.rsqrt();
-                                            let v = $r2.mul(a2_16_v).min(one_v);
-                                            if !WATER_LJ || $do_lj {
-                                                let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                                let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                                                let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                                            } else {
-                                                let inv_r2 = inv_r.mul(inv_r);
-                                                let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                                                mask.mask_zero($qi.mul(qj).mul(fc))
-                                            }
-                                        } else {
-                                            let inv_r2 = mask.mask_zero($r2.rcp());
-                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                        };
-                                        $fxi = $dx.fmadd(fs, $fxi);
-                                        $fyi = $dy.fmadd(fs, $fyi);
-                                        $fzi = $dz.fmadd(fs, $fzi);
-                                        fxj = $dx.fnmadd(fs, fxj);
-                                        fyj = $dy.fnmadd(fs, fyj);
-                                        fzj = $dz.fnmadd(fs, fzj);
-                                    };
-                                }
-                                fin_p!(0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
-                                fin_p!(1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
-                                fin_p!(2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
-                                fin_p!(3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
+                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
+                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
+                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
+                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
                                 w.fx[jc] = F32x8(fxj.to_array());
                                 w.fy[jc] = F32x8(fyj.to_array());
                                 w.fz[jc] = F32x8(fzj.to_array());
@@ -6288,6 +6288,36 @@ impl ClusterSystemF64 {
             let in_start = self.inner_j.len() as u32;
             let out_start = self.outer_j_tmp.len() as u32;
 
+            macro_rules! finish_lj4 {
+                ($rows:expr, $q:expr, $cj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    let (c6j, c12j) = if $rows { self.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let mask = $r2.lt(rc2_v);
+                    let fs = if COUL && $q {
+                        let inv_r = $r2.rsqrt();
+                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                        let v = $r2.mul(a2_16_v).min(one_v);
+                        let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                        let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                        if !WATER_LJ || $has_lj {
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                            fs_lj.add(fs_coul)
+                        } else {
+                            fs_coul
+                        }
+                    } else {
+                        let inv_r2 = mask.mask_zero(one_v.div($r2));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    };
+                    $fxi = $dx.fmadd(fs, $fxi);
+                    $fyi = $dy.fmadd(fs, $fyi);
+                    $fzi = $dz.fmadd(fs, $fzi);
+                    $fxj = $dx.fnmadd(fs, $fxj);
+                    $fyj = $dy.fnmadd(fs, $fyj);
+                    $fzj = $dz.fnmadd(fs, $fzj);
+                };
+            }
             macro_rules! run_slab {
                 ($rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
@@ -6324,40 +6354,10 @@ impl ClusterSystemF64 {
                                 let mut fyj = V4::from_array(self.fy[cj].0);
                                 let mut fzj = V4::from_array(self.fz[cj].0);
 
-                                macro_rules! finish_lj4 {
-                                    ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                        let (c6j, c12j) = if $rows { self.lj_row(cj, ti[$k]) } else { (c6j, c12j) };
-                                        let mask = $r2.lt(rc2_v);
-                                        let fs = if COUL && $q {
-                                            let inv_r = $r2.rsqrt();
-                                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                            let v = $r2.mul(a2_16_v).min(one_v);
-                                            let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
-                                            let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                            if !WATER_LJ || $has_lj {
-                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
-                                                fs_lj.add(fs_coul)
-                                            } else {
-                                                fs_coul
-                                            }
-                                        } else {
-                                            let inv_r2 = mask.mask_zero(one_v.div($r2));
-                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                        };
-                                        $fxi = $dx.fmadd(fs, $fxi);
-                                        $fyi = $dy.fmadd(fs, $fyi);
-                                        $fzi = $dz.fmadd(fs, $fzi);
-                                        fxj = $dx.fnmadd(fs, fxj);
-                                        fyj = $dy.fnmadd(fs, fyj);
-                                        fzj = $dz.fnmadd(fs, fzj);
-                                    };
-                                }
-                                finish_lj4!(0, dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
-                                finish_lj4!(1, dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
-                                finish_lj4!(2, dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
-                                finish_lj4!(3, dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
+                                finish_lj4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
+                                finish_lj4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
+                                finish_lj4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
+                                finish_lj4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
 
                                 self.fx[cj] = F64x4(fxj.to_array());
                                 self.fy[cj] = F64x4(fyj.to_array());
@@ -6445,6 +6445,40 @@ impl ClusterSystemF64 {
             let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
             let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
+            macro_rules! step_d {
+                ($rows:expr, $q:expr, $cj:ident, $xj:ident, $yj:ident, $zj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    let (c6j, c12j) = if $rows { self.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let dx = V4::splat($xi).sub($xj);
+                    let dy = V4::splat($yi).sub($yj);
+                    let dz = V4::splat($zi).sub($zj);
+                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                    let mask = r2.lt(rc2_v);
+                    let fs = if COUL && $q {
+                        let inv_r = r2.rsqrt();
+                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                        let v = r2.mul(a2_16_v).min(one_v);
+                        let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                        let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                        if !WATER_LJ || $has_lj {
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                            fs_lj.add(fs_coul)
+                        } else {
+                            fs_coul
+                        }
+                    } else {
+                        let inv_r2 = mask.mask_zero(one_v.div(r2));
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    };
+                    $fxi = dx.fmadd(fs, $fxi);
+                    $fyi = dy.fmadd(fs, $fyi);
+                    $fzi = dz.fmadd(fs, $fzi);
+                    $fxj = dx.fnmadd(fs, $fxj);
+                    $fyj = dy.fnmadd(fs, $fyj);
+                    $fzj = dz.fnmadd(fs, $fzj);
+                };
+            }
             macro_rules! run_slab {
                 ($rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
@@ -6459,44 +6493,10 @@ impl ClusterSystemF64 {
                         let mut fyj = V4::from_array(self.fy[cj].0);
                         let mut fzj = V4::from_array(self.fz[cj].0);
 
-                        macro_rules! step_d {
-                            ($k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                let (c6j, c12j) = if $rows { self.lj_row(cj, ti[$k]) } else { (c6j, c12j) };
-                                let dx = V4::splat($xi).sub(xj);
-                                let dy = V4::splat($yi).sub(yj);
-                                let dz = V4::splat($zi).sub(zj);
-                                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                                let mask = r2.lt(rc2_v);
-                                let fs = if COUL && $q {
-                                    let inv_r = r2.rsqrt();
-                                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                    let v = r2.mul(a2_16_v).min(one_v);
-                                    let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
-                                    let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                    if !WATER_LJ || $has_lj {
-                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
-                                        fs_lj.add(fs_coul)
-                                    } else {
-                                        fs_coul
-                                    }
-                                } else {
-                                    let inv_r2 = mask.mask_zero(one_v.div(r2));
-                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                };
-                                $fxi = dx.fmadd(fs, $fxi);
-                                $fyi = dy.fmadd(fs, $fyi);
-                                $fzi = dz.fmadd(fs, $fzi);
-                                fxj = dx.fnmadd(fs, fxj);
-                                fyj = dy.fnmadd(fs, fyj);
-                                fzj = dz.fnmadd(fs, fzj);
-                            };
-                        }
-                        step_d!(0, xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
-                        step_d!(1, xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
-                        step_d!(2, xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
-                        step_d!(3, xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
+                        step_d!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 0, xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
+                        step_d!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 1, xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
+                        step_d!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 2, xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
+                        step_d!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 3, xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
 
                         self.fx[cj] = F64x4(fxj.to_array());
                         self.fy[cj] = F64x4(fyj.to_array());
@@ -7869,6 +7869,33 @@ impl ClusterSystemF64 {
                                 let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
                                 let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
+                                macro_rules! st4 {
+                                    ($rows:expr, $q:expr, $cj:ident, $xj:ident, $yj:ident, $zj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                        let (c6j, c12j) = if $rows { sim.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                                        let dx = V4::splat($xi).sub($xj);
+                                        let dy = V4::splat($yi).sub($yj);
+                                        let dz = V4::splat($zi).sub($zj);
+                                        let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                                        let mask = r2.lt(rc2_v);
+                                        let fs = if has_coul && $q {
+                                            let inv_r = r2.rsqrt();
+                                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                            let v = r2.mul(a2_16_v).min(one_v);
+                                            let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                            let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                                            if $hlj {
+                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                                            } else { fs_coul }
+                                        } else {
+                                            let inv_r2 = mask.mask_zero(one_v.div(r2));
+                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                                        };
+                                        $fxi = dx.fmadd(fs, $fxi); $fyi = dy.fmadd(fs, $fyi); $fzi = dz.fmadd(fs, $fzi);
+                                        $fxj = dx.fnmadd(fs, $fxj); $fyj = dy.fnmadd(fs, $fyj); $fzj = dz.fnmadd(fs, $fzj);
+                                    };
+                                }
                                 macro_rules! run_slab {
                                     ($rows:expr, $q:expr) => {
                                         for p in (js as usize)..(je as usize) {
@@ -7883,37 +7910,10 @@ impl ClusterSystemF64 {
                                             let mut fyj = V4::from_array(w.fy[cj].0);
                                             let mut fzj = V4::from_array(w.fz[cj].0);
 
-                                            macro_rules! st4 {
-                                                ($k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                                    let (c6j, c12j) = if $rows { sim.lj_row(cj, ti[$k]) } else { (c6j, c12j) };
-                                                    let dx = V4::splat($xi).sub(xj);
-                                                    let dy = V4::splat($yi).sub(yj);
-                                                    let dz = V4::splat($zi).sub(zj);
-                                                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                                                    let mask = r2.lt(rc2_v);
-                                                    let fs = if has_coul && $q {
-                                                        let inv_r = r2.rsqrt();
-                                                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                                        let v = r2.mul(a2_16_v).min(one_v);
-                                                        let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
-                                                        let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                                        if $hlj {
-                                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                                                        } else { fs_coul }
-                                                    } else {
-                                                        let inv_r2 = mask.mask_zero(one_v.div(r2));
-                                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                                    };
-                                                    $fxi = dx.fmadd(fs, $fxi); $fyi = dy.fmadd(fs, $fyi); $fzi = dz.fmadd(fs, $fzi);
-                                                    fxj = dx.fnmadd(fs, fxj); fyj = dy.fnmadd(fs, fyj); fzj = dz.fnmadd(fs, fzj);
-                                                };
-                                            }
-                                            st4!(0, xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
-                                            st4!(1, xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
-                                            st4!(2, xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
-                                            st4!(3, xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
+                                            st4!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 0, xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
+                                            st4!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 1, xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
+                                            st4!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 2, xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
+                                            st4!($rows, $q, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 3, xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
                                             w.fx[cj] = F64x4(fxj.to_array());
                                             w.fy[cj] = F64x4(fyj.to_array());
                                             w.fz[cj] = F64x4(fzj.to_array());
@@ -7979,6 +7979,29 @@ impl ClusterSystemF64 {
                                 let in_start = w.inner_j.len() as u32;
                                 let out_start = w.outer_j_tmp.len() as u32;
 
+                                macro_rules! fp4 {
+                                    ($rows:expr, $q:expr, $cj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                        let (c6j, c12j) = if $rows { sim.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                                        let mask = $r2.lt(rc2_v);
+                                        let fs = if has_coul && $q {
+                                            let inv_r = $r2.rsqrt();
+                                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
+                                            let v = $r2.mul(a2_16_v).min(one_v);
+                                            let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                            let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
+                                            if $hlj {
+                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                                inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
+                                            } else { fs_coul }
+                                        } else {
+                                            let inv_r2 = mask.mask_zero(one_v.div($r2));
+                                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                                        };
+                                        $fxi = $dx.fmadd(fs, $fxi); $fyi = $dy.fmadd(fs, $fyi); $fzi = $dz.fmadd(fs, $fzi);
+                                        $fxj = $dx.fnmadd(fs, $fxj); $fyj = $dy.fnmadd(fs, $fyj); $fzj = $dz.fnmadd(fs, $fzj);
+                                    };
+                                }
                                 macro_rules! run_slab {
                                     ($rows:expr, $q:expr) => {
                                         for p in (js as usize)..(je as usize) {
@@ -8008,33 +8031,10 @@ impl ClusterSystemF64 {
                                                     let mut fxj = V4::from_array(w.fx[cj].0);
                                                     let mut fyj = V4::from_array(w.fy[cj].0);
                                                     let mut fzj = V4::from_array(w.fz[cj].0);
-                                                    macro_rules! fp4 {
-                                                        ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                                            let (c6j, c12j) = if $rows { sim.lj_row(cj, ti[$k]) } else { (c6j, c12j) };
-                                                            let mask = $r2.lt(rc2_v);
-                                                            let fs = if has_coul && $q {
-                                                                let inv_r = $r2.rsqrt();
-                                                                let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                                                let v = $r2.mul(a2_16_v).min(one_v);
-                                                                let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
-                                                                let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
-                                                                if $hlj {
-                                                                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                                                                } else { fs_coul }
-                                                            } else {
-                                                                let inv_r2 = mask.mask_zero(one_v.div($r2));
-                                                                let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                                inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                                                            };
-                                                            $fxi = $dx.fmadd(fs, $fxi); $fyi = $dy.fmadd(fs, $fyi); $fzi = $dz.fmadd(fs, $fzi);
-                                                            fxj = $dx.fnmadd(fs, fxj); fyj = $dy.fnmadd(fs, fyj); fzj = $dz.fnmadd(fs, fzj);
-                                                        };
-                                                    }
-                                                    fp4!(0, dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
-                                                    fp4!(1, dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
-                                                    fp4!(2, dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
-                                                    fp4!(3, dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
+                                                    fp4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
+                                                    fp4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
+                                                    fp4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
+                                                    fp4!($rows, $q, cj, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
                                                     w.fx[cj] = F64x4(fxj.to_array());
                                                     w.fy[cj] = F64x4(fyj.to_array());
                                                     w.fz[cj] = F64x4(fzj.to_array());
@@ -8521,6 +8521,7 @@ mod tests {
                 let mut s = System::from_state_without_forces(pos, vel, big);
                 let (topo, q) = model.build_topology(sys.len() / ns, par.cutoff);
                 // A large `alpha` makes the Coulomb step at the cut-off very small. That step is an error in the difference.
+                assert!(q.len() == s.len());
                 s.install_topology_and_pme(topo, q, PmeParams::new(5.6, 64, sys.pme_params().unwrap().coulomb_const));
                 let m32 = if ns == 3 { ClusterSystemF32::from_system(&s, 0.10, 0.04).metrics().virial } else { f64::NAN };
                 let m = ClusterSystemF64::from_system(&s, 0.10, 0.04).metrics();
@@ -9012,6 +9013,7 @@ mod tests {
             assert!((p32[i] - p).min_image(l).norm() < 1e-5 && (v32[i] - v).norm() < 1e-5 * v.norm().max(1.0), "f32 atom {i}");
         }
         let mut copy = System::from_state_without_forces(sys.positions().to_vec(), sys.velocities().to_vec(), *sys.params());
+        assert!(p64.len() == copy.len() && v64.len() == copy.len());
         copy.set_positions_and_velocities(p64.clone(), v64.clone());
         assert_eq!(copy.neighbor_list().unwrap().rebuilds(), 0, "a new neighbor list");
         assert!(copy.positions().iter().zip(p64.iter()).all(|(a, b)| a.x == b.x && a.y == b.y && a.z == b.z));

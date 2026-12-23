@@ -1,0 +1,8 @@
+-- Proof modules for the `md_sim` program use the default tactic below, as in the `md` crate.
+--
+-- The tactic proves that the arrays that `md_sim` gives to the `md` crate have the necessary lengths.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic

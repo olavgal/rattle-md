@@ -47,13 +47,13 @@ pub record system-alternating_charges-given {𝓁 κ} : Type (κ + 1) where
   pub gen_q : alternating_charges-gen_q → Type κ
   pub gen_q-measure : alternating_charges-gen_q → ℕ
 
--- `System::from_state(positions: Vec<Vec3>, velocities: Vec<Vec3>, params: SimParams)`
-pub record from_state-args : Type 0 where
+-- `System::from_state_without_forces(positions: Vec<Vec3>, velocities: Vec<Vec3>, params: SimParams)`
+pub record from_state_without_forces-args : Type 0 where
   pub positions : List Vec3
   pub velocities : List Vec3
 
-pub record from_state-init_f : Type 0 where
-  pub args : from_state-args
+pub record from_state_without_forces-init_f : Type 0 where
+  pub args : from_state_without_forces-args
   pub positions : List Vec3
   pub velocities : List Vec3
   pub n : ℕ
@@ -63,8 +63,8 @@ pub record from_state-init_f : Type 0 where
   pub atom_virial : List Float
   pub i : ℕ
 
-pub record system-impl-System-from_state-given {𝓁 κ} : Type (κ + 1) where
-  pub init_f : from_state-init_f → Type κ
+pub record system-impl-System-from_state_without_forces-given {𝓁 κ} : Type (κ + 1) where
+  pub init_f : from_state_without_forces-init_f → Type κ
 
 -- `System::fcc_lattice(cells_per_side: usize, density: f64, temperature: f64, dt: f64, seed: u64)`
 pub record fcc_lattice-args : Type 0 where
@@ -243,19 +243,12 @@ pub record system-impl-System-kinetic_energy-given {𝓁 κ} : Type (κ + 1) whe
   pub ke_loop : kinetic_energy-ke_loop → Type κ
   pub ke_loop-measure : kinetic_energy-ke_loop-measure → ℕ
 
--- `System::half_step_temperature(&self, r: &[Vec3], v: &[Vec3], f: &[Vec3]) -> f64` is a `#[total]` function.
+-- `System::half_step_temperature(&self, r: &[Vec3], v: &[Vec3], f: &[Vec3]) -> f64`
 pub record half_step_temperature-half_free : Type 0 where
   pub self : RefValue System
   pub r : RefValue (List Vec3)
   pub v : RefValue (List Vec3)
   pub f : RefValue (List Vec3)
-  pub n : ℕ
-  pub dt : Float
-  pub sum : Float
-  pub i : ℕ
-
-pub record half_step_temperature-half_free-measure : Type 0 where
-  pub self : System
   pub n : ℕ
   pub dt : Float
   pub sum : Float
@@ -272,7 +265,6 @@ pub record half_step_temperature-half_rigid : Type 0 where
 
 pub record system-impl-System-half_step_temperature-given {𝓁 κ} : Type (κ + 1) where
   pub half_free : half_step_temperature-half_free → Type κ
-  pub half_free-measure : half_step_temperature-half_free-measure → ℕ
   pub half_rigid : half_step_temperature-half_rigid → Type κ
 
 -- `System::rescale_temperature(&mut self, target_temp: f64)` is a `#[total]` function.

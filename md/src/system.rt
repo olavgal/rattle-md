@@ -582,7 +582,6 @@ impl System {
     /// The mean is `K(t) + 0.5 * sum_i m_i * |dv_i|^2`. `dv` is the change of the velocity in the half step after `t`,
     /// together with the constraint forces. The constraint forces do no work at the time `t`, thus the
     /// sum of the `v . dv` values of the two half steps is zero.
-    #[total]
     pub fn half_step_temperature(&self, r: &[Vec3], v: &[Vec3], f: &[Vec3]) -> f64 {
         let n = self.velocities.len();
         if n <= 1 || r.len() != n || v.len() != n || f.len() != n {
@@ -956,7 +955,6 @@ impl System {
 
     /// The accurate constraint virial of all rigid molecules from the positions, velocities and forces.
     /// The value is `0.0` when there are no rigid molecules.
-    #[total]
     pub fn constraint_virial(&self) -> f64 {
         let mut w = 0.0_f64;
         if let Some(topo) = self.topology.as_ref() {

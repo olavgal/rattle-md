@@ -13,8 +13,9 @@ system-alternating_charges = record {
   gen_q-measure = λ now. now.args.n - now.i;
 }
 
-abbrev pub system-impl-System-from_state {𝓁} : given.system-impl-System-from_state-given {𝓁, _}
-system-impl-System-from_state = record {
+abbrev pub system-impl-System-from_state_without_forces {𝓁} :
+    given.system-impl-System-from_state_without_forces-given {𝓁, _}
+system-impl-System-from_state_without_forces = record {
   init_f = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.args.positions)
@@ -126,7 +127,6 @@ system-impl-System-half_step_temperature = record {
       (now.i ≤ now.n)
       × (now.n ≡ length now.self.now.velocities)
       × (length now.r.now ≡ now.n) × (length now.v.now ≡ now.n) × (length now.f.now ≡ now.n);
-  half_free-measure = λ now. now.n - now.i;
   half_rigid = λ now.
       (now.n ≡ length now.self.now.velocities)
       × (length now.r.now ≡ now.n) × (length now.v.now ≡ now.n) × (length now.f.now ≡ now.n);
