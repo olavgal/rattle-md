@@ -22,8 +22,8 @@ use crate::pme::{
 use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::topology::{
-    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, settle_positions_one,
-    settle_velocities_one, spread_virtual_site_force, Topology,
+    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_virial,
+    settle_positions_one, settle_velocities_one, spread_virtual_site_force, Topology,
 };
 use crate::vec3::{Vec3, ZERO};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6691,8 +6691,29 @@ impl ClusterSystemF64 {
         }
     }
 
+    /// The accurate constraint virial of all rigid molecules from the positions, velocities and forces. It has no
+    /// error from the time step. The SETTLE displacements of the last step give a pressure that is approximately
+    /// 20 bar too low at 2 fs.
+    fn constraint_virial(&self) -> f64 {
+        let Some(topo) = self.topology.as_ref() else { return 0.0 };
+        let mut w = 0.0_f64;
+        for t in &topo.settles {
+            let (mut r, mut v, mut f) = ([ZERO; 3], [ZERO; 3], [ZERO; 3]);
+            for (k, atom) in [t.o, t.h1, t.h2].into_iter().enumerate() {
+                let slot = self.atom_slot[atom];
+                let (c, l) = (slot >> 2, slot & 3);
+                r[k] = self.slot_pos(slot);
+                v[k] = Vec3::new(self.vx[c].0[l], self.vy[c].0[l], self.vz[c].0[l]);
+                f[k] = Vec3::new(self.fx[c].0[l], self.fy[c].0[l], self.fz[c].0[l]);
+            }
+            w += rigid_water_constraint_virial(&topo.settle_params[t.param_idx], r, v, f, self.params.box_len);
+        }
+        w
+    }
+
     pub fn metrics(&mut self) -> StepMetrics {
-        let (pe, vir) = self.compute_forces_with_energy();
+        let (pe, vir_pairs) = self.compute_forces_with_energy();
+        let vir = vir_pairs + self.constraint_virial();
         let ke = self.kinetic_energy();
         self.build_metrics(ke, pe, vir)
     }
@@ -6738,10 +6759,9 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn apply_settle_positions(&mut self, dt: f64) -> f64 {
+    fn apply_settle_positions(&mut self, dt: f64) {
         let box_len = self.params.box_len;
         let inv_dt = 1.0 / dt;
-        let mut w_dt2_sum = 0.0_f64;
         if let Some(topo) = self.topology.as_ref() {
             for t in &topo.settles {
                 let sp = &topo.settle_params[t.param_idx];
@@ -6759,8 +6779,7 @@ impl ClusterSystemF64 {
                 let r11 = Vec3::new(self.x[c1].0[l1], self.y[c1].0[l1], self.z[c1].0[l1]);
                 let r21 = Vec3::new(self.x[c2].0[l2], self.y[c2].0[l2], self.z[c2].0[l2]);
 
-                let (ro_n, r1_n, r2_n, w_dt2) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
-                w_dt2_sum += w_dt2;
+                let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
 
                 self.vx[co].0[lo] += (ro_n.x - ro1.x) * inv_dt;
                 self.vy[co].0[lo] += (ro_n.y - ro1.y) * inv_dt;
@@ -6778,12 +6797,10 @@ impl ClusterSystemF64 {
             }
         }
         self.place_virtual_sites();
-        w_dt2_sum * inv_dt * inv_dt
     }
 
-    fn apply_settle_velocities(&mut self, dt: f64) -> f64 {
+    fn apply_settle_velocities(&mut self) {
         let box_len = self.params.box_len;
-        let mut w_dt_sum = 0.0_f64;
         if let Some(topo) = self.topology.as_ref() {
             for t in &topo.settles {
                 let sp = &topo.settle_params[t.param_idx];
@@ -6801,14 +6818,12 @@ impl ClusterSystemF64 {
                 let v1 = Vec3::new(self.vx[c1].0[l1], self.vy[c1].0[l1], self.vz[c1].0[l1]);
                 let v2 = Vec3::new(self.vx[c2].0[l2], self.vy[c2].0[l2], self.vz[c2].0[l2]);
 
-                let (vo_n, v1_n, v2_n, w_dt) = settle_velocities_one(sp, ro, r1, r2, vo, v1, v2, box_len);
-                w_dt_sum += w_dt;
+                let (vo_n, v1_n, v2_n, _) = settle_velocities_one(sp, ro, r1, r2, vo, v1, v2, box_len);
                 self.vx[co].0[lo] = vo_n.x; self.vy[co].0[lo] = vo_n.y; self.vz[co].0[lo] = vo_n.z;
                 self.vx[c1].0[l1] = v1_n.x; self.vy[c1].0[l1] = v1_n.y; self.vz[c1].0[l1] = v1_n.z;
                 self.vx[c2].0[l2] = v2_n.x; self.vy[c2].0[l2] = v2_n.y; self.vz[c2].0[l2] = v2_n.z;
             }
         }
-        w_dt_sum / dt
     }
 
     fn kick_drift(&mut self, kick_dt: f64, drift_dt: f64) -> u8 {
@@ -6879,7 +6894,7 @@ impl ClusterSystemF64 {
                     self.z[c] = F64x4(vz.fmadd(dt_v, V4::from_array(self.z[c].0)).to_array());
                 }
 
-                let w_constr = self.apply_settle_positions(dt);
+                self.apply_settle_positions(dt);
                 let action = self.check_displacement();
 
                 if step < steps {
@@ -6893,7 +6908,7 @@ impl ClusterSystemF64 {
                         self.vy[c] = F64x4(V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0)).to_array());
                         self.vz[c] = F64x4(V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0)).to_array());
                     }
-                    let _ = self.apply_settle_velocities(dt);
+                    self.apply_settle_velocities();
                 } else {
                     if action == 2 {
                         self.rebuild_outer();
@@ -6908,9 +6923,9 @@ impl ClusterSystemF64 {
                         self.vy[c] = F64x4(V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0)).to_array());
                         self.vz[c] = F64x4(V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0)).to_array());
                     }
-                    let w_vel = self.apply_settle_velocities(dt);
+                    self.apply_settle_velocities();
                     let ke = self.kinetic_energy();
-                    return self.build_metrics(ke, pe, vir_raw + w_constr + w_vel);
+                    return self.build_metrics(ke, pe, vir_raw + self.constraint_virial());
                 }
             }
             return self.metrics();
@@ -7328,7 +7343,7 @@ impl ClusterSystemF64 {
             let hdt_v = V4::splat(hdt);
             let dt_v = V4::splat(dt);
             for step in 1..=steps {
-                // SETTLE positions on all threads. The last step uses the serial SETTLE, which also gives the virial.
+                // SETTLE positions on all threads. The last step uses the serial SETTLE.
                 let par_settle = has_settle && step < steps;
                 if par_settle {
                     if tid == 0 {
@@ -7370,7 +7385,7 @@ impl ClusterSystemF64 {
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write().unwrap();
                     let sim: &mut Self = &mut *sim_guard;
-                    let (action, w_constr) = if par_settle {
+                    let action = if par_settle {
                         for wk in &workers {
                             let w = wk.read().unwrap();
                             for &(slot, v) in &w.settle_pos_out {
@@ -7379,7 +7394,7 @@ impl ClusterSystemF64 {
                                 sim.vx[c].0[l] += v[3]; sim.vy[c].0[l] += v[4]; sim.vz[c].0[l] += v[5];
                             }
                         }
-                        (sim.check_displacement(), 0.0)
+                        sim.check_displacement()
                     } else if has_settle {
                         sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
                         sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
@@ -7396,12 +7411,11 @@ impl ClusterSystemF64 {
                             sim.y[c] = F64x4(vy.fmadd(dt_v, V4::from_array(sim.y[c].0)).to_array());
                             sim.z[c] = F64x4(vz.fmadd(dt_v, V4::from_array(sim.z[c].0)).to_array());
                         }
-                        let wc = sim.apply_settle_positions(dt);
-                        let act = sim.check_displacement();
-                        (act, wc)
+                        sim.apply_settle_positions(dt);
+                        sim.check_displacement()
                     } else {
                         let kick_dt = if step == 1 { hdt } else { dt };
-                        (sim.kick_drift(kick_dt, dt), 0.0)
+                        sim.kick_drift(kick_dt, dt)
                     };
 
                     if step == steps {
@@ -7419,9 +7433,9 @@ impl ClusterSystemF64 {
                                 sim.vy[c] = F64x4(V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0)).to_array());
                                 sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
                             }
-                            let w_vel = sim.apply_settle_velocities(dt);
+                            sim.apply_settle_velocities();
                             let ke = sim.kinetic_energy();
-                            *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw + w_constr + w_vel));
+                            *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw + sim.constraint_virial()));
                         } else {
                             let mut ke2 = 0.0_f64;
                             for c in 0..sim.n_clusters {
@@ -8160,6 +8174,59 @@ mod tests {
         assert!(drift32 < 1.0e-3, "cluster-f32 PME drift = {drift32}");
     }
 
+    /// The accurate constraint virial from the state of the scalar engine.
+    #[partial]
+    fn exact_constraint_virial(sys: &System) -> f64 {
+        let topo = sys.topology().unwrap();
+        let (p, v, f) = (sys.positions(), sys.velocities(), sys.forces());
+        topo.settles.iter().map(|t| {
+            let get = |a: &[Vec3]| [a[t.o], a[t.h1], a[t.h2]];
+            rigid_water_constraint_virial(&topo.settle_params[t.param_idx], get(p), get(v), get(f), sys.params().box_len)
+        }).sum()
+    }
+
+    #[test]
+    #[partial]
+    fn rigid_water_virial_is_the_derivative_of_the_energy_with_the_box() {
+        use crate::topology::WaterModel;
+
+        // Without velocities, the total virial of rigid molecules is `-dU/d(ln L)`. The box and the centers of mass get
+        // larger, but the molecules keep their shape and direction. This test does not use the constraint formula.
+        for model in [WaterModel::Spce, WaterModel::Tip4p2005] {
+            let mut sys = System::water_box(model, 6, 0.997, 300.0, 0.002, 0.75, 42).ok().unwrap();
+            for _ in 0..50 {
+                let _ = sys.step_velocity_verlet();
+                sys.apply_berendsen_thermostat(300.0, 0.02);
+            }
+            let par = *sys.params();
+            let (l, ns) = (par.box_len, model.spec().sites());
+            let sp = sys.topology().unwrap().settle_params[0];
+            let energy = |scale: f64| {
+                let mut pos = sys.positions().to_vec();
+                for m in pos.chunks_mut(ns) {
+                    let (d1, d2) = ((m[1] - m[0]).min_image(l), (m[2] - m[0]).min_image(l));
+                    let com = m[0] + (d1 + d2) * (sp.m_h / (sp.m_o + 2.0 * sp.m_h));
+                    let shift = com * (scale - 1.0);
+                    let o = m[0];
+                    for r in m.iter_mut() { *r = o + (*r - o).min_image(l) + shift; }
+                }
+                let big = SimParams::new(par.dt, l * scale, par.cutoff, par.sigma, par.epsilon, par.mass).ok().unwrap();
+                let vel = vec![ZERO; pos.len()];
+                let mut s = System::from_state_without_forces(pos, vel, big);
+                let (topo, q) = model.build_topology(sys.len() / ns, par.cutoff);
+                // A large `alpha` makes the Coulomb step at the cut-off very small. That step is an error in the difference.
+                s.install_topology_and_pme(topo, q, PmeParams::new(5.6, 64, sys.pme_params().unwrap().coulomb_const));
+                let mut c = ClusterSystemF64::from_system(&s, 0.10, 0.04);
+                let m = c.metrics();
+                (m.potential_energy, m.virial)
+            };
+            let h = 1.0e-5;
+            let want = -(energy(1.0 + h).0 - energy(1.0 - h).0) / (2.0 * h);
+            let got = energy(1.0).1;
+            assert!((got - want).abs() < 1.0e-4 * want.abs().max(1000.0), "{}: {got} vs {want}", model.spec().name);
+        }
+    }
+
     #[test]
     #[partial]
     fn rigid_water_spce_and_tip3p_exact_match_and_settle_conservation() {
@@ -8186,7 +8253,7 @@ mod tests {
                 "{}: PE diff {} vs {}", spec.name, m64_0.potential_energy, pe_ref
             );
             assert!(
-                (m64_0.virial - vir_ref).abs() < 1.0e-8 * vir_ref.abs().max(1.0),
+                (m64_0.virial - vir_ref - exact_constraint_virial(&ref_sys)).abs() < 1.0e-8 * vir_ref.abs().max(1.0),
                 "{}: vir diff {} vs {}", spec.name, m64_0.virial, vir_ref
             );
             let f64_out = c64.forces_by_original_id();
@@ -8256,7 +8323,7 @@ mod tests {
             let mut c64 = ClusterSystemF64::from_system(&ref_sys, 0.16, 0.06);
             let m0 = c64.metrics();
             assert!((m0.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs(), "{}: PE", spec.name);
-            assert!((m0.virial - vir_ref).abs() < 1.0e-8 * vir_ref.abs().max(1.0), "{}: virial", spec.name);
+            assert!((m0.virial - vir_ref - exact_constraint_virial(&ref_sys)).abs() < 1.0e-8 * vir_ref.abs().max(1.0), "{}: virial", spec.name);
             let f = c64.forces_by_original_id();
             for i in 0..n {
                 let d = (f[i] - ref_sys.forces()[i]).norm();
@@ -8288,9 +8355,12 @@ mod tests {
             }
             let m1 = c64.run_nve(50);
             let m2 = par.run_nve_parallel(50, 2);
+            // The scalar engine gets its constraint virial from SETTLE. Thus the test calculates the accurate pressure here.
+            let vir_exact = ref_sys.compute_forces().1 + exact_constraint_virial(&ref_sys);
+            let p_exact = (2.0 * m_ref.kinetic_energy + vir_exact) / (3.0 * ref_sys.params().volume()) * ref_sys.pressure_scale();
             for m in [m1, m2] {
                 assert!((m.total_energy - m_ref.total_energy).abs() < 1.0e-7 * m_ref.total_energy.abs(), "{}: E", spec.name);
-                assert!((m.pressure - m_ref.pressure).abs() < 1.0e-3 * m_ref.pressure.abs().max(100.0), "{}: P", spec.name);
+                assert!((m.pressure - p_exact).abs() < 1.0e-3 * p_exact.abs().max(100.0), "{}: P {} vs {p_exact}", spec.name, m.pressure);
                 assert!((m.total_energy - m0.total_energy).abs() < 5.0e-4 * m0.total_energy.abs(), "{}: drift", spec.name);
             }
             for p in [c64.positions_by_original_id(), par.positions_by_original_id()] {

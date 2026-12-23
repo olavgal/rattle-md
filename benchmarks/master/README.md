@@ -1430,7 +1430,9 @@ Time per step in ms, best of 3, Core Ultra 7 258V, 1000 molecules, 300 steps:
 
 </div>
 
-The pressure of rigid water has an error from the time step. The constraint virial of rigid molecules has an exact value for each state: −Σ [2 K_rot + Σ (r_a − R) · f_a]. The table gives the pressure of `cluster-f64` minus the pressure from this value (60 states, 1.2 ps):
+The constraint virial of rigid molecules has an exact value for each state: −Σ [2 K_rot + Σ (r_a − R) · f_a]. `cluster-f64` calculates the pressure from this value, also at step 0. The unit tests compare the total virial with the derivative of the energy with respect to the box. The relative difference is 5e-6 or less for SPC/E and TIP4P/2005.
+
+The code before used the SETTLE displacements of the last step. The other engines of rattle continue to use them. This gives an error from the time step. The table gives the pressure with the SETTLE virial minus the exact pressure (60 states, 1.2 ps):
 
 <div align="center">
 
@@ -1443,7 +1445,7 @@ The pressure of rigid water has an error from the time step. The constraint viri
 
 </div>
 
-The difference decreases approximately with the square of the time step. The 3-site and 4-site models have the same error. In a comparison of 5 states for each of 2 models, the pressure of GROMACS was also less than the exact value. In the output of `cluster-f64`, the pressure at step 0 does not include the constraint virial.
+The difference decreases approximately with the square of the time step. The 3-site and 4-site models have the same error. In a comparison of 5 states for each of 2 models, the pressure of GROMACS was also less than the exact value.
 
 ## Stress tests
 

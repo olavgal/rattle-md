@@ -669,6 +669,23 @@ pub fn settle_velocities_one(
     (vo_new, vh1_new, vh2_new, w_dt)
 }
 
+/// Gives the accurate constraint virial of one rigid water molecule at one time:
+/// `-sum_a (m_a * |v_a - V|^2 + (r_a - R) . f_a)`. `R` and `V` are the position and velocity of the center of mass.
+/// `v` must obey the constraints. `f` must contain all forces on the atoms, but not the constraint forces.
+#[inline]
+#[total]
+pub fn rigid_water_constraint_virial(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3], f: [Vec3; 3], box_len: f64) -> f64 {
+    let inv_m = 1.0 / (p.m_o + 2.0 * p.m_h);
+    let d1 = (r[1] - r[0]).min_image(box_len);
+    let d2 = (r[2] - r[0]).min_image(box_len);
+    let com = (d1 + d2) * (p.m_h * inv_m);
+    let v_com = (v[0] * p.m_o + (v[1] + v[2]) * p.m_h) * inv_m;
+    let (u0, u1, u2) = (v[0] - v_com, v[1] - v_com, v[2] - v_com);
+    let ke2 = p.m_o * u0.dot(u0) + p.m_h * (u1.dot(u1) + u2.dot(u2));
+    let w_f = (d1 - com).dot(f[1]) + (d2 - com).dot(f[2]) - com.dot(f[0]);
+    -(ke2 + w_f)
+}
+
 // =================================================================================================
 // Standard 3-site and 4-site water models with rigid SETTLE and flexible harmonic parameters
 // =================================================================================================
