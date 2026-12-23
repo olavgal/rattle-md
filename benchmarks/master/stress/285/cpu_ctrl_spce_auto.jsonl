@@ -1,0 +1,2 @@
+{"machine": "285", "row": "GROMACS mixed", "bench": "spce", "threads": 1, "us_per_step": 903.32, "all": [903.32, 903.68, 905.89]}
+{"machine": "285", "row": "GROMACS mixed", "bench": "spce", "threads": 4, "us_per_step": 428.5, "all": [428.5, 430.46, 434.0]}

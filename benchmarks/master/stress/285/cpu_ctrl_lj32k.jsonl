@@ -1,0 +1,12 @@
+{"machine": "285", "row": "rattle cluster-f32", "bench": "lj", "threads": 1, "us_per_step": 1925.66, "all": [1925.66, 2190.47, 1995.75]}
+{"machine": "285", "row": "rattle cluster-f32 mixed", "bench": "lj", "threads": 1, "us_per_step": 1906.45, "all": [1906.45, 2193.89, 2000.61]}
+{"machine": "285", "row": "rattle cluster-f64", "bench": "lj", "threads": 1, "us_per_step": 3007.71, "all": [3383.73, 3007.71, 3007.93]}
+{"machine": "285", "row": "GROMACS mixed", "bench": "lj", "threads": 1, "us_per_step": 2034.37, "all": [2035.62, 2037.96, 2034.37]}
+{"machine": "285", "row": "GROMACS double", "bench": "lj", "threads": 1, "us_per_step": 3747.59, "all": [3765.56, 3762.15, 3747.59]}
+{"machine": "285", "row": "OpenMM CPU", "bench": "lj", "threads": 1, "us_per_step": 9959.85, "all": [9959.85, 9976.87, 9972.45], "platform": "CPU"}
+{"machine": "285", "row": "rattle cluster-f32", "bench": "lj", "threads": 4, "us_per_step": 689.34, "all": [702.2, 689.34, 692.59]}
+{"machine": "285", "row": "rattle cluster-f32 mixed", "bench": "lj", "threads": 4, "us_per_step": 701.97, "all": [701.97, 706.01, 705.52]}
+{"machine": "285", "row": "rattle cluster-f64", "bench": "lj", "threads": 4, "us_per_step": 1250.78, "all": [1250.78, 1258.44, 1263.71]}
+{"machine": "285", "row": "GROMACS mixed", "bench": "lj", "threads": 4, "us_per_step": 682.55, "all": [682.55, 683.87, 682.69]}
+{"machine": "285", "row": "GROMACS double", "bench": "lj", "threads": 4, "us_per_step": 1181.97, "all": [1181.97, 1198.19, 1190.23]}
+{"machine": "285", "row": "OpenMM CPU", "bench": "lj", "threads": 4, "us_per_step": 4335.89, "all": [4408.81, 4422.03, 4335.89], "platform": "CPU"}

@@ -1,0 +1,18 @@
+cpu cold_1 cluster-f32 steps=10000 # ClusterF32 4x8: threads=4 outer_rebuilds=383 inner_prunes=1714 tiles=41025/73432 clusters=395 skins=0.35/0.10 integrator=velocity-verlet precision=f32
+cpu cold_1 cluster-f64 steps=10000 # ClusterF64 4x4: threads=4 outer_rebuilds=385 inner_prunes=1735 tiles=71493/126857 clusters=780 skins=0.35/0.10
+gpu cold_1 skin=0.112 nstlist=2 Pair list: 20001 steps, 1060 new lists, 0 errors 
+cpu ctrl_1 cluster-f32 steps=10000 # ClusterF32 4x8: threads=4 outer_rebuilds=540 inner_prunes=1959 tiles=41844/74958 clusters=396 skins=0.35/0.10 integrator=velocity-verlet precision=f32
+cpu ctrl_1 cluster-f64 steps=10000 # ClusterF64 4x4: threads=4 outer_rebuilds=547 inner_prunes=1969 tiles=72658/129109 clusters=780 skins=0.35/0.10
+gpu ctrl_1 skin=0.112 nstlist=2 Pair list: 20001 steps, 1332 new lists, 0 errors 
+cpu hot4k cluster-f32 steps=10000 # ClusterF32 4x8: threads=4 outer_rebuilds=795 inner_prunes=3170 tiles=15944/31956 clusters=530 skins=1.15/0.25 integrator=velocity-verlet precision=f32
+cpu hot4k cluster-f64 steps=10000 # ClusterF64 4x4: threads=4 outer_rebuilds=796 inner_prunes=3173 tiles=25754/48645 clusters=1035 skins=1.15/0.25
+gpu hot4k skin=0.630 nstlist=4 Pair list: 20001 steps, 4935 new lists, 0 errors 
+cpu ctrl_lj4k cluster-f32 steps=10000 # ClusterF32 4x8: threads=4 outer_rebuilds=550 inner_prunes=2192 tiles=13643/27375 clusters=527 skins=1.15/0.25 integrator=velocity-verlet precision=f32
+cpu ctrl_lj4k cluster-f64 steps=10000 # ClusterF64 4x4: threads=4 outer_rebuilds=551 inner_prunes=2191 tiles=21620/42445 clusters=1035 skins=1.15/0.25
+gpu ctrl_lj4k skin=0.630 nstlist=4 Pair list: 20001 steps, 2501 new lists, 0 errors 
+cpu hot32k cluster-f32 steps=2000 # ClusterF32 4x8: threads=4 outer_rebuilds=169 inner_prunes=667 tiles=121745/247694 clusters=4102 skins=1.15/0.25 integrator=velocity-verlet precision=f32
+cpu hot32k cluster-f64 steps=2000 # ClusterF64 4x4: threads=4 outer_rebuilds=169 inner_prunes=667 tiles=203664/381693 clusters=8155 skins=1.15/0.25
+gpu hot32k skin=0.450 nstlist=3 Pair list: 4001 steps, 1333 new lists, 0 errors 
+cpu ctrl_lj32k cluster-f32 steps=2000 # ClusterF32 4x8: threads=4 outer_rebuilds=126 inner_prunes=501 tiles=105939/213548 clusters=4110 skins=1.15/0.25 integrator=velocity-verlet precision=f32
+cpu ctrl_lj32k cluster-f64 steps=2000 # ClusterF64 4x4: threads=4 outer_rebuilds=126 inner_prunes=500 tiles=170070/333223 clusters=8146 skins=1.15/0.25
+gpu ctrl_lj32k skin=0.450 nstlist=3 Pair list: 4001 steps, 670 new lists, 0 errors 

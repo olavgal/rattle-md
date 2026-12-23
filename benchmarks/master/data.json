@@ -19889,5 +19889,1191 @@
     }
    ]
   }
+ },
+ "stress_tests": {
+  "note": "tools/stress/*.sh on the 285 (RTX 5070): the settings of the main benchmark at other state points. Speed: microseconds per step, MD loop only, best of 3. 'own buffer': GROMACS nstlist 10 with verlet-buffer-tolerance 0.005 (the default, not an exact list); without it: the fixed buffer of the main benchmark. ctrl: the state points of the main benchmark with the same programs. Drift: 3 runs of 2 ns, 2 fs, kJ/mol/ps per atom.",
+  "cases": {
+   "cold": "SPC/E, 238 K, 0.985 g/cm3, 3000 atoms",
+   "ctrl_spce": "SPC/E, 299 K, 0.997 g/cm3, 3000 atoms",
+   "hot4k": "LJ, T* = 3.98, rho* = 0.85, 4000 atoms",
+   "ctrl_lj4k": "LJ, T* = 2.0, rho* = 0.7, 4000 atoms",
+   "hot32k": "LJ, T* = 4.00, rho* = 0.85, 32000 atoms",
+   "ctrl_lj32k": "LJ, T* = 2.0, rho* = 0.7, 32000 atoms"
+  },
+  "slab": "not measured: all engines of rattle-md have only cubic boxes",
+  "salt_water_2M_NaCl_madrid2019_tip4p2005": null,
+  "machines": {
+   "285": {
+    "speed": {
+     "cold": {
+      "cpu": {
+       "rattle cluster-f32": {
+        "1": 1120.69,
+        "spread_percent": {
+         "1": 3.3,
+         "4": 1.0
+        },
+        "4": 397.06
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 1146.36,
+        "spread_percent": {
+         "1": 4.6,
+         "4": 0.6
+        },
+        "4": 409.72
+       },
+       "rattle cluster-f64": {
+        "1": 2273.39,
+        "spread_percent": {
+         "1": 0.6,
+         "4": 3.1
+        },
+        "4": 749.44
+       },
+       "GROMACS mixed": {
+        "1": 1167.94,
+        "spread_percent": {
+         "1": 0.4,
+         "4": 1.2
+        },
+        "4": 544.05
+       },
+       "GROMACS double": {
+        "1": 2391.89,
+        "spread_percent": {
+         "1": 0.5,
+         "4": 0.3
+        },
+        "4": 890.92
+       },
+       "OpenMM CPU": {
+        "1": 5004.02,
+        "spread_percent": {
+         "1": 1.5,
+         "4": 0.5
+        },
+        "4": 2026.24
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 895.05,
+        "spread_percent": {
+         "1": 0.1,
+         "4": 2.7
+        },
+        "4": 415.42
+       }
+      },
+      "gpu": {
+       "rattle-vulkan": {
+        "us_per_step": 66.5,
+        "note": ""
+       },
+       "gromacs-lf": {
+        "us_per_step": 40.52,
+        "note": "nstlist 100, rlist 1.061 nm"
+       },
+       "gromacs-vv": {
+        "us_per_step": 122.24,
+        "note": "nstlist 100, rlist 1.061 nm"
+       },
+       "openmm-single": {
+        "us_per_step": 77.98,
+        "note": "OpenMM 8.6.1 CUDA"
+       },
+       "openmm-mixed": {
+        "us_per_step": 90.4,
+        "note": "OpenMM 8.6.1 CUDA"
+       }
+      }
+     },
+     "ctrl_spce": {
+      "cpu": {
+       "rattle cluster-f32": {
+        "1": 1164.19,
+        "spread_percent": {
+         "1": 1.7,
+         "4": 1.4
+        },
+        "4": 408.77
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 1175.76,
+        "spread_percent": {
+         "1": 5.4,
+         "4": 1.2
+        },
+        "4": 421.75
+       },
+       "rattle cluster-f64": {
+        "1": 2350.86,
+        "spread_percent": {
+         "1": 0.4,
+         "4": 1.6
+        },
+        "4": 777.09
+       },
+       "GROMACS mixed": {
+        "1": 1182.29,
+        "spread_percent": {
+         "1": 0.7,
+         "4": 1.6
+        },
+        "4": 543.63
+       },
+       "GROMACS double": {
+        "1": 2413.14,
+        "spread_percent": {
+         "1": 0.4,
+         "4": 1.7
+        },
+        "4": 879.2
+       },
+       "OpenMM CPU": {
+        "1": 5201.27,
+        "spread_percent": {
+         "1": 0.9,
+         "4": 1.1
+        },
+        "4": 2105.16
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 903.32,
+        "spread_percent": {
+         "1": 0.3,
+         "4": 1.3
+        },
+        "4": 428.5
+       }
+      },
+      "gpu": {
+       "rattle-vulkan": {
+        "us_per_step": 66.64,
+        "note": ""
+       },
+       "gromacs-lf": {
+        "us_per_step": 41.0,
+        "note": "nstlist 100, rlist 1.083 nm"
+       },
+       "gromacs-vv": {
+        "us_per_step": 122.45,
+        "note": "nstlist 100, rlist 1.083 nm"
+       },
+       "openmm-single": {
+        "us_per_step": 78.1,
+        "note": "OpenMM 8.6.1 CUDA"
+       },
+       "openmm-mixed": {
+        "us_per_step": 90.6,
+        "note": "OpenMM 8.6.1 CUDA"
+       }
+      }
+     },
+     "hot4k": {
+      "cpu": {
+       "rattle cluster-f32": {
+        "1": 320.16,
+        "spread_percent": {
+         "1": 1.8,
+         "4": 2.3
+        },
+        "4": 117.29
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 314.88,
+        "spread_percent": {
+         "1": 2.4,
+         "4": 0.6
+        },
+        "4": 119.9
+       },
+       "rattle cluster-f64": {
+        "1": 482.46,
+        "spread_percent": {
+         "1": 1.1,
+         "4": 3.2
+        },
+        "4": 199.98
+       },
+       "GROMACS mixed": {
+        "1": 290.91,
+        "spread_percent": {
+         "1": 0.5,
+         "4": 8.8
+        },
+        "4": 135.45
+       },
+       "GROMACS double": {
+        "1": 545.79,
+        "spread_percent": {
+         "1": 0.4,
+         "4": 3.0
+        },
+        "4": 219.51
+       },
+       "OpenMM CPU": {
+        "1": 1500.92,
+        "spread_percent": {
+         "1": 0.5,
+         "4": 2.0
+        },
+        "4": 647.17
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 253.06,
+        "spread_percent": {
+         "1": 0.3,
+         "4": 8.3
+        },
+        "4": 127.7
+       }
+      },
+      "gpu": {
+       "rattle-vulkan": {
+        "us_per_step": 31.36,
+        "note": ""
+       },
+       "gromacs-lf": {
+        "us_per_step": 32.39,
+        "note": "nstlist 100, rlist 6.192 nm"
+       },
+       "gromacs-vv": {
+        "us_per_step": 67.84,
+        "note": "nstlist 100, rlist 6.192 nm"
+       },
+       "openmm-single": {
+        "us_per_step": 62.54,
+        "note": "OpenMM 8.6.1 CUDA"
+       },
+       "openmm-mixed": {
+        "us_per_step": 64.21,
+        "note": "OpenMM 8.6.1 CUDA"
+       }
+      }
+     },
+     "ctrl_lj4k": {
+      "cpu": {
+       "rattle cluster-f32": {
+        "1": 238.31,
+        "spread_percent": {
+         "1": 4.8,
+         "4": 0.7
+        },
+        "4": 93.54
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 242.47,
+        "spread_percent": {
+         "1": 0.2,
+         "4": 2.0
+        },
+        "4": 95.42
+       },
+       "rattle cluster-f64": {
+        "1": 363.36,
+        "spread_percent": {
+         "1": 1.2,
+         "4": 0.7
+        },
+        "4": 158.9
+       },
+       "GROMACS mixed": {
+        "1": 258.05,
+        "spread_percent": {
+         "1": 0.6,
+         "4": 2.2
+        },
+        "4": 134.59
+       },
+       "GROMACS double": {
+        "1": 468.06,
+        "spread_percent": {
+         "1": 0.6,
+         "4": 5.8
+        },
+        "4": 193.37
+       },
+       "OpenMM CPU": {
+        "1": 1240.08,
+        "spread_percent": {
+         "1": 0.6,
+         "4": 1.8
+        },
+        "4": 545.56
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 216.15,
+        "spread_percent": {
+         "1": 1.5,
+         "4": 2.5
+        },
+        "4": 124.7
+       }
+      },
+      "gpu": {
+       "rattle-vulkan": {
+        "us_per_step": 24.68,
+        "note": ""
+       },
+       "gromacs-lf": {
+        "us_per_step": 24.62,
+        "note": "nstlist 100, rlist 4.633 nm"
+       },
+       "gromacs-vv": {
+        "us_per_step": 56.69,
+        "note": "nstlist 100, rlist 4.633 nm"
+       },
+       "openmm-single": {
+        "us_per_step": 55.65,
+        "note": "OpenMM 8.6.1 CUDA"
+       },
+       "openmm-mixed": {
+        "us_per_step": 57.09,
+        "note": "OpenMM 8.6.1 CUDA"
+       }
+      }
+     },
+     "hot32k": {
+      "cpu": {
+       "rattle cluster-f32": {
+        "1": 2444.06,
+        "spread_percent": {
+         "1": 16.6,
+         "4": 1.2
+        },
+        "4": 861.73
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 2410.64,
+        "spread_percent": {
+         "1": 2.9,
+         "4": 2.9
+        },
+        "4": 880.57
+       },
+       "rattle cluster-f64": {
+        "1": 3878.08,
+        "spread_percent": {
+         "1": 0.5,
+         "4": 0.9
+        },
+        "4": 1573.29
+       },
+       "GROMACS mixed": {
+        "1": 2276.07,
+        "spread_percent": {
+         "1": 0.2,
+         "4": 0.1
+        },
+        "4": 745.09
+       },
+       "GROMACS double": {
+        "1": 4321.64,
+        "spread_percent": {
+         "1": 0.7,
+         "4": 2.1
+        },
+        "4": 1309.9
+       },
+       "OpenMM CPU": {
+        "1": 12161.96,
+        "spread_percent": {
+         "1": 0.0,
+         "4": 2.3
+        },
+        "4": 5502.76
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 2003.25,
+        "spread_percent": {
+         "1": 0.6,
+         "4": 0.1
+        },
+        "4": 676.69
+       }
+      },
+      "gpu": {
+       "rattle-vulkan": {
+        "us_per_step": 92.8,
+        "note": ""
+       },
+       "gromacs-lf": {
+        "us_per_step": 152.62,
+        "note": "nstlist 100, rlist 6.188 nm"
+       },
+       "gromacs-vv": {
+        "us_per_step": 297.21,
+        "note": "nstlist 100, rlist 6.188 nm"
+       },
+       "openmm-single": {
+        "us_per_step": 98.07,
+        "note": "OpenMM 8.6.1 CUDA"
+       },
+       "openmm-mixed": {
+        "us_per_step": 108.26,
+        "note": "OpenMM 8.6.1 CUDA"
+       }
+      }
+     },
+     "ctrl_lj32k": {
+      "cpu": {
+       "rattle cluster-f32": {
+        "1": 1925.66,
+        "spread_percent": {
+         "1": 13.8,
+         "4": 1.9
+        },
+        "4": 689.34
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 1906.45,
+        "spread_percent": {
+         "1": 15.1,
+         "4": 0.6
+        },
+        "4": 701.97
+       },
+       "rattle cluster-f64": {
+        "1": 3007.71,
+        "spread_percent": {
+         "1": 12.5,
+         "4": 1.0
+        },
+        "4": 1250.78
+       },
+       "GROMACS mixed": {
+        "1": 2034.37,
+        "spread_percent": {
+         "1": 0.2,
+         "4": 0.2
+        },
+        "4": 682.55
+       },
+       "GROMACS double": {
+        "1": 3747.59,
+        "spread_percent": {
+         "1": 0.5,
+         "4": 1.4
+        },
+        "4": 1181.97
+       },
+       "OpenMM CPU": {
+        "1": 9959.85,
+        "spread_percent": {
+         "1": 0.2,
+         "4": 2.0
+        },
+        "4": 4335.89
+       }
+      },
+      "gpu": {
+       "rattle-vulkan": {
+        "us_per_step": 55.72,
+        "note": ""
+       },
+       "gromacs-lf": {
+        "us_per_step": 88.67,
+        "note": "nstlist 100, rlist 4.650 nm"
+       },
+       "gromacs-vv": {
+        "us_per_step": 230.71,
+        "note": "nstlist 100, rlist 4.650 nm"
+       },
+       "openmm-single": {
+        "us_per_step": 90.34,
+        "note": "OpenMM 8.6.1 CUDA"
+       },
+       "openmm-mixed": {
+        "us_per_step": 100.42,
+        "note": "OpenMM 8.6.1 CUDA"
+       }
+      }
+     }
+    },
+    "lists": {
+     "cold_1": {
+      "cluster-f32": {
+       "steps_per_outer_list": 26.1,
+       "steps_per_prune": 5.8
+      },
+      "cluster-f64": {
+       "steps_per_outer_list": 26.0,
+       "steps_per_prune": 5.8
+      },
+      "gpu": {
+       "skin": 0.112,
+       "steps_between_checks": 2,
+       "steps_per_list": 18.9,
+       "errors": 0
+      }
+     },
+     "ctrl_1": {
+      "cluster-f32": {
+       "steps_per_outer_list": 18.5,
+       "steps_per_prune": 5.1
+      },
+      "cluster-f64": {
+       "steps_per_outer_list": 18.3,
+       "steps_per_prune": 5.1
+      },
+      "gpu": {
+       "skin": 0.112,
+       "steps_between_checks": 2,
+       "steps_per_list": 15.0,
+       "errors": 0
+      }
+     },
+     "hot4k": {
+      "cluster-f32": {
+       "steps_per_outer_list": 12.6,
+       "steps_per_prune": 3.2
+      },
+      "cluster-f64": {
+       "steps_per_outer_list": 12.6,
+       "steps_per_prune": 3.2
+      },
+      "gpu": {
+       "skin": 0.63,
+       "steps_between_checks": 4,
+       "steps_per_list": 4.1,
+       "errors": 0
+      }
+     },
+     "ctrl_lj4k": {
+      "cluster-f32": {
+       "steps_per_outer_list": 18.2,
+       "steps_per_prune": 4.6
+      },
+      "cluster-f64": {
+       "steps_per_outer_list": 18.1,
+       "steps_per_prune": 4.6
+      },
+      "gpu": {
+       "skin": 0.63,
+       "steps_between_checks": 4,
+       "steps_per_list": 8.0,
+       "errors": 0
+      }
+     },
+     "hot32k": {
+      "cluster-f32": {
+       "steps_per_outer_list": 11.8,
+       "steps_per_prune": 3.0
+      },
+      "cluster-f64": {
+       "steps_per_outer_list": 11.8,
+       "steps_per_prune": 3.0
+      },
+      "gpu": {
+       "skin": 0.45,
+       "steps_between_checks": 3,
+       "steps_per_list": 3.0,
+       "errors": 0
+      }
+     },
+     "ctrl_lj32k": {
+      "cluster-f32": {
+       "steps_per_outer_list": 15.9,
+       "steps_per_prune": 4.0
+      },
+      "cluster-f64": {
+       "steps_per_outer_list": 15.9,
+       "steps_per_prune": 4.0
+      },
+      "gpu": {
+       "skin": 0.45,
+       "steps_between_checks": 3,
+       "steps_per_list": 6.0,
+       "errors": 0
+      }
+     }
+    },
+    "buffers": {
+     "cpu cold_1": {
+      "0.15 0.04": 434.32,
+      "0.15 0.06": 427.86,
+      "0.15 0.08": 469.68,
+      "0.15 0.10": 470.08,
+      "0.15 0.13": 465.0,
+      "0.20 0.04": 425.13,
+      "0.20 0.06": 412.47,
+      "0.20 0.08": 422.86,
+      "0.20 0.10": 449.74,
+      "0.20 0.13": 452.62,
+      "0.25 0.04": 418.31,
+      "0.25 0.06": 406.01,
+      "0.25 0.08": 408.74,
+      "0.25 0.10": 417.09,
+      "0.25 0.13": 445.91,
+      "0.35 0.04": 405.0,
+      "0.35 0.06": 390.64,
+      "0.35 0.08": 391.75,
+      "0.35 0.10": 398.65,
+      "0.35 0.13": 404.49,
+      "0.45 0.04": 405.06,
+      "0.45 0.06": 389.32,
+      "0.45 0.08": 386.95,
+      "0.45 0.10": 388.77,
+      "0.45 0.13": 395.93
+     },
+     "gpu cold_1": {
+      "0.04 1": 66.47,
+      "0.04 2": 66.97,
+      "0.04 3": 67.88,
+      "0.055 1": 65.76,
+      "0.055 2": 65.94,
+      "0.055 3": 66.22,
+      "0.07 1": 65.92,
+      "0.07 2": 66.59,
+      "0.07 3": 66.39,
+      "0.085 1": 66.72,
+      "0.085 2": 66.84,
+      "0.085 3": 66.94,
+      "0.1 1": 66.54,
+      "0.1 2": 66.59,
+      "0.1 3": 66.66,
+      "0.112 1": 66.42,
+      "0.112 2": 66.45,
+      "0.112 3": 66.5,
+      "0.13 1": 66.37,
+      "0.13 2": 66.34,
+      "0.13 3": 66.38,
+      "0.15 1": 68.22,
+      "0.15 2": 68.22,
+      "0.15 3": 68.27
+     },
+     "cpu ctrl_1": {
+      "0.15 0.04": 457.33,
+      "0.15 0.06": 441.95,
+      "0.15 0.08": 484.92,
+      "0.15 0.10": 476.59,
+      "0.15 0.13": 477.86,
+      "0.20 0.04": 443.5,
+      "0.20 0.06": 431.02,
+      "0.20 0.08": 429.69,
+      "0.20 0.10": 466.18,
+      "0.20 0.13": 466.48,
+      "0.25 0.04": 437.07,
+      "0.25 0.06": 422.01,
+      "0.25 0.08": 423.62,
+      "0.25 0.10": 427.14,
+      "0.25 0.13": 458.0,
+      "0.35 0.04": 425.4,
+      "0.35 0.06": 410.59,
+      "0.35 0.08": 409.28,
+      "0.35 0.10": 410.21,
+      "0.35 0.13": 419.25,
+      "0.45 0.04": 424.35,
+      "0.45 0.06": 402.97,
+      "0.45 0.08": 397.85,
+      "0.45 0.10": 399.13,
+      "0.45 0.13": 407.63
+     },
+     "gpu ctrl_1": {
+      "0.04 1": 66.89,
+      "0.04 2": 67.75,
+      "0.04 3": 67.72,
+      "0.055 1": 65.83,
+      "0.055 2": 66.26,
+      "0.055 3": 67.16,
+      "0.07 1": 65.68,
+      "0.07 2": 65.6,
+      "0.07 3": 66.41,
+      "0.085 1": 66.87,
+      "0.085 2": 67.07,
+      "0.085 3": 67.22,
+      "0.1 1": 66.71,
+      "0.1 2": 66.8,
+      "0.1 3": 66.91,
+      "0.112 1": 66.58,
+      "0.112 2": 66.62,
+      "0.112 3": 66.71,
+      "0.13 1": 66.44,
+      "0.13 2": 66.52,
+      "0.13 3": 66.58,
+      "0.15 1": 67.97,
+      "0.15 2": 67.95,
+      "0.15 3": 68.39
+     },
+     "gpu hot4k": {
+      "0.3 1": 39.84,
+      "0.3 2": 35.34,
+      "0.3 4": "stopped: the buffer is too small",
+      "0.45 1": 37.39,
+      "0.45 2": 31.9,
+      "0.45 4": 29.15,
+      "0.63 1": 37.88,
+      "0.63 2": 31.29,
+      "0.63 4": 31.38,
+      "0.8 1": 39.0,
+      "0.8 2": 32.2,
+      "0.8 4": 29.24,
+      "1.0 1": 41.17,
+      "1.0 2": 34.27,
+      "1.0 4": 31.69
+     },
+     "gpu ctrl_lj4k": {
+      "0.3 1": 34.5,
+      "0.3 2": 28.89,
+      "0.3 4": 25.29,
+      "0.45 1": 34.49,
+      "0.45 2": 27.87,
+      "0.45 4": 27.03,
+      "0.63 1": 34.39,
+      "0.63 2": 27.49,
+      "0.63 4": 24.65,
+      "0.8 1": 35.79,
+      "0.8 2": 28.8,
+      "0.8 4": 25.49,
+      "1.0 1": 37.13,
+      "1.0 2": 30.08,
+      "1.0 4": 26.7
+     }
+    },
+    "steps_per_list_against_buffer": {
+     "cpu ctrl_1": {
+      "0.35 0.10": [
+       18.3,
+       5.09
+      ],
+      "0.45 0.08": [
+       36.9,
+       4.04
+      ]
+     },
+     "cpu cold_1": {
+      "0.35 0.10": [
+       25.9,
+       5.78
+      ],
+      "0.35 0.09": [
+       28.4,
+       5.16
+      ],
+      "0.35 0.08": [
+       30.8,
+       4.69
+      ],
+      "0.31 0.10": [
+       18.4,
+       5.78
+      ],
+      "0.29 0.10": [
+       16.3,
+       5.8
+      ],
+      "0.27 0.10": [
+       12.7,
+       5.82
+      ],
+      "0.25 0.10": [
+       11.6,
+       5.79
+      ]
+     },
+     "gpu ctrl_1": {
+      "0.112 2": [
+       14.9
+      ]
+     },
+     "gpu cold_1": {
+      "0.112 2": [
+       18.8
+      ],
+      "0.105 2": [
+       17.0
+      ],
+      "0.10 2": [
+       15.7
+      ],
+      "0.095 2": [
+       14.3
+      ]
+     }
+    },
+    "list_check": [
+     {
+      "system": "lj",
+      "engine": "cluster-f32",
+      "threads": 1,
+      "chunk": 1,
+      "states": 200,
+      "pairs": 21884230,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 165,
+      "outer_rebuilds": 17,
+      "inner_prunes": 65
+     },
+     {
+      "system": "lj",
+      "engine": "cluster-f32",
+      "threads": 4,
+      "chunk": 7,
+      "states": 200,
+      "pairs": 21898426,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 146,
+      "outer_rebuilds": 114,
+      "inner_prunes": 452
+     },
+     {
+      "system": "lj",
+      "engine": "cluster-f64",
+      "threads": 1,
+      "chunk": 1,
+      "states": 200,
+      "pairs": 21884201,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 0,
+      "outer_rebuilds": 17,
+      "inner_prunes": 65
+     },
+     {
+      "system": "lj",
+      "engine": "cluster-f64",
+      "threads": 4,
+      "chunk": 7,
+      "states": 200,
+      "pairs": 21894809,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 0,
+      "outer_rebuilds": 112,
+      "inner_prunes": 445
+     },
+     {
+      "system": "spce",
+      "engine": "cluster-f32",
+      "threads": 4,
+      "chunk": 7,
+      "states": 200,
+      "pairs": 89733384,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 5064,
+      "outer_rebuilds": 54,
+      "inner_prunes": 242
+     },
+     {
+      "system": "spce",
+      "engine": "cluster-mixed",
+      "threads": 4,
+      "chunk": 7,
+      "states": 200,
+      "pairs": 89733266,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 5070,
+      "outer_rebuilds": 57,
+      "inner_prunes": 244
+     },
+     {
+      "system": "spce",
+      "engine": "cluster-f64",
+      "threads": 4,
+      "chunk": 7,
+      "states": 200,
+      "pairs": 89728210,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 0,
+      "outer_rebuilds": 54,
+      "inner_prunes": 243
+     },
+     {
+      "system": "lj",
+      "engine": "cluster-f32",
+      "threads": 4,
+      "chunk": 1,
+      "states": 200,
+      "pairs": 175205561,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 1233,
+      "outer_rebuilds": 17,
+      "inner_prunes": 67
+     },
+     {
+      "system": "lj",
+      "engine": "cluster-f32",
+      "threads": 4,
+      "chunk": 7,
+      "states": 100,
+      "pairs": 87589529,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 596,
+      "outer_rebuilds": 60,
+      "inner_prunes": 234
+     },
+     {
+      "system": "lj",
+      "engine": "cluster-f64",
+      "threads": 4,
+      "chunk": 1,
+      "states": 60,
+      "pairs": 52565043,
+      "missed": 0,
+      "double": 0,
+      "not_a_pair": 0,
+      "at_cutoff_rounding": 0,
+      "outer_rebuilds": 6,
+      "inner_prunes": 21
+     },
+     {
+      "system": "hot4k",
+      "engine": "md_gpu",
+      "list_too_small": 0,
+      "states": 200,
+      "items": 4000,
+      "pairs": 43782368,
+      "entries": 86826336,
+      "missed": 0,
+      "double": 0,
+      "new_lists": 197
+     },
+     {
+      "system": "hot32k",
+      "engine": "md_gpu",
+      "list_too_small": 0,
+      "states": 200,
+      "items": 32000,
+      "pairs": 350397380,
+      "entries": 578459894,
+      "missed": 0,
+      "double": 0,
+      "new_lists": 266
+     },
+     {
+      "system": "cold",
+      "engine": "md_gpu",
+      "list_too_small": 0,
+      "states": 200,
+      "items": 1000,
+      "pairs": 179402350,
+      "entries": 46337060,
+      "missed": 0,
+      "double": 0,
+      "new_lists": 42
+     }
+    ],
+    "drift": {
+     "runs": {
+      "f32_cold_1": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.2,
+       "se_box_per_ns": 0.7,
+       "slope_atom_per_ps": -7.42e-08,
+       "se_atom_per_ps": 2.2e-07,
+       "D": 0.000709,
+       "mean_T": 237.79
+      },
+      "f32_cold_2": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.6,
+       "se_box_per_ns": 0.5,
+       "slope_atom_per_ps": -1.95e-07,
+       "se_atom_per_ps": 1.6e-07,
+       "D": 0.000402,
+       "mean_T": 237.81
+      },
+      "f32_cold_3": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": 0.4,
+       "se_box_per_ns": 0.6,
+       "slope_atom_per_ps": 1.3e-07,
+       "se_atom_per_ps": 1.9e-07,
+       "D": 0.000551,
+       "mean_T": 237.91
+      },
+      "f32_ctrl_1": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.2,
+       "se_box_per_ns": 0.0,
+       "slope_atom_per_ps": -7.88e-08,
+       "se_atom_per_ps": 0.0,
+       "D": -0.000188,
+       "mean_T": 298.62
+      },
+      "f32_ctrl_2": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": 0.7,
+       "se_box_per_ns": 1.2,
+       "slope_atom_per_ps": 2.22e-07,
+       "se_atom_per_ps": 4.1e-07,
+       "D": 0.00253,
+       "mean_T": 298.52
+      },
+      "f32_ctrl_3": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": 0.6,
+       "se_box_per_ns": 0.8,
+       "slope_atom_per_ps": 2.13e-07,
+       "se_atom_per_ps": 2.6e-07,
+       "D": 0.000989,
+       "mean_T": 298.54
+      },
+      "gpu_cold_1": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": 0.1,
+       "se_box_per_ns": 1.0,
+       "slope_atom_per_ps": 2.61e-08,
+       "se_atom_per_ps": 3.4e-07,
+       "D": 0.00172,
+       "mean_T": 237.87
+      },
+      "gpu_cold_2": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.8,
+       "se_box_per_ns": 0.4,
+       "slope_atom_per_ps": -2.66e-07,
+       "se_atom_per_ps": 1.4e-07,
+       "D": 0.000294,
+       "mean_T": 237.85
+      },
+      "gpu_cold_3": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.8,
+       "se_box_per_ns": 0.3,
+       "slope_atom_per_ps": -2.55e-07,
+       "se_atom_per_ps": 1.1e-07,
+       "D": 0.000178,
+       "mean_T": 237.62
+      },
+      "gpu_ctrl_1": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.1,
+       "se_box_per_ns": 0.8,
+       "slope_atom_per_ps": -2.25e-08,
+       "se_atom_per_ps": 2.8e-07,
+       "D": 0.00116,
+       "mean_T": 298.67
+      },
+      "gpu_ctrl_2": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": 1.3,
+       "se_box_per_ns": 0.7,
+       "slope_atom_per_ps": 4.42e-07,
+       "se_atom_per_ps": 2.4e-07,
+       "D": 0.000866,
+       "mean_T": 298.65
+      },
+      "gpu_ctrl_3": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.9,
+       "se_box_per_ns": 1.0,
+       "slope_atom_per_ps": -3.08e-07,
+       "se_atom_per_ps": 3.4e-07,
+       "D": 0.00171,
+       "mean_T": 298.5
+      },
+      "mixed_cold_1": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.3,
+       "se_box_per_ns": 0.4,
+       "slope_atom_per_ps": -8.48e-08,
+       "se_atom_per_ps": 1.2e-07,
+       "D": 0.000218,
+       "mean_T": 238.16
+      },
+      "mixed_cold_2": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.2,
+       "se_box_per_ns": 0.5,
+       "slope_atom_per_ps": -7.24e-08,
+       "se_atom_per_ps": 1.6e-07,
+       "D": 0.000381,
+       "mean_T": 238.15
+      },
+      "mixed_cold_3": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": 0.1,
+       "se_box_per_ns": 0.0,
+       "slope_atom_per_ps": 2.2e-08,
+       "se_atom_per_ps": 0.0,
+       "D": -0.000122,
+       "mean_T": 238.02
+      },
+      "mixed_ctrl_1": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.4,
+       "se_box_per_ns": 0.5,
+       "slope_atom_per_ps": -1.18e-07,
+       "se_atom_per_ps": 1.6e-07,
+       "D": 0.000369,
+       "mean_T": 298.47
+      },
+      "mixed_ctrl_2": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.5,
+       "se_box_per_ns": 0.4,
+       "slope_atom_per_ps": -1.79e-07,
+       "se_atom_per_ps": 1.4e-07,
+       "D": 0.000278,
+       "mean_T": 298.52
+      },
+      "mixed_ctrl_3": {
+       "T_ps": 2000.0,
+       "slope_box_per_ns": -0.0,
+       "se_box_per_ns": 0.5,
+       "slope_atom_per_ps": -1.49e-08,
+       "se_atom_per_ps": 1.7e-07,
+       "D": 0.000457,
+       "mean_T": 298.46
+      }
+     },
+     "mean_of_3": {
+      "f32_cold": {
+       "slope": -4.64e-08,
+       "se": 1.1e-07,
+       "D": 0.000554,
+       "mean_T": 237.8
+      },
+      "f32_ctrl": {
+       "slope": 1.19e-07,
+       "se": 1.6e-07,
+       "D": 0.00111,
+       "mean_T": 298.6
+      },
+      "mixed_cold": {
+       "slope": -4.51e-08,
+       "se": 6.7e-08,
+       "D": 0.000159,
+       "mean_T": 238.1
+      },
+      "mixed_ctrl": {
+       "slope": -1.04e-07,
+       "se": 9.1e-08,
+       "D": 0.000368,
+       "mean_T": 298.5
+      },
+      "gpu_cold": {
+       "slope": -1.65e-07,
+       "se": 1.3e-07,
+       "D": 0.000731,
+       "mean_T": 237.8
+      },
+      "gpu_ctrl": {
+       "slope": 3.72e-08,
+       "se": 2.2e-07,
+       "D": 0.00125,
+       "mean_T": 298.6
+      }
+     }
+    }
+   }
+  }
  }
 }

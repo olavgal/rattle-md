@@ -1359,6 +1359,177 @@ SPC/Fw, start state e1, 100 ps each, differences to LAMMPS double (⟨T⟩ = 298
 
 </div>
 
+### Water with 4 sites (TIP4P/2005, TIP4P/Ice, OPC)
+
+`cluster-f64` and the scalar engines simulate rigid water with 4 sites. The site `M` has a charge and no mass. After SETTLE, the engine calculates the position of `M` from the positions of O, H1 and H2. After the force calculation, it moves the force on `M` to these three atoms. `cluster-f32` and the GPU code do not have these models.
+
+Differences to GROMACS double (analytical Ewald kernel, `md-vv`, 2 fs, the same start state, 1000 molecules, r_c = 0.9 nm, PME 32³):
+
+<div align="center">
+
+| Model | Forces, relative rms | Potential energy, step 0 (kJ/mol) | Potential energy, step 10 (kJ/mol) |
+|---|---|---|---|
+| TIP4P/2005 | 1.2e-10 | 1.5e-5 | 1.6e-5 |
+| TIP4P/Ice | 1.2e-10 | 2.0e-5 | 2.1e-5 |
+| OPC | 1.3e-10 | 2.9e-5 | 3.0e-5 |
+| SPC/E (control) | 8.2e-11 | 1.3e-5 | 1.3e-5 |
+
+</div>
+
+Drift of TIP4P/2005: 1 × 1 ns NVE at 2 fs, mean temperature 312.5 K, 1000 molecules, 4 threads. The slope is −1.2e-7 ± 2.4e-7 kJ/mol/ps per atom (the 3000 atoms with mass). D is 4.2e-4 (kJ/mol)²/ps.
+
+Time per step in ms, best of 3, Core Ultra 7 258V, 1000 molecules, 300 steps:
+
+<div align="center">
+
+| Model | Threads | rattle cluster-f64 | GROMACS double |
+|---|---|---|---|
+| TIP4P/2005 | 1 | 3.82 | 3.54 |
+| TIP4P/2005 | 4 | 1.51 | 1.27 |
+| SPC/E | 1 | 2.78 | 2.86 |
+| SPC/E | 4 | 1.13 | 1.05 |
+
+</div>
+
+The pressure of rigid water has an error from the time step. The constraint virial of rigid molecules has an exact value for each state: −Σ [2 K_rot + Σ (r_a − R) · f_a]. The table gives the pressure of `cluster-f64` minus the pressure from this value (60 states, 1.2 ps):
+
+<div align="center">
+
+| Model | Time step (fs) | Difference (bar) |
+|---|---|---|
+| TIP4P/2005 | 2 | −21.0 ± 1.9 |
+| TIP4P/2005 | 1 | −6.2 ± 1.0 |
+| TIP4P/2005 | 0.5 | −1.4 ± 0.5 |
+| SPC/E | 2 | −17.5 ± 1.9 |
+
+</div>
+
+The difference decreases approximately with the square of the time step. The 3-site and 4-site models have the same error. In a comparison of 5 states for each of 2 models, the pressure of GROMACS was also less than the exact value. In the output of `cluster-f64`, the pressure at step 0 does not include the constraint virial.
+
+## Stress tests
+
+These tests use the settings of the main benchmark at other state points: cold water, and a hot dense LJ fluid. Core Ultra 9 285 and RTX 5070. The reference columns are new measurements with the same programs at the usual state points. Scripts: [`tools/stress/`](tools/stress/). Raw data: [`stress/285/`](stress/285/). Results: `stress_tests` in [`data.json`](data.json).
+
+- Cold water: SPC/E, 1000 molecules, 0.985 g/cm³, 5 ns at 240 K in GROMACS, then NVE. The mean temperature of the NVE runs is 238 K.
+- Hot LJ: T\* = 4.0, ρ\* = 0.85, 4000 and 32 000 atoms, dt = 0.005 τ.
+
+### Speed at the stress points
+
+Time per step in µs, best of 3, MD loop only. In each cell: reference → stress point.
+
+<div align="center">
+
+| Engine | SPC/E, 299 K → 238 K | LJ 4000, T\* 2 → 4 | LJ 32 000, T\* 2 → 4 |
+|---|---|---|---|
+| **RTX 5070, 1 host thread** | | | |
+| rattle Vulkan | 66.6 → 66.5 | 24.7 → 31.4 | 55.7 → 92.8 |
+| GROMACS md (leap-frog) | 41.0 → 40.5 | 24.6 → 32.4 | 88.7 → 153 |
+| GROMACS md-vv | 123 → 122 | 56.7 → 67.8 | 231 → 297 |
+| OpenMM single | 78.1 → 78.0 | 55.6 → 62.5 | 90.3 → 98.1 |
+| OpenMM mixed | 90.6 → 90.4 | 57.1 → 64.2 | 100 → 108 |
+| **CPU, 1 thread** | | | |
+| rattle cluster-f32 | 1164 → 1121 | 238 → 320 | 1926 → 2444 |
+| rattle cluster-f32 mixed | 1176 → 1146 | 243 → 315 | 1907 → 2411 |
+| rattle cluster-f64 | 2351 → 2273 | 363 → 483 | 3008 → 3878 |
+| GROMACS mixed | 1182 → 1168 | 258 → 291 | 2034 → 2276 |
+| GROMACS mixed, default buffer | 903 → 895 | 216 → 253 | – → 2003 |
+| GROMACS double | 2413 → 2392 | 468 → 546 | 3748 → 4322 |
+| OpenMM CPU | 5201 → 5004 | 1240 → 1501 | 9960 → 12 162 |
+| **CPU, 4 threads** | | | |
+| rattle cluster-f32 | 409 → 397 | 93.5 → 117 | 689 → 862 |
+| rattle cluster-f32 mixed | 422 → 410 | 95.4 → 120 | 702 → 881 |
+| rattle cluster-f64 | 777 → 749 | 159 → 200 | 1251 → 1573 |
+| GROMACS mixed | 544 → 544 | 135 → 135 | 683 → 745 |
+| GROMACS mixed, default buffer | 429 → 415 | 125 → 128 | – → 677 |
+| GROMACS double | 879 → 891 | 193 → 220 | 1182 → 1310 |
+| OpenMM CPU | 2105 → 2026 | 546 → 647 | 4336 → 5503 |
+
+</div>
+
+- The usual GROMACS CPU rows have a fixed buffer (LJ: 0.3 σ) and a new list each 10 steps. "Default buffer": the list radius comes from `verlet-buffer-tolerance = 0.005`. At T\* = 4 this buffer is only 0.095 σ.
+- The GROMACS lists permit a small number of missed pairs. The rattle lists are exact. Thus the two programs do not do the same work, and the difference increases with the temperature.
+- The spread of the three runs is 5 % or less in most CPU rows. It is up to 17 % for rattle with 1 thread and 32 000 atoms, and up to 9 % for GROMACS with 4 threads and 4000 atoms.
+
+### Steps for each pair list
+
+Steps between two new lists. For the CPU: outer list / prune of the inner list, `cluster-f32`, 4 threads.
+
+<div align="center">
+
+| System | CPU, reference | CPU, stress point | GPU, reference | GPU, stress point |
+|---|---|---|---|---|
+| SPC/E 3000 | 18.5 / 5.1 | 26.1 / 5.8 | 15.0 | 18.9 |
+| LJ 4000 | 18.2 / 4.6 | 12.6 / 3.2 | 8.0 | 4.1 |
+| LJ 32 000 | 15.9 / 4.0 | 11.8 / 3.0 | 6.0 | 3.0 |
+
+</div>
+
+- Hot LJ, 32 000 atoms: the GPU examines the list each 3 steps, and each check makes a new list. This is the primary cause of the longer step.
+- GPU, hot LJ with 4000 atoms: a buffer of 0.45 σ or 0.8 σ gives 29.2 µs, against 31.4 µs with the default 0.63 σ. The default values are best at T\* = 2.
+- With a buffer of 0.3 σ and a check each 4 steps, hot atoms move too far. `md_gpu` then stops with an error, as specified.
+- Cold water: an outer buffer of 0.31 nm gives the same interval as 0.35 nm at 299 K (18.4 and 18.3 steps). This is 11 % less, the same as the ratio of the thermal speeds.
+- On the GPU, 0.10 nm at 238 K gives 15.7 steps, and 0.112 nm at 299 K gives 14.9 steps.
+- A smaller buffer gives almost no speed: 1 % on the GPU. On the CPU, a larger outer buffer (0.45 nm, inner 0.08 nm) is 3 % faster at the two temperatures. The default values stay the same.
+
+### Pair-list check
+
+Each examined state compares the list with all pairs of the system. The CPU check uses a test copy of the engine source ([`tools/stress/list_check.py`](tools/stress/list_check.py)). As a control, one removed pair and one double pair in each state were found.
+
+<div align="center">
+
+| System | Engine | States | Pairs in the cut-off | Missed | Double |
+|---|---|---|---|---|---|
+| LJ 4000, T\* = 4 | md_gpu | 200 | 43 782 368 | 0 | 0 |
+| LJ 32 000, T\* = 4 | md_gpu | 200 | 350 397 380 | 0 | 0 |
+| SPC/E, 238 K | md_gpu | 200 | 179 402 350 | 0 | 0 |
+| LJ 4000, T\* = 4 | cluster-f32 | 400 | 43 782 656 | 0 | 0 |
+| LJ 4000, T\* = 4 | cluster-f64 | 400 | 43 779 010 | 0 | 0 |
+| LJ 32 000, T\* = 4 | cluster-f32 | 300 | 262 795 090 | 0 | 0 |
+| LJ 32 000, T\* = 4 | cluster-f64 | 60 | 52 565 043 | 0 | 0 |
+| SPC/E, 238 K | cluster-f32 | 200 | 89 733 384 | 0 | 0 |
+| SPC/E, 238 K | cluster-f32 mixed | 200 | 89 733 266 | 0 | 0 |
+| SPC/E, 238 K | cluster-f64 | 200 | 89 728 210 | 0 | 0 |
+
+</div>
+
+- No GPU list was too small. The CPU lists have no fixed size.
+- In `f32`, some pairs are at the cut-off to within the rounding of the positions (r² ± 3e-5). There, the engine and the check can disagree. These pairs are not in the table: 311 (LJ 4000), 1829 (LJ 32 000) and about 5070 (SPC/E). The potential is zero at the cut-off.
+
+### Drift of cold water
+
+3 × 2 ns NVE for each engine and temperature, 2 fs. Slope in 1e-7 kJ/mol/ps per atom. The error is the larger of the scatter of the runs and the random walk of the energy.
+
+<div align="center">
+
+| Engine | 238 K | 299 K |
+|---|---|---|
+| cluster-f32 | −0.5 ± 1.1 | +1.2 ± 1.6 |
+| cluster-f32, `--precision mixed` | −0.5 ± 0.7 | −1.0 ± 0.9 |
+| md_gpu | −1.7 ± 1.3 | +0.4 ± 2.2 |
+
+</div>
+
+No slope is different from zero by more than 1.3 errors. Thus the lower thermal speed does not make the `f32` rounding drift larger at this resolution. The random walk of the energy is smaller at 238 K for all three engines.
+
+### Cases that are not measured
+
+**Liquid–vapor slab.** The box of rattle has one length `L`, thus a box of 1 × 1 × 3 is not possible. These files use one length:
+
+- `md/src/`: `params.rt`, `vec3.rt`, `neighbor.rt`, `system.rt`, `topology.rt`, `pme.rt` (also one grid size) and `cluster.rt`.
+- `sim/src/main.rt`: the options and the header of the state file.
+- `gpu/src/`: `main.rs` and `vulkan_md.rs`.
+- `gpu/shaders/`: `bonded_excl`, `cell_count`, `cell_scatter`, `nb_forces`, `nlist_build`, `pme_gather`, `pme_spread`, `settle`, `sync_sorted_pos`, `vv_step`, `water_nb` and `water_pack`.
+
+**Salt water.** 2 M NaCl with Madrid-2019 and TIP4P/2005. It is necessary to have 4-site water in `cluster-f32` and Vulkan, and LJ tables for pairs of atom types.
+
+<div align="center">
+
+| System | rattle CPU | rattle GPU | GROMACS | OpenMM |
+|---|---|---|---|---|
+| 2 M NaCl, Madrid-2019 + TIP4P/2005 | – | – | – | – |
+
+</div>
+
 ## Memory
 
 <div align="center">

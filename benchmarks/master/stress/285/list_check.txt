@@ -1,0 +1,13 @@
+CPU LIST CHECK lj f32 threads=1 chunk=1 states=200 pairs=21884230 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=165 outer_rebuilds=17 inner_prunes=65
+CPU LIST CHECK lj f32 threads=4 chunk=7 states=200 pairs=21898426 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=146 outer_rebuilds=114 inner_prunes=452
+CPU LIST CHECK lj f64 threads=1 chunk=1 states=200 pairs=21884201 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=0 outer_rebuilds=17 inner_prunes=65
+CPU LIST CHECK lj f64 threads=4 chunk=7 states=200 pairs=21894809 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=0 outer_rebuilds=112 inner_prunes=445
+CPU LIST CHECK spce f32 threads=4 chunk=7 states=200 pairs=89733384 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=5064 outer_rebuilds=54 inner_prunes=242
+CPU LIST CHECK spce mixed threads=4 chunk=7 states=200 pairs=89733266 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=5070 outer_rebuilds=57 inner_prunes=244
+CPU LIST CHECK spce f64 threads=4 chunk=7 states=200 pairs=89728210 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=0 outer_rebuilds=54 inner_prunes=243
+CPU LIST CHECK lj f32 threads=4 chunk=1 states=200 pairs=175205561 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=1233 outer_rebuilds=17 inner_prunes=67
+CPU LIST CHECK lj f32 threads=4 chunk=7 states=100 pairs=87589529 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=596 outer_rebuilds=60 inner_prunes=234
+CPU LIST CHECK lj f64 threads=4 chunk=1 states=60 pairs=52565043 missed=0 double=0 not_a_pair=0 at_cutoff_rounding=0 outer_rebuilds=6 inner_prunes=21
+GPU hot4k # LIST CHECK 200 examined steps, 4000 items: 43782368 site pairs in the cut-off (100.0 % of the calculated pairs), 86826336 list entries, 0 missed, 0 double, 1206 boundary wraps, 197 new lists
+GPU hot32k # LIST CHECK 200 examined steps, 32000 items: 350397380 site pairs in the cut-off (100.0 % of the calculated pairs), 578459894 list entries, 0 missed, 0 double, 4789 boundary wraps, 266 new lists
+GPU cold # LIST CHECK 200 examined steps, 1000 items: 179402350 site pairs in the cut-off (58.0 % of the calculated pairs), 46337060 list entries, 0 missed, 0 double, 261 boundary wraps, 42 new lists
