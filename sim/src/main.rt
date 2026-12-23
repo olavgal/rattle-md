@@ -124,6 +124,7 @@ fn usage() {
     eprintln!("usage: md_sim [options]");
     eprintln!("  --water MODEL     Water model in GROMACS/OpenMM units (nm, ps, u, kJ/mol, K, bar):");
     eprintln!("                    rigid SETTLE: spce | spc | tip3p");
+    eprintln!("                    rigid 4-site: tip4p2005 | tip4pice | opc (engine cluster-f64)");
     eprintln!("                    flexible:     spcfw | spce-flex | tip3p-flex");
     eprintln!("  --molecules-side N Water cubic lattice side (default: 8 -> 512 waters / 1536 atoms)");
     eprintln!("  --cutoff RC       Nonbonded cutoff (default: 1.0 nm for water, as GROMACS; 2.5 for reduced LJ)");
@@ -302,6 +303,12 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
         if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
         if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
+    }
+    if let Some(model) = cfg.water
+        && model.spec().sites() == 4
+        && matches!(cfg.engine, EngineKind::ClusterF32)
+    {
+        return Err("4-site water needs --engine cluster-f64 (or nlist, all-pairs)".to_string());
     }
     if cfg.mixed && !matches!(cfg.engine, EngineKind::ClusterF32) {
         return Err("--precision mixed needs --engine cluster-f32".to_string());
@@ -593,11 +600,12 @@ fn main() {
             pme = PmeParams::new(pme.alpha, k, cfg.coulomb_const);
         }
         if system.topology().is_none() {
-            if system.len() % 3 != 0 {
-                eprintln!("loaded state has N={} atoms, not divisible by 3 for 3-site water", system.len());
+            let sites = model.spec().sites();
+            if system.len() % sites != 0 {
+                eprintln!("loaded state has N={} atoms, not divisible by {sites} for {sites}-site water", system.len());
                 std::process::exit(1);
             }
-            let (topo, q_model) = model.build_topology(system.len() / 3, p.cutoff);
+            let (topo, q_model) = model.build_topology(system.len() / sites, p.cutoff);
             let q_vec = select_water_charges(q_model, loaded_charges.clone(), cfg.state_charges).unwrap_or_else(|err| {
                 eprintln!("error: {err}");
                 std::process::exit(1);
@@ -676,7 +684,7 @@ fn main() {
             topo.model_name,
             mode,
             system.len(),
-            system.len() / 3,
+            system.len() / cfg.water.map_or(3, |w| w.spec().sites()),
             p.box_len,
             p.cutoff,
             p.dt,

@@ -175,6 +175,10 @@ technical_nouns:
   - neighbor
   - pair
   - triplet
+  - virtual
+  - TIP4P/2005
+  - TIP4P/Ice
+  - OPC
   - bond
   - angle
   - torsion

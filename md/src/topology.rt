@@ -119,6 +119,36 @@ pub struct SettleTriplet {
     pub param_idx: usize,
 }
 
+/// Virtual site `M` of a rigid 4-site water molecule. The site has a charge and no mass:
+/// `r_M = r_O + a * (r_H1 - r_O) + a * (r_H2 - r_O)`.
+#[derive(Clone, Copy)]
+pub struct VirtualSite {
+    pub m: usize,
+    pub o: usize,
+    pub h1: usize,
+    pub h2: usize,
+    pub a: f64,
+}
+
+/// Gives the position of a virtual site from the positions of its molecule. The result is the
+/// periodic image that is nearest to `r_m_old`. Thus the coordinates of the site stay smooth.
+#[inline]
+#[total]
+pub fn place_virtual_site(a: f64, r_m_old: Vec3, r_o: Vec3, r_h1: Vec3, r_h2: Vec3, box_len: f64) -> Vec3 {
+    let d1 = (r_h1 - r_o).min_image(box_len);
+    let d2 = (r_h2 - r_o).min_image(box_len);
+    let r_m = r_o + (d1 + d2) * a;
+    r_m_old + (r_m - r_m_old).min_image(box_len)
+}
+
+/// Divides the force `f_m` on a virtual site into the forces `(f_O, f_H)` on atom `O` and on each atom `H`.
+/// The site position is linear in the atom positions. Thus the total force, the torque and the virial stay the same.
+#[inline]
+#[total]
+pub fn spread_virtual_site_force(a: f64, f_m: Vec3) -> (Vec3, Vec3) {
+    (f_m * (1.0 - 2.0 * a), f_m * a)
+}
+
 #[total]
 fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
@@ -150,6 +180,8 @@ pub struct Topology {
     pub angles: Vec<Angle>,
     pub settle_params: Vec<SettleParams>,
     pub settles: Vec<SettleTriplet>,
+    /// Virtual sites of 4-site water. This list is empty for all other models.
+    pub vsites: Vec<VirtualSite>,
     /// Canonical `i < j` exclusion pairs to subtract the PME `erf(alpha * r) / r` energy.
     pub exclusions: Vec<(usize, usize)>,
     /// Symmetric CSR list of exclusions for `O(deg)` checks in `is_excluded(i, j)`.
@@ -171,6 +203,7 @@ pub struct Topology {
     /// Pressure unit constant (`1.0` for dimensionless units, `BAR_PER_KJ_MOL_NM3` for `bar`).
     pub pressure_scale: f64,
     /// Count of active coordinates for temperature (`3 * N - 3 - 3 * settles.len()`).
+    /// `N` is the number of atoms with mass. Virtual sites have no mass.
     pub n_dof: usize,
     /// Name of the molecular model (for example, `"spce"`, `"tip3p"`, or `"spcfw"`).
     pub model_name: &'static str,
@@ -263,8 +296,9 @@ impl Topology {
         }
 
         let n_constraints = 3 * settles.len();
-        let raw_dof = if 3 * n > 3 + n_constraints {
-            3 * n - 3 - n_constraints
+        let n_mass = masses.iter().filter(|&&m| m > 0.0).count();
+        let raw_dof = if 3 * n_mass > 3 + n_constraints {
+            3 * n_mass - 3 - n_constraints
         } else {
             1
         };
@@ -277,6 +311,7 @@ impl Topology {
             angles,
             settle_params,
             settles,
+            vsites: Vec::new(),
             exclusions,
             excl_offsets,
             excl_neighbors,
@@ -635,7 +670,7 @@ pub fn settle_velocities_one(
 }
 
 // =================================================================================================
-// Standard 3-site water models with rigid SETTLE and flexible harmonic parameters
+// Standard 3-site and 4-site water models with rigid SETTLE and flexible harmonic parameters
 // =================================================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -652,6 +687,12 @@ pub enum WaterModel {
     SpceFlex,
     /// This variant selects the flexible `TIP3P` water model (GROMACS `tip3p.itp -DFLEXIBLE`).
     Tip3pFlex,
+    /// This variant selects the rigid `TIP4P/2005` model with 4 sites (2005 parameters, `tip4p2005.itp`).
+    Tip4p2005,
+    /// This variant selects the rigid `TIP4P/Ice` model with 4 sites (2005 parameters).
+    Tip4pIce,
+    /// This variant selects the rigid `OPC` model with 4 sites (2014 parameters).
+    Opc,
 }
 
 #[derive(Clone, Copy)]
@@ -664,12 +705,55 @@ pub struct WaterSpec {
     pub epsilon_o: f64,
     pub q_o: f64,
     pub q_h: f64,
+    /// Charge of the virtual site `M`. The value is `0.0` for 3-site models.
+    pub q_m: f64,
+    /// Distance between atom `O` and the virtual site `M`. The value is `0.0` for 3-site models.
+    pub r_om: f64,
     pub r_oh: f64,
     /// Accurate `H-H` distance for rigid SETTLE, or the distance calculated from `theta_deg` for flexible models.
     pub d_hh: f64,
     pub theta_deg: f64,
     pub kb: f64,
     pub ktheta: f64,
+}
+
+impl WaterSpec {
+    /// Number of sites in each molecule: 3, or 4 with the virtual site `M`.
+    #[inline]
+    #[total]
+    pub fn sites(&self) -> usize {
+        if self.r_om > 0.0 { 4 } else { 3 }
+    }
+
+    /// Weight `a` of each atom `H` in the position of the virtual site `M`: `r_om` divided by two times the triangle height.
+    #[total]
+    pub fn vsite_weight(&self) -> f64 {
+        let half_hh = 0.5 * self.d_hh;
+        let h = (self.r_oh * self.r_oh - half_hh * half_hh).max(1.0e-18).sqrt();
+        self.r_om / (2.0 * h)
+    }
+
+    /// Makes the values of a rigid 4-site model. The charge of `M` is `-2 * q_h`, and atom `O` has no charge.
+    #[total]
+    fn four_site(name: &'static str, sigma_o: f64, epsilon_o: f64, q_h: f64, r_oh: f64, d_hh: f64, r_om: f64) -> WaterSpec {
+        WaterSpec {
+            name,
+            rigid: true,
+            m_o: 15.9994,
+            m_h: 1.008,
+            sigma_o,
+            epsilon_o,
+            q_o: 0.0,
+            q_h,
+            q_m: -2.0 * q_h,
+            r_om,
+            r_oh,
+            d_hh,
+            theta_deg: 2.0 * (d_hh / (2.0 * r_oh)).asin().to_degrees(),
+            kb: 0.0,
+            ktheta: 0.0,
+        }
+    }
 }
 
 impl WaterModel {
@@ -682,6 +766,9 @@ impl WaterModel {
             "spcfw" | "spc/fw" => Some(WaterModel::Spcfw),
             "spce-flex" | "spc/e-flex" => Some(WaterModel::SpceFlex),
             "tip3p-flex" => Some(WaterModel::Tip3pFlex),
+            "tip4p2005" | "tip4p/2005" => Some(WaterModel::Tip4p2005),
+            "tip4pice" | "tip4p/ice" => Some(WaterModel::Tip4pIce),
+            "opc" => Some(WaterModel::Opc),
             _ => None,
         }
     }
@@ -698,6 +785,8 @@ impl WaterModel {
                 epsilon_o: 0.650194,
                 q_o: -0.8476,
                 q_h: 0.4238,
+                q_m: 0.0,
+                r_om: 0.0,
                 r_oh: 0.1000,
                 d_hh: 0.16330,
                 theta_deg: 2.0 * (0.16330_f64 / (2.0 * 0.1000)).asin().to_degrees(),
@@ -713,6 +802,8 @@ impl WaterModel {
                 epsilon_o: 0.650194,
                 q_o: -0.8200,
                 q_h: 0.4100,
+                q_m: 0.0,
+                r_om: 0.0,
                 r_oh: 0.1000,
                 d_hh: 0.16330,
                 theta_deg: 2.0 * (0.16330_f64 / (2.0 * 0.1000)).asin().to_degrees(),
@@ -728,6 +819,8 @@ impl WaterModel {
                 epsilon_o: 0.636386,
                 q_o: -0.8340,
                 q_h: 0.4170,
+                q_m: 0.0,
+                r_om: 0.0,
                 r_oh: 0.09572,
                 d_hh: 0.15139,
                 theta_deg: 2.0 * (0.15139_f64 / (2.0 * 0.09572)).asin().to_degrees(),
@@ -747,6 +840,8 @@ impl WaterModel {
                     epsilon_o: 0.6502994552,
                     q_o: -0.8200,
                     q_h: 0.4100,
+                    q_m: 0.0,
+                    r_om: 0.0,
                     r_oh,
                     d_hh,
                     theta_deg,
@@ -767,6 +862,8 @@ impl WaterModel {
                     epsilon_o: 0.650194,
                     q_o: -0.8476,
                     q_h: 0.4238,
+                    q_m: 0.0,
+                    r_om: 0.0,
                     r_oh,
                     d_hh,
                     theta_deg,
@@ -787,6 +884,8 @@ impl WaterModel {
                     epsilon_o: 0.636386,
                     q_o: -0.8340,
                     q_h: 0.4170,
+                    q_m: 0.0,
+                    r_om: 0.0,
                     r_oh,
                     d_hh,
                     theta_deg,
@@ -794,25 +893,40 @@ impl WaterModel {
                     ktheta: 628.02,
                 }
             }
+            WaterModel::Tip4p2005 => {
+                WaterSpec::four_site("tip4p2005", 0.31589, 0.7749, 0.5564, 0.09572, 0.15139, 0.01546)
+            }
+            WaterModel::Tip4pIce => {
+                WaterSpec::four_site("tip4pice", 0.31668, 0.88211, 0.5897, 0.09572, 0.15139, 0.01577)
+            }
+            WaterModel::Opc => {
+                WaterSpec::four_site("opc", 0.316655, 0.89036, 0.6791, 0.08724, 0.13712, 0.01594)
+            }
         }
     }
 
     /// Makes a `Topology` and charge vector for `n_mol` molecules of `self` in the atom sequence
-    /// `[O_0, H1_0, H2_0, O_1, H1_1, H2_1, ...]`.
+    /// `[O_0, H1_0, H2_0, O_1, H1_1, H2_1, ...]`. For 4-site models, `M` comes after `H2` in each molecule.
     pub fn build_topology(self, n_mol: usize, cutoff: f64) -> (Topology, Vec<f64>) {
         let s = self.spec();
-        let n = 3 * n_mol;
-        let atom_types = vec![
+        let sites = s.sites();
+        let n = sites * n_mol;
+        let mut atom_types = vec![
             AtomType { sigma: s.sigma_o, epsilon: s.epsilon_o, mass: s.m_o, label: "O" },
             AtomType { sigma: 0.0, epsilon: 0.0, mass: s.m_h, label: "H" },
         ];
+        if sites == 4 {
+            atom_types.push(AtomType { sigma: 0.0, epsilon: 0.0, mass: 0.0, label: "M" });
+        }
+        let vsite_a = s.vsite_weight();
+        let mut vsites = Vec::new();
         let mut atom_type_of = Vec::with_capacity(n);
         let mut charges = Vec::with_capacity(n);
         let mut bonds = Vec::new();
         let mut angles = Vec::new();
         let mut settle_params = Vec::new();
         let mut settles = Vec::new();
-        let mut exclusions = Vec::with_capacity(3 * n_mol);
+        let mut exclusions = Vec::with_capacity(s.sites() * n_mol);
 
         if s.rigid {
             settle_params.push(SettleParams::new(s.r_oh, s.d_hh, s.m_o, s.m_h));
@@ -820,7 +934,7 @@ impl WaterModel {
         let theta_rad = s.theta_deg * PI / 180.0;
 
         for m in 0..n_mol {
-            let o = 3 * m;
+            let o = sites * m;
             let h1 = o + 1;
             let h2 = o + 2;
             atom_type_of.push(0);
@@ -833,6 +947,15 @@ impl WaterModel {
             exclusions.push((o, h1));
             exclusions.push((o, h2));
             exclusions.push((h1, h2));
+            if sites == 4 {
+                let site = o + 3;
+                atom_type_of.push(2);
+                charges.push(s.q_m);
+                exclusions.push((o, site));
+                exclusions.push((h1, site));
+                exclusions.push((h2, site));
+                vsites.push(VirtualSite { m: site, o, h1, h2, a: vsite_a });
+            }
 
             if s.rigid {
                 settles.push(SettleTriplet { o, h1, h2, param_idx: 0 });
@@ -843,7 +966,7 @@ impl WaterModel {
             }
         }
 
-        let topo = Topology::new(
+        let mut topo = Topology::new(
             atom_types,
             atom_type_of,
             bonds,
@@ -856,6 +979,7 @@ impl WaterModel {
             BAR_PER_KJ_MOL_NM3,
             s.name,
         );
+        topo.vsites = vsites;
         (topo, charges)
     }
 }
@@ -918,8 +1042,8 @@ pub fn build_water_lattice(
     let spacing = box_len / (n_side as f64);
 
     let (topo, charges) = model.build_topology(n_mol, cutoff_nm);
-    let mut positions = Vec::with_capacity(3 * n_mol);
-    let mut velocities = Vec::with_capacity(3 * n_mol);
+    let mut positions = Vec::with_capacity(s.sites() * n_mol);
+    let mut velocities = Vec::with_capacity(s.sites() * n_mol);
     let mut rng = Rng::new(seed);
 
     let half_hh = 0.5 * s.d_hh;
@@ -963,6 +1087,10 @@ pub fn build_water_lattice(
                     rng.next_normal() * sig_h,
                     rng.next_normal() * sig_h,
                 ));
+                if s.sites() == 4 {
+                    positions.push((o_pos + e1 * s.r_om).wrap_box(box_len));
+                    velocities.push(ZERO);
+                }
             }
         }
     }
@@ -976,8 +1104,11 @@ pub fn build_water_lattice(
         sum_m += m;
     }
     let v_cm = sum_p / sum_m;
-    for v in &mut velocities {
-        *v -= v_cm;
+    for i in 0..velocities.len() {
+        // A virtual site has no mass, and its velocity stays zero.
+        if topo.masses[i] > 0.0 {
+            velocities[i] -= v_cm;
+        }
     }
 
     // Project velocities onto the SETTLE constraints for rigid models.

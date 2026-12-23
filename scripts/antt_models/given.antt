@@ -164,6 +164,23 @@ pub record system-impl-System-total_momentum-given {𝓁 κ} : Type (κ + 1) whe
   pub mom : total_momentum-mom → Type κ
   pub mom-measure : total_momentum-mom-measure → ℕ
 
+-- `System::place_virtual_sites(&mut self)`
+pub record place_virtual_sites-place : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+  pub box_len : Float
+
+pub record system-impl-System-place_virtual_sites-given {𝓁 κ} : Type (κ + 1) where
+  pub place : place_virtual_sites-place → Type κ
+
+-- `System::spread_virtual_sites(&mut self)`
+pub record spread_virtual_sites-spread : Type 0 where
+  pub args : unique-args
+  pub self : MutValue System
+
+pub record system-impl-System-spread_virtual_sites-given {𝓁 κ} : Type (κ + 1) where
+  pub spread : spread_virtual_sites-spread → Type κ
+
 -- `System::zero_momentum(&mut self)` is a `#[total]` function.
 pub record zero_momentum-sum_loop : Type 0 where
   pub args : unique-args

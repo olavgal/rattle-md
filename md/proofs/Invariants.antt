@@ -63,6 +63,31 @@ system-impl-System-total_momentum = record {
   mom-measure = λ now. now.n - now.i;
 }
 
+abbrev pub system-impl-System-place_virtual_sites {𝓁} :
+    given.system-impl-System-place_virtual_sites-given {𝓁, _}
+system-impl-System-place_virtual_sites = record {
+  place = λ now.
+      (length now.self.old.positions ≡ length now.args.self.old.positions)
+      × (length now.self.old.velocities ≡ length now.self.old.positions)
+      × (length now.self.old.forces ≡ length now.self.old.positions)
+      × (length now.self.old.charges ≡ length now.self.old.positions)
+      × (length now.self.old.atom_energy ≡ length now.self.old.positions)
+      × (length now.self.old.atom_virial ≡ length now.self.old.positions);
+}
+
+abbrev pub system-impl-System-spread_virtual_sites {𝓁} :
+    given.system-impl-System-spread_virtual_sites-given {𝓁, _}
+system-impl-System-spread_virtual_sites = record {
+  spread = λ now.
+      (now.self.old.positions ≡ now.args.self.old.positions)
+      × (now.self.old.velocities ≡ now.args.self.old.velocities)
+      × (length now.self.old.velocities ≡ length now.self.old.positions)
+      × (length now.self.old.forces ≡ length now.self.old.positions)
+      × (length now.self.old.charges ≡ length now.self.old.positions)
+      × (length now.self.old.atom_energy ≡ length now.self.old.positions)
+      × (length now.self.old.atom_virial ≡ length now.self.old.positions);
+}
+
 abbrev pub system-impl-System-zero_momentum {𝓁} : given.system-impl-System-zero_momentum-given {𝓁, _}
 system-impl-System-zero_momentum = record {
   sum_loop = λ now.

@@ -9,8 +9,8 @@ use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING
 use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::topology::{
-    build_water_lattice, eval_bonded_and_exclusions_vec3, lj_pair_typed, settle_positions_one,
-    settle_velocities_one, Topology, WaterModel, KE_KJ_NM_MOL_E2,
+    build_water_lattice, eval_bonded_and_exclusions_vec3, lj_pair_typed, place_virtual_site, settle_positions_one,
+    settle_velocities_one, spread_virtual_site_force, Topology, WaterModel, KE_KJ_NM_MOL_E2,
 };
 use crate::vec3::{Vec3, ZERO};
 
@@ -153,6 +153,51 @@ impl System {
         }
     }
 
+    /// `inv_mass_of` gives `1 / m`, or `0.0` for a virtual site. Then its velocity stays the same.
+    #[inline]
+    #[total]
+    fn inv_mass_of(&self, i: usize) -> f64 {
+        let m = self.mass_of(i);
+        if m > 0.0 { 1.0 / m } else { 0.0 }
+    }
+
+    /// `place_virtual_sites` calculates the positions of all virtual sites from the atom positions.
+    fn place_virtual_sites(&mut self)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        let box_len = self.params.box_len;
+        if let Some(topo) = self.topology.as_ref() {
+            'place: for v in &topo.vsites {
+                let r = place_virtual_site(
+                    v.a,
+                    self.positions[v.m],
+                    self.positions[v.o],
+                    self.positions[v.h1],
+                    self.positions[v.h2],
+                    box_len,
+                );
+                self.positions[v.m] = r.wrap_box(box_len);
+                self.velocities[v.m] = ZERO;
+            }
+        }
+    }
+
+    /// `spread_virtual_sites` moves the forces on all virtual sites to the atoms of their molecules.
+    fn spread_virtual_sites(&mut self)
+        ensures keep_pos { self.new.positions ≡ self.old.positions }
+        ensures keep_vel { self.new.velocities ≡ self.old.velocities }
+    {
+        if let Some(topo) = self.topology.as_ref() {
+            'spread: for v in &topo.vsites {
+                let (f_o, f_h) = spread_virtual_site_force(v.a, self.forces[v.m]);
+                self.forces[v.o] += f_o;
+                self.forces[v.h1] += f_h;
+                self.forces[v.h2] += f_h;
+                self.forces[v.m] = ZERO;
+            }
+        }
+    }
+
     #[inline]
     #[total]
     pub fn kb(&self) -> f64 {
@@ -204,6 +249,7 @@ impl System {
         self.charges = charges;
         self.pme = Some(pme);
         self.topology = Some(topo);
+        self.place_virtual_sites();
     }
 
     /// `set_charges_and_pme` installs atom charges and PME electrostatics, and evaluates initial forces.
@@ -236,6 +282,7 @@ impl System {
         self.positions = positions;
         self.velocities = velocities;
         self.old_positions = Vec::new();
+        self.place_virtual_sites();
         if let Some(nl) = self.nlist.as_ref() {
             self.nlist = Some(NeighborList::new(nl.requested_skin()));
         }
@@ -317,8 +364,8 @@ impl System {
         }
     }
 
-    /// `water_box` initializes a cubic liquid water box (`n_side^3` molecules and `3 * n_side^3`
-    /// atoms) with PME electrostatics. The system uses GROMACS and OpenMM native units (`nm`,
+    /// `water_box` initializes a cubic liquid water box (`n_side^3` molecules with 3 or 4 sites each)
+    /// with PME electrostatics. The system uses GROMACS and OpenMM native units (`nm`,
     /// `ps`, `u`, `kJ/mol`, `e`, `K`).
     pub fn water_box(
         model: WaterModel,
@@ -483,7 +530,9 @@ impl System {
         let v_cm = sum_p / sum_m;
         let mut j = 0;
         'sub_loop: while j < n {
-            self.velocities[j] -= v_cm;
+            if self.mass_of(j) > 0.0 {
+                self.velocities[j] -= v_cm;
+            }
             j += 1;
         }
     }
@@ -636,6 +685,7 @@ impl System {
             total_potential += e_rec;
             total_virial += w_rec;
         }
+        self.spread_virtual_sites();
         (total_potential, total_virial)
     }
 
@@ -728,6 +778,7 @@ impl System {
             total_potential += e_rec;
             total_virial += w_rec;
         }
+        self.spread_virtual_sites();
 
         (total_potential, total_virial)
     }
@@ -753,7 +804,7 @@ impl System {
             self.old_positions.extend_from_slice(&self.positions);
             let mut i = 0;
             'settle_kick_drift: while i < n {
-                let half_dt_over_m = 0.5 * dt / self.mass_of(i);
+                let half_dt_over_m = 0.5 * dt * self.inv_mass_of(i);
                 let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
                 self.velocities[i] = v_half;
                 self.positions[i] = self.positions[i] + v_half * dt;
@@ -788,7 +839,7 @@ impl System {
         } else {
             let mut i = 0;
             'kick_drift: while i < n {
-                let half_dt_over_m = 0.5 * dt / self.mass_of(i);
+                let half_dt_over_m = 0.5 * dt * self.inv_mass_of(i);
                 let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
                 self.velocities[i] = v_half;
                 self.positions[i] = (self.positions[i] + v_half * dt).wrap_box(box_len);
@@ -796,11 +847,12 @@ impl System {
             }
         }
 
+        self.place_virtual_sites();
         let (potential_energy, virial_raw) = self.compute_forces();
 
         let mut j = 0;
         'second_kick: while j < n {
-            let half_dt_over_m = 0.5 * dt / self.mass_of(j);
+            let half_dt_over_m = 0.5 * dt * self.inv_mass_of(j);
             self.velocities[j] += self.forces[j] * half_dt_over_m;
             j += 1;
         }

@@ -238,6 +238,11 @@ fn parse_args() -> Result<Config, String> {
     }
     if let Some(model) = cfg.water {
         let spec = model.spec();
+        if spec.sites() == 4 {
+            return Err(
+                "4-site water has no GPU code. Use md_sim with --engine cluster-f64".to_string(),
+            );
+        }
         if !cfg.density_set {
             cfg.density = 0.997;
         }

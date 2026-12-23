@@ -22,8 +22,8 @@ use crate::pme::{
 use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::topology::{
-    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, settle_positions_one,
-    settle_velocities_one, Topology,
+    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, settle_positions_one,
+    settle_velocities_one, spread_virtual_site_force, Topology,
 };
 use crate::vec3::{Vec3, ZERO};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5471,7 +5471,7 @@ impl ClusterSystemF64 {
         let mut out = vec![ZERO; self.n];
         for c in 0..self.n_clusters {
             for k in 0..4 {
-                if self.inv_m[c].0[k] != 0.0 {
+                if self.orig_id[c * 4 + k] != usize::MAX {
                     let id = self.orig_id[c * 4 + k];
                     out[id] = Vec3::new(self.fx[c].0[k], self.fy[c].0[k], self.fz[c].0[k]);
                 }
@@ -5484,7 +5484,7 @@ impl ClusterSystemF64 {
         let mut out = vec![ZERO; self.n];
         for c in 0..self.n_clusters {
             for k in 0..4 {
-                if self.inv_m[c].0[k] != 0.0 {
+                if self.orig_id[c * 4 + k] != usize::MAX {
                     let id = self.orig_id[c * 4 + k];
                     out[id] = Vec3::new(self.x[c].0[k], self.y[c].0[k], self.z[c].0[k]);
                 }
@@ -5498,7 +5498,7 @@ impl ClusterSystemF64 {
         let mut out = vec![ZERO; self.n];
         for c in 0..self.n_clusters {
             for k in 0..4 {
-                if self.inv_m[c].0[k] != 0.0 {
+                if self.orig_id[c * 4 + k] != usize::MAX {
                     let id = self.orig_id[c * 4 + k];
                     out[id] = Vec3::new(self.vx[c].0[k], self.vy[c].0[k], self.vz[c].0[k]);
                 }
@@ -5516,7 +5516,7 @@ impl ClusterSystemF64 {
         self.tmp_q.clear(); self.tmp_mass.clear(); self.tmp_atype.clear(); self.tmp_id.clear();
         for c in 0..self.n_clusters {
             for k in 0..4 {
-                if self.inv_m[c].0[k] != 0.0 {
+                if self.orig_id[c * 4 + k] != usize::MAX {
                     let mut x = self.x[c].0[k];
                     let mut y = self.y[c].0[k];
                     let mut z = self.z[c].0[k];
@@ -5647,7 +5647,7 @@ impl ClusterSystemF64 {
                         bq[lane] = self.tmp_q[a];
                         let m_a = self.tmp_mass[a];
                         bm[lane] = m_a;
-                        bim[lane] = 1.0 / m_a;
+                        bim[lane] = if m_a > 0.0 { 1.0 / m_a } else { 0.0 }; // A virtual site has no mass.
                         let at = self.tmp_atype[a];
                         bat[lane] = at;
                         if !water_lj || at == lj_tid {
@@ -6452,6 +6452,7 @@ impl ClusterSystemF64 {
             self.kernel_excl_tiles_no_energy();
             let _ = self.eval_bonded_and_exclusions();
         }
+        self.spread_virtual_sites();
     }
 
     pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
@@ -6607,7 +6608,51 @@ impl ClusterSystemF64 {
             pe += e_rec;
             vir += w_rec;
         }
+        self.spread_virtual_sites();
         (pe, vir)
+    }
+
+    /// The position of the atom in `slot`.
+    #[inline]
+    fn slot_pos(&self, slot: usize) -> Vec3 {
+        let (c, l) = (slot >> 2, slot & 3);
+        Vec3::new(self.x[c].0[l], self.y[c].0[l], self.z[c].0[l])
+    }
+
+    /// Calculates the positions of all virtual sites (4-site water) after SETTLE.
+    fn place_virtual_sites(&mut self) {
+        let box_len = self.params.box_len;
+        let Some(topo) = self.topology.as_ref() else { return };
+        for v in &topo.vsites {
+            let sm = self.atom_slot[v.m];
+            let r = place_virtual_site(
+                v.a,
+                self.slot_pos(sm),
+                self.slot_pos(self.atom_slot[v.o]),
+                self.slot_pos(self.atom_slot[v.h1]),
+                self.slot_pos(self.atom_slot[v.h2]),
+                box_len,
+            );
+            let (c, l) = (sm >> 2, sm & 3);
+            self.x[c].0[l] = r.x; self.y[c].0[l] = r.y; self.z[c].0[l] = r.z;
+        }
+    }
+
+    /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
+    fn spread_virtual_sites(&mut self) {
+        let Some(topo) = self.topology.as_ref() else { return };
+        for v in &topo.vsites {
+            let sm = self.atom_slot[v.m];
+            let (c, l) = (sm >> 2, sm & 3);
+            let f_m = Vec3::new(self.fx[c].0[l], self.fy[c].0[l], self.fz[c].0[l]);
+            self.fx[c].0[l] = 0.0; self.fy[c].0[l] = 0.0; self.fz[c].0[l] = 0.0;
+            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
+            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+                let slot = self.atom_slot[atom];
+                let (c, l) = (slot >> 2, slot & 3);
+                self.fx[c].0[l] += f.x; self.fy[c].0[l] += f.y; self.fz[c].0[l] += f.z;
+            }
+        }
     }
 
     pub fn kinetic_energy(&self) -> f64 {
@@ -6732,6 +6777,7 @@ impl ClusterSystemF64 {
                 self.x[c2].0[l2] = r2_n.x; self.y[c2].0[l2] = r2_n.y; self.z[c2].0[l2] = r2_n.z;
             }
         }
+        self.place_virtual_sites();
         w_dt2_sum * inv_dt * inv_dt
     }
 
@@ -7136,7 +7182,7 @@ impl ClusterSystemF64 {
         let box_len = self.params.box_len;
         let inv_dt = 1.0 / dt;
         let Some(topo) = self.topology.as_ref() else { return };
-        for t in &topo.settles[s..e] {
+        for (k, t) in topo.settles[s..e].iter().enumerate() {
             let sp = &topo.settle_params[t.param_idx];
             let so = self.atom_slot[t.o];
             let s1 = self.atom_slot[t.h1];
@@ -7153,6 +7199,12 @@ impl ClusterSystemF64 {
             let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
             for (slot, n, o) in [(so, ro_n, ro1), (s1, r1_n, r11), (s2, r2_n, r21)] {
                 out.push((slot, [n.x, n.y, n.z, (n.x - o.x) * inv_dt, (n.y - o.y) * inv_dt, (n.z - o.z) * inv_dt]));
+            }
+            // Topologies with virtual sites have one site for each SETTLE molecule, in the same sequence.
+            if let Some(v) = topo.vsites.get(s + k) {
+                let sm = self.atom_slot[v.m];
+                let r = place_virtual_site(v.a, self.slot_pos(sm), ro_n, r1_n, r2_n, box_len);
+                out.push((sm, [r.x, r.y, r.z, 0.0, 0.0, 0.0]));
             }
         }
     }
@@ -7914,6 +7966,7 @@ impl ClusterSystemF64 {
                         }
                     }
                     drop(w_reads);
+                    sim.spread_virtual_sites();
                     if has_settle {
                         for c in 0..nc {
                             let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
@@ -8177,6 +8230,79 @@ mod tests {
                 assert!(((p32[i1] - p32[io]).min_image(l).norm() - d_oh).abs() < 5.0e-6);
                 assert!(((p32[i2] - p32[io]).min_image(l).norm() - d_oh).abs() < 5.0e-6);
                 assert!(((p32[i2] - p32[i1]).min_image(l).norm() - d_hh).abs() < 5.0e-6);
+            }
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn four_site_water_matches_all_pairs_and_moves_the_site_force_to_the_atoms() {
+        use crate::topology::WaterModel;
+
+        for &model in &[WaterModel::Tip4p2005, WaterModel::Tip4pIce, WaterModel::Opc] {
+            let spec = model.spec();
+            let mut ref_sys = System::water_box(model, 6, 0.997, 300.0, 0.002, 0.75, 42).ok().unwrap();
+            for _ in 0..100 {
+                let _ = ref_sys.step_velocity_verlet();
+                ref_sys.apply_berendsen_thermostat(300.0, 0.02);
+            }
+            ref_sys.set_neighbor_list(None);
+            let (pe_ref, vir_ref) = ref_sys.compute_forces();
+            let n = ref_sys.len();
+            let l = ref_sys.params().box_len;
+            assert_eq!(n, 4 * 216);
+            assert_eq!(ref_sys.n_dof(), 6 * 216 - 3);
+
+            let mut c64 = ClusterSystemF64::from_system(&ref_sys, 0.16, 0.06);
+            let m0 = c64.metrics();
+            assert!((m0.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs(), "{}: PE", spec.name);
+            assert!((m0.virial - vir_ref).abs() < 1.0e-8 * vir_ref.abs().max(1.0), "{}: virial", spec.name);
+            let f = c64.forces_by_original_id();
+            for i in 0..n {
+                let d = (f[i] - ref_sys.forces()[i]).norm();
+                assert!(d < 1.0e-8, "{} atom {i} force diff {d}", spec.name);
+            }
+
+            // The force on each atom is the derivative of the energy when the site `M` moves with its molecule.
+            let eps = 1.0e-5;
+            for atom in 0..3usize {
+                let mut e = [0.0_f64; 2];
+                for (k, sign) in [(0usize, 1.0), (1, -1.0)] {
+                    let mut pos = ref_sys.positions().to_vec();
+                    let vel = ref_sys.velocities().to_vec();
+                    pos[atom].x += sign * eps;
+                    ref_sys.set_positions_and_velocities(pos.clone(), vel.clone());
+                    e[k] = ref_sys.compute_forces().0;
+                    pos[atom].x -= sign * eps;
+                    ref_sys.set_positions_and_velocities(pos, vel);
+                }
+                let fd = -(e[0] - e[1]) / (2.0 * eps);
+                assert!((fd - f[atom].x).abs() < 1.0e-2 * f[atom].x.abs().max(10.0), "{} atom {atom}: {fd} {}", spec.name, f[atom].x);
+            }
+            let _ = ref_sys.compute_forces();
+
+            let mut par = ClusterSystemF64::from_system(&ref_sys, 0.16, 0.06);
+            let mut m_ref = m0;
+            for _ in 0..50 {
+                m_ref = ref_sys.step_velocity_verlet();
+            }
+            let m1 = c64.run_nve(50);
+            let m2 = par.run_nve_parallel(50, 2);
+            for m in [m1, m2] {
+                assert!((m.total_energy - m_ref.total_energy).abs() < 1.0e-7 * m_ref.total_energy.abs(), "{}: E", spec.name);
+                assert!((m.pressure - m_ref.pressure).abs() < 1.0e-3 * m_ref.pressure.abs().max(100.0), "{}: P", spec.name);
+                assert!((m.total_energy - m0.total_energy).abs() < 5.0e-4 * m0.total_energy.abs(), "{}: drift", spec.name);
+            }
+            for p in [c64.positions_by_original_id(), par.positions_by_original_id()] {
+                for m in 0..(n / 4) {
+                    let (o, h1, h2, site) = (4 * m, 4 * m + 1, 4 * m + 2, 4 * m + 3);
+                    assert!(((p[h1] - p[o]).min_image(l).norm() - spec.r_oh).abs() < 1.0e-12);
+                    assert!(((p[h2] - p[h1]).min_image(l).norm() - spec.d_hh).abs() < 1.0e-12);
+                    assert!(((p[site] - p[o]).min_image(l).norm() - spec.r_om).abs() < 1.0e-12);
+                    let d1 = (p[h1] - p[site]).min_image(l).norm();
+                    let d2 = (p[h2] - p[site]).min_image(l).norm();
+                    assert!((d1 - d2).abs() < 1.0e-12);
+                }
             }
         }
     }
