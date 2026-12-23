@@ -336,7 +336,22 @@ pub struct VkPipelineShaderStageCreateInfo {
     pub stage: VkFlags,
     pub module: VkShaderModule,
     pub pName: *const c_char,
-    pub pSpecializationInfo: *const c_void,
+    pub pSpecializationInfo: *const VkSpecializationInfo,
+}
+
+#[repr(C)]
+pub struct VkSpecializationMapEntry {
+    pub constantID: u32,
+    pub offset: u32,
+    pub size: usize,
+}
+
+#[repr(C)]
+pub struct VkSpecializationInfo {
+    pub mapEntryCount: u32,
+    pub pMapEntries: *const VkSpecializationMapEntry,
+    pub dataSize: usize,
+    pub pData: *const c_void,
 }
 
 #[repr(C)]

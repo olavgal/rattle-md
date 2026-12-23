@@ -5,6 +5,17 @@
 name: rattle-md
 
 technical_nouns:
+  # Salt water
+  - ion
+  - ions
+  - salt
+  - sodium
+  - chloride
+  - NaCl
+  - diffusion
+  - coefficients
+  - viscosity
+  - Na
   # Project, language, verification, and software names
   - Rattle
   - AnTT

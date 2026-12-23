@@ -26,6 +26,7 @@ enum EngineKind {
 
 struct Config {
     water: Option<WaterModel>,
+    ion_pairs: usize,
     molecules_side: usize,
     cells: usize,
     density: f64,
@@ -74,6 +75,7 @@ impl Config {
     fn defaults() -> Config {
         Config {
             water: None,
+            ion_pairs: 0,
             molecules_side: 8,
             cells: 3,
             density: 0.8,
@@ -124,8 +126,9 @@ fn usage() {
     eprintln!("usage: md_sim [options]");
     eprintln!("  --water MODEL     Water model in GROMACS/OpenMM units (nm, ps, u, kJ/mol, K, bar):");
     eprintln!("                    rigid SETTLE: spce | spc | tip3p");
-    eprintln!("                    rigid 4-site: tip4p2005 | tip4pice | opc (engine cluster-f64)");
+    eprintln!("                    rigid 4-site: tip4p2005 | tip4pice | opc");
     eprintln!("                    flexible:     spcfw | spce-flex | tip3p-flex");
+    eprintln!("  --nacl N          N sodium and N chloride ions (Madrid-2019), only with --water tip4p2005");
     eprintln!("  --molecules-side N Water cubic lattice side (default: 8 -> 512 waters / 1536 atoms)");
     eprintln!("  --cutoff RC       Nonbonded cutoff (default: 1.0 nm for water, as GROMACS; 2.5 for reduced LJ)");
     eprintln!("  --cells N         FCC cells per side for LJ, N in 1..=32 (default: 3 -> 108 atoms)");
@@ -193,6 +196,7 @@ fn parse_args() -> Result<Config, String> {
         }
         let val = args[i + 1].as_str();
         match flag {
+            "--nacl" => cfg.ion_pairs = val.parse().map_err(|_| format!("bad --nacl: {val}"))?,
             "--water" => {
                 cfg.water = Some(
                     WaterModel::from_name(val)
@@ -304,11 +308,8 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
         if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
     }
-    if let Some(model) = cfg.water
-        && model.spec().sites() == 4
-        && matches!(cfg.engine, EngineKind::ClusterF32)
-    {
-        return Err("4-site water needs --engine cluster-f64 (or nlist, all-pairs)".to_string());
+    if cfg.ion_pairs > 0 && !matches!(cfg.water, Some(WaterModel::Tip4p2005)) {
+        return Err("--nacl needs --water tip4p2005".to_string());
     }
     if cfg.mixed && !matches!(cfg.engine, EngineKind::ClusterF32) {
         return Err("--precision mixed needs --engine cluster-f32".to_string());
@@ -557,9 +558,10 @@ fn main() {
             }
         },
         None => match cfg.water {
-            Some(model) => match System::water_box(
+            Some(model) => match System::solution_box(
                 model,
                 cfg.molecules_side,
+                cfg.ion_pairs,
                 cfg.density,
                 cfg.temperature,
                 cfg.dt,
@@ -601,11 +603,16 @@ fn main() {
         }
         if system.topology().is_none() {
             let sites = model.spec().sites();
-            if system.len() % sites != 0 {
-                eprintln!("loaded state has N={} atoms, not divisible by {sites} for {sites}-site water", system.len());
+            if system.len() < 2 * cfg.ion_pairs || (system.len() - 2 * cfg.ion_pairs) % sites != 0 {
+                eprintln!(
+                    "loaded state has N={} atoms: not correct for {sites}-site water and {} ion pairs",
+                    system.len(),
+                    cfg.ion_pairs
+                );
                 std::process::exit(1);
             }
-            let (topo, q_model) = model.build_topology(system.len() / sites, p.cutoff);
+            let n_mol = (system.len() - 2 * cfg.ion_pairs) / sites;
+            let (topo, q_model) = model.build_solution(n_mol, cfg.ion_pairs, p.cutoff);
             let q_vec = select_water_charges(q_model, loaded_charges.clone(), cfg.state_charges).unwrap_or_else(|err| {
                 eprintln!("error: {err}");
                 std::process::exit(1);
@@ -684,7 +691,7 @@ fn main() {
             topo.model_name,
             mode,
             system.len(),
-            system.len() / cfg.water.map_or(3, |w| w.spec().sites()),
+            (system.len() - 2 * cfg.ion_pairs) / cfg.water.map_or(3, |w| w.spec().sites()),
             p.box_len,
             p.cutoff,
             p.dt,
@@ -880,7 +887,8 @@ fn main() {
     }
 
     // Write step 0 metrics before NVE integration for neighbor list or all-pair engines.
-    let (pe0, vir0) = system.compute_forces();
+    let (pe0, vir_pairs) = system.compute_forces();
+    let vir0 = vir_pairs + system.constraint_virial();
     let ke0 = system.kinetic_energy();
     let t0 = system.instantaneous_temperature();
     let p0 = if system.topology().is_some() {

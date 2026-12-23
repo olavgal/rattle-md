@@ -333,7 +333,6 @@ pub record step_velocity_verlet-while : Type 0 where
   pub dt : Float
   pub inv_dt : Float
   pub box_len : Float
-  pub w_constr : Float
   pub i : ℕ
 
 pub record step_velocity_verlet-for : Type 0 where
@@ -343,7 +342,6 @@ pub record step_velocity_verlet-for : Type 0 where
   pub dt : Float
   pub inv_dt : Float
   pub box_len : Float
-  pub w_constr : Float
 
 pub record step_velocity_verlet-second_kick : Type 0 where
   pub args : unique-args
@@ -352,7 +350,6 @@ pub record step_velocity_verlet-second_kick : Type 0 where
   pub dt : Float
   pub inv_dt : Float
   pub box_len : Float
-  pub w_constr : Float
   pub potential_energy : Float
   pub virial_raw : Float
   pub j : ℕ
@@ -363,6 +360,14 @@ pub record system-impl-System-step_velocity_verlet-given {𝓁 κ} : Type (κ + 
   pub kick_drift : step_velocity_verlet-while → Type κ
   pub second_kick : step_velocity_verlet-second_kick → Type κ
   pub settle_vel : step_velocity_verlet-for → Type κ
+
+-- `System::constraint_virial(&self) -> f64`
+pub record constraint_virial-rigid_virial : Type 0 where
+  pub self : RefValue System
+  pub w : Float
+
+pub record system-impl-System-constraint_virial-given {𝓁 κ} : Type (κ + 1) where
+  pub rigid_virial : constraint_virial-rigid_virial → Type κ
 
 -- `System::apply_berendsen_thermostat(&mut self, target_temp: f64, tau: f64)` is a `#[total]`
 -- function.

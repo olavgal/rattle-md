@@ -11,7 +11,7 @@
 //!     systems.
 
 use crate::vulkan_sys::*;
-use md::{PmeParams, StepMetrics, System, Vec3};
+use md::{PmeParams, SettleParams, StepMetrics, System, Vec3, rigid_water_constraint_virial};
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::ffi::{CStr, CString, c_void};
@@ -44,7 +44,7 @@ fn lanes_log2(n_items: usize) -> u32 {
 }
 
 /// The number of buffers and of the values in `list_state` (see `list_state.comp`).
-const N_BUFS: usize = 18;
+const N_BUFS: usize = 19;
 const LIST_PASSES: usize = 6;
 const LIST_STATE_LEN: usize = 40;
 
@@ -149,7 +149,7 @@ struct PcCellScatter {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcWaterPack {
-    n_mol: u32,
+    n_items: u32,
     mode: u32,
     box_len: f32,
     inv_box_len: f32,
@@ -187,8 +187,8 @@ struct PcListState {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcWaterNb {
-    n_mol: u32,
-    n_mol_pad: u32,
+    n_items: u32,
+    n_items_pad: u32,
     flags: u32,
     box_len: f32,
     inv_box_len: f32,
@@ -206,6 +206,7 @@ struct PcWaterNb {
     alpha2_div16: f32,
     alpha3: f32,
     lanes_log2: u32,
+    coul_ke: f32,
 }
 
 #[repr(C)]
@@ -335,7 +336,7 @@ pub struct GpuProfile {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcSettle {
-    n_mol: u32,
+    n_items: u32,
     mode: u32,
     compute_vir: u32,
     dt: f32,
@@ -398,6 +399,10 @@ pub struct VulkanMdSystem {
     n_atoms: usize,
     n_pad: usize,
     n_mol: usize,
+    // The number of sites in each molecule: 4 with the virtual site `M`, 3 for other water, and 1 without molecules.
+    sites: usize,
+    // The weight of the virtual site: `M = O + vsite_a (d1 + d2)`.
+    vsite_a: f32,
     n_items: usize,
     n_items_pad: usize,
     use_water_mol: bool,
@@ -473,6 +478,8 @@ pub struct VulkanMdSystem {
     masses: Vec<f64>,
     kb_thermo: f64,
     pressure_scale: f64,
+    // The parameters of the rigid molecules, for the constraint virial.
+    rigid: Option<SettleParams>,
     n_dof: usize,
 
     // The timestamp properties of the device and the queue, and the optional GPU profile.
@@ -533,7 +540,7 @@ impl VulkanMdSystem {
         ) = if let Some(t) = topo {
             let rigid = t.has_settle();
             let flex = !t.bonds.is_empty();
-            let wlj = t.single_lj_type.is_some();
+            let wlj = t.main_lj_type.is_some();
             let nm = if rigid {
                 t.settles.len()
             } else if flex {
@@ -576,7 +583,7 @@ impl VulkanMdSystem {
         };
 
         let (c6, c12, e6, e12, vshift) = if let Some(t) = topo {
-            let tid = t.single_lj_type.unwrap_or(0) as usize;
+            let tid = t.main_lj_type.unwrap_or(0) as usize;
             let nt = t.atom_types.len();
             let idx = tid * nt + tid;
             (
@@ -623,19 +630,45 @@ impl VulkanMdSystem {
         };
 
         let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
+        // The SETTLE molecules and the virtual sites have the same sequence. All sites have the same weight.
+        let vsite = topo.and_then(|t| t.vsites.first());
+        let sites = if vsite.is_some() {
+            4
+        } else if is_water {
+            3
+        } else {
+            1
+        };
+        let vsite_a = vsite.map_or(0.0, |v| v.a as f32);
+        if vsite.is_some() && !use_water_mol {
+            return Err("4-site water on the GPU needs PME".to_string());
+        }
+        // The ions come after the molecules. The list has one item for each molecule and one for each ion.
+        let n_ions = if is_water { n_atoms - sites * n_mol } else { 0 };
+        if n_ions > 0 && !(use_water_mol && is_rigid && topo.unwrap().main_lj_type == Some(0)) {
+            return Err("ions on the GPU need rigid water and PME".to_string());
+        }
         let (q_o, q_h) = if use_water_mol {
             // The water kernel uses one oxygen charge and one hydrogen charge for all molecules.
             // A system with other charges gives an error, not incorrect forces.
             let q = sys.charges();
-            if let Some(i) = (0..q.len()).find(|&i| q[i] != q[if i % 3 == 0 { 0 } else { 1 }]) {
+            let same = |i: usize| if i % sites == 2 { 1 } else { i % sites };
+            if let Some(i) = (0..sites * n_mol).find(|&i| q[i] != q[same(i)]) {
                 return Err(format!(
                     "the GPU water kernel needs the same charges in all molecules: atom {i} has {} e, atom {} has {} e",
                     q[i],
-                    if i % 3 == 0 { 0 } else { 1 },
-                    q[if i % 3 == 0 { 0 } else { 1 }]
+                    same(i),
+                    q[same(i)]
                 ));
             }
-            (q[0] as f32, q[1] as f32)
+            if sites == 4 && q[0] != 0.0 {
+                return Err(
+                    "the GPU kernel for 4-site water needs an oxygen atom without charge"
+                        .to_string(),
+                );
+            }
+            // With 4 sites, the negative charge is on `M`.
+            (q[if sites == 4 { 3 } else { 0 }] as f32, q[1] as f32)
         } else {
             (0.0, 0.0)
         };
@@ -645,7 +678,11 @@ impl VulkanMdSystem {
         let pme_ev_count = pme_kh * pme_gy;
 
         // Calculate dimensions of the cell grid and the Verlet neighbor list (by molecule for 3-site water; if not, by atom).
-        let n_items = if use_water_mol { n_mol } else { n_atoms };
+        let n_items = if use_water_mol {
+            n_mol + n_ions
+        } else {
+            n_atoms
+        };
         let n_items_pad = ((n_items + 127) / 128) * 128;
         // The list center is between the oxygen atom and the point between the hydrogen atoms. With the oxygen atom as
         // the center, the list distance is larger. The point between the hydrogen atoms moves faster when the molecule turns.
@@ -663,6 +700,12 @@ impl VulkanMdSystem {
         };
         let r_center = cutoff + 2.0 * site_max;
         let r_list = (r_center + skin).min(0.49 * box_len);
+        if r_list <= r_center {
+            return Err(format!(
+                "the box ({box_len:.3} nm or sigma) is too small: the pair list needs an edge of more than {:.3}",
+                r_center / 0.49
+            ));
+        }
         // With thin cells, `nlist_build.comp` examines a smaller volume. Water: 2 cells along X and Y have the list distance.
         // Atoms: 1 cell, because the pair forces are faster if adjacent items are near each other in all directions.
         // `cell_prefix.comp` can use 65,536 cells or less.
@@ -982,6 +1025,7 @@ impl VulkanMdSystem {
                 k_half3 * 8,                     // 15: `pme_g_table` (half of Z-axis).
                 LIST_STATE_LEN * 4, // 16: `list_state` and the number of groups for the list passes.
                 n_items_pad * 16,   // 17: `list_ref`: the list center and the buffer of each item.
+                1024,               // 18: `lj_table`: 8 x 8 atom types.
             ];
             let use_staging = is_discrete || std::env::var("RATTLE_GPU_FORCE_STAGING").is_ok();
             let mut bufs = Vec::with_capacity(N_BUFS);
@@ -1011,13 +1055,26 @@ impl VulkanMdSystem {
                     let p = positions[i];
                     init_pos_q[i] = [p.x as f32, p.y as f32, p.z as f32, charges[i] as f32];
                     let v = velocities[i];
-                    init_vel_im[i] = [v.x as f32, v.y as f32, v.z as f32, (1.0 / masses[i]) as f32];
+                    init_vel_im[i] = [
+                        v.x as f32,
+                        v.y as f32,
+                        v.z as f32,
+                        if masses[i] > 0.0 {
+                            (1.0 / masses[i]) as f32
+                        } else {
+                            0.0
+                        },
+                    ];
                     let at = if let Some(t) = topo {
                         t.atom_type_of[i] as u32
                     } else {
                         0u32
                     };
-                    let mol = if is_water { (i / 3) as u32 } else { i as u32 };
+                    let mol = if is_water && i < sites * n_mol {
+                        (i / sites) as u32
+                    } else {
+                        i as u32
+                    };
                     init_meta[i] = [at, mol, (masses[i] as f32).to_bits(), 0];
                 }
             }
@@ -1143,6 +1200,31 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
+            // The values of `constant_id` 0 to 4 in the shaders. Vulkan ignores a value that a shader does not use.
+            let m_on_line = if use_water_mol {
+                vsite_a / center_w as f32
+            } else {
+                0.0
+            };
+            let n_water = if use_water_mol { n_mol as u32 } else { 0 };
+            let spec_data = [
+                sites as u32,
+                vsite_a.to_bits(),
+                m_on_line.to_bits(),
+                n_water,
+                n_ions as u32,
+            ];
+            let spec_map = [0u32, 1, 2, 3, 4].map(|c| VkSpecializationMapEntry {
+                constantID: c,
+                offset: 4 * c,
+                size: 4,
+            });
+            let spec_info = VkSpecializationInfo {
+                mapEntryCount: 5,
+                pMapEntries: spec_map.as_ptr(),
+                dataSize: 20,
+                pData: spec_data.as_ptr() as *const c_void,
+            };
             let load_pipe = |name: &str, pc_size: u32| -> Result<ComputePipe, String> {
                 let path = spv_dir.join(format!("{name}.spv"));
                 let bytes = std::fs::read(&path)
@@ -1198,7 +1280,7 @@ impl VulkanMdSystem {
                         stage: VK_SHADER_STAGE_COMPUTE_BIT,
                         module,
                         pName: entry_main.as_ptr(),
-                        pSpecializationInfo: ptr::null(),
+                        pSpecializationInfo: &spec_info,
                     },
                     layout,
                     basePipelineHandle: 0,
@@ -1314,6 +1396,8 @@ impl VulkanMdSystem {
                 n_atoms,
                 n_pad,
                 n_mol,
+                sites,
+                vsite_a,
                 n_items,
                 n_items_pad,
                 use_water_mol,
@@ -1372,6 +1456,7 @@ impl VulkanMdSystem {
                 masses,
                 kb_thermo,
                 pressure_scale,
+                rigid: topo.filter(|t| t.has_settle()).map(|t| t.settle_params[0]),
                 n_dof,
                 timestamp_period_ns,
                 timestamp_valid_bits,
@@ -1384,6 +1469,23 @@ impl VulkanMdSystem {
             gpu.upload_buf(0, &init_pos_q)?;
             gpu.upload_buf(1, &init_vel_im)?;
             gpu.upload_buf(4, &init_meta)?;
+            if let Some(t) = topo.filter(|_| n_ions > 0) {
+                // The LJ values of each pair of atom types, for the pairs with an ion.
+                let nt = t.n_types();
+                let mut table = [[0.0_f32; 4]; 64];
+                for i in 0..nt {
+                    for j in 0..nt {
+                        let k = i * nt + j;
+                        table[8 * i + j] = [
+                            t.c6_tab[k] as f32,
+                            t.c12_tab[k] as f32,
+                            t.vshift_tab[k] as f32,
+                            0.0,
+                        ];
+                    }
+                }
+                gpu.upload_buf(18, &table)?;
+            }
             if pme_opt.is_some() {
                 gpu.upload_buf(15, &init_gtab)?;
             }
@@ -1696,7 +1798,11 @@ impl VulkanMdSystem {
     /// pass of PME, and most of these passes do not add a barrier.
     unsafe fn list_pass(&self, always: bool) {
         let wg_items = ((self.n_items + 127) / 128) as u32;
-        let stride = if self.use_water_mol { 3u32 } else { 1u32 };
+        let stride = if self.use_water_mol {
+            self.sites as u32
+        } else {
+            1u32
+        };
         let l = self.box_len as f32;
         let inv_l = (1.0 / self.box_len) as f32;
         let go = |arg: usize| if always { None } else { Some(arg) };
@@ -1764,7 +1870,7 @@ impl VulkanMdSystem {
                         self.dispatch_list(
                             &self.p_water_pack,
                             &PcWaterPack {
-                                n_mol: self.n_mol as u32,
+                                n_items: self.n_items as u32,
                                 mode: 0,
                                 box_len: l,
                                 inv_box_len: inv_l,
@@ -1867,7 +1973,7 @@ impl VulkanMdSystem {
                     self.dispatch(
                         &self.p_water_pack,
                         &PcWaterPack {
-                            n_mol: self.n_mol as u32,
+                            n_items: self.n_items as u32,
                             mode: 1,
                             box_len: l,
                             inv_box_len: inv_l,
@@ -1875,7 +1981,7 @@ impl VulkanMdSystem {
                             steps_check: self.steps_check(),
                             move_max: self.move_max as f32,
                         },
-                        wg_mol,
+                        self.n_items.div_ceil(128) as u32,
                     );
                 } else {
                     self.dispatch(
@@ -1956,12 +2062,12 @@ impl VulkanMdSystem {
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
                 let r_center = self.r_center as f32;
-                let wg_water_nb = self.n_mol.div_ceil(128 >> self.lanes_log2) as u32;
+                let wg_water_nb = self.n_items.div_ceil(128 >> self.lanes_log2) as u32;
                 self.dispatch(
                     &self.p_water_nb,
                     &PcWaterNb {
-                        n_mol: self.n_mol as u32,
-                        n_mol_pad: self.n_items_pad as u32,
+                        n_items: self.n_items as u32,
+                        n_items_pad: self.n_items_pad as u32,
                         flags,
                         box_len: l,
                         inv_box_len: inv_l,
@@ -1979,6 +2085,7 @@ impl VulkanMdSystem {
                         alpha2_div16: a2_16,
                         alpha3: a3,
                         lanes_log2: self.lanes_log2,
+                        coul_ke,
                     },
                     wg_water_nb,
                 );
@@ -2175,7 +2282,7 @@ impl VulkanMdSystem {
         let d = 2.0 * inv_mh;
         let det = a * (a * d - c * c) + b * (c * c - b * d) + c * (b * c - a * c);
         PcSettle {
-            n_mol: self.n_mol as u32,
+            n_items: self.n_items as u32,
             mode,
             compute_vir: compute_vir as u32,
             dt: dt_f32,
@@ -2343,9 +2450,7 @@ impl VulkanMdSystem {
         let vel_im = self
             .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
             .expect("download vel_im");
-        let force_pe = self
-            .download_buf::<[f32; 4]>(2, 0, self.n_atoms)
-            .expect("download force_pe");
+        let force_pe = self.download_forces();
         let old_vir = self
             .download_buf::<[f32; 4]>(3, 0, self.n_atoms)
             .expect("download old_vir");
@@ -2370,6 +2475,20 @@ impl VulkanMdSystem {
             for wg in 0..cnt {
                 pe += fft_ev[wg][0] as f64;
                 vir += fft_ev[wg][1] as f64;
+            }
+        }
+        if let Some(sp) = self.rigid.as_ref() {
+            let pos = self
+                .download_buf::<[f32; 4]>(0, 0, self.n_atoms)
+                .expect("download pos_q");
+            let at = |a: &[[f32; 4]], i: usize| {
+                [0, 1, 2]
+                    .map(|k| Vec3::new(a[i + k][0] as f64, a[i + k][1] as f64, a[i + k][2] as f64))
+            };
+            for m in 0..self.n_mol {
+                let i = self.sites * m;
+                let (r, v, f) = (at(&pos, i), at(&vel_im, i), at(&force_pe, i));
+                vir += rigid_water_constraint_virial(sp, r, v, f, self.box_len);
             }
         }
         let ke = 0.5 * ke2;
@@ -2491,11 +2610,28 @@ impl VulkanMdSystem {
             .collect()
     }
 
-    pub fn forces(&self) -> Vec<Vec3> {
-        let fp = self
+    /// The forces and energies of the atoms. For 4-site water, the force on each virtual site goes to its three atoms.
+    fn download_forces(&self) -> Vec<[f32; 4]> {
+        let mut f = self
             .download_buf::<[f32; 4]>(2, 0, self.n_atoms)
             .expect("download force_pe");
-        fp.iter()
+        if self.sites == 4 {
+            let a = self.vsite_a;
+            for m in f[..4 * self.n_mol].chunks_exact_mut(4) {
+                for d in 0..3 {
+                    let fm = std::mem::take(&mut m[3][d]);
+                    m[0][d] += (1.0 - 2.0 * a) * fm;
+                    m[1][d] += a * fm;
+                    m[2][d] += a * fm;
+                }
+            }
+        }
+        f
+    }
+
+    pub fn forces(&self) -> Vec<Vec3> {
+        self.download_forces()
+            .iter()
             .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
             .collect()
     }
@@ -2506,7 +2642,7 @@ impl VulkanMdSystem {
             return Ok(self.read_metrics());
         }
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
-        let wg_mol = ((self.n_mol + 127) / 128) as u32;
+        let wg_items = self.n_items.div_ceil(128) as u32;
         let dt_f32 = self.dt as f32;
         let hdt_f32 = 0.5 * dt_f32;
 
@@ -2539,7 +2675,7 @@ impl VulkanMdSystem {
                         self.dispatch(
                             &self.p_settle,
                             &self.settle_pc(if is_first { 0 } else { 2 }, is_last, dt_f32),
-                            wg_mol,
+                            wg_items,
                         );
                         self.mark(if is_first {
                             "kick, drift, SETTLE positions"
@@ -2557,7 +2693,7 @@ impl VulkanMdSystem {
                             self.dispatch(
                                 &self.p_settle,
                                 &self.settle_pc(1, is_last, dt_f32),
-                                wg_mol,
+                                wg_items,
                             );
                             self.mark("SETTLE velocities");
                             self.barrier_compute();

@@ -2,13 +2,23 @@
 #extension GL_ARB_gpu_shader_fp64 : enable
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// Values from the host, for all pipelines: `SITES` is the number of sites in each molecule.
+// `VSITE_A` gives the position of the virtual site of 4-site water: `M = O + VSITE_A (d1 + d2)`.
+layout(constant_id = 0) const uint SITES = 3u;
+layout(constant_id = 1) const float VSITE_A = 0.0;
+// The items of the pair list are the `N_WATER` water molecules, then the `N_IONS` ions. An ion has one site.
+layout(constant_id = 3) const uint N_WATER = 0u;
+layout(constant_id = 4) const uint N_IONS = 0u;
+bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
+uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
+
 layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
 layout(std430, set = 0, binding = 2) readonly buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 
 layout(push_constant) uniform PC {
-    uint n_mol;
+    uint n_items;
     // Mode `0`: half-step velocity integration, drift and SETTLE positions.
     // Mode `1`: half-step velocity integration and SETTLE velocities.
     // Mode `2`: Mode `1` of the step before, then Mode `0`. One pass does the two parts, because the result for a molecule is not related to the other molecules.
@@ -40,6 +50,17 @@ dvec3 min_image_d(dvec3 d, double L) {
     return d;
 }
 
+// 4-site water: moves the PME force on the virtual site `M` to the three atoms.
+void add_site_force(uint io, inout dvec3 f0, inout dvec3 f1, inout dvec3 f2) {
+    if (SITES == 4u) {
+        dvec3 fm = dvec3(force_pe[io + 3u].xyz);
+        double w = double(VSITE_A);
+        f0 += (1.0 - 2.0 * w) * fm;
+        f1 += w * fm;
+        f2 += w * fm;
+    }
+}
+
 // Half-step velocity integration with analytical RATTLE and SETTLE velocity constraints, then the wrap into the box.
 // The `f32` velocities and positions go into `v[]` and `r[]`. The function writes them to memory only when `store` has the value `true`.
 void settle_velocities(uint io, bool store, inout vec3 v[3], inout vec3 r[3]) {
@@ -51,9 +72,13 @@ void settle_velocities(uint io, bool store, inout vec3 v[3], inout vec3 r[3]) {
     double inv_mo = pc.inv_mo;
     double inv_mh = pc.inv_mh;
 
-    dvec3 vo = dvec3(v[0]) + dvec3(force_pe[io].xyz) * (hdt * inv_mo);
-    dvec3 v1 = dvec3(v[1]) + dvec3(force_pe[i1].xyz) * (hdt * inv_mh);
-    dvec3 v2 = dvec3(v[2]) + dvec3(force_pe[i2].xyz) * (hdt * inv_mh);
+    dvec3 f0 = dvec3(force_pe[io].xyz);
+    dvec3 f1 = dvec3(force_pe[i1].xyz);
+    dvec3 f2 = dvec3(force_pe[i2].xyz);
+    add_site_force(io, f0, f1, f2);
+    dvec3 vo = dvec3(v[0]) + f0 * (hdt * inv_mo);
+    dvec3 v1 = dvec3(v[1]) + f1 * (hdt * inv_mh);
+    dvec3 v2 = dvec3(v[2]) + f2 * (hdt * inv_mh);
 
     dvec3 ro = dvec3(r[0]);
     dvec3 r1 = dvec3(r[1]);
@@ -114,10 +139,7 @@ void settle_velocities(uint io, bool store, inout vec3 v[3], inout vec3 r[3]) {
             pos_q[io].xyz = r[0];
             pos_q[i1].xyz = r[1];
             pos_q[i2].xyz = r[2];
-        }
-        if (pc.compute_vir != 0u) {
-            double w_dt = -(pc.d_oh * (ft0 + ft1) + pc.d_hh * ft2);
-            old_pos_vir[io].w += float(w_dt * pc.inv_dt);
+            if (SITES == 4u) pos_q[io + 3u].xyz -= vec3(wsh);
         }
     }
 }
@@ -137,11 +159,16 @@ void settle_positions(uint io, vec3 v[3], vec3 r[3]) {
     // SETTLE must use the same time step as the drift of the `f32` positions.
     float dt_f = pc.dt;
     float kick_dt = 0.5 * dt_f;
+    vec3 fk[3];
+    for (uint k = 0u; k < 3u; k++) {
+        fk[k] = force_pe[io + k].xyz;
+        if (SITES == 4u) fk[k] += ((k == 0u) ? 1.0 - 2.0 * VSITE_A : VSITE_A) * force_pe[io + 3u].xyz;
+    }
     vec3 vn[3];
     vec3 rn[3];
     for (uint k = 0u; k < 3u; k++) {
         float hk = kick_dt * vel_im[io + k].w;
-        vn[k] = v[k] + force_pe[io + k].xyz * hk;
+        vn[k] = v[k] + fk[k] * hk;
         rn[k] = r[k] + vn[k] * dt_f;
     }
 
@@ -235,25 +262,42 @@ void settle_positions(uint io, vec3 v[3], vec3 r[3]) {
     pos_q[io].xyz = vec3(ron);
     pos_q[i1].xyz = vec3(r1nu + sh1);
     pos_q[i2].xyz = vec3(r2nu + sh2);
+    if (SITES == 4u) {
+        // The PME passes read this position.
+        pos_q[io + 3u].xyz = vec3(ron + double(VSITE_A) * ((r1nu - ron) + (r2nu - ron)));
+    }
 
     if (pc.compute_vir != 0u) {
-        dvec3 com0 = (m_o * ro0 + m_h * ((ro0 + d10) + (ro0 + d20))) * pc.inv_mtot;
-        dvec3 o0 = ro0 - com0;
-        dvec3 h10 = o0 + d10;
-        dvec3 h20 = o0 + d20;
-        double w_dt2 = m_o * dot(o0, dro) + m_h * (dot(h10, dr1) + dot(h20, dr2));
-        // This pass is the first pass of the step that writes the virial. Thus it writes the value, and does not add.
-        old_pos_vir[io].w = float(w_dt2 * inv_dt * inv_dt);
+        // This pass is the first pass of the step. The subsequent passes add to the virial. The host adds the constraint virial.
+        old_pos_vir[io].w = 0.0;
         old_pos_vir[i1].w = 0.0;
         old_pos_vir[i2].w = 0.0;
     }
 }
 
+// The same modes for an ion, which has no constraints.
+void move_ion(uint i) {
+    float kick = (pc.mode == 2u) ? pc.dt : 0.5 * pc.dt;
+    vec3 v = vel_im[i].xyz + force_pe[i].xyz * (kick * vel_im[i].w);
+    vel_im[i].xyz = v;
+    if (pc.mode != 1u) {
+        float l = float(pc.box_len);
+        vec3 p = pos_q[i].xyz;
+        p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, vec3(l))));
+        pos_q[i].xyz = p + v * pc.dt;
+        if (pc.compute_vir != 0u) old_pos_vir[i].w = 0.0;
+    }
+}
+
 void main() {
     uint m = gl_GlobalInvocationID.x;
-    if (m >= pc.n_mol) return;
+    if (m >= pc.n_items) return;
 
-    uint io = 3u * m;
+    uint io = first_atom(m);
+    if (is_ion(m)) {
+        move_ion(io);
+        return;
+    }
     vec3 v[3];
     vec3 r[3];
     for (uint k = 0u; k < 3u; k++) {

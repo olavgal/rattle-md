@@ -1,6 +1,11 @@
 #version 450
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// Values from the host, for all pipelines: `SITES` is the number of sites in each molecule.
+// `VSITE_A` gives the position of the virtual site of 4-site water: `M = O + VSITE_A (d1 + d2)`.
+layout(constant_id = 0) const uint SITES = 3u;
+layout(constant_id = 1) const float VSITE_A = 0.0;
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 2) buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
@@ -50,7 +55,7 @@ void main() {
     uint m = gl_GlobalInvocationID.x;
     if (m >= pc.n_mol) return;
 
-    uint io = 3u * m;
+    uint io = SITES * m;
     uint i1 = io + 1u;
     uint i2 = io + 2u;
 
@@ -119,32 +124,49 @@ void main() {
     }
 
     if (has_coul) {
-        // PME intramolecular exclusions for `(O, H1)`, `(O, H2)`, and `(H1, H2)`.
-        // Pair `(H1, O)` with `dr = d1 = r_h1 - r_o`.
+        // PME intramolecular exclusions for the 3 pairs of sites with a charge.
+        // The site with the negative charge is `N`: the oxygen atom, or the virtual site `M` of 4-site water.
+        vec3 dn = vec3(0.0); // `N - O`.
+        float qn = po.w;
+        if (SITES == 4u) {
+            dn = VSITE_A * (d1 + d2);
+            qn = pos_q[io + 3u].w;
+        }
+        vec3 fn = vec3(0.0);
+        // Pair `(H1, N)`.
         {
-            float r2 = dot(d1, d1);
+            vec3 dr = d1 - dn;
+            float r2 = dot(dr, dr);
             float v = min(r2 * pc.alpha2_div16, 1.0);
-            float qq = pc.coul_ke * po.w * p1.w;
+            float qq = pc.coul_ke * qn * p1.w;
             float fs = -qq * pc.alpha3 * ewald_fcorr(v);
-            f1 += d1 * fs;
-            fo -= d1 * fs;
+            f1 += dr * fs;
+            fn -= dr * fs;
             if (calc_e) {
                 pe -= qq * pc.alpha * ewald_ecorr(v);
                 vir += fs * r2;
             }
         }
-        // Pair `(H2, O)` with `dr = d2 = r_h2 - r_o`.
+        // Pair `(H2, N)`.
         {
-            float r2 = dot(d2, d2);
+            vec3 dr = d2 - dn;
+            float r2 = dot(dr, dr);
             float v = min(r2 * pc.alpha2_div16, 1.0);
-            float qq = pc.coul_ke * po.w * p2.w;
+            float qq = pc.coul_ke * qn * p2.w;
             float fs = -qq * pc.alpha3 * ewald_fcorr(v);
-            f2 += d2 * fs;
-            fo -= d2 * fs;
+            f2 += dr * fs;
+            fn -= dr * fs;
             if (calc_e) {
                 pe -= qq * pc.alpha * ewald_ecorr(v);
                 vir += fs * r2;
             }
+        }
+        if (SITES == 4u) {
+            fo += (1.0 - 2.0 * VSITE_A) * fn;
+            f1 += VSITE_A * fn;
+            f2 += VSITE_A * fn;
+        } else {
+            fo += fn;
         }
         // Pair `(H1, H2)` with `dr = d12 = r_h1 - r_h2`.
         {

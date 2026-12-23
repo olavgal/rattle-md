@@ -1400,9 +1400,9 @@ SPC/Fw, start state e1, 100 ps each, differences to LAMMPS double (⟨T⟩ = 298
 
 ### Water with 4 sites (TIP4P/2005, TIP4P/Ice, OPC)
 
-`cluster-f64` and the scalar engines simulate rigid water with 4 sites. The site `M` has a charge and no mass. After SETTLE, the engine calculates the position of `M` from the positions of O, H1 and H2. After the force calculation, it moves the force on `M` to these three atoms. `cluster-f32` and the GPU code do not have these models.
+All engines of rattle simulate rigid water with 4 sites. The site `M` has a charge and no mass. After SETTLE, the engine calculates the position of `M` from the positions of O, H1 and H2. After the force calculation, it moves the force on `M` to these three atoms.
 
-Differences to GROMACS double (analytical Ewald kernel, `md-vv`, 2 fs, the same start state, 1000 molecules, r_c = 0.9 nm, PME 32³):
+Differences between `cluster-f64` and GROMACS double (analytical Ewald kernel, `md-vv`, 2 fs, the same start state, 1000 molecules, r_c = 0.9 nm, PME 32³):
 
 <div align="center">
 
@@ -1415,7 +1415,20 @@ Differences to GROMACS double (analytical Ewald kernel, `md-vv`, 2 fs, the same 
 
 </div>
 
-Drift of TIP4P/2005: 1 × 1 ns NVE at 2 fs, mean temperature 312.5 K, 1000 molecules, 4 threads. The slope is −1.2e-7 ± 2.4e-7 kJ/mol/ps per atom (the 3000 atoms with mass). D is 4.2e-4 (kJ/mol)²/ps.
+The GPU forces at step 0 differ from the `f64` forces by 3.9e-6 to 4.8e-6 (relative rms, 3 models, RTX 5070 and Arc 140V).
+
+Drift of TIP4P/2005: NVE at 2 fs, mean temperature 313 K, 1000 molecules. The unit is 1e-7 kJ/mol/ps per atom with mass. The error is the larger of the scatter of the runs and the random walk of the energy.
+
+<div align="center">
+
+| Engine | Length | Slope |
+|---|---|---|
+| cluster-f64 | 1 × 1 ns | −1.2 ± 2.4 |
+| cluster-f32 | 3 × 2 ns | +2.2 ± 1.9 |
+| cluster-f32, `--precision mixed` | 3 × 2 ns | +0.6 ± 1.2 |
+| md_gpu (RTX 5070) | 3 × 2 ns | 0.0 ± 1.8 |
+
+</div>
 
 Time per step in ms, best of 3, Core Ultra 7 258V, 1000 molecules, 300 steps:
 
@@ -1430,9 +1443,35 @@ Time per step in ms, best of 3, Core Ultra 7 258V, 1000 molecules, 300 steps:
 
 </div>
 
-The constraint virial of rigid molecules has an exact value for each state: −Σ [2 K_rot + Σ (r_a − R) · f_a]. `cluster-f64` calculates the pressure from this value, also at step 0. The unit tests compare the total virial with the derivative of the energy with respect to the box. The relative difference is 5e-6 or less for SPC/E and TIP4P/2005.
+TIP4P/2005 in `f32`, on the same CPU (µs per step, best of 3). "Fixed" is a pair list with a fixed buffer. "Default" is the automatic buffer of GROMACS.
 
-The code before used the SETTLE displacements of the last step. The other engines of rattle continue to use them. This gives an error from the time step. The table gives the pressure with the SETTLE virial minus the exact pressure (60 states, 1.2 ps):
+<div align="center">
+
+| Threads | rattle cluster-f32 | rattle `mixed` | GROMACS mixed, fixed | GROMACS mixed, default |
+|---|---|---|---|---|
+| 1 | 2032 | 2060 | 2194 | **1648** |
+| 4 | 700 | 763 | 867 | **687** |
+
+</div>
+
+TIP4P/2005 on the RTX 5070 with a Core Ultra 9 285 (µs per step, best of 3, `-nb gpu -pme gpu`):
+
+<div align="center">
+
+| Molecules | rattle md_gpu | GROMACS `md`, 1 thread | GROMACS `md`, 4 threads | GROMACS `md-vv`, 1 thread |
+|---|---|---|---|---|
+| 1000 | **67.6** | 103.2 | 106.0 | 172.5 |
+| 8000 | **210.8** | 444.7 | 327.5 | 814.6 |
+
+</div>
+
+GROMACS cannot use `-update gpu` with virtual sites. Thus it moves the atoms on the CPU, and each step copies data between the CPU and the GPU.
+
+The constraint virial of rigid molecules has an exact value for each state: −Σ [2 K_rot + Σ (r_a − R) · f_a]. All engines of rattle calculate the pressure from this value, also at step 0. The unit tests compare the total virial with the derivative of the energy with respect to the box. The relative difference is 5e-6 or less for SPC/E and TIP4P/2005.
+
+One SPC/E state after 1 step at 2 fs, in all engines: −88.75 bar (CPU) and −88.79 bar (Vulkan).
+
+The code before used the SETTLE displacements of the last step. This gives an error from the time step. The table gives the pressure with the SETTLE virial minus the exact pressure (60 states, 1.2 ps):
 
 <div align="center">
 
@@ -1446,6 +1485,80 @@ The code before used the SETTLE displacements of the last step. The other engine
 </div>
 
 The difference decreases approximately with the square of the time step. The 3-site and 4-site models have the same error. In a comparison of 5 states for each of 2 models, the pressure of GROMACS was also less than the exact value.
+
+### Salt water (Madrid-2019 NaCl and TIP4P/2005)
+
+`--water tip4p2005 --nacl N` adds `N` pairs of Na⁺ and Cl⁻ ions to TIP4P/2005 water. The ions have the Madrid-2019 parameters: charges of ±0.85 e, and a table of σ and ε for each pair of atom types. The solution has 45 pairs of ions and 1241 water molecules (2.01 mol/kg, 5054 sites, 1.072 g/cm³), r_c = 0.9 nm and PME 36³.
+
+The first check is one state at step 0. The reference for `cluster-f64` is GROMACS double. The reference for the GPU is `f64` code.
+
+- `cluster-f64`: forces, relative rms 1.1e-10 with the analytic Ewald kernel of GROMACS (1.1e-6 with its table). The potential energy differs by 2e-5 kJ/mol.
+- `md_gpu`: forces, relative rms 3.5e-6. The potential energy differs by 0.006 kJ/mol of −85 046.
+
+Time per step in µs, best of 3, Core Ultra 9 285 and RTX 5070. "Fixed" is a pair list with a fixed buffer. "Default" is the automatic buffer of GROMACS.
+
+<div align="center">
+
+| Threads | rattle cluster-f32 | rattle `mixed` | rattle cluster-f64 | GROMACS mixed, fixed | GROMACS mixed, default |
+|---|---|---|---|---|---|
+| 1 | 2216 | 2260 | 4191 | 2292 | **1716** |
+| 4 | 778 | 794 | 1357 | 878 | **714** |
+
+</div>
+
+<div align="center">
+
+| Sites | rattle md_gpu | GROMACS `md`, GPU | GROMACS `md-vv`, GPU |
+|---|---|---|---|
+| 5054 | **84.5** | 116.7 | 205.9 |
+| 40 432 | **381** | 565 | 1026 |
+
+</div>
+
+GROMACS with its default buffer is the fastest on the CPU: 1.29× on 1 thread and 1.09× on 4 threads. On the GPU, rattle is 1.38× and 1.48× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
+
+Drift: NVE at 2 fs, mean temperature 295 to 300 K, slope in 1e-7 kJ/mol/ps per atom with mass. The error is the larger of the scatter of the runs and the random walk of the energy.
+
+<div align="center">
+
+| Engine | Length | Slope |
+|---|---|---|
+| cluster-f32 | 1 × 2 ns | +1.1 ± 1.6 |
+| cluster-f32, `--precision mixed` | 1 × 2 ns | +0.3 ± 1.4 |
+| cluster-f64 | 1 × 2 ns | −0.06 (no random walk) |
+| md_gpu | 3 × 3 ns | −2.5 ± 1.8 |
+
+</div>
+
+#### Density, diffusion and viscosity
+
+`md_gpu` on the RTX 5070, NVE at 2 fs. There are 3 × 4 ns for the small box and 3 × 2 ns for a box with 8 times more molecules. `tools/transport.py` calculates the values at 298.15 K. D∞ comes from a linear fit of D against 1/L (two boxes), and its slope gives the viscosity (Yeh and Hummer).
+
+<div align="center">
+
+| 2 mol/kg NaCl | rattle, small box | rattle, large box | rattle, D∞ | Published, Madrid-2019 |
+|---|---|---|---|---|
+| D of water (1e-9 m²/s) | 1.598 | 1.672 | 1.746 ± 0.010 | 1.72 |
+| D of Na⁺ (1e-9 m²/s) | 0.839 | 0.910 | 0.980 ± 0.009 | 0.96 |
+| D of Cl⁻ (1e-9 m²/s) | 1.082 | 1.161 | 1.241 ± 0.012 | 1.21 |
+| Viscosity (mPa·s) | – | – | 1.24 ± 0.05 | 1.27 |
+
+</div>
+
+The published values are from arXiv 2512.22571 (r_c = 1.0 nm, 4440 molecules, Green–Kubo viscosity). Pure TIP4P/2005 gives D∞ = 2.31 ± 0.02 and a viscosity of 0.85 ± 0.05 mPa·s. The values in arXiv 1204.2501 are 2.49 ± 0.06 and 0.83 ± 0.07 mPa·s.
+
+**Density at 1 bar:** 1.0725 ± 0.0002 g/cm³, from 10 NVE runs at 3 densities and an analytic tail correction of −321 bar. Constant-pressure MD with GROMACS gives 1.0727 ± 0.0005 g/cm³ (4 ns).
+
+**The temperature scale is important.** Rattle calculates the temperature from the velocities at full steps. GROMACS `md` uses the mean kinetic energy of the two half steps. For the same mean potential energy at 2 fs, the temperature of rattle is 2.3 K lower for the solution and 2.5 K lower for pure water. All values in this section use the scale of GROMACS. Without this correction, D is 5 % too large in comparison with GROMACS. With it, the two programs agree for the same small box:
+
+<div align="center">
+
+| D of water, small box (1e-9 m²/s) | rattle | GROMACS `md`, 2 × 4 ns |
+|---|---|---|
+| 2 mol/kg NaCl | 1.598 ± 0.009 | 1.597 ± 0.010 |
+| Pure TIP4P/2005 | 2.078 ± 0.011 | 2.087 ± 0.010 |
+
+</div>
 
 ## Stress tests
 
@@ -1570,16 +1683,6 @@ No slope is different from zero by more than 1.3 errors. Thus the lower thermal 
 - `sim/src/main.rt`: the options and the header of the state file.
 - `gpu/src/`: `main.rs` and `vulkan_md.rs`.
 - `gpu/shaders/`: `bonded_excl`, `cell_count`, `cell_scatter`, `nb_forces`, `nlist_build`, `pme_gather`, `pme_spread`, `settle`, `sync_sorted_pos`, `vv_step`, `water_nb` and `water_pack`.
-
-**Salt water.** 2 M NaCl with Madrid-2019 and TIP4P/2005. It is necessary to have 4-site water in `cluster-f32` and Vulkan, and LJ tables for pairs of atom types.
-
-<div align="center">
-
-| System | rattle CPU | rattle GPU | GROMACS | OpenMM |
-|---|---|---|---|---|
-| 2 M NaCl, Madrid-2019 + TIP4P/2005 | – | – | – | – |
-
-</div>
 
 ## Memory
 

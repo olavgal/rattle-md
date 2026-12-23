@@ -2,10 +2,20 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // Writes the molecules in the sequence of the list. Each molecule has 4 values: O, H1, H2 and the list center.
 // The list center is `O + center_w (d1 + d2)`. With `center_w = 0.5`, it is the point between the two hydrogen atoms.
+// The virtual site `M` of 4-site water is on the line from O to the list center. Thus `water_nb.comp` calculates its position.
 // The largest distance from an atom to the center is then smaller than with the oxygen atom as the center.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// Values from the host, for all pipelines: the number of sites in each molecule.
+layout(constant_id = 0) const uint SITES = 3u;
+// The items of the pair list are the `N_WATER` water molecules, then the `N_IONS` ions. An ion has one site.
+layout(constant_id = 3) const uint N_WATER = 0u;
+layout(constant_id = 4) const uint N_IONS = 0u;
+bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
+uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 4) readonly buffer AtomMeta { uvec4 atom_meta[]; };
 layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 6) buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
@@ -14,7 +24,7 @@ layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
 layout(std430, set = 0, binding = 17) buffer ListRef { vec4 list_ref[]; };
 
 layout(push_constant) uniform PC {
-    uint n_mol;
+    uint n_items;
     uint mode; // Mode `0`: scatter after `cell_prefix`. Mode `1`: write the positions again and measure the displacements.
     float box_len;
     float inv_box_len;
@@ -57,7 +67,7 @@ vec4 check(vec3 now, vec3 last, vec3 ref, float site2) {
 void main() {
     uint tid = gl_GlobalInvocationID.x;
     vec4 m = vec4(0.0);
-    if (tid < pc.n_mol) {
+    if (tid < pc.n_items) {
         uint orig_m;
         uint dst_m;
         if (pc.mode == 0u) {
@@ -70,10 +80,14 @@ void main() {
             orig_m = sorted_meta[dst_m].x;
         }
 
-        uint io = 3u * orig_m;
+        uint io = first_atom(orig_m);
+        bool ion = is_ion(orig_m);
         vec4 po = pos_q[io];
-        vec4 p1 = pos_q[io + 1u];
-        vec4 p2 = pos_q[io + 2u];
+        // All the values of an ion have the position of the ion. Its hydrogen charges are zero.
+        vec4 p1 = ion ? vec4(po.xyz, 0.0) : pos_q[io + 1u];
+        vec4 p2 = ion ? vec4(po.xyz, 0.0) : pos_q[io + 2u];
+        // The first charge is the negative charge of a water molecule, or the charge of an ion.
+        float qn = (SITES == 4u && !ion) ? pos_q[io + 3u].w : po.w;
 
         // Wrap oxygen into `[0, L)` and keep `H1` and `H2` in the same periodic image as oxygen.
         vec3 f = po.xyz * pc.inv_box_len;
@@ -92,10 +106,10 @@ void main() {
         } else {
             list_ref[dst_m] = vec4(c, 0.0);
         }
-        sorted_pos_q[b] = vec4(ow, po.w);
+        sorted_pos_q[b] = vec4(ow, qn);
         sorted_pos_q[b + 1u] = vec4(ow + d1, p1.w);
         sorted_pos_q[b + 2u] = vec4(ow + d2, p2.w);
-        sorted_pos_q[b + 3u] = vec4(c, 0.0);
+        sorted_pos_q[b + 3u] = vec4(c, ion ? float(atom_meta[io].x) : 0.0); // `w`: the LJ type (oxygen: 0).
     }
     if (pc.mode == 1u) write_max(m);
 }

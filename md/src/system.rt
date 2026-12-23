@@ -10,7 +10,7 @@ use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::topology::{
     build_water_lattice, eval_bonded_and_exclusions_vec3, lj_pair_typed, place_virtual_site, settle_positions_one,
-    settle_velocities_one, spread_virtual_site_force, Topology, WaterModel, KE_KJ_NM_MOL_E2,
+    rigid_water_constraint_virial, settle_velocities_one, spread_virtual_site_force, Topology, WaterModel, KE_KJ_NM_MOL_E2,
 };
 use crate::vec3::{Vec3, ZERO};
 
@@ -376,6 +376,21 @@ impl System {
         cutoff_nm: f64,
         seed: u64,
     ) -> Result<System, ParamsError> {
+        System::solution_box(model, n_side, 0, density_g_cm3, temp_k, dt_ps, cutoff_nm, seed)
+    }
+
+    /// `solution_box` is `water_box` with `n_pairs` sodium ions and `n_pairs` chloride ions (Madrid-2019).
+    /// The ions replace water molecules at random positions of the lattice.
+    pub fn solution_box(
+        model: WaterModel,
+        n_side: usize,
+        n_pairs: usize,
+        density_g_cm3: f64,
+        temp_k: f64,
+        dt_ps: f64,
+        cutoff_nm: f64,
+        seed: u64,
+    ) -> Result<System, ParamsError> {
         if n_side == 0 || n_side > 32 {
             return Err(ParamsError::InvalidCells);
         }
@@ -387,7 +402,7 @@ impl System {
         }
         let s = model.spec();
         let (box_len, positions, velocities, charges, topo) =
-            build_water_lattice(model, n_side, density_g_cm3, temp_k, cutoff_nm, seed);
+            build_water_lattice(model, n_side, n_pairs, density_g_cm3, temp_k, cutoff_nm, seed);
         if velocities.len() != positions.len() || charges.len() != positions.len() {
             return Err(ParamsError::InvalidCells);
         }
@@ -798,7 +813,6 @@ impl System {
             None => false,
         };
 
-        let mut w_constr = 0.0_f64;
         if has_settle {
             self.old_positions.clear();
             self.old_positions.extend_from_slice(&self.positions);
@@ -811,13 +825,12 @@ impl System {
                 i += 1;
             }
             if let Some(topo) = self.topology.as_ref() {
-                let inv_dt2 = inv_dt * inv_dt;
                 'settle_pos: for t in &topo.settles {
                     let sp = &topo.settle_params[t.param_idx];
                     let ro1 = self.positions[t.o];
                     let rh11 = self.positions[t.h1];
                     let rh21 = self.positions[t.h2];
-                    let (ro_n, rh1_n, rh2_n, w_dt2) = settle_positions_one(
+                    let (ro_n, rh1_n, rh2_n, _) = settle_positions_one(
                         sp,
                         self.old_positions[t.o],
                         self.old_positions[t.h1],
@@ -833,7 +846,6 @@ impl System {
                     self.positions[t.o] = ro_n.wrap_box(box_len);
                     self.positions[t.h1] = rh1_n.wrap_box(box_len);
                     self.positions[t.h2] = rh2_n.wrap_box(box_len);
-                    w_constr += w_dt2 * inv_dt2;
                 }
             }
         } else {
@@ -861,7 +873,7 @@ impl System {
             if let Some(topo) = self.topology.as_ref() {
                 'settle_vel: for t in &topo.settles {
                     let sp = &topo.settle_params[t.param_idx];
-                    let (vo, vh1, vh2, w_dt) = settle_velocities_one(
+                    let (vo, vh1, vh2, _) = settle_velocities_one(
                         sp,
                         self.positions[t.o],
                         self.positions[t.h1],
@@ -874,11 +886,10 @@ impl System {
                     self.velocities[t.o] = vo;
                     self.velocities[t.h1] = vh1;
                     self.velocities[t.h2] = vh2;
-                    w_constr += w_dt * inv_dt;
                 }
             }
         }
-        let virial = virial_raw + w_constr;
+        let virial = virial_raw + self.constraint_virial();
 
         let kinetic_energy = self.kinetic_energy();
         let total_energy = kinetic_energy + potential_energy;
@@ -897,6 +908,25 @@ impl System {
             pressure,
             virial,
         }
+    }
+
+    /// The accurate constraint virial of all rigid molecules from the positions, velocities and forces.
+    /// The value is `0.0` when there are no rigid molecules.
+    #[total]
+    pub fn constraint_virial(&self) -> f64 {
+        let mut w = 0.0_f64;
+        if let Some(topo) = self.topology.as_ref() {
+            'rigid_virial: for t in &topo.settles {
+                w += rigid_water_constraint_virial(
+                    &topo.settle_params[t.param_idx],
+                    [self.positions[t.o], self.positions[t.h1], self.positions[t.h2]],
+                    [self.velocities[t.o], self.velocities[t.h1], self.velocities[t.h2]],
+                    [self.forces[t.o], self.forces[t.h1], self.forces[t.h2]],
+                    self.params.box_len,
+                );
+            }
+        }
+        w
     }
 
     /// `apply_berendsen_thermostat` applies one step of the Berendsen thermostat with time

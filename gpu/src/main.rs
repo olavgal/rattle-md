@@ -11,6 +11,8 @@ use std::time::Instant;
 
 struct Config {
     water: Option<WaterModel>,
+    ion_pairs: usize,
+    traj: Option<String>,
     molecules_side: usize,
     cells: usize,
     density: f64,
@@ -52,6 +54,8 @@ impl Config {
     fn defaults() -> Config {
         Config {
             water: None,
+            ion_pairs: 0,
+            traj: None,
             molecules_side: 8,
             cells: 10,
             density: 0.7,
@@ -180,6 +184,8 @@ fn parse_args() -> Result<Config, String> {
         }
         let val = args[i + 1].as_str();
         match flag {
+            "--traj" => cfg.traj = Some(val.to_string()),
+            "--nacl" => cfg.ion_pairs = val.parse().map_err(|_| "bad --nacl")?,
             "--water" => {
                 cfg.water = Some(
                     WaterModel::from_name(val).ok_or_else(|| format!("unknown --water: {val}"))?,
@@ -236,13 +242,11 @@ fn parse_args() -> Result<Config, String> {
         }
         i += 2;
     }
+    if cfg.ion_pairs > 0 && !matches!(cfg.water, Some(WaterModel::Tip4p2005)) {
+        return Err("--nacl needs --water tip4p2005".to_string());
+    }
     if let Some(model) = cfg.water {
         let spec = model.spec();
-        if spec.sites() == 4 {
-            return Err(
-                "4-site water has no GPU code. Use md_sim with --engine cluster-f64".to_string(),
-            );
-        }
         if !cfg.density_set {
             cfg.density = 0.997;
         }
@@ -304,9 +308,10 @@ fn main() {
         }),
         None => match cfg.water {
             Some(model) => {
-                let s = System::water_box(
+                let s = System::solution_box(
                     model,
                     cfg.molecules_side,
+                    cfg.ion_pairs,
                     cfg.density,
                     cfg.temperature,
                     cfg.dt,
@@ -348,7 +353,15 @@ fn main() {
             pme = PmeParams::new(pme.alpha, g, cfg.coulomb_const);
         }
         if system.topology().is_none() {
-            let (topo, q_def) = model.build_topology(system.len() / 3, p.cutoff);
+            let sites = model.spec().sites();
+            if system.len() < 2 * cfg.ion_pairs || (system.len() - 2 * cfg.ion_pairs) % sites != 0 {
+                eprintln!(
+                    "error: the number of atoms is not correct for this water model and number of ions"
+                );
+                std::process::exit(1);
+            }
+            let n_mol = (system.len() - 2 * cfg.ion_pairs) / sites;
+            let (topo, q_def) = model.build_solution(n_mol, cfg.ion_pairs, p.cutoff);
             let q_state = if loaded_charges.iter().any(|&v| v != 0.0) {
                 Some(loaded_charges)
             } else {
@@ -403,14 +416,18 @@ fn main() {
 
     let (cpu_pe0, cpu_vir0, cpu_f0) = if cfg.validate {
         let (pe, vir) = system.compute_forces();
-        (pe, vir, system.forces().to_vec())
+        (
+            pe,
+            vir + system.constraint_virial(),
+            system.forces().to_vec(),
+        )
     } else {
         (0.0, 0.0, Vec::new())
     };
 
     // Default list values: the best times on an RTX 5070. In a small system, a list check uses a large part of the step time.
     // Thus a small system has a larger `skin` and more steps between two checks.
-    let small = system.len() / if cfg.water.is_some() { 3 } else { 1 } <= 4000;
+    let small = system.len() / cfg.water.map_or(1, |w| w.spec().sites()) <= 4000;
     if !cfg.skin_set && small {
         cfg.skin *= 1.4;
     }
@@ -491,6 +508,13 @@ fn main() {
             std::process::exit(1);
         });
     }
+    // `--traj`: the positions of all atoms at each log row, as `f32` values: `x y z` for each atom.
+    let mut traj = cfg.traj.as_ref().map(|path| {
+        std::io::BufWriter::new(fs::File::create(path).unwrap_or_else(|e| {
+            eprintln!("error: --traj '{path}': {e}");
+            std::process::exit(1);
+        }))
+    });
     let t_start = Instant::now();
     let mut done = 0usize;
     let mut max_abs_de = 0.0_f64;
@@ -527,6 +551,18 @@ fn main() {
         if de > max_abs_de {
             max_abs_de = de;
         }
+        if let Some(file) = traj.as_mut() {
+            let bytes: Vec<u8> = gpu
+                .positions()
+                .iter()
+                .flat_map(|r| [r.x as f32, r.y as f32, r.z as f32])
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            if let Err(e) = std::io::Write::write_all(file, &bytes) {
+                eprintln!("error: --traj: {e}");
+                std::process::exit(1);
+            }
+        }
         print_row(
             "NVE",
             done,
@@ -544,8 +580,9 @@ fn main() {
                 let pos = gpu.positions();
                 let mut max_oh = 0.0_f64;
                 let mut max_hh = 0.0_f64;
-                for m in 0..(system.len() / 3) {
-                    let (io, i1, i2) = (3 * m, 3 * m + 1, 3 * m + 2);
+                for m in 0..((system.len() - 2 * cfg.ion_pairs) / spec.sites()) {
+                    let io = spec.sites() * m;
+                    let (i1, i2) = (io + 1, io + 2);
                     max_oh = max_oh
                         .max(((pos[i1] - pos[io]).min_image(p.box_len).norm() - spec.r_oh).abs());
                     max_oh = max_oh

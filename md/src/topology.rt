@@ -198,6 +198,9 @@ pub struct Topology {
     /// Atom type index when only one atom type has `epsilon > 0` (for example, water oxygen).
     /// Cluster kernels do not calculate Lennard-Jones forces for atoms with zero `epsilon`.
     pub single_lj_type: Option<u8>,
+    /// The Lennard-Jones atom type with the largest number of atoms (for example, water oxygen in salt water).
+    /// The cluster kernels have a fast procedure for this type, and a pair table for the other types.
+    pub main_lj_type: Option<u8>,
     /// Boltzmann constant (`1.0` for dimensionless Lennard-Jones units, `KB_KJ_MOL_K` for physical units).
     pub kb: f64,
     /// Pressure unit constant (`1.0` for dimensionless units, `BAR_PER_KJ_MOL_NM3` for `bar`).
@@ -262,6 +265,7 @@ impl Topology {
             }
         }
         let single_lj_type = if lj_types.len() == 1 { Some(lj_types[0]) } else { None };
+        let main_lj_type = lj_types.iter().copied().max_by_key(|&t| atom_type_of.iter().filter(|&&a| a == t).count());
 
         // Sort canonical exclusions (`i < j`), keep one copy of each pair, and make the symmetric CSR list.
         let mut exclusions: Vec<(usize, usize)> = exclusions_in
@@ -322,10 +326,26 @@ impl Topology {
             e12_tab,
             vshift_tab,
             single_lj_type,
+            main_lj_type,
             kb,
             pressure_scale,
             n_dof: raw_dof,
             model_name,
+        }
+    }
+
+    /// Sets `sigma` and `epsilon` of the Lennard-Jones pair (`ti`, `tj`). These values replace the Lorentz-Berthelot values.
+    pub fn set_lj_pair(&mut self, ti: usize, tj: usize, sigma: f64, epsilon: f64, cutoff: f64) {
+        let nt = self.atom_types.len();
+        let s6 = sigma.powi(6);
+        let s12 = s6 * s6;
+        let inv_rc6 = 1.0 / cutoff.powi(6);
+        for idx in [ti * nt + tj, tj * nt + ti] {
+            self.c6_tab[idx] = 24.0 * epsilon * s6;
+            self.c12_tab[idx] = 48.0 * epsilon * s12;
+            self.e6_tab[idx] = 4.0 * epsilon * s6;
+            self.e12_tab[idx] = 4.0 * epsilon * s12;
+            self.vshift_tab[idx] = inv_rc6 * (self.e12_tab[idx] * inv_rc6 - self.e6_tab[idx]);
         }
     }
 
@@ -773,6 +793,11 @@ impl WaterSpec {
     }
 }
 
+/// The ions of the Madrid-2019 model: the charge in `e`, and the parameters for two equal ions.
+pub const ION_CHARGE: f64 = 0.85;
+const SODIUM: AtomType = AtomType { sigma: 0.221737, epsilon: 1.472356, mass: 22.9898, label: "Na" };
+const CHLORIDE: AtomType = AtomType { sigma: 0.469906, epsilon: 0.076923, mass: 35.453, label: "Cl" };
+
 impl WaterModel {
     #[total]
     pub fn from_name(s: &str) -> Option<WaterModel> {
@@ -925,6 +950,13 @@ impl WaterModel {
     /// Makes a `Topology` and charge vector for `n_mol` molecules of `self` in the atom sequence
     /// `[O_0, H1_0, H2_0, O_1, H1_1, H2_1, ...]`. For 4-site models, `M` comes after `H2` in each molecule.
     pub fn build_topology(self, n_mol: usize, cutoff: f64) -> (Topology, Vec<f64>) {
+        self.build_solution(n_mol, 0, cutoff)
+    }
+
+    /// Makes a `Topology` and charge vector for `n_mol` water molecules, then `n_pairs` sodium ions, then `n_pairs`
+    /// chloride ions. The ions have the `Madrid-2019` parameters (`doi:10.1063/1.5121392`).
+    /// These parameters are for TIP4P/2005 water only.
+    pub fn build_solution(self, n_mol: usize, n_pairs: usize, cutoff: f64) -> (Topology, Vec<f64>) {
         let s = self.spec();
         let sites = s.sites();
         let n = sites * n_mol;
@@ -982,6 +1014,14 @@ impl WaterModel {
                 angles.push(Angle { i: h1, j: o, k: h2, theta0: theta_rad, ktheta: s.ktheta });
             }
         }
+        let (na, cl) = (atom_types.len(), atom_types.len() + 1);
+        if n_pairs > 0 {
+            for ion in [SODIUM, CHLORIDE] {
+                atom_type_of.extend(core::iter::repeat(atom_types.len() as u8).take(n_pairs));
+                charges.extend(core::iter::repeat(if ion.label == "Na" { ION_CHARGE } else { -ION_CHARGE }).take(n_pairs));
+                atom_types.push(ion);
+            }
+        }
 
         let mut topo = Topology::new(
             atom_types,
@@ -994,9 +1034,14 @@ impl WaterModel {
             cutoff,
             KB_KJ_MOL_K,
             BAR_PER_KJ_MOL_NM3,
-            s.name,
+            if n_pairs > 0 { "tip4p2005 + Madrid-2019 NaCl" } else { s.name },
         );
         topo.vsites = vsites;
+        if n_pairs > 0 {
+            topo.set_lj_pair(na, cl, 0.300512, 1.438894, cutoff);
+            topo.set_lj_pair(na, 0, 0.260838, 0.793388, cutoff);
+            topo.set_lj_pair(cl, 0, 0.423867, 0.061983, cutoff);
+        }
         (topo, charges)
     }
 }
@@ -1042,23 +1087,40 @@ pub fn select_water_charges(model_q: Vec<f64>, state_q: Option<Vec<f64>>, use_st
 /// Makes a cubic lattice of `n_side^3` water molecules with random orientations at density
 /// `density_g_cm3` (for example, `0.997 g/cm^3`). This function sets thermal Boltzmann
 /// velocities at `temp_k` kelvin and gives `(box_len_nm, positions, velocities, charges, topology)`.
+/// With `n_pairs` larger than zero, sodium and chloride ions replace `2 * n_pairs` molecules at random positions of the lattice.
 pub fn build_water_lattice(
     model: WaterModel,
     n_side: usize,
+    n_pairs: usize,
     density_g_cm3: f64,
     temp_k: f64,
     cutoff_nm: f64,
     seed: u64,
 ) -> (f64, Vec<Vec3>, Vec<Vec3>, Vec<f64>, Topology) {
     let s = model.spec();
-    let n_mol = n_side * n_side * n_side;
+    let n_points = n_side * n_side * n_side;
+    let n_pairs = n_pairs.min(n_points / 2);
+    let n_mol = n_points - 2 * n_pairs;
     let mol_mass_g = (s.m_o + 2.0 * s.m_h) / AVOGADRO;
-    let vol_cm3 = (n_mol as f64) * mol_mass_g / density_g_cm3;
+    let ions_mass_g = (n_pairs as f64) * (SODIUM.mass + CHLORIDE.mass) / AVOGADRO;
+    let vol_cm3 = ((n_mol as f64) * mol_mass_g + ions_mass_g) / density_g_cm3;
     // Calculate the cubic box length from volume in `cm^3` (`1 cm = 1e7 nm`, `1 cm^3 = 1e21 nm^3`).
     let box_len = (vol_cm3 * 1.0e21).cbrt();
     let spacing = box_len / (n_side as f64);
 
-    let (topo, charges) = model.build_topology(n_mol, cutoff_nm);
+    let (topo, charges) = model.build_solution(n_mol, n_pairs, cutoff_nm);
+    // A different sequence of random numbers selects the positions of the ions.
+    let mut order: Vec<usize> = (0..n_points).collect();
+    let mut pick = Rng::new(seed ^ 0x5A17);
+    for k in 0..(2 * n_pairs) {
+        let r = k + (pick.next_u64() % ((n_points - k) as u64)) as usize;
+        order.swap(k, r);
+    }
+    let ion_points: Vec<usize> = order[..2 * n_pairs].to_vec();
+    let mut is_ion = vec![false; n_points];
+    for &p in &ion_points {
+        is_ion[p] = true;
+    }
     let mut positions = Vec::with_capacity(s.sites() * n_mol);
     let mut velocities = Vec::with_capacity(s.sites() * n_mol);
     let mut rng = Rng::new(seed);
@@ -1071,6 +1133,9 @@ pub fn build_water_lattice(
     for ix in 0..n_side {
         for iy in 0..n_side {
             for iz in 0..n_side {
+                if is_ion[(ix * n_side + iy) * n_side + iz] {
+                    continue;
+                }
                 let o_pos = Vec3::new(
                     ((ix as f64) + 0.5) * spacing,
                     ((iy as f64) + 0.5) * spacing,
@@ -1110,6 +1175,14 @@ pub fn build_water_lattice(
                 }
             }
         }
+    }
+
+    for (k, &p) in ion_points.iter().enumerate() {
+        let at = |c: usize| ((c as f64) + 0.5) * spacing;
+        positions.push(Vec3::new(at(p / (n_side * n_side)), at(p / n_side % n_side), at(p % n_side)));
+        let mass = if k < n_pairs { SODIUM.mass } else { CHLORIDE.mass };
+        let sig = (KB_KJ_MOL_K * temp_k / mass).sqrt();
+        velocities.push(Vec3::new(rng.next_normal() * sig, rng.next_normal() * sig, rng.next_normal() * sig));
     }
 
     // Remove center-of-mass velocity.

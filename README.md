@@ -13,7 +13,8 @@ The simulator for 3D molecular dynamics uses [Rattle](https://github.com/anthrop
 - **Water Models** (`--water <model>`): The simulator includes 6 canonical 3-site water models and 3 rigid 4-site models.
   - Rigid models use SETTLE ($\Delta t = 2\text{ fs}$): `spce`, `spc`, and `tip3p`.
   - Flexible models use harmonic bonds and angles ($\Delta t = 0.5\text{ fs}$): `spcfw`, `spce-flex`, and `tip3p-flex`.
-  - Rigid 4-site models have a virtual site `M` without mass: `tip4p2005`, `tip4pice`, and `opc`. Use `--engine cluster-f64`, `nlist`, or `all-pairs`. Each molecule has 4 rows in a state file (`O`, `H1`, `H2`, `M`).
+  - Rigid 4-site models have a virtual site `M` without mass: `tip4p2005`, `tip4pice`, and `opc`. All engines simulate these models. Each molecule has 4 rows in a state file (`O`, `H1`, `H2`, `M`).
+- **Salt Water** (`--water tip4p2005 --nacl N`): `N` pairs of sodium and chloride ions with the `Madrid-2019` parameters and TIP4P/2005 water. A table gives the Lennard-Jones parameters of each pair of atom types. In a state file, the ions come after the water molecules (all `Na`, then all `Cl`).
 - **Boundary Conditions and Integration**: The simulator uses cubic PBC with the minimum-image convention, symplectic **Velocity-Verlet** NVE integration, and optional Berendsen NVT equilibration. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
 
 ## Simulation Backends
@@ -79,7 +80,7 @@ GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README
   - Charged LJ with PME (`4k` atoms) gives `PE_rel = 1.1e-8`, `vir_rel = 7.5e-7`, `F_rms = 1.2e-5`, and `|dE/E0| = 2.2e-6`.
   - Rigid `SPC/E` water (`1k` molecules) gives `PE_rel = 3.9e-7`, `vir_rel = 1.0e-6`, `F_rms = 3.5e-6`, SETTLE `max|dOH - r0| = 2.7e-7 nm`, and `|dE/E0| = 8.4e-5`.
   - Flexible `SPC/Fw` water (`1k` molecules) gives `PE_rel = 2.0e-5`, `vir_rel = 1.6e-5`, `F_rms = 1.9e-4`, and `|dE/E0| = 6.7e-7`.
-- **Test suite**: The `md` crate includes 30 unit tests for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water. One test compares the 4-site water models with `all-pairs`, and the forces with the derivative of the energy. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread. One test makes sure that the cluster engines give the same bits when the scalar system does not calculate the start forces. One test makes sure that the state of a cluster engine, in the atom sequence of the start state, is the start state. One test makes sure that the charges of a water state file agree with the water model.
+- **Test suite**: The `md` crate includes 31 unit tests for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water. One test compares the 4-site water models with `all-pairs`, and the forces with the derivative of the energy. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread. One test makes sure that the cluster engines give the same bits when the scalar system does not calculate the start forces. One test makes sure that the state of a cluster engine, in the atom sequence of the start state, is the start state. One test makes sure that the charges of a water state file agree with the water model.
 
 ### 4. Stress Tests
 
@@ -91,11 +92,13 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 | LJ, 4,000 atoms, $T^{\ast}=4$ | **117** | 135 / 128 | **31.4** | 32.4 / 67.8 | 62.5 |
 | LJ, 32,000 atoms, $T^{\ast}=4$ | 862 | 745 / **677** | **92.8** | 153 / 297 | 98.1 |
 | Slab, SPC/E, $1\times1\times3$ box | not possible (cubic boxes only) | – | not possible | – | – |
-| 2 M NaCl, Madrid-2019 + TIP4P/2005 | – | – | – | – | – |
+| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | 778 | 878 / **714** | **84.5** | 117 / 206 | – |
 
 - **Rattle is faster**: On 4 CPU threads, Rattle is the fastest engine for cold water and for 4,000 hot LJ atoms. On the GPU, it is the fastest for the two hot LJ systems.
+- **Virtual sites**: Rattle is `1.38x` faster than GROMACS on the GPU for salt water. GROMACS cannot use `-update gpu` with virtual sites.
+- **Properties of salt water**: For the diffusion coefficients of water and ions, the difference from the known values of the model is 3 % or less. The [density and viscosity](benchmarks/master/README.md#density-diffusion-and-viscosity) also agree.
 - **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`. With `--skin 0.63`, the time decreases from 92.8 to 76.5, and the speed is `1.28x`.
-- **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for water on the GPU (`md`), and on 1 thread with its default buffer.
+- **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for 3-site water on the GPU (`md`), and on 1 thread with its default buffer. For salt water on the CPU, it is faster with its default buffer.
 - **Pair lists**: The tests compared the lists with all pairs. They found 0 pairs that were not in the list and 0 double pairs, and no GPU list was too small.
 - **Energy drift**: Three simulations of 2 ns show no drift in cold water with `f32`, `--precision mixed`, or the GPU. No slope is larger than 1.3 times its error.
 
@@ -107,6 +110,9 @@ md_sim --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --thr
 
 # 1,000 rigid SPC/E water molecules (3,000 atoms) on all CPU cores
 md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0
+
+# 2 M salt water (TIP4P/2005 and Madrid-2019): 45 pairs of ions and 1,241 water molecules
+md_sim --water tip4p2005 --nacl 45 --molecules-side 11 --density 1.072 --equil 1000 --steps 1000 --engine cluster-f32 --threads 0
 
 # 1,000 flexible SPC/Fw water molecules on all CPU cores
 md_sim --water spcfw --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0

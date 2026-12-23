@@ -235,6 +235,12 @@ system-impl-System-step_velocity_verlet = record {
       × (length now.self.old.atom_virial ≡ now.n);
 }
 
+abbrev pub system-impl-System-constraint_virial {𝓁} :
+    given.system-impl-System-constraint_virial-given {𝓁, _}
+system-impl-System-constraint_virial = record {
+  rigid_virial = λ now. length now.self.now.velocities ≡ length now.self.now.positions;
+}
+
 abbrev pub system-impl-System-apply_berendsen_thermostat {𝓁} :
     given.system-impl-System-apply_berendsen_thermostat-given {𝓁, _}
 system-impl-System-apply_berendsen_thermostat = record {
