@@ -4,7 +4,7 @@
 //!   - A GPU cell-list builder and a sorted Verlet neighbor list in transposed SoA layout.
 //!   - Coalesced nonbonded forces for Lennard-Jones, charged Ewald P5/Q5, and oxygen-only water Lennard-Jones.
 //!   - Smooth GPU PME with 4-point B-spline fixed-point spread, Stockham 3D FFT, and force gather.
-//!   - Harmonic bonds, harmonic angles, PME exclusions, and double-precision analytical SETTLE and RATTLE on the GPU.
+//!   - Harmonic bonds, harmonic angles, PME exclusions, and the constraints of rigid water on the GPU.
 //!   - Command buffer batches across multiple steps to remove Vulkan submission latency for each step.
 //!   - Two command buffers: the host records the next batch while the GPU operates the batch before it.
 //!   - 4 to 32 lanes for each molecule in the neighbor list and the water forces, for sufficient threads in small
@@ -340,20 +340,11 @@ struct PcSettle {
     mode: u32,
     compute_vir: u32,
     dt: f32,
-    box_len: f64,
-    inv_dt: f64,
-    m_o: f64,
-    m_h: f64,
-    inv_mo: f64,
-    inv_mh: f64,
-    inv_mtot: f64,
-    d_oh: f64,
-    d_hh: f64,
-    inv_doh: f64,
-    inv_dhh: f64,
-    ra: f64,
-    inv_ra: f64,
-    inv_det: f64,
+    box_len: f32,
+    inv_mo: f32,
+    inv_mh: f32,
+    d_oh2: f32,
+    d_hh2: f32,
 }
 
 pub struct VulkanMdSystem {
@@ -793,7 +784,6 @@ impl VulkanMdSystem {
             // Select the GPU: use `--gpu-index` if given, or select a discrete GPU (`deviceType == 2`).
             let mut chosen_phys = phys_devs[0];
             let mut chosen_name = String::new();
-            let mut chosen_fp64 = false;
             let mut is_discrete = false;
             if let Some(idx) = gpu_index {
                 if idx >= phys_devs.len() {
@@ -805,38 +795,27 @@ impl VulkanMdSystem {
                 let pd = phys_devs[idx];
                 let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
                 vkGetPhysicalDeviceProperties(pd, &mut props);
-                let mut feats = VkPhysicalDeviceFeatures::empty();
-                vkGetPhysicalDeviceFeatures(pd, &mut feats);
                 chosen_phys = pd;
                 chosen_name = CStr::from_ptr(props.deviceName.as_ptr())
                     .to_string_lossy()
                     .into_owned();
-                chosen_fp64 = feats.has_shader_float64();
                 is_discrete = props.deviceType == 2;
             } else {
                 for &pd in &phys_devs {
                     let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
                     vkGetPhysicalDeviceProperties(pd, &mut props);
-                    let mut feats = VkPhysicalDeviceFeatures::empty();
-                    vkGetPhysicalDeviceFeatures(pd, &mut feats);
                     let name = CStr::from_ptr(props.deviceName.as_ptr())
                         .to_string_lossy()
                         .into_owned();
                     if chosen_name.is_empty() || props.deviceType == 2 {
                         chosen_phys = pd;
                         chosen_name = name;
-                        chosen_fp64 = feats.has_shader_float64();
                         is_discrete = props.deviceType == 2;
                         if props.deviceType == 2 {
                             break;
                         }
                     }
                 }
-            }
-            if is_rigid && !chosen_fp64 {
-                return Err(format!(
-                    "GPU '{chosen_name}' lacks shaderFloat64 required by double-precision SETTLE"
-                ));
             }
 
             // Select a Vulkan shader queue (select a shader-only queue if available).
@@ -877,10 +856,7 @@ impl VulkanMdSystem {
                 queueCount: 1,
                 pQueuePriorities: &prio,
             };
-            let mut enabled_feats = VkPhysicalDeviceFeatures::empty();
-            if chosen_fp64 {
-                enabled_feats.set_shader_float64(true);
-            }
+            let enabled_feats = VkPhysicalDeviceFeatures::empty();
             let dev_ci = VkDeviceCreateInfo {
                 sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 pNext: ptr::null(),
@@ -2269,37 +2245,16 @@ impl VulkanMdSystem {
     /// Push constants of `settle.comp`. SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
     /// A different value gives an energy drift.
     fn settle_pc(&self, mode: u32, compute_vir: bool, dt_f32: f32) -> PcSettle {
-        let (m_o, m_h, d_oh, d_hh) = (self.m_o, self.m_h, self.d_oh, self.d_hh);
-        let (inv_mo, inv_mh) = (1.0 / m_o, 1.0 / m_h);
-        let inv_mtot = 1.0 / (m_o + 2.0 * m_h);
-        let rc = 0.5 * d_hh;
-        let ra = (d_oh * d_oh - rc * rc).max(1e-18).sqrt() * 2.0 * m_h * inv_mtot;
-        // The matrix `[[a, b, c], [b, a, c], [c, c, d]]` of the velocity constraints, as in `settle.comp`.
-        let sin_half = rc / d_oh;
-        let a = inv_mo + inv_mh;
-        let b = (1.0 - 2.0 * sin_half * sin_half) * inv_mo;
-        let c = sin_half * inv_mh;
-        let d = 2.0 * inv_mh;
-        let det = a * (a * d - c * c) + b * (c * c - b * d) + c * (b * c - a * c);
         PcSettle {
             n_items: self.n_items as u32,
             mode,
             compute_vir: compute_vir as u32,
             dt: dt_f32,
-            box_len: self.box_len,
-            inv_dt: 1.0 / dt_f32 as f64,
-            m_o,
-            m_h,
-            inv_mo,
-            inv_mh,
-            inv_mtot,
-            d_oh,
-            d_hh,
-            inv_doh: 1.0 / d_oh,
-            inv_dhh: 1.0 / d_hh,
-            ra,
-            inv_ra: 1.0 / ra,
-            inv_det: 1.0 / det,
+            box_len: self.box_len as f32,
+            inv_mo: (1.0 / self.m_o) as f32,
+            inv_mh: (1.0 / self.m_h) as f32,
+            d_oh2: (self.d_oh * self.d_oh) as f32,
+            d_hh2: (self.d_hh * self.d_hh) as f32,
         }
     }
 

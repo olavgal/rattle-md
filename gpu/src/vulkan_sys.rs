@@ -155,13 +155,6 @@ impl VkPhysicalDeviceFeatures {
     pub fn empty() -> Self {
         Self { features: [0; 55] }
     }
-    /// Index 45 in `VkPhysicalDeviceFeatures` is `shaderFloat64` in the standard Vulkan 1.0 ABI layout.
-    pub fn has_shader_float64(&self) -> bool {
-        self.features[45] != 0
-    }
-    pub fn set_shader_float64(&mut self, enable: bool) {
-        self.features[45] = if enable { VK_TRUE } else { VK_FALSE };
-    }
 }
 
 #[repr(C)]
@@ -487,10 +480,6 @@ unsafe extern "C" {
     pub fn vkGetPhysicalDeviceProperties(
         physicalDevice: VkPhysicalDevice,
         pProperties: *mut VkPhysicalDeviceProperties,
-    );
-    pub fn vkGetPhysicalDeviceFeatures(
-        physicalDevice: VkPhysicalDevice,
-        pFeatures: *mut VkPhysicalDeviceFeatures,
     );
     pub fn vkGetPhysicalDeviceMemoryProperties(
         physicalDevice: VkPhysicalDevice,

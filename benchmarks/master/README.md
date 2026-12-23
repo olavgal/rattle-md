@@ -442,7 +442,7 @@ The tests on this computer ran as SLURM jobs with the full computer (`--exclusiv
 
 | Engine | LJ | SPC/E | SPC/Fw |
 |---|---|---|---|
-| rattle Vulkan, f32 | 24.7 | 66.7 | 47.9 |
+| rattle Vulkan, f32 | 24.7 | 50.2 | 47.9 |
 | OpenMM 8.6.1, single | 55.9 | 74.1 | 72.4 |
 | OpenMM 8.6.1, mixed | 57.0 | 86.8 | 74.7 |
 | OpenMM 8.6.1, double | 573 | 2 554 | 2 551 |
@@ -501,7 +501,7 @@ Tool: [`tools/gpu_bench.py`](tools/gpu_bench.py). All engines use the same start
 
 | Engine | Version and build | Precision | Settings |
 |---|---|---|---|
-| rattle-md | Vulkan GPU engine | `f32` (SETTLE in `f64`) | as in the speed tables |
+| rattle-md | Vulkan GPU engine | `f32` (SPC/E on the RTX 5090 Laptop GPU and the RTX 3060 Ti: SETTLE in `f64`) | as in the speed tables |
 | GROMACS, md-vv | 2026.3, CUDA build, `GMX_SIMD=AVX2_256` | mixed (GROMACS has no double precision on GPUs) | `-nb gpu -pme gpu` (SPC/Fw also `-bonded gpu`), `-notunepme`; the update and the constraints stay on the CPU, because md-vv has no GPU update |
 | GROMACS, md | 2026.3, CUDA build | mixed | leap-frog, `-update gpu`, CUDA graphs (`GMX_CUDA_GRAPH=1`) |
 | OpenMM | 8.6.1, CUDA platform | single and mixed | – |
@@ -557,7 +557,7 @@ Time per step (µs), RTX 5070:
 
 | Engine | LJ 4 000 | LJ 32 000 | LJ 108 000 | SPC/E 3 000 | SPC/E 24 000 | SPC/E 81 000 | SPC/Fw 3 000 |
 |---|---|---|---|---|---|---|---|
-| rattle Vulkan, f32 | 24.7 | 56.5 | 155 | 66.7 | 205 | 604 | 47.9 |
+| rattle Vulkan, f32 | 24.7 | 56.5 | 155 | 50.2 | 182 | 549 | 47.9 |
 | GROMACS mixed, md-vv | 56.8 | 222 | 713 | 127 | 409 | 1 304 | 85.7 |
 | GROMACS mixed, md, update on GPU | 24.6 | 93.7 | 268 | 40.3 | 150 | 588 | 37.6 |
 | GROMACS mixed, md-vv, nstlist 10 | 81.0 | 413 | 1 390 | 174 | 756 | 2 347 | 137 |
@@ -589,8 +589,8 @@ Time per step (µs), RTX 3060 Ti:
 
 - LJ: rattle Vulkan is the fastest engine on the three GPUs, but on the RTX 5070 at 4000 atoms GROMACS md with the update on the GPU has the same time. In the other cases, rattle is 1.7 to 3.0 times faster than GROMACS md. At 108 000 atoms it is 1.4 to 2.5 times faster than OpenMM single.
 - The LJ rows of rattle on the RTX 5090 Laptop GPU and the RTX 3060 Ti are from `5669120`. That code makes a new pair list each 10 steps, and the list is not always complete (see [Exact pair list from the displacements](#exact-pair-list-from-the-displacements)). The LJ row on the RTX 5070 has the exact list, which needs more time.
-- SPC/E, 3000 atoms: GROMACS md with the update on the GPU is the fastest engine: 49 µs (RTX 5090 Laptop), 40 µs (RTX 5070) and 56 µs (RTX 3060 Ti). rattle Vulkan: 73, 67 and 96 µs.
-- SPC/E, 81 000 atoms: OpenMM single is the fastest engine: 381 µs (RTX 5090 Laptop), 442 µs (RTX 5070) and 1066 µs (RTX 3060 Ti). GROMACS md: 957, 588 and 1167 µs. rattle Vulkan: 628, 604 and 1535 µs.
+- SPC/E, 3000 atoms: GROMACS md with the update on the GPU is the fastest engine: 49 µs (RTX 5090 Laptop), 40 µs (RTX 5070) and 56 µs (RTX 3060 Ti). rattle Vulkan: 73, 50 and 96 µs.
+- SPC/E, 81 000 atoms: OpenMM single is the fastest engine: 381 µs (RTX 5090 Laptop), 442 µs (RTX 5070) and 1066 µs (RTX 3060 Ti). GROMACS md: 957, 588 and 1167 µs. rattle Vulkan: 628, 549 and 1535 µs. The SPC/E times of rattle on the RTX 5070 are with the [constraints in `f32`](#constraints-of-rigid-water-in-f32). The figures and the other two GPUs show the code before this change.
 - GROMACS md-vv is 1.6 to 6.2 times slower than GROMACS md with the update on the GPU. With md-vv, the CPU does the update and the constraints in each step.
 - GROMACS with `nstlist` 10 (the fixed buffer of the CPU runs) is up to 9.4 times slower than with `nstlist` 100 (md with the update on the GPU: 1.6 to 9.4 times).
 - RTX 5090 Laptop GPU: the GROMACS times are less regular than on the two desktop GPUs (for example md-vv with `nstlist` 10 is faster than with `nstlist` 100 for LJ, 4 000 atoms). A possible cause: the clock of a laptop GPU can be different from run to run.
@@ -761,7 +761,7 @@ Pair forces in parts (v4): the time per step without the profile, best of 3 (µs
 
 </div>
 
-- v1 makes SPC/E 13 % to 25 % faster, but the energy is not conserved. SPC/E, 10 ns, 2 fs, RTX 5070: slope +4.37e-5 ± 1.8e-5 kJ/mol/ps per atom (v3), against -1.19e-7 ± 8.7e-8 (v0). Tests of 200 ps on the Arc 140V show the cause: the `f32` values of the masses in the center of mass of SETTLE. Small changes to this formula give slopes from −6e-5 to +4e-5 kJ/mol/ps per atom. Only SETTLE in `f64` gives no drift. Thus SETTLE stays in `f64`.
+- v1 makes SPC/E 13 % to 25 % faster, but the energy is not conserved. SPC/E, 10 ns, 2 fs, RTX 5070: slope +4.37e-5 ± 1.8e-5 kJ/mol/ps per atom (v3), against -1.19e-7 ± 8.7e-8 (v0). Tests of 200 ps on the Arc 140V show the cause: the `f32` values of the masses in the center of mass of SETTLE. Small changes to this formula give slopes from −6e-5 to +4e-5 kJ/mol/ps per atom. Only SETTLE in `f64` gives no drift. Thus SETTLE stayed in `f64`. A later version uses [different formulas in `f32`](#constraints-of-rigid-water-in-f32) and has no drift.
 - v2: the spread is 8 µs slower at 81 000 atoms.
 - v3: for rigid water, a site pair in the cut-off has an oxygen-oxygen distance less than cut-off + 2 d_OH. Thus the list does not need cut-off + 0.25 nm, and the kernel calculates less molecule pairs.
 - v4: each barrier also synchronizes the parts of the pair forces. Thus more parts are slower.
@@ -812,6 +812,52 @@ Three changes after `113abbf`. Time per step without the profile, best of 3 (µs
 - Forces at step 0 (`--validate`, against the CPU `f64` engine): relative RMS error 3.51e-6 (SPC/E) and 5.03e-6 (SPC/Fw), the same as `113abbf`.
 - Drift: SPC/E, 10 ns, 2 fs: +9.4e-8 ± 1.2e-7 kJ/mol/ps per atom (`113abbf`: +4.7e-8 ± 9.9e-8). SPC/Fw, 2 ns, 0.5 fs, with the 3 FFT passes: -4.8e-8 ± 1.5e-6 (before: +1.7e-6 ± 1.5e-6).
 - RTX 3060 Ti and RTX 5090 Laptop GPU: not measured with these changes, because the GPUs had other jobs.
+
+#### Constraints of rigid water in `f32`
+
+SETTLE in `f64` needed 18.4 µs of the 66.5 µs of a step at 3 000 atoms. This time stays almost the same (16.4 µs) with 8 molecules in each workgroup. Thus the number of molecules is not the cause. The probable cause is the sequence of approximately 750 slow `f64` operations. The new pass needs 4.1 µs, the shortest time of all passes.
+
+[`settle.comp`](../../gpu/shaders/settle.comp) now calculates the three constraint forces along the bonds with the Newton method (4 times for the positions, 1 time for the velocities):
+
+- The equations contain only the bond vectors and their displacements in one step. These values are small. The largest error of a bond length is 1.4e-8 nm, but the rounding of the `f32` positions is 1.2e-7 nm.
+- The formulas do not use the center of mass, which caused the drift of the first `f32` version.
+- The two forces of a constraint are opposite, and the new position is always `r + dt v` with the new velocity.
+- The GPU engine does not use `f64`. Thus it also operates on a GPU without `shaderFloat64`.
+
+RTX 5070, time per step without the profile, best of 3 (µs):
+
+<div align="center">
+
+| System | Sites | `f64` SETTLE | `f32` constraints | Ratio |
+|---|---|---|---|---|
+| SPC/E, 299 K | 3 000 | 66.5 | 50.2 | 0.755 |
+| SPC/E, 238 K | 3 000 | 66.4 | 50.1 | 0.754 |
+| SPC/E | 24 000 | 205 | 182 | 0.886 |
+| SPC/E | 81 000 | 604 | 549 | 0.909 |
+| TIP4P/2005 | 4 000 | 66.9 | 51.0 | 0.761 |
+| TIP4P/2005 | 32 000 | 207 | 183 | 0.885 |
+| 2 mol/kg NaCl | 5 054 | 84.6 | 70.7 | 0.837 |
+| 2 mol/kg NaCl | 40 432 | 383 | 361 | 0.943 |
+
+</div>
+
+Drift: NVE at 2 fs on the RTX 5070, 1 run for each row. The unit is 1e-7 kJ/mol/ps per atom with mass. The error is the random walk of the energy.
+
+<div align="center">
+
+| System | Constraints | Length | Slope |
+|---|---|---|---|
+| SPC/E | `f32` | 10 ns | +1.5 ± 1.0 |
+| SPC/E | `f64` | 6 ns | +1.3 ± 1.1 |
+| TIP4P/2005 | `f32` | 6 ns | +0.7 ± 1.4 |
+| 2 mol/kg NaCl | `f32` | 4 ns | −0.7 ± 0.9 |
+
+</div>
+
+- No slope is larger than 1.6 times its error. The first `f32` version had a slope of +437 ± 180 in this unit.
+- On the Arc 140V, the time does not change (SPC/E, 3 000 atoms: 203 µs before, 201 µs after).
+- Smaller workgroups for SETTLE, the charge spread, the force gather and the exclusions: 3 % less time with the `f64` SETTLE, and no clear gain with the `f32` constraints. Not used.
+- The queue for graphics and the queue for compute only give the same time.
 
 #### Exact pair list from the displacements
 
@@ -1048,7 +1094,7 @@ No shader change in this task.
 
 </div>
 
-- Native `f64`: one `dvec4` buffer for the positions and one for the positions before the drift. The drift kernel adds `dt v` in `f64` and writes the `vec4` copy for the force kernels. SETTLE reads the `f64` positions; it already calculates in `f64`. An `f32` SETTLE fails the drift test (see [GPU step profile](#gpu-step-profile-rtx-5070)).
+- Native `f64`: one `dvec4` buffer for the positions and one for the positions before the drift. The drift kernel adds `dt v` in `f64` and writes the `vec4` copy for the force kernels. SETTLE reads the `f64` positions; it calculated in `f64` when we made this plan. Now the constraints use `f32` (see [Constraints of rigid water in `f32`](#constraints-of-rigid-water-in-f32)).
 - Cost: about 3 `f64` FMA and 96 bytes of memory traffic for each atom in each step. GeForce GPUs do `f64` at 1/64 of the `f32` rate, but this kernel is limited by memory. Estimate: bytes ÷ bandwidth. At 3000 atoms the extra time is less than 3 µs.
 - Double-single (two `f32` values, high and low part): about 48 bits; an addition is 4 to 6 `f32` operations. It needs no `f64` hardware.
 - Choice: native `f64` on all three GPUs. Double-single only for a GPU without `shaderFloat64`.
@@ -1469,8 +1515,8 @@ TIP4P/2005 on the RTX 5070 with a Core Ultra 9 285 (µs per step, best of 3, `-n
 
 | Molecules | rattle md_gpu | GROMACS `md`, 1 thread | GROMACS `md`, 4 threads | GROMACS `md-vv`, 1 thread |
 |---|---|---|---|---|
-| 1000 | **67.6** | 103.2 | 106.0 | 172.5 |
-| 8000 | **210.8** | 444.7 | 327.5 | 814.6 |
+| 1000 | **51.0** | 103.2 | 106.0 | 172.5 |
+| 8000 | **183** | 444.7 | 327.5 | 814.6 |
 
 </div>
 
@@ -1520,12 +1566,12 @@ Time per step in µs, best of 3, Core Ultra 9 285 and RTX 5070. "Fixed" is a pai
 
 | Sites | rattle md_gpu | GROMACS `md`, GPU | GROMACS `md-vv`, GPU |
 |---|---|---|---|
-| 5054 | **84.5** | 116.7 | 205.9 |
-| 40 432 | **381** | 565 | 1026 |
+| 5054 | **70.7** | 116.7 | 205.9 |
+| 40 432 | **361** | 565 | 1026 |
 
 </div>
 
-On the CPU, rattle `f32` is 1.14× and 1.16× faster than GROMACS with its default buffer on 4 and 8 threads. On 1 thread, GROMACS is 1.07× faster. In `f64`, the two programs have the same speed on 1 thread, and rattle is 1.03× and 1.06× faster on 4 and 8 threads. On the GPU, rattle is 1.38× and 1.48× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
+On the CPU, rattle `f32` is 1.14× and 1.16× faster than GROMACS with its default buffer on 4 and 8 threads. On 1 thread, GROMACS is 1.07× faster. In `f64`, the two programs have the same speed on 1 thread, and rattle is 1.03× and 1.06× faster on 4 and 8 threads. On the GPU, rattle is 1.65× and 1.56× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
 
 Drift: NVE at 2 fs, mean temperature 295 to 300 K, slope in 1e-7 kJ/mol/ps per atom with mass. The error is the larger of the scatter of the runs and the random walk of the energy.
 
@@ -1586,7 +1632,7 @@ Time per step in µs, best of 3, MD loop only. In each cell: reference → stres
 | Engine | SPC/E, 299 K → 238 K | LJ 4000, T\* 2 → 4 | LJ 32 000, T\* 2 → 4 |
 |---|---|---|---|
 | **RTX 5070, 1 host thread** | | | |
-| rattle Vulkan | 66.6 → 66.5 | 24.7 → 31.4 | 55.7 → 92.8 |
+| rattle Vulkan | 50.2 → 50.1 | 24.7 → 31.4 | 55.7 → 92.8 |
 | GROMACS md (leap-frog) | 41.0 → 40.5 | 24.6 → 32.4 | 88.7 → 153 |
 | GROMACS md-vv | 123 → 122 | 56.7 → 67.8 | 231 → 297 |
 | OpenMM single | 78.1 → 78.0 | 55.6 → 62.5 | 90.3 → 98.1 |

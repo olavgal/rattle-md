@@ -8,7 +8,7 @@ The simulator for 3D molecular dynamics uses [Rattle](https://github.com/anthrop
 - **Electrostatics (PME)**: An order-4 Cardinal B-spline spreads and gathers charges on padded grids with 8-wide SIMD. The 3D R2C and C2R FFT (`md/src/pme.rt`) uses L1-fused mixed-radix stages (`8, 4, 2, 3, 5`). Branchless rational minimax approximations (`P5/Q5` in `f32`, `P8/Q8` in `f64`) calculate Ewald real-space forces and energy.
 - **Bonds and Constraints** ([`md/src/topology.rt`](md/src/topology.rt)): Topology modules calculate harmonic forces, rigid constraints, and intramolecular exclusions.
   - Harmonic bonds have potential $V_b(r) = \frac{1}{2}k_b(r - r_0)^2$, and harmonic angles have potential $V_\theta(\theta) = \frac{1}{2}k_\theta(\theta - \theta_0)^2$.
-  - Analytical **SETTLE** (Miyamoto-Kollman) constraints hold bond lengths, and **RATTLE** constraints hold velocities with accurate virials. The CPU uses 4-wide `f64` SIMD, and the GPU uses an `fp64` shader.
+  - Analytical **SETTLE** (Miyamoto-Kollman) constraints hold bond lengths, and **RATTLE** constraints hold velocities with accurate virials. The CPU uses 4-wide `f64` SIMD. The GPU calculates the three constraint forces of each molecule in `f32` with the Newton method.
   - Intramolecular exclusions use CSR lists, AABB checks, and 8-wide SIMD to remove PME `erf(alpha*r)/r` potentials.
 - **Water Models** (`--water <model>`): The simulator includes 6 canonical 3-site water models and 3 rigid 4-site models.
   - Rigid models use SETTLE ($\Delta t = 2\text{ fs}$): `spce`, `spc`, and `tip3p`.
@@ -24,7 +24,7 @@ The simulator for 3D molecular dynamics uses [Rattle](https://github.com/anthrop
 | `cluster-f32` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt), [`md/src/pme.rt`](md/src/pme.rt) | `f32` SIMD (`V8`) | Zero-`unsafe` two-level fused **NBN 4x8** cluster engine, O-first water lane packing, 4-wide `f64` SIMD SETTLE, persistent `std::thread::scope` + `SpinBarrier` dynamic `AtomicUsize` work-stealing across hybrid P/E cores, parallel outer rebuilds, parallel SETTLE, and sparse X-slab parallel 3D PME FFT. |
 | `cluster-f64` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt) | `f64` SIMD (`V4`) | Two-level fused **NBN 4x4** cluster engine in pure double precision with multi-core worker pool. |
 | `nlist` / `all-pairs` (CPU) | [`md/src/system.rt`](md/src/system.rt), [`md/src/neighbor.rt`](md/src/neighbor.rt) | `f64` scalar | Full Verlet neighbor list and $O(N^2)$ reference solver. |
-| **Vulkan 1.1+ GPU** (`md_gpu`) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` + `fp64` SETTLE | 100% GPU-resident NVE loop with multi-step command-buffer batching (zero per-step CPU↔GPU copies): GPU cell-list + transposed-SoA Verlet neighbor list, 4-way subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z 8-pencil coalesced tiled mixed-radix Stockham 3D PME FFT (overlapped with nonbonded/bonded kernels and zero-on-read charge grid), and `fp64` GPU SETTLE/RATTLE. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
+| **Vulkan 1.1+ GPU** (`md_gpu`) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` | 100% GPU-resident NVE loop with multi-step command-buffer batching (zero per-step CPU↔GPU copies): GPU cell-list + transposed-SoA Verlet neighbor list, 4-way subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z 8-pencil coalesced tiled mixed-radix Stockham 3D PME FFT (overlapped with nonbonded/bonded kernels and zero-on-read charge grid), and `f32` constraints of rigid water. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
 
 Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd_ops.rt`](md/src/simd_ops.rt). All other `md/src/*.rt` and `sim/src/main.rt` files contain zero `unsafe` code.
 
@@ -32,7 +32,7 @@ Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd
 
 The benchmark suite measured all times on an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
 
-> **Compiler information**: No local `rattle` compiler is installed here. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
+> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) does not compile this code at this time. The cause is in `md/src/cluster.rt`: it has macros in other macros, and the compiler cannot use these. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
 
 ### 1. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
@@ -89,15 +89,16 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 
 | System | Rattle CPU `f32` | GROMACS CPU mixed (fixed / default buffer) | Rattle GPU | GROMACS GPU `md` / `md-vv` | OpenMM GPU single |
 |---|---:|---:|---:|---:|---:|
-| SPC/E, 3,000 atoms, 238 K | **397** | 544 / 415 | 66.5 | **40.5** / 122 | 78.0 |
+| SPC/E, 3,000 atoms, 238 K | **397** | 544 / 415 | 50.1 | **40.5** / 122 | 78.0 |
 | LJ, 4,000 atoms, $T^{\ast}=4$ | **117** | 135 / 128 | **31.4** | 32.4 / 67.8 | 62.5 |
 | LJ, 32,000 atoms, $T^{\ast}=4$ | 862 | 745 / **677** | **92.8** | 153 / 297 | 98.1 |
 | Slab, SPC/E, $1\times1\times3$ box | not possible (cubic boxes only) | – | not possible | – | – |
-| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **625** | 889 / 710 | **84.5** | 117 / 206 | – |
+| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **625** | 889 / 710 | **70.7** | 117 / 206 | – |
 
 - **Rattle is faster**: On 4 CPU threads, Rattle is the fastest engine for cold water and for 4,000 hot LJ atoms. On the GPU, it is the fastest for the two hot LJ systems.
 - **4-site water on the CPU**: Oxygen atoms and charges are in different clusters. The pair list does not contain the pairs of clusters that have no forces between them. This makes TIP4P/2005 and salt water 15 to 26 % faster. On 4 threads, Rattle `f32` is `1.14x` faster than GROMACS for salt water, and `1.25x` faster for TIP4P/2005.
-- **Virtual sites**: Rattle is `1.38x` faster than GROMACS on the GPU for salt water. GROMACS cannot use `-update gpu` with virtual sites.
+- **Rigid water on the GPU**: The constraints of rigid water use `f32` only, and there is no energy drift. The time for each step is 6 to 25 % less than before.
+- **Virtual sites**: Rattle is `1.65x` faster than GROMACS on the GPU for salt water. GROMACS cannot use `-update gpu` with virtual sites.
 - **Properties of salt water**: For the diffusion coefficients of water and ions, the difference from the known values of the model is 3 % or less. The [density and viscosity](benchmarks/master/README.md#density-diffusion-and-viscosity) also agree.
 - **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`. With `--skin 0.63`, the time decreases from 92.8 to 76.5, and the speed is `1.28x`.
 - **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for 3-site water on the GPU (`md`), and on 1 thread with its default buffer. For 4-site water and salt water on 1 CPU thread, it is `1.07x` faster with its default buffer.
@@ -131,7 +132,7 @@ md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluste
 # The same bits in each run with the same --threads: each thread does the same chunks of work (cluster engines)
 md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --deterministic yes --threads 4
 
-# 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU
+# 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU. The program compares the forces and 3 steps with the CPU f64 engine
 md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
 
 # The same, with the GPU time of each part of the step (Vulkan timestamps before each barrier)
@@ -152,7 +153,7 @@ python3 scripts/run_ci_local.py
 ## Rattle Proof Structure
 
 > [!WARNING]
-> No local Rattle compiler is installed here. AnTT does not validate the contracts, ghost invariants, or `Invariants.antt` proofs here. The files follow `anthropics/rattle` conventions, but some contracts can give proof errors. The `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, `pme.rt`, and `topology.rt` modules do not have contracts at this time. The Vulkan GPU FFI in `gpu/` stays out of the Rattle proof boundary.
+> The contracts and the ghost invariants have no proof at this time, because the Rattle compiler does not compile `md/src/cluster.rt`. The CI script examines the `.antt` files with the `antt` tool. For this, it uses a model of the modules that the compiler makes (`scripts/antt_models/`). This check finds errors in the files, but it does not prove the contracts. The `neighbor.rt`, `simd_ops.rt`, `cluster.rt`, `pme.rt`, and `topology.rt` modules do not have contracts at this time. The Vulkan GPU FFI in `gpu/` stays out of the Rattle proof boundary.
 
 - The `md/src/lib.rt` module applies `#![targets("x86_64-linux")]` and `#![total(derives)]` across the core physics library.
 - The `md/src/vec3.rt` module adds operator contracts (`md/specs/Operators.antt`) for `IEEE-754 binary64` arithmetic on `Vec3`.

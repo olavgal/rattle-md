@@ -1,5 +1,4 @@
 #version 450
-#extension GL_ARB_gpu_shader_fp64 : enable
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 // Values from the host, for all pipelines: `SITES` is the number of sites in each molecule.
@@ -25,253 +24,128 @@ layout(push_constant) uniform PC {
     uint mode;
     uint compute_vir; // Value `1` on output steps.
     float dt;         // The time step of the drift. SETTLE uses the same value.
-    // The host calculates these `f64` values one time. These operations are slow in `f64` on a GPU.
-    double box_len;
-    double inv_dt;
-    double m_o;
-    double m_h;
-    double inv_mo;
-    double inv_mh;
-    double inv_mtot;
-    double d_oh;
-    double d_hh;
-    double inv_doh;
-    double inv_dhh;
-    double ra;        // Distance from the oxygen atom to the center of mass.
-    double inv_ra;
-    double inv_det;   // The value `1 / det(M)` of the velocity constraints (see `M` below).
+    float box_len;
+    float inv_mo;
+    float inv_mh;
+    float d_oh2; // The square of the oxygen-hydrogen distance.
+    float d_hh2; // The square of the hydrogen-hydrogen distance.
 } pc;
 
-dvec3 min_image_d(dvec3 d, double L) {
-    double hl = 0.5 * L;
-    if (d.x > hl) d.x -= L; else if (d.x < -hl) d.x += L;
-    if (d.y > hl) d.y -= L; else if (d.y < -hl) d.y += L;
-    if (d.z > hl) d.z -= L; else if (d.z < -hl) d.z += L;
-    return d;
+// The constraints of rigid water, in `f32`. The unknown values are the three constraint forces along the bonds.
+// - All values in the equations are bond vectors or their small changes. Thus the rounding does not give an energy drift.
+// - The formulas do not use the center of mass. With `f32` masses, its rounding gives an energy drift.
+// - The two forces of a constraint are opposite. Thus the total momentum stays the same.
+// - The new positions are always `r + dt v`, with the new velocities.
+
+// The bond vectors of a molecule at the start of the step: `H1 - O`, `H2 - O`, and `H2 - H1`.
+struct Bonds {
+    vec3 a;
+    vec3 b;
+    vec3 c;
+};
+
+vec3 min_image(vec3 d) {
+    float hl = 0.5 * pc.box_len;
+    return d - pc.box_len * (vec3(greaterThan(d, vec3(hl))) - vec3(lessThan(d, vec3(-hl))));
 }
 
-// 4-site water: moves the PME force on the virtual site `M` to the three atoms.
-void add_site_force(uint io, inout dvec3 f0, inout dvec3 f1, inout dvec3 f2) {
-    if (SITES == 4u) {
-        dvec3 fm = dvec3(force_pe[io + 3u].xyz);
-        double w = double(VSITE_A);
-        f0 += (1.0 - 2.0 * w) * fm;
-        f1 += w * fm;
-        f2 += w * fm;
-    }
+// The effect of the three constraint forces `l` along the bonds `q`: `da` is added to `H1 - O`, and `db` to `H2 - O`.
+void bond_change(Bonds q, vec3 l, out vec3 da, out vec3 db) {
+    vec3 o = pc.inv_mo * (l.x * q.a + l.y * q.b);
+    vec3 h = (pc.inv_mh * l.z) * q.c;
+    da = o + (pc.inv_mh * l.x) * q.a - h;
+    db = o + (pc.inv_mh * l.y) * q.b + h;
 }
 
-// Half-step velocity integration with analytical RATTLE and SETTLE velocity constraints, then the wrap into the box.
-// The `f32` velocities and positions go into `v[]` and `r[]`. The function writes them to memory only when `store` has the value `true`.
-void settle_velocities(uint io, bool store, inout vec3 v[3], inout vec3 r[3]) {
-    uint i1 = io + 1u;
-    uint i2 = io + 2u;
-    double L = pc.box_len;
-    double rc = 0.5 * pc.d_hh;
-    double hdt = 0.5 * double(pc.dt);
-    double inv_mo = pc.inv_mo;
-    double inv_mh = pc.inv_mh;
+// Uses the Newton method one time. The result is the correction of the three forces for the errors `f` of the constraints.
+// `n` has the bonds with their new direction.
+vec3 newton(Bonds q, Bonds n, vec3 f) {
+    float s = pc.inv_mo + pc.inv_mh;
+    vec3 r0 = vec3(s * dot(n.a, q.a), pc.inv_mo * dot(n.a, q.b), -pc.inv_mh * dot(n.a, q.c));
+    vec3 r1 = vec3(pc.inv_mo * dot(n.b, q.a), s * dot(n.b, q.b), pc.inv_mh * dot(n.b, q.c));
+    vec3 r2 = vec3(-pc.inv_mh * dot(n.c, q.a), pc.inv_mh * dot(n.c, q.b), 2.0 * pc.inv_mh * dot(n.c, q.c));
+    vec3 c0 = cross(r1, r2);
+    return -(f.x * c0 + f.y * cross(r2, r0) + f.z * cross(r0, r1)) / dot(r0, c0);
+}
 
-    dvec3 f0 = dvec3(force_pe[io].xyz);
-    dvec3 f1 = dvec3(force_pe[i1].xyz);
-    dvec3 f2 = dvec3(force_pe[i2].xyz);
-    add_site_force(io, f0, f1, f2);
-    dvec3 vo = dvec3(v[0]) + f0 * (hdt * inv_mo);
-    dvec3 v1 = dvec3(v[1]) + f1 * (hdt * inv_mh);
-    dvec3 v2 = dvec3(v[2]) + f2 * (hdt * inv_mh);
+// The change of the velocities from the three values `l`. The total momentum of the change is zero.
+void add_constraint(Bonds q, vec3 l, inout vec3 dv[3]) {
+    dv[0] -= pc.inv_mo * (l.x * q.a + l.y * q.b);
+    dv[1] += pc.inv_mh * (l.x * q.a - l.z * q.c);
+    dv[2] += pc.inv_mh * (l.y * q.b + l.z * q.c);
+}
 
-    dvec3 ro = dvec3(r[0]);
-    dvec3 r1 = dvec3(r[1]);
-    dvec3 r2 = dvec3(r[2]);
-
-    dvec3 e1r = min_image_d(r1 - ro, L);
-    dvec3 e2r = min_image_d(r2 - ro, L);
-    dvec3 e1 = e1r * pc.inv_doh;
-    dvec3 e2 = e2r * pc.inv_doh;
-    dvec3 e3 = (e2r - e1r) * pc.inv_dhh;
-
-    double g0 = dot(e1, v1 - vo);
-    double g1 = dot(e2, v2 - vo);
-    double g2 = dot(e3, v2 - v1);
-
-    double sin_half = rc * pc.inv_doh;
-    double cos_th = 1.0 - 2.0 * sin_half * sin_half;
-    double a = inv_mo + inv_mh;
-    double b = cos_th * inv_mo;
-    double c = sin_half * inv_mh;
-    double d = 2.0 * inv_mh;
-
-    // Invert the symmetric matrix `M = [[a, b, c], [b, a, c], [c, c, d]]`.
-    double c00 = a * d - c * c;
-    double c01 = c * c - b * d;
-    double c02 = b * c - a * c;
-    double c22 = a * a - b * b;
-    double inv_det = pc.inv_det;
-
-    double ft0 = (c00 * g0 + c01 * g1 + c02 * g2) * inv_det;
-    double ft1 = (c01 * g0 + c00 * g1 + c02 * g2) * inv_det;
-    double ft2 = (c02 * g0 + c02 * g1 + c22 * g2) * inv_det;
-
-    vo += (e1 * ft0 + e2 * ft1) * inv_mo;
-    v1 += (e3 * ft2 - e1 * ft0) * inv_mh;
-    v2 -= (e2 * ft1 + e3 * ft2) * inv_mh;
-
-    v[0] = vec3(vo);
-    v[1] = vec3(v1);
-    v[2] = vec3(v2);
-
-    // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
-    // The three atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
-    // The oxygen atom moves much less than `L` in one step, thus the wrap is `-L`, 0 or `L`.
-    dvec3 wsh = L * (dvec3(greaterThanEqual(ro, dvec3(L))) - dvec3(lessThan(ro, dvec3(0.0))));
-    bool wrapped = wsh.x != 0.0 || wsh.y != 0.0 || wsh.z != 0.0;
-    if (wrapped) {
-        r[0] = vec3(ro - wsh);
-        r[1] = vec3(r1 - wsh);
-        r[2] = vec3(r2 - wsh);
+void move_water(uint io) {
+    vec3 v[3];
+    vec3 r[3];
+    vec3 kick[3];
+    for (uint k = 0u; k < 3u; k++) {
+        vec4 vm = vel_im[io + k];
+        v[k] = vm.xyz;
+        r[k] = pos_q[io + k].xyz;
+        vec3 f = force_pe[io + k].xyz;
+        // Move the PME force on the virtual site `M` to the three atoms.
+        if (SITES == 4u) f += ((k == 0u) ? 1.0 - 2.0 * VSITE_A : VSITE_A) * force_pe[io + 3u].xyz;
+        kick[k] = f * (0.5 * pc.dt * vm.w);
     }
+    Bonds q;
+    q.a = min_image(r[1] - r[0]);
+    q.b = min_image(r[2] - r[0]);
+    q.c = q.b - q.a;
 
-    if (store) {
-        vel_im[io].xyz = v[0];
-        vel_im[i1].xyz = v[1];
-        vel_im[i2].xyz = v[2];
-        if (wrapped) {
-            pos_q[io].xyz = r[0];
-            pos_q[i1].xyz = r[1];
-            pos_q[i2].xyz = r[2];
-            if (SITES == 4u) pos_q[io + 3u].xyz -= vec3(wsh);
+    if (pc.mode != 0u) {
+        // Half-step velocity integration. Then the constraint forces remove the relative velocity along each bond.
+        vec3 dv[3] = kick;
+        vec3 wa = (v[1] - v[0]) + (dv[1] - dv[0]);
+        vec3 wb = (v[2] - v[0]) + (dv[2] - dv[0]);
+        vec3 l = newton(q, q, vec3(dot(q.a, wa), dot(q.b, wb), dot(q.c, wb - wa)));
+        add_constraint(q, l, dv);
+        for (uint k = 0u; k < 3u; k++) v[k] += dv[k];
+
+        // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
+        // The atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
+        vec3 wsh = pc.box_len * (vec3(greaterThanEqual(r[0], vec3(pc.box_len))) - vec3(lessThan(r[0], vec3(0.0))));
+        for (uint k = 0u; k < 3u; k++) r[k] -= wsh;
+        if (pc.mode == 1u) {
+            for (uint k = 0u; k < 3u; k++) {
+                vel_im[io + k].xyz = v[k];
+                pos_q[io + k].xyz = r[k];
+            }
+            if (SITES == 4u) pos_q[io + 3u].xyz -= wsh;
+            return;
         }
     }
-}
 
-// Half-step velocity integration and drift in `f32` (the same operations as `vv_step.comp`), then the analytical
-// Miyamoto-Kollman (1992) SETTLE position constraint in `f64`.
-void settle_positions(uint io, vec3 v[3], vec3 r[3]) {
-    uint i1 = io + 1u;
-    uint i2 = io + 2u;
-    double L = pc.box_len;
-    double m_o = pc.m_o;
-    double m_h = pc.m_h;
-    double rc = 0.5 * pc.d_hh;
-    double ra = pc.ra;
-    double rb = 0.5 * ra * m_o * pc.inv_mh;
-
-    // SETTLE must use the same time step as the drift of the `f32` positions.
-    float dt_f = pc.dt;
-    float kick_dt = 0.5 * dt_f;
-    vec3 fk[3];
+    // Half-step velocity integration, then the drift with constraints. The equations use the displacements from the bonds at the start of the step.
+    // These displacements are small, thus their `f32` errors are much smaller than the rounding of the positions.
+    vec3 dv[3] = kick;
+    vec3 ua = pc.dt * ((v[1] - v[0]) + (dv[1] - dv[0]));
+    vec3 ub = pc.dt * ((v[2] - v[0]) + (dv[2] - dv[0]));
+    vec3 e0 = 0.5 * vec3(dot(q.a, q.a) - pc.d_oh2, dot(q.b, q.b) - pc.d_oh2, dot(q.c, q.c) - pc.d_hh2);
+    vec3 l = vec3(0.0);
+    for (uint it = 0u; it < 4u; it++) {
+        vec3 da;
+        vec3 db;
+        bond_change(q, l, da, db);
+        da += ua;
+        db += ub;
+        vec3 dc = db - da;
+        Bonds n = Bonds(q.a + da, q.b + db, q.c + dc);
+        vec3 f = e0 + vec3(dot(q.a, da), dot(q.b, db), dot(q.c, dc)) + 0.5 * vec3(dot(da, da), dot(db, db), dot(dc, dc));
+        l += newton(q, n, f);
+    }
+    add_constraint(q, l / pc.dt, dv);
     for (uint k = 0u; k < 3u; k++) {
-        fk[k] = force_pe[io + k].xyz;
-        if (SITES == 4u) fk[k] += ((k == 0u) ? 1.0 - 2.0 * VSITE_A : VSITE_A) * force_pe[io + 3u].xyz;
+        v[k] += dv[k];
+        r[k] += pc.dt * v[k];
+        vel_im[io + k].xyz = v[k];
+        pos_q[io + k].xyz = r[k];
+        // This pass is the first pass of the step. The subsequent passes add to the virial. The host adds the constraint virial.
+        if (pc.compute_vir != 0u) old_pos_vir[io + k].w = 0.0;
     }
-    vec3 vn[3];
-    vec3 rn[3];
-    for (uint k = 0u; k < 3u; k++) {
-        float hk = kick_dt * vel_im[io + k].w;
-        vn[k] = v[k] + fk[k] * hk;
-        rn[k] = r[k] + vn[k] * dt_f;
-    }
-
-    dvec3 ro0 = dvec3(r[0]);
-    dvec3 r10 = dvec3(r[1]);
-    dvec3 r20 = dvec3(r[2]);
-    dvec3 ro1 = dvec3(rn[0]);
-    dvec3 r11 = dvec3(rn[1]);
-    dvec3 r21 = dvec3(rn[2]);
-
-    dvec3 d10 = min_image_d(r10 - ro0, L);
-    dvec3 d20 = min_image_d(r20 - ro0, L);
-    dvec3 sh1 = r10 - (ro0 + d10);
-    dvec3 sh2 = r20 - (ro0 + d20);
-
-    dvec3 r11u = r11 - sh1;
-    dvec3 r21u = r21 - sh2;
-
-    dvec3 com1 = (m_o * ro1 + m_h * (r11u + r21u)) * pc.inv_mtot;
-    dvec3 a1 = ro1 - com1;
-    dvec3 b1 = r11u - com1;
-    dvec3 c1 = r21u - com1;
-
-    dvec3 zp = normalize(cross(d10, d20));
-    dvec3 xp_r = cross(a1, zp);
-    double xp_n2 = dot(xp_r, xp_r);
-    if (xp_n2 < 1e-24) {
-        xp_r = cross(b1 - c1, zp);
-        xp_n2 = dot(xp_r, xp_r);
-    }
-    dvec3 xp = xp_r * inversesqrt(max(xp_n2, 1e-30));
-    dvec3 yp = cross(zp, xp);
-
-    double xb0 = dot(xp, d10);
-    double yb0 = dot(yp, d10);
-    double xc0 = dot(xp, d20);
-    double yc0 = dot(yp, d20);
-
-    double za1 = dot(zp, a1);
-    double xb1 = dot(xp, b1);
-    double yb1 = dot(yp, b1);
-    double zb1 = dot(zp, b1);
-    double xc1 = dot(xp, c1);
-    double yc1 = dot(yp, c1);
-    double zc1 = dot(zp, c1);
-
-    double sin_phi = clamp(za1 * pc.inv_ra, -1.0, 1.0);
-    double cos_phi = sqrt(max(1.0 - sin_phi * sin_phi, 1e-30));
-    double sin_psi = clamp((zb1 - zc1) * pc.inv_dhh / cos_phi, -1.0, 1.0);
-    double cos_psi = sqrt(max(1.0 - sin_psi * sin_psi, 0.0));
-
-    double ya2 = ra * cos_phi;
-    double xb2 = -rc * cos_psi;
-    double yb2 = -rb * cos_phi - rc * sin_psi * sin_phi;
-    double yc2 = -rb * cos_phi + rc * sin_psi * sin_phi;
-
-    double al = xb2 * (xb0 - xc0) + yb0 * yb2 + yc0 * yc2;
-    double be = xb2 * (yc0 - yb0) + xb0 * yb2 + xc0 * yc2;
-    double ga = xb0 * yb1 - yb0 * xb1 + xc0 * yc1 - yc0 * xc1;
-
-    double a2b2 = al * al + be * be;
-    double disc = sqrt(max(a2b2 - ga * ga, 0.0));
-    double inv_a2b2 = 1.0 / max(a2b2, 1e-30);
-    double sin_th = (al * ga - be * disc) * inv_a2b2;
-    double cos_th = (be * ga + al * disc) * inv_a2b2;
-
-    double xa3 = -ya2 * sin_th;
-    double ya3 = ya2 * cos_th;
-    double xb3 = xb2 * cos_th - yb2 * sin_th;
-    double yb3 = xb2 * sin_th + yb2 * cos_th;
-    double xc3 = -xb2 * cos_th - yc2 * sin_th;
-    double yc3 = -xb2 * sin_th + yc2 * cos_th;
-
-    dvec3 a3 = xp * xa3 + yp * ya3 + zp * za1;
-    dvec3 b3 = xp * xb3 + yp * yb3 + zp * zb1;
-    dvec3 c3 = xp * xc3 + yp * yc3 + zp * zc1;
-
-    dvec3 ron = com1 + a3;
-    dvec3 r1nu = com1 + b3;
-    dvec3 r2nu = com1 + c3;
-
-    dvec3 dro = ron - ro1;
-    dvec3 dr1 = r1nu - r11u;
-    dvec3 dr2 = r2nu - r21u;
-
-    double inv_dt = pc.inv_dt;
-    vel_im[io].xyz = vn[0] + vec3(dro * inv_dt);
-    vel_im[i1].xyz = vn[1] + vec3(dr1 * inv_dt);
-    vel_im[i2].xyz = vn[2] + vec3(dr2 * inv_dt);
-
-    pos_q[io].xyz = vec3(ron);
-    pos_q[i1].xyz = vec3(r1nu + sh1);
-    pos_q[i2].xyz = vec3(r2nu + sh2);
     if (SITES == 4u) {
         // The PME passes read this position.
-        pos_q[io + 3u].xyz = vec3(ron + double(VSITE_A) * ((r1nu - ron) + (r2nu - ron)));
-    }
-
-    if (pc.compute_vir != 0u) {
-        // This pass is the first pass of the step. The subsequent passes add to the virial. The host adds the constraint virial.
-        old_pos_vir[io].w = 0.0;
-        old_pos_vir[i1].w = 0.0;
-        old_pos_vir[i2].w = 0.0;
+        pos_q[io + 3u].xyz = r[0] + VSITE_A * (min_image(r[1] - r[0]) + min_image(r[2] - r[0]));
     }
 }
 
@@ -281,7 +155,7 @@ void move_ion(uint i) {
     vec3 v = vel_im[i].xyz + force_pe[i].xyz * (kick * vel_im[i].w);
     vel_im[i].xyz = v;
     if (pc.mode != 1u) {
-        float l = float(pc.box_len);
+        float l = pc.box_len;
         vec3 p = pos_q[i].xyz;
         p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, vec3(l))));
         pos_q[i].xyz = p + v * pc.dt;
@@ -298,19 +172,5 @@ void main() {
         move_ion(io);
         return;
     }
-    vec3 v[3];
-    vec3 r[3];
-    for (uint k = 0u; k < 3u; k++) {
-        v[k] = vel_im[io + k].xyz;
-        r[k] = pos_q[io + k].xyz;
-    }
-
-    if (pc.mode == 1u) {
-        settle_velocities(io, true, v, r);
-    } else {
-        if (pc.mode == 2u) {
-            settle_velocities(io, false, v, r);
-        }
-        settle_positions(io, v, r);
-    }
+    move_water(io);
 }

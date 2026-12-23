@@ -489,6 +489,10 @@ fn main() {
             "# VALIDATE step-0 vs CPU f64: PE_gpu={:.6} PE_cpu={:.6} (rel={:.3e}) vir_rel={:.3e} force_rel_rms={:.3e}",
             m0.potential_energy, cpu_pe0, pe_rel, vir_rel, f_rel_rms
         );
+        check_steps(&mut system, &cfg).unwrap_or_else(|e| {
+            eprintln!("validation failed: {e}");
+            std::process::exit(1);
+        });
     }
 
     if cfg.check_list > 0 {
@@ -625,6 +629,65 @@ fn main() {
     }
     if let Some(prof) = gpu.profile() {
         print_profile(&prof, gpu.timestamp_properties(), elapsed_s, cfg.prod_steps);
+    }
+}
+
+/// Compares the first steps of the GPU engine with the CPU `f64` engine (`--validate`).
+/// A different GPU system does these steps. Thus the subsequent simulation starts from the same state.
+/// With 3 steps, the GPU uses each mode of the pass for rigid water: the first step, the usual steps, and the last velocities.
+fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
+    const STEPS: usize = 3;
+    // The usual errors of `f32` are more than 8 times smaller than these limits.
+    // The rounding of the positions increases with the box. Thus this limit is a part of the box length.
+    const MAX_POSITION: f64 = 2.0e-6;
+    const MAX_VELOCITY: f64 = 1.0e-3;
+    const MAX_VIRIAL: f64 = 1.0e-3;
+
+    let mut gpu = VulkanMdSystem::from_system_on_device(
+        system,
+        &cfg.spv_dir,
+        cfg.skin,
+        cfg.nstlist,
+        cfg.batch_steps,
+        cfg.gpu_index,
+    )?;
+    let m_gpu = gpu.run_nve(STEPS)?;
+    let v0 = system.velocities().to_vec();
+    let mut m_cpu = system.step_velocity_verlet();
+    for _ in 1..STEPS {
+        m_cpu = system.step_velocity_verlet();
+    }
+
+    let box_len = system.params().box_len;
+    let (r, v) = (gpu.positions(), gpu.velocities());
+    let (mut max_dr, mut sq_dv, mut sq_change) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..system.len() {
+        let dr = (r[i] - system.positions()[i]).min_image(box_len).norm();
+        // `f64::max` ignores a value that is not a number.
+        max_dr = if dr.is_nan() {
+            f64::INFINITY
+        } else {
+            max_dr.max(dr)
+        };
+        // A virtual site has no mass and no velocity.
+        if system.mass_of(i) > 0.0 {
+            sq_dv += (v[i] - system.velocities()[i]).norm_sq();
+            sq_change += (system.velocities()[i] - v0[i]).norm_sq();
+        }
+    }
+    let dv = (sq_dv / sq_change.max(1e-30)).sqrt();
+    let dvir = (m_gpu.virial - m_cpu.virial).abs() / m_cpu.virial.abs().max(m_cpu.kinetic_energy);
+    println!(
+        "# VALIDATE step-{STEPS} vs CPU f64: max|dr|={max_dr:.3e} velocity_change_rel_rms={dv:.3e} vir_rel={dvir:.3e}"
+    );
+    // If a value is not a number, the result is also an error.
+    if max_dr < MAX_POSITION * box_len && dv < MAX_VELOCITY && dvir < MAX_VIRIAL {
+        Ok(())
+    } else {
+        Err(format!(
+            "the GPU and the CPU are different after {STEPS} steps (limits: position {:.1e}, velocity {MAX_VELOCITY:.0e}, virial {MAX_VIRIAL:.0e})",
+            MAX_POSITION * box_len
+        ))
     }
 }
 
