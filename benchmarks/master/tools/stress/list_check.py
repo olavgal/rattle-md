@@ -67,22 +67,30 @@ fn brute(pos: &[[f64; 3]], l: f64, rc2: f64, tol: f64, water: bool, nt: usize) -
     all.sort_unstable(); all
 }
 fn main() {
-    let a: Vec<String> = std::env::args().collect(); // STATE lj|spce ENGINE THREADS CHUNK N_CHECKS
+    let a: Vec<String> = std::env::args().collect(); // STATE lj|MODEL|MODEL:ION_PAIRS ENGINE THREADS CHUNK N_CHECKS
     let (p, v, par) = load(&a[1]); let water = a[2] != "lj"; let f32e = a[3] != "f64"; let nt: usize = a[4].parse().unwrap();
     let (chunk, checks): (usize, usize) = (a[5].parse().unwrap(), a[6].parse().unwrap());
     let n = p.len(); let mut sys = System::from_state_without_forces(p, v, par);
-    if water { let (t, q) = WaterModel::from_name(&a[2]).unwrap().build_topology(n / 3, par.cutoff);
+    // For 4-site water, a list can omit the pairs with no force. Thus the check uses only the pairs with a force.
+    let mut four: Option<(Topology, Vec<f64>)> = None;
+    if water { let mut name = a[2].split(':'); let model = WaterModel::from_name(name.next().unwrap()).unwrap();
+        let ions: usize = name.next().map_or(0, |x| x.parse().unwrap()); let sites = model.spec().sites();
+        let (t, q) = model.build_solution((n - 2 * ions) / sites, ions, par.cutoff);
+        if sites == 4 { four = Some((t.clone(), q.clone())); }
         sys.install_topology_and_pme(t, q, PmeParams::new(3.470459193712083, 32, KE_KJ_NM_MOL_E2)); }
     // The default list buffers of md_sim.
     let (so, si) = if water { (0.35, 0.10) } else { (DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER) };
     let mut e32 = if f32e { let e = ClusterSystemF32::from_system(&sys, so, si); Some(if a[3] == "mixed" { e.with_mixed_precision(&sys) } else { e }) } else { None };
     let mut e64 = if f32e { None } else { Some(ClusterSystemF64::from_system(&sys, so, si)) };
+    let force = |i: u32, j: u32| match four.as_ref() { None => true, Some((t, q)) => { let (i, j) = (i as usize, j as usize);
+        !t.is_excluded(i, j) && (q[i] * q[j] != 0.0 || t.c12_tab[t.atom_type_of[i] as usize * t.n_types() + t.atom_type_of[j] as usize] != 0.0) } };
     let rc2 = par.cutoff_sq; let tol = if f32e { 3.0e-5 } else { 1.0e-10 };
     let (mut pairs, mut miss, mut dbl, mut extra, mut edge) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for _ in 0..checks {
         let (mut lp, pos) = if let Some(e) = e32.as_mut() { e.run_nve_parallel(chunk, nt); e.list_pairs(rc2) } else { let e = e64.as_mut().unwrap(); e.run_nve_parallel(chunk, nt); e.list_pairs(rc2) };
         if std::env::var("SABOTAGE").is_ok() { lp.remove(1234); let d = lp[99]; lp.push(d); lp.sort_unstable(); }
-        let b = brute(&pos, par.box_len, rc2, tol, water, 16);
+        let mut b = brute(&pos, par.box_len, rc2, tol, water && four.is_none(), 16);
+        lp.retain(|x| force(x.0, x.1)); b.retain(|x| force(x.0, x.1));
         for w in lp.windows(2) { if w[0] == w[1] { dbl += 1; } }
         let mut u = lp.clone(); u.dedup();
         let (mut i, mut j) = (0, 0);

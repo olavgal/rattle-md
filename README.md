@@ -93,13 +93,14 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 | LJ, 4,000 atoms, $T^{\ast}=4$ | **117** | 135 / 128 | **31.4** | 32.4 / 67.8 | 62.5 |
 | LJ, 32,000 atoms, $T^{\ast}=4$ | 862 | 745 / **677** | **92.8** | 153 / 297 | 98.1 |
 | Slab, SPC/E, $1\times1\times3$ box | not possible (cubic boxes only) | – | not possible | – | – |
-| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | 778 | 878 / **714** | **84.5** | 117 / 206 | – |
+| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **625** | 889 / 710 | **84.5** | 117 / 206 | – |
 
 - **Rattle is faster**: On 4 CPU threads, Rattle is the fastest engine for cold water and for 4,000 hot LJ atoms. On the GPU, it is the fastest for the two hot LJ systems.
+- **4-site water on the CPU**: Oxygen atoms and charges are in different clusters. The pair list does not contain the pairs of clusters that have no forces between them. This makes TIP4P/2005 and salt water 15 to 26 % faster. On 4 threads, Rattle `f32` is `1.14x` faster than GROMACS for salt water, and `1.25x` faster for TIP4P/2005.
 - **Virtual sites**: Rattle is `1.38x` faster than GROMACS on the GPU for salt water. GROMACS cannot use `-update gpu` with virtual sites.
 - **Properties of salt water**: For the diffusion coefficients of water and ions, the difference from the known values of the model is 3 % or less. The [density and viscosity](benchmarks/master/README.md#density-diffusion-and-viscosity) also agree.
 - **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`. With `--skin 0.63`, the time decreases from 92.8 to 76.5, and the speed is `1.28x`.
-- **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for 3-site water on the GPU (`md`), and on 1 thread with its default buffer. For salt water on the CPU, it is faster with its default buffer.
+- **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for 3-site water on the GPU (`md`), and on 1 thread with its default buffer. For 4-site water and salt water on 1 CPU thread, it is `1.07x` faster with its default buffer.
 - **Pair lists**: The tests compared the lists with all pairs. They found 0 pairs that were not in the list and 0 double pairs, and no GPU list was too small.
 - **Energy drift**: Three simulations of 2 ns show no drift in cold water with `f32`, `--precision mixed`, or the GPU. No slope is larger than 1.3 times its error.
 

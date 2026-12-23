@@ -113,6 +113,10 @@ struct WorkerBufF64 {
 pub const DEFAULT_SKIN_OUTER: f64 = 1.15;
 pub const DEFAULT_SKIN_INNER: f64 = 0.25;
 
+/// With `split_kinds`, the column width is larger by this value. The values give the shortest step times.
+const SPLIT_COLUMN_SCALE: f64 = 1.2;
+const SPLIT_COLUMN_SCALE_F64: f64 = 1.3;
+
 #[derive(Clone, Copy)]
 pub struct ClusterStats {
     pub outer_rebuilds: u64,
@@ -299,6 +303,12 @@ pub struct ClusterSystemF32 {
     i_max_z: Vec<f32>,
     /// Count of LJ-active atoms packed into lanes `0..n_lj` of each 4-atom `i`-cluster.
     i_n_lj: Vec<u8>,
+    /// `true` if the primary LJ type has no charge (the oxygen atoms of 4-site water). Then each cluster contains only
+    /// atoms of this type or only other atoms.
+    split_kinds: bool,
+    /// The forces that the atoms of each cluster can have: bit 0 for LJ, bit 1 for Coulomb. Two clusters with no
+    /// equal bit that is set have no forces between them. Thus the pair list does not contain them.
+    jc_kind: Vec<u8>,
 
     outer_slabs: Vec<(u32, u8, u32, u32)>,
     outer_j: Vec<u32>,
@@ -457,6 +467,7 @@ impl ClusterSystemF32 {
             tmp_id.push(i);
         }
 
+        let split_kinds = water_lj && has_coulomb && (0..n).all(|i| tmp_atype[i] != lj_type_id || chg[i] == 0.0);
         let mut sim = ClusterSystemF32 {
             n,
             params,
@@ -519,6 +530,8 @@ impl ClusterSystemF32 {
             i_min_z: Vec::new(),
             i_max_z: Vec::new(),
             i_n_lj: Vec::new(),
+            split_kinds,
+            jc_kind: Vec::new(),
             outer_slabs: Vec::with_capacity(4096),
             outer_j: Vec::with_capacity(65536),
             outer_slabs_tmp: Vec::with_capacity(4096),
@@ -927,7 +940,8 @@ impl ClusterSystemF32 {
         let n = self.tmp_px.len();
 
         let rho = (n as f64) / self.params.volume();
-        let target_w = (8.0 / rho).cbrt();
+        // With two types of clusters, wider columns give clusters with a better shape.
+        let target_w = (8.0 / rho).cbrt() * if self.split_kinds { SPLIT_COLUMN_SCALE } else { 1.0 };
         let mut ncx = (self.params.box_len / target_w).round() as usize;
         if ncx < 3 { ncx = 3; }
         if ncx > 32 { ncx = 32; }
@@ -975,6 +989,7 @@ impl ClusterSystemF32 {
         self.i_min_y.clear(); self.i_max_y.clear();
         self.i_min_z.clear(); self.i_max_z.clear();
         self.i_n_lj.clear();
+        self.jc_kind.clear();
         self.col_jc_start.clear();
 
         let lj_tid = self.lj_type_id;
@@ -985,149 +1000,163 @@ impl ClusterSystemF32 {
         let mut dummy_seq: u32 = 1;
         for c in 0..ncols {
             self.col_jc_start.push(self.x.len());
-            let s = self.col_start[c];
-            let e = self.col_start[c + 1];
-            for k in (s + 1)..e {
-                let a = self.col_atoms[k];
-                let za = self.tmp_pz[a];
-                let mut m = k;
-                while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
-                    self.col_atoms[m] = self.col_atoms[m - 1];
-                    m -= 1;
+            let (c_start, c_end) = (self.col_start[c], self.col_start[c + 1]);
+            // A column starts with the LJ atoms with no charge. All other atoms come after them.
+            let mut c_mid = c_start;
+            if self.split_kinds {
+                for k in c_start..c_end {
+                    if self.tmp_atype[self.col_atoms[k]] == lj_tid {
+                        self.col_atoms.swap(k, c_mid);
+                        c_mid += 1;
+                    }
                 }
-                self.col_atoms[m] = a;
             }
-            let count = e - s;
-            let n_jc = (count + 7) / 8;
-            for jc_local in 0..n_jc {
-                let jc_idx = self.x.len();
-                let mut bx = [0.0f32; 8];
-                let mut by = [0.0f32; 8];
-                let mut bz = [0.0f32; 8];
-                let mut bvx = [0.0f32; 8];
-                let mut bvy = [0.0f32; 8];
-                let mut bvz = [0.0f32; 8];
-                let mut bq = [0.0f32; 8];
-                let mut bm = [0.0f32; 8];
-                let mut bim = [0.0f32; 8];
-                let mut bc6 = [0.0f32; 8];
-                let mut bc12 = [0.0f32; 8];
-                let mut bat = [255u8; 8];
-                let mut jminx = 1e30f32; let mut jmaxx = -1e30f32;
-                let mut jminy = 1e30f32; let mut jmaxy = -1e30f32;
-                let mut jminz = 1e30f32; let mut jmaxz = -1e30f32;
-                for half in 0..2 {
-                    let mut iminx = 1e30f32; let mut imaxx = -1e30f32;
-                    let mut iminy = 1e30f32; let mut imaxy = -1e30f32;
-                    let mut iminz = 1e30f32; let mut imaxz = -1e30f32;
-                    // Pack LJ-active atoms (water `O`) into lanes `0..n_lj` to keep force kernels branchless.
-                    let mut half_atoms = [usize::MAX; 4];
-                    let mut n_real = 0usize;
-                    let mut n_lj = 0usize;
-                    if water_lj {
-                        for lane in 0..4 {
-                            let off = jc_local * 8 + half * 4 + lane;
-                            if off < count {
-                                let a = self.col_atoms[s + off];
-                                if self.tmp_atype[a] == lj_tid {
-                                    half_atoms[n_lj] = a;
-                                    n_lj += 1;
+            for (s, e) in [(c_start, c_mid), (c_mid, c_end)] {
+                for k in (s + 1)..e {
+                    let a = self.col_atoms[k];
+                    let za = self.tmp_pz[a];
+                    let mut m = k;
+                    while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
+                        self.col_atoms[m] = self.col_atoms[m - 1];
+                        m -= 1;
+                    }
+                    self.col_atoms[m] = a;
+                }
+                let count = e - s;
+                let n_jc = (count + 7) / 8;
+                for jc_local in 0..n_jc {
+                    let jc_idx = self.x.len();
+                    let mut bx = [0.0f32; 8];
+                    let mut by = [0.0f32; 8];
+                    let mut bz = [0.0f32; 8];
+                    let mut bvx = [0.0f32; 8];
+                    let mut bvy = [0.0f32; 8];
+                    let mut bvz = [0.0f32; 8];
+                    let mut bq = [0.0f32; 8];
+                    let mut bm = [0.0f32; 8];
+                    let mut bim = [0.0f32; 8];
+                    let mut bc6 = [0.0f32; 8];
+                    let mut bc12 = [0.0f32; 8];
+                    let mut bat = [255u8; 8];
+                    let mut jminx = 1e30f32; let mut jmaxx = -1e30f32;
+                    let mut jminy = 1e30f32; let mut jmaxy = -1e30f32;
+                    let mut jminz = 1e30f32; let mut jmaxz = -1e30f32;
+                    for half in 0..2 {
+                        let mut iminx = 1e30f32; let mut imaxx = -1e30f32;
+                        let mut iminy = 1e30f32; let mut imaxy = -1e30f32;
+                        let mut iminz = 1e30f32; let mut imaxz = -1e30f32;
+                        // Pack LJ-active atoms (water `O`) into lanes `0..n_lj` to keep force kernels branchless.
+                        let mut half_atoms = [usize::MAX; 4];
+                        let mut n_real = 0usize;
+                        let mut n_lj = 0usize;
+                        if water_lj {
+                            for lane in 0..4 {
+                                let off = jc_local * 8 + half * 4 + lane;
+                                if off < count {
+                                    let a = self.col_atoms[s + off];
+                                    if self.tmp_atype[a] == lj_tid {
+                                        half_atoms[n_lj] = a;
+                                        n_lj += 1;
+                                    }
                                 }
                             }
-                        }
-                        n_real = n_lj;
-                        for lane in 0..4 {
-                            let off = jc_local * 8 + half * 4 + lane;
-                            if off < count {
-                                let a = self.col_atoms[s + off];
-                                if self.tmp_atype[a] != lj_tid {
-                                    half_atoms[n_real] = a;
+                            n_real = n_lj;
+                            for lane in 0..4 {
+                                let off = jc_local * 8 + half * 4 + lane;
+                                if off < count {
+                                    let a = self.col_atoms[s + off];
+                                    if self.tmp_atype[a] != lj_tid {
+                                        half_atoms[n_real] = a;
+                                        n_real += 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            for lane in 0..4 {
+                                let off = jc_local * 8 + half * 4 + lane;
+                                if off < count {
+                                    half_atoms[n_real] = self.col_atoms[s + off];
                                     n_real += 1;
                                 }
                             }
+                            n_lj = n_real;
                         }
-                    } else {
+                        // The value 5 selects the kernel with the pair table, for a cluster with an ion. The value 6 selects the LJ kernel.
+                        let has_other = half_atoms[..n_real].iter().any(|&a| self.other_lj(self.tmp_atype[a]));
+                        let no_charge = self.split_kinds && s == c_start && c_mid > c_start;
+                        self.i_n_lj.push(if has_other { 5 } else if no_charge { 6 } else { n_lj as u8 });
                         for lane in 0..4 {
-                            let off = jc_local * 8 + half * 4 + lane;
-                            if off < count {
-                                half_atoms[n_real] = self.col_atoms[s + off];
-                                n_real += 1;
-                            }
-                        }
-                        n_lj = n_real;
-                    }
-                    // The value 5 selects the kernel with the pair table, for a cluster with an ion.
-                    let has_other = half_atoms[..n_real].iter().any(|&a| self.other_lj(self.tmp_atype[a]));
-                    self.i_n_lj.push(if has_other { 5 } else { n_lj as u8 });
-                    for lane in 0..4 {
-                        let k8 = half * 4 + lane;
-                        if lane < n_real {
-                            let a = half_atoms[lane];
-                            let x = self.tmp_px[a];
-                            let y = self.tmp_py[a];
-                            let z = self.tmp_pz[a];
-                            bx[k8] = x; by[k8] = y; bz[k8] = z;
-                            bvx[k8] = self.tmp_vx[a];
-                            bvy[k8] = self.tmp_vy[a];
-                            bvz[k8] = self.tmp_vz[a];
-                            bq[k8] = self.tmp_q[a];
-                            let m_a = self.tmp_mass[a];
-                            bm[k8] = m_a;
-                            // A virtual site has no mass. Forces and constraints do not move it.
-                            bim[k8] = if m_a > 0.0 { 1.0_f32 / m_a } else { 0.0 };
-                            let at = self.tmp_atype[a];
-                            bat[k8] = at;
-                            if !water_lj {
-                                bc6[k8] = c6_lj;
-                                bc12[k8] = c12_lj;
+                            let k8 = half * 4 + lane;
+                            if lane < n_real {
+                                let a = half_atoms[lane];
+                                let x = self.tmp_px[a];
+                                let y = self.tmp_py[a];
+                                let z = self.tmp_pz[a];
+                                bx[k8] = x; by[k8] = y; bz[k8] = z;
+                                bvx[k8] = self.tmp_vx[a];
+                                bvy[k8] = self.tmp_vy[a];
+                                bvz[k8] = self.tmp_vz[a];
+                                bq[k8] = self.tmp_q[a];
+                                let m_a = self.tmp_mass[a];
+                                bm[k8] = m_a;
+                                // A virtual site has no mass. Forces and constraints do not move it.
+                                bim[k8] = if m_a > 0.0 { 1.0_f32 / m_a } else { 0.0 };
+                                let at = self.tmp_atype[a];
+                                bat[k8] = at;
+                                if !water_lj {
+                                    bc6[k8] = c6_lj;
+                                    bc12[k8] = c12_lj;
+                                } else {
+                                    (bc6[k8], bc12[k8]) = self.lj_pair(lj_tid, at);
+                                }
+                                let oid = self.tmp_id[a];
+                                self.orig_id.push(oid);
+                                self.atom_slot[oid] = jc_idx * 8 + k8;
+                                if x < iminx { iminx = x; }
+                                if x > imaxx { imaxx = x; }
+                                if y < iminy { iminy = y; }
+                                if y > imaxy { imaxy = y; }
+                                if z < iminz { iminz = z; }
+                                if z > imaxz { imaxz = z; }
                             } else {
-                                (bc6[k8], bc12[k8]) = self.lj_pair(lj_tid, at);
+                                let dc = -1.0e4_f32 - (dummy_seq as f32) * 50.0;
+                                dummy_seq += 1;
+                                bx[k8] = dc; by[k8] = dc; bz[k8] = dc;
+                                self.orig_id.push(usize::MAX);
                             }
-                            let oid = self.tmp_id[a];
-                            self.orig_id.push(oid);
-                            self.atom_slot[oid] = jc_idx * 8 + k8;
-                            if x < iminx { iminx = x; }
-                            if x > imaxx { imaxx = x; }
-                            if y < iminy { iminy = y; }
-                            if y > imaxy { imaxy = y; }
-                            if z < iminz { iminz = z; }
-                            if z > imaxz { imaxz = z; }
-                        } else {
-                            let dc = -1.0e4_f32 - (dummy_seq as f32) * 50.0;
-                            dummy_seq += 1;
-                            bx[k8] = dc; by[k8] = dc; bz[k8] = dc;
-                            self.orig_id.push(usize::MAX);
+                        }
+                        self.i_min_x.push(iminx); self.i_max_x.push(imaxx);
+                        self.i_min_y.push(iminy); self.i_max_y.push(imaxy);
+                        self.i_min_z.push(iminz); self.i_max_z.push(imaxz);
+                        if iminx < jminx { jminx = iminx; }
+                        if imaxx > jmaxx { jmaxx = imaxx; }
+                        if iminy < jminy { jminy = iminy; }
+                        if imaxy > jmaxy { jmaxy = imaxy; }
+                        if iminz < jminz { jminz = iminz; }
+                        if imaxz > jmaxz { jmaxz = imaxz; }
+                    }
+                    self.x.push(F32x8(bx)); self.y.push(F32x8(by)); self.z.push(F32x8(bz));
+                    self.vx.push(F32x8(bvx)); self.vy.push(F32x8(bvy)); self.vz.push(F32x8(bvz));
+                    self.q.push(F32x8(bq));
+                    self.mass.push(F32x8(bm));
+                    self.inv_m.push(F32x8(bim));
+                    self.c6_j.push(F32x8(bc6));
+                    self.c12_j.push(F32x8(bc12));
+                    let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != 255 });
+                    self.jc_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
+                    self.atype.push(bat);
+                    if self.lj_table {
+                        // The last row is zero, for the empty lanes.
+                        for ti in 0..=self.lj_nt {
+                            let row: [(f32, f32); 8] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
+                            self.row_c6.push(F32x8(row.map(|r| r.0)));
+                            self.row_c12.push(F32x8(row.map(|r| r.1)));
                         }
                     }
-                    self.i_min_x.push(iminx); self.i_max_x.push(imaxx);
-                    self.i_min_y.push(iminy); self.i_max_y.push(imaxy);
-                    self.i_min_z.push(iminz); self.i_max_z.push(imaxz);
-                    if iminx < jminx { jminx = iminx; }
-                    if imaxx > jmaxx { jmaxx = imaxx; }
-                    if iminy < jminy { jminy = iminy; }
-                    if imaxy > jmaxy { jmaxy = imaxy; }
-                    if iminz < jminz { jminz = iminz; }
-                    if imaxz > jmaxz { jmaxz = imaxz; }
+                    self.j_min_x.push(jminx); self.j_max_x.push(jmaxx);
+                    self.j_min_y.push(jminy); self.j_max_y.push(jmaxy);
+                    self.j_min_z.push(jminz); self.j_max_z.push(jmaxz);
                 }
-                self.x.push(F32x8(bx)); self.y.push(F32x8(by)); self.z.push(F32x8(bz));
-                self.vx.push(F32x8(bvx)); self.vy.push(F32x8(bvy)); self.vz.push(F32x8(bvz));
-                self.q.push(F32x8(bq));
-                self.mass.push(F32x8(bm));
-                self.inv_m.push(F32x8(bim));
-                self.c6_j.push(F32x8(bc6));
-                self.c12_j.push(F32x8(bc12));
-                self.atype.push(bat);
-                if self.lj_table {
-                    // The last row is zero, for the empty lanes.
-                    for ti in 0..=self.lj_nt {
-                        let row: [(f32, f32); 8] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
-                        self.row_c6.push(F32x8(row.map(|r| r.0)));
-                        self.row_c12.push(F32x8(row.map(|r| r.1)));
-                    }
-                }
-                self.j_min_x.push(jminx); self.j_max_x.push(jmaxx);
-                self.j_min_y.push(jminy); self.j_max_y.push(jmaxy);
-                self.j_min_z.push(jminz); self.j_max_z.push(jmaxz);
             }
         }
         self.col_jc_start.push(self.x.len());
@@ -1331,6 +1360,9 @@ impl ClusterSystemF32 {
                                         let lane = hit_bits.trailing_zeros() as usize;
                                         hit_bits &= hit_bits - 1;
                                         let jc_j = jb + lane;
+                                        if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
+                                            continue;
+                                        }
                                         // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
                                         if jc_j == jc_i && sz_i != 1 {
                                             continue;
@@ -1380,6 +1412,9 @@ impl ClusterSystemF32 {
                                         let lane = hit_bits.trailing_zeros() as usize;
                                         hit_bits &= hit_bits - 1;
                                         let jc_j = jb + lane;
+                                        if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
+                                            continue;
+                                        }
                                         let sz = sz_arr[lane];
                                         let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
                                         let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
@@ -1733,9 +1768,9 @@ impl ClusterSystemF32 {
             let out_start = self.outer_j_tmp.len() as u32;
 
             macro_rules! finish_lj_p {
-                ($dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $qj:expr, $c6j:expr, $c12j:expr, $fxi:ident, $fyi:ident, $fzi:ident, $fxj:ident, $fyj:ident, $fzj:ident) => {
+                ($q:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $qj:expr, $c6j:expr, $c12j:expr, $fxi:ident, $fyi:ident, $fzi:ident, $fxj:ident, $fyj:ident, $fzj:ident) => {
                     let mask = $r2.lt(rc2_v);
-                    let fs = if COUL {
+                    let fs = if COUL && $q {
                         let inv_r = $r2.rsqrt();
                         let v = $r2.mul(a2_16_v).min(one_v);
                         if !WATER_LJ || $do_lj {
@@ -1753,7 +1788,7 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                        inv_r6.mul($c12j.fmsub(inv_r6, $c6j)).mul(inv_r2)
                     };
                     $fxi = $dx.fmadd(fs, $fxi);
                     $fyi = $dy.fmadd(fs, $fyi);
@@ -1766,7 +1801,7 @@ impl ClusterSystemF32 {
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
             macro_rules! run_prune_slab {
-                ($n_lj:expr, $rows:expr) => {
+                ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
                         let jc_u = self.outer_j[p];
                         let jc = jc_u as usize;
@@ -1813,13 +1848,13 @@ impl ClusterSystemF32 {
                                 let mut fzj = V8::from_array(self.fz[jc].0);
 
                                 let (c6_0, c12_0) = if $rows { self.lj_row(jc, ti[0]) } else { (c6j, c12j) };
-                                finish_lj_p!(dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, qj, c6_0, c12_0, fxi0, fyi0, fzi0, fxj, fyj, fzj);
+                                finish_lj_p!($q, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, qj, c6_0, c12_0, fxi0, fyi0, fzi0, fxj, fyj, fzj);
                                 let (c6_1, c12_1) = if $rows { self.lj_row(jc, ti[1]) } else { (c6j, c12j) };
-                                finish_lj_p!(dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, qj, c6_1, c12_1, fxi1, fyi1, fzi1, fxj, fyj, fzj);
+                                finish_lj_p!($q, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, qj, c6_1, c12_1, fxi1, fyi1, fzi1, fxj, fyj, fzj);
                                 let (c6_2, c12_2) = if $rows { self.lj_row(jc, ti[2]) } else { (c6j, c12j) };
-                                finish_lj_p!(dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, qj, c6_2, c12_2, fxi2, fyi2, fzi2, fxj, fyj, fzj);
+                                finish_lj_p!($q, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, qj, c6_2, c12_2, fxi2, fyi2, fzi2, fxj, fyj, fzj);
                                 let (c6_3, c12_3) = if $rows { self.lj_row(jc, ti[3]) } else { (c6j, c12j) };
-                                finish_lj_p!(dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, qj, c6_3, c12_3, fxi3, fyi3, fzi3, fxj, fyj, fzj);
+                                finish_lj_p!($q, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, qj, c6_3, c12_3, fxi3, fyi3, fzi3, fxj, fyj, fzj);
 
                                 self.fx[jc] = F32x8(fxj.to_array());
                                 self.fy[jc] = F32x8(fyj.to_array());
@@ -1832,15 +1867,16 @@ impl ClusterSystemF32 {
 
             if WATER_LJ {
                 match self.i_n_lj[ci] {
-                    0 => { run_prune_slab!(0, false); }
-                    1 => { run_prune_slab!(1, false); }
-                    2 => { run_prune_slab!(2, false); }
-                    3 => { run_prune_slab!(3, false); }
-                    5 => { run_prune_slab!(4, true); }
-                    _ => { run_prune_slab!(4, false); }
+                    0 => { run_prune_slab!(0, false, true); }
+                    1 => { run_prune_slab!(1, false, true); }
+                    2 => { run_prune_slab!(2, false, true); }
+                    3 => { run_prune_slab!(3, false, true); }
+                    5 => { run_prune_slab!(4, true, true); }
+                    6 => { run_prune_slab!(4, false, false); }
+                    _ => { run_prune_slab!(4, false, true); }
                 }
             } else {
-                run_prune_slab!(4, false);
+                run_prune_slab!(4, false, true);
             }
 
             let in_end = self.inner_j.len() as u32;
@@ -1953,7 +1989,7 @@ impl ClusterSystemF32 {
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
             macro_rules! run_inter_slab {
-                ($n_lj:expr, $rows:expr) => {
+                ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
                         let jc = self.inner_j[p] as usize;
                         let xj = V8::from_array(self.x[jc].0);
@@ -1999,7 +2035,11 @@ impl ClusterSystemF32 {
                                     let mask = $r2.lt(rc2_v);
                                     let inv_r = $r2.rsqrt();
                                     let v = $r2.mul(a2_16_v).min(one_v);
-                                    let fs = if !WATER_LJ || $do_lj {
+                                    let fs = if !$q {
+                                        let inv_r2 = mask.mask_zero($r2.rcp());
+                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                                    } else if !WATER_LJ || $do_lj {
                                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                                         let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
@@ -2047,15 +2087,16 @@ impl ClusterSystemF32 {
 
             if WATER_LJ {
                 match self.i_n_lj[ci] {
-                    0 => { run_inter_slab!(0, false); }
-                    1 => { run_inter_slab!(1, false); }
-                    2 => { run_inter_slab!(2, false); }
-                    3 => { run_inter_slab!(3, false); }
-                    5 => { run_inter_slab!(4, true); }
-                    _ => { run_inter_slab!(4, false); }
+                    0 => { run_inter_slab!(0, false, true); }
+                    1 => { run_inter_slab!(1, false, true); }
+                    2 => { run_inter_slab!(2, false, true); }
+                    3 => { run_inter_slab!(3, false, true); }
+                    5 => { run_inter_slab!(4, true, true); }
+                    6 => { run_inter_slab!(4, false, false); }
+                    _ => { run_inter_slab!(4, false, true); }
                 }
             } else {
-                run_inter_slab!(4, false);
+                run_inter_slab!(4, false, true);
             }
 
             let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
@@ -3464,7 +3505,7 @@ impl ClusterSystemF32 {
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
             macro_rules! run_mt_slab {
-                ($n_lj:expr, $rows:expr) => {
+                ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
                         let jc = self.inner_j[p] as usize;
                         let xj = V8::from_array(self.x[jc].0);
@@ -3504,7 +3545,11 @@ impl ClusterSystemF32 {
                                     let mask = $r2.lt(rc2_v);
                                     let inv_r = $r2.rsqrt();
                                     let v = $r2.mul(a2_16_v).min(one_v);
-                                    let fs = if !WATER_LJ || $do_lj {
+                                    let fs = if !$q {
+                                        let inv_r2 = mask.mask_zero($r2.rcp());
+                                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                                    } else if !WATER_LJ || $do_lj {
                                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                                         let fs_coul = mask.mask_zero($qi.mul(qj).mul(fc));
@@ -3566,15 +3611,16 @@ impl ClusterSystemF32 {
 
             if WATER_LJ {
                 match self.i_n_lj[ci] {
-                    0 => { run_mt_slab!(0, false); }
-                    1 => { run_mt_slab!(1, false); }
-                    2 => { run_mt_slab!(2, false); }
-                    3 => { run_mt_slab!(3, false); }
-                    5 => { run_mt_slab!(4, true); }
-                    _ => { run_mt_slab!(4, false); }
+                    0 => { run_mt_slab!(0, false, true); }
+                    1 => { run_mt_slab!(1, false, true); }
+                    2 => { run_mt_slab!(2, false, true); }
+                    3 => { run_mt_slab!(3, false, true); }
+                    5 => { run_mt_slab!(4, true, true); }
+                    6 => { run_mt_slab!(4, false, false); }
+                    _ => { run_mt_slab!(4, false, true); }
                 }
             } else {
-                run_mt_slab!(4, false);
+                run_mt_slab!(4, false, true);
             }
 
             let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
@@ -3643,7 +3689,7 @@ impl ClusterSystemF32 {
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
             macro_rules! run_mt_prune {
-                ($n_lj:expr, $rows:expr) => {
+                ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
                         let jc_u = self.outer_j[p];
                         let jc = jc_u as usize;
@@ -3690,7 +3736,7 @@ impl ClusterSystemF32 {
                                     ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                                         let (c6j, c12j) = if $rows { self.lj_row(jc, ti[$k]) } else { (c6j, c12j) };
                                         let mask = $r2.lt(rc2_v);
-                                        let fs = if COUL {
+                                        let fs = if COUL && $q {
                                             let inv_r = $r2.rsqrt();
                                             let v = $r2.mul(a2_16_v).min(one_v);
                                             if !WATER_LJ || $do_lj {
@@ -3707,7 +3753,7 @@ impl ClusterSystemF32 {
                                         } else {
                                             let inv_r2 = mask.mask_zero($r2.rcp());
                                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                                         };
                                         $fxi = $dx.fmadd(fs, $fxi);
                                         $fyi = $dy.fmadd(fs, $fyi);
@@ -3732,15 +3778,16 @@ impl ClusterSystemF32 {
 
             if WATER_LJ {
                 match self.i_n_lj[ci] {
-                    0 => { run_mt_prune!(0, false); }
-                    1 => { run_mt_prune!(1, false); }
-                    2 => { run_mt_prune!(2, false); }
-                    3 => { run_mt_prune!(3, false); }
-                    5 => { run_mt_prune!(4, true); }
-                    _ => { run_mt_prune!(4, false); }
+                    0 => { run_mt_prune!(0, false, true); }
+                    1 => { run_mt_prune!(1, false, true); }
+                    2 => { run_mt_prune!(2, false, true); }
+                    3 => { run_mt_prune!(3, false, true); }
+                    5 => { run_mt_prune!(4, true, true); }
+                    6 => { run_mt_prune!(4, false, false); }
+                    _ => { run_mt_prune!(4, false, true); }
                 }
             } else {
-                run_mt_prune!(4, false);
+                run_mt_prune!(4, false, true);
             }
 
             let in_end = w.inner_j.len() as u32;
@@ -4094,6 +4141,9 @@ impl ClusterSystemF32 {
                                     let lane = hit_bits.trailing_zeros() as usize;
                                     hit_bits &= hit_bits - 1;
                                     let jc_j = jb + lane;
+                                    if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
+                                        continue;
+                                    }
                                     // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
                                     if jc_j == jc_i && sz_i != 1 {
                                         continue;
@@ -4143,6 +4193,9 @@ impl ClusterSystemF32 {
                                     let lane = hit_bits.trailing_zeros() as usize;
                                     hit_bits &= hit_bits - 1;
                                     let jc_j = jb + lane;
+                                    if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
+                                        continue;
+                                    }
                                     let sz = sz_arr[lane];
                                     let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
                                     let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
@@ -5323,6 +5376,9 @@ pub struct ClusterSystemF64 {
     pme_grid: Option<PmeGridF64>,
     topology: Option<Topology>,
     water_lj: bool,
+    /// See `ClusterSystemF32::split_kinds` and `ClusterSystemF32::jc_kind`.
+    split_kinds: bool,
+    c_kind: Vec<u8>,
     lj_type_id: u8,
     // With more than one LJ type: the pair table (`nt * nt`), and a row of the table for each cluster and atom type.
     lj_table: bool,
@@ -5483,6 +5539,7 @@ impl ClusterSystemF64 {
             tmp_id.push(i);
         }
 
+        let split_kinds = water_lj && has_coulomb && (0..n).all(|i| tmp_atype[i] != lj_type_id || chg[i] == 0.0);
         let mut sim = ClusterSystemF64 {
             n,
             params,
@@ -5504,7 +5561,7 @@ impl ClusterSystemF64 {
             c6_j: Vec::new(), c12_j: Vec::new(), atype: Vec::new(),
             orig_id: Vec::new(), atom_slot: vec![0; n],
             has_coulomb, coul_ke, alpha2_div16, alpha3, pme_params, pme_grid,
-            topology, water_lj, lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(),
+            topology, water_lj, split_kinds, c_kind: Vec::new(), lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(),
             old_x: Vec::new(), old_y: Vec::new(), old_z: Vec::new(),
             min_x: Vec::new(), max_x: Vec::new(),
             min_y: Vec::new(), max_y: Vec::new(),
@@ -5695,7 +5752,7 @@ impl ClusterSystemF64 {
         let n = self.tmp_px.len();
 
         let rho = (n as f64) / self.params.volume();
-        let target_w = (4.0 / rho).cbrt();
+        let target_w = (4.0 / rho).cbrt() * if self.split_kinds { SPLIT_COLUMN_SCALE_F64 } else { 1.0 };
         let mut ncx = (l / target_w).round() as usize;
         if ncx < 3 { ncx = 3; }
         if ncx > 32 { ncx = 32; }
@@ -5735,6 +5792,7 @@ impl ClusterSystemF64 {
         self.min_y.clear(); self.max_y.clear();
         self.min_z.clear(); self.max_z.clear();
         self.col_c_start.clear();
+        self.c_kind.clear();
 
         let lj_tid = self.lj_type_id;
         let c6_lj = self.c6;
@@ -5744,80 +5802,94 @@ impl ClusterSystemF64 {
         let mut dummy_seq: u64 = 1;
         for c in 0..ncols {
             self.col_c_start.push(self.x.len());
-            let s = self.col_start[c]; let e = self.col_start[c + 1];
-            for k in (s + 1)..e {
-                let a = self.col_atoms[k]; let za = self.tmp_pz[a];
-                let mut m = k;
-                while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
-                    self.col_atoms[m] = self.col_atoms[m - 1]; m -= 1;
+            let (c_start, c_end) = (self.col_start[c], self.col_start[c + 1]);
+            // A column starts with the LJ atoms with no charge. All other atoms come after them.
+            let mut c_mid = c_start;
+            if self.split_kinds {
+                for k in c_start..c_end {
+                    if self.tmp_atype[self.col_atoms[k]] == lj_tid {
+                        self.col_atoms.swap(k, c_mid);
+                        c_mid += 1;
+                    }
                 }
-                self.col_atoms[m] = a;
             }
-            let count = e - s;
-            let n_cl = (count + 3) / 4;
-            for cl in 0..n_cl {
-                let c_idx = self.x.len();
-                let mut bx = [0.0f64; 4]; let mut by = [0.0f64; 4]; let mut bz = [0.0f64; 4];
-                let mut bvx = [0.0f64; 4]; let mut bvy = [0.0f64; 4]; let mut bvz = [0.0f64; 4];
-                let mut bq = [0.0f64; 4]; let mut bm = [0.0f64; 4]; let mut bim = [0.0f64; 4];
-                let mut bc6 = [0.0f64; 4]; let mut bc12 = [0.0f64; 4]; let mut bat = [255u8; 4];
-                let mut mn_x = 1e30; let mut mx_x = -1e30;
-                let mut mn_y = 1e30; let mut mx_y = -1e30;
-                let mut mn_z = 1e30; let mut mx_z = -1e30;
-                for lane in 0..4 {
-                    let off = cl * 4 + lane;
-                    if off < count {
-                        let a = self.col_atoms[s + off];
-                        let x = self.tmp_px[a]; let y = self.tmp_py[a]; let z = self.tmp_pz[a];
-                        bx[lane] = x; by[lane] = y; bz[lane] = z;
-                        bvx[lane] = self.tmp_vx[a]; bvy[lane] = self.tmp_vy[a]; bvz[lane] = self.tmp_vz[a];
-                        bq[lane] = self.tmp_q[a];
-                        let m_a = self.tmp_mass[a];
-                        bm[lane] = m_a;
-                        bim[lane] = if m_a > 0.0 { 1.0 / m_a } else { 0.0 }; // A virtual site has no mass.
-                        let at = self.tmp_atype[a];
-                        bat[lane] = at;
-                        if !water_lj {
-                            bc6[lane] = c6_lj;
-                            bc12[lane] = c12_lj;
+            for (s, e) in [(c_start, c_mid), (c_mid, c_end)] {
+                for k in (s + 1)..e {
+                    let a = self.col_atoms[k]; let za = self.tmp_pz[a];
+                    let mut m = k;
+                    while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
+                        self.col_atoms[m] = self.col_atoms[m - 1]; m -= 1;
+                    }
+                    self.col_atoms[m] = a;
+                }
+                let count = e - s;
+                let n_cl = (count + 3) / 4;
+                for cl in 0..n_cl {
+                    let c_idx = self.x.len();
+                    let mut bx = [0.0f64; 4]; let mut by = [0.0f64; 4]; let mut bz = [0.0f64; 4];
+                    let mut bvx = [0.0f64; 4]; let mut bvy = [0.0f64; 4]; let mut bvz = [0.0f64; 4];
+                    let mut bq = [0.0f64; 4]; let mut bm = [0.0f64; 4]; let mut bim = [0.0f64; 4];
+                    let mut bc6 = [0.0f64; 4]; let mut bc12 = [0.0f64; 4]; let mut bat = [255u8; 4];
+                    let mut mn_x = 1e30; let mut mx_x = -1e30;
+                    let mut mn_y = 1e30; let mut mx_y = -1e30;
+                    let mut mn_z = 1e30; let mut mx_z = -1e30;
+                    for lane in 0..4 {
+                        let off = cl * 4 + lane;
+                        if off < count {
+                            let a = self.col_atoms[s + off];
+                            let x = self.tmp_px[a]; let y = self.tmp_py[a]; let z = self.tmp_pz[a];
+                            bx[lane] = x; by[lane] = y; bz[lane] = z;
+                            bvx[lane] = self.tmp_vx[a]; bvy[lane] = self.tmp_vy[a]; bvz[lane] = self.tmp_vz[a];
+                            bq[lane] = self.tmp_q[a];
+                            let m_a = self.tmp_mass[a];
+                            bm[lane] = m_a;
+                            bim[lane] = if m_a > 0.0 { 1.0 / m_a } else { 0.0 }; // A virtual site has no mass.
+                            let at = self.tmp_atype[a];
+                            bat[lane] = at;
+                            if !water_lj {
+                                bc6[lane] = c6_lj;
+                                bc12[lane] = c12_lj;
+                            } else {
+                                (bc6[lane], bc12[lane]) = self.lj_pair(lj_tid, at);
+                            }
+                            let oid = self.tmp_id[a];
+                            self.orig_id.push(oid);
+                            self.atom_slot[oid] = c_idx * 4 + lane;
+                            if x < mn_x { mn_x = x; }
+                            if x > mx_x { mx_x = x; }
+                            if y < mn_y { mn_y = y; }
+                            if y > mx_y { mx_y = y; }
+                            if z < mn_z { mn_z = z; }
+                            if z > mx_z { mx_z = z; }
                         } else {
-                            (bc6[lane], bc12[lane]) = self.lj_pair(lj_tid, at);
+                            let dc = -1.0e5 - (dummy_seq as f64) * 50.0;
+                            dummy_seq += 1;
+                            bx[lane] = dc; by[lane] = dc; bz[lane] = dc;
+                            self.orig_id.push(usize::MAX);
                         }
-                        let oid = self.tmp_id[a];
-                        self.orig_id.push(oid);
-                        self.atom_slot[oid] = c_idx * 4 + lane;
-                        if x < mn_x { mn_x = x; }
-                        if x > mx_x { mx_x = x; }
-                        if y < mn_y { mn_y = y; }
-                        if y > mx_y { mx_y = y; }
-                        if z < mn_z { mn_z = z; }
-                        if z > mx_z { mx_z = z; }
-                    } else {
-                        let dc = -1.0e5 - (dummy_seq as f64) * 50.0;
-                        dummy_seq += 1;
-                        bx[lane] = dc; by[lane] = dc; bz[lane] = dc;
-                        self.orig_id.push(usize::MAX);
                     }
-                }
-                self.x.push(F64x4(bx)); self.y.push(F64x4(by)); self.z.push(F64x4(bz));
-                self.vx.push(F64x4(bvx)); self.vy.push(F64x4(bvy)); self.vz.push(F64x4(bvz));
-                self.q.push(F64x4(bq));
-                self.mass.push(F64x4(bm));
-                self.inv_m.push(F64x4(bim));
-                self.c6_j.push(F64x4(bc6));
-                self.c12_j.push(F64x4(bc12));
-                self.atype.push(bat);
-                if self.lj_table {
-                    // The last row is zero, for the empty lanes.
-                    for ti in 0..=self.lj_nt {
-                        let row: [(f64, f64); 4] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
-                        self.row_c6.push(F64x4(row.map(|r| r.0)));
-                        self.row_c12.push(F64x4(row.map(|r| r.1)));
+                    self.x.push(F64x4(bx)); self.y.push(F64x4(by)); self.z.push(F64x4(bz));
+                    self.vx.push(F64x4(bvx)); self.vy.push(F64x4(bvy)); self.vz.push(F64x4(bvz));
+                    self.q.push(F64x4(bq));
+                    self.mass.push(F64x4(bm));
+                    self.inv_m.push(F64x4(bim));
+                    self.c6_j.push(F64x4(bc6));
+                    self.c12_j.push(F64x4(bc12));
+                    let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != 255 });
+                    self.c_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
+                    self.atype.push(bat);
+                    if self.lj_table {
+                        // The last row is zero, for the empty lanes.
+                        for ti in 0..=self.lj_nt {
+                            let row: [(f64, f64); 4] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
+                            self.row_c6.push(F64x4(row.map(|r| r.0)));
+                            self.row_c12.push(F64x4(row.map(|r| r.1)));
+                        }
                     }
+                    self.min_x.push(mn_x); self.max_x.push(mx_x);
+                    self.min_y.push(mn_y); self.max_y.push(mx_y);
+                    self.min_z.push(mn_z); self.max_z.push(mx_z);
                 }
-                self.min_x.push(mn_x); self.max_x.push(mx_x);
-                self.min_y.push(mn_y); self.max_y.push(mx_y);
-                self.min_z.push(mn_z); self.max_z.push(mx_z);
             }
         }
         self.col_c_start.push(self.x.len());
@@ -5978,6 +6050,9 @@ impl ClusterSystemF64 {
                                         let lane = hit_bits.trailing_zeros() as usize;
                                         hit_bits &= hit_bits - 1;
                                         let cj = jb + lane;
+                                        if self.c_kind[ci] & self.c_kind[cj] == 0 {
+                                            continue;
+                                        }
                                         // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
                                         if cj == ci && sz_i != 1 {
                                             continue;
@@ -6006,6 +6081,9 @@ impl ClusterSystemF64 {
                                         let lane = hit_bits.trailing_zeros() as usize;
                                         hit_bits &= hit_bits - 1;
                                         let cj = jb + lane;
+                                        if self.c_kind[ci] & self.c_kind[cj] == 0 {
+                                            continue;
+                                        }
                                         let sz = sz_arr[lane];
                                         let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
                                         if (mask_b & (1 << s_idx)) == 0 {
@@ -6211,7 +6289,7 @@ impl ClusterSystemF64 {
             let out_start = self.outer_j_tmp.len() as u32;
 
             macro_rules! run_slab {
-                ($rows:expr) => {
+                ($rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
                         let cj_u = self.outer_j[p];
                         let cj = cj_u as usize;
@@ -6250,7 +6328,7 @@ impl ClusterSystemF64 {
                                     ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                                         let (c6j, c12j) = if $rows { self.lj_row(cj, ti[$k]) } else { (c6j, c12j) };
                                         let mask = $r2.lt(rc2_v);
-                                        let fs = if COUL {
+                                        let fs = if COUL && $q {
                                             let inv_r = $r2.rsqrt();
                                             let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                                             let v = $r2.mul(a2_16_v).min(one_v);
@@ -6266,7 +6344,7 @@ impl ClusterSystemF64 {
                                         } else {
                                             let inv_r2 = mask.mask_zero(one_v.div($r2));
                                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                                         };
                                         $fxi = $dx.fmadd(fs, $fxi);
                                         $fyi = $dy.fmadd(fs, $fyi);
@@ -6290,9 +6368,12 @@ impl ClusterSystemF64 {
                 };
             }
             if rows {
-                run_slab!(true);
+                run_slab!(true, true);
+            } else if self.split_kinds && lj0 {
+                // Atoms with LJ and no charge.
+                run_slab!(false, false);
             } else {
-                run_slab!(false);
+                run_slab!(false, true);
             }
 
             let in_end = self.inner_j.len() as u32;
@@ -6365,7 +6446,7 @@ impl ClusterSystemF64 {
             let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
             macro_rules! run_slab {
-                ($rows:expr) => {
+                ($rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
                         let cj = self.inner_j[p] as usize;
                         let xj = V4::from_array(self.x[cj].0);
@@ -6386,7 +6467,7 @@ impl ClusterSystemF64 {
                                 let dz = V4::splat($zi).sub(zj);
                                 let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
                                 let mask = r2.lt(rc2_v);
-                                let fs = if COUL {
+                                let fs = if COUL && $q {
                                     let inv_r = r2.rsqrt();
                                     let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                                     let v = r2.mul(a2_16_v).min(one_v);
@@ -6402,7 +6483,7 @@ impl ClusterSystemF64 {
                                 } else {
                                     let inv_r2 = mask.mask_zero(one_v.div(r2));
                                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                    inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                                 };
                                 $fxi = dx.fmadd(fs, $fxi);
                                 $fyi = dy.fmadd(fs, $fyi);
@@ -6424,9 +6505,12 @@ impl ClusterSystemF64 {
                 };
             }
             if rows {
-                run_slab!(true);
+                run_slab!(true, true);
+            } else if self.split_kinds && lj0 {
+                // Atoms with LJ and no charge.
+                run_slab!(false, false);
             } else {
-                run_slab!(false);
+                run_slab!(false, true);
             }
 
             let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
@@ -7786,7 +7870,7 @@ impl ClusterSystemF64 {
                                 let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
                                 macro_rules! run_slab {
-                                    ($rows:expr) => {
+                                    ($rows:expr, $q:expr) => {
                                         for p in (js as usize)..(je as usize) {
                                             let cj = sim.inner_j[p] as usize;
                                             let xj = V4::from_array(sim.x[cj].0);
@@ -7807,7 +7891,7 @@ impl ClusterSystemF64 {
                                                     let dz = V4::splat($zi).sub(zj);
                                                     let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
                                                     let mask = r2.lt(rc2_v);
-                                                    let fs = if has_coul {
+                                                    let fs = if has_coul && $q {
                                                         let inv_r = r2.rsqrt();
                                                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                                                         let v = r2.mul(a2_16_v).min(one_v);
@@ -7820,7 +7904,7 @@ impl ClusterSystemF64 {
                                                     } else {
                                                         let inv_r2 = mask.mask_zero(one_v.div(r2));
                                                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                                                     };
                                                     $fxi = dx.fmadd(fs, $fxi); $fyi = dy.fmadd(fs, $fyi); $fzi = dz.fmadd(fs, $fzi);
                                                     fxj = dx.fnmadd(fs, fxj); fyj = dy.fnmadd(fs, fyj); fzj = dz.fnmadd(fs, fzj);
@@ -7837,9 +7921,12 @@ impl ClusterSystemF64 {
                                     };
                                 }
                                 if rows {
-                                    run_slab!(true);
+                                    run_slab!(true, true);
+                                } else if sim.split_kinds && lj0 {
+                                    // Atoms with LJ and no charge.
+                                    run_slab!(false, false);
                                 } else {
-                                    run_slab!(false);
+                                    run_slab!(false, true);
                                 }
                                 let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
                                 let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
@@ -7893,7 +7980,7 @@ impl ClusterSystemF64 {
                                 let out_start = w.outer_j_tmp.len() as u32;
 
                                 macro_rules! run_slab {
-                                    ($rows:expr) => {
+                                    ($rows:expr, $q:expr) => {
                                         for p in (js as usize)..(je as usize) {
                                             let cj_u = sim.outer_j[p];
                                             let cj = cj_u as usize;
@@ -7925,7 +8012,7 @@ impl ClusterSystemF64 {
                                                         ($k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                                                             let (c6j, c12j) = if $rows { sim.lj_row(cj, ti[$k]) } else { (c6j, c12j) };
                                                             let mask = $r2.lt(rc2_v);
-                                                            let fs = if has_coul {
+                                                            let fs = if has_coul && $q {
                                                                 let inv_r = $r2.rsqrt();
                                                                 let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                                                                 let v = $r2.mul(a2_16_v).min(one_v);
@@ -7938,7 +8025,7 @@ impl ClusterSystemF64 {
                                                             } else {
                                                                 let inv_r2 = mask.mask_zero(one_v.div($r2));
                                                                 let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                                                inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                                                                inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                                                             };
                                                             $fxi = $dx.fmadd(fs, $fxi); $fyi = $dy.fmadd(fs, $fyi); $fzi = $dz.fmadd(fs, $fzi);
                                                             fxj = $dx.fnmadd(fs, fxj); fyj = $dy.fnmadd(fs, fyj); fzj = $dz.fnmadd(fs, fzj);
@@ -7957,9 +8044,12 @@ impl ClusterSystemF64 {
                                     };
                                 }
                                 if rows {
-                                    run_slab!(true);
+                                    run_slab!(true, true);
+                                } else if sim.split_kinds && lj0 {
+                                    // Atoms with LJ and no charge.
+                                    run_slab!(false, false);
                                 } else {
-                                    run_slab!(false);
+                                    run_slab!(false, true);
                                 }
                                 let in_end = w.inner_j.len() as u32;
                                 if in_end > in_start {

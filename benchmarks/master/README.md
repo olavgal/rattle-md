@@ -1423,36 +1423,45 @@ Drift of TIP4P/2005: NVE at 2 fs, mean temperature 313 K, 1000 molecules. The un
 
 | Engine | Length | Slope |
 |---|---|---|
-| cluster-f64 | 1 × 1 ns | −1.2 ± 2.4 |
-| cluster-f32 | 3 × 2 ns | +2.2 ± 1.9 |
-| cluster-f32, `--precision mixed` | 3 × 2 ns | +0.6 ± 1.2 |
+| cluster-f64, before the clusters with one type of site | 1 × 1 ns | −1.2 ± 2.4 |
+| cluster-f64 | 1 × 1 ns | −1.9 ± 6.5 |
+| cluster-f32, before the clusters with one type of site | 3 × 2 ns | +2.2 ± 1.9 |
+| cluster-f32 | 1 × 2 ns | +2.3 ± 2.0 |
+| cluster-f32, `--precision mixed`, before the clusters with one type of site | 3 × 2 ns | +0.6 ± 1.2 |
 | md_gpu (RTX 5070) | 3 × 2 ns | 0.0 ± 1.8 |
 
 </div>
 
-Time per step in ms, best of 3, Core Ultra 7 258V, 1000 molecules, 300 steps:
+Time per step on the CPU in µs, best of 3, Core Ultra 9 285, 1000 molecules, r_c = 0.9 nm, PME 32³. "Fixed" is a pair list with a fixed buffer. "Default" is the automatic buffer of GROMACS.
 
 <div align="center">
 
-| Model | Threads | rattle cluster-f64 | GROMACS double |
-|---|---|---|---|
-| TIP4P/2005 | 1 | 3.82 | 3.54 |
-| TIP4P/2005 | 4 | 1.51 | 1.27 |
-| SPC/E | 1 | 2.78 | 2.86 |
-| SPC/E | 4 | 1.13 | 1.05 |
+| System | Threads | rattle `f32` | rattle `mixed` | GROMACS mixed, fixed | GROMACS mixed, default | rattle `f64` | GROMACS double, fixed | GROMACS double, default |
+|---|---|---|---|---|---|---|---|---|
+| TIP4P/2005 | 1 | 1310 | 1336 | 1637 | **1225** | 2448 | 3060 | **2247** |
+| TIP4P/2005 | 4 | **461** | 472 | 695 | 579 | **853** | 1098 | 861 |
+| TIP4P/2005 | 8 | **298** | 311 | 443 | 369 | 524 | 688 | **511** |
 
 </div>
 
-TIP4P/2005 in `f32`, on the same CPU (µs per step, best of 3). "Fixed" is a pair list with a fixed buffer. "Default" is the automatic buffer of GROMACS.
+**Clusters with one type of site.** In these models, the oxygen atom has only LJ forces, and H1, H2 and M have only Coulomb forces. Thus 6 of the 16 site pairs of two molecules have no force. Each cluster now contains only oxygen atoms or only other sites. The pair list omits two clusters that have no forces between them, and the kernel for oxygen clusters calculates only LJ. The ions of a solution have the two forces, and they are in the clusters with the charges. The time before and after this change, in µs:
 
 <div align="center">
 
-| Threads | rattle cluster-f32 | rattle `mixed` | GROMACS mixed, fixed | GROMACS mixed, default |
-|---|---|---|---|---|
-| 1 | 2032 | 2060 | 2194 | **1648** |
-| 4 | 700 | 763 | 867 | **687** |
+| System | Threads | `f32`, before | `f32`, after | `f64`, before | `f64`, after |
+|---|---|---|---|---|---|
+| TIP4P/2005 | 1 | 1733 | 1310 | 3245 | 2448 |
+| TIP4P/2005 | 4 | 623 | 461 | 1065 | 853 |
+| TIP4P/2005 | 8 | 385 | 298 | 630 | 524 |
+| 2 mol/kg NaCl | 1 | 2210 | 1812 | 4202 | 3212 |
+| 2 mol/kg NaCl | 4 | 774 | 625 | 1359 | 1107 |
+| 2 mol/kg NaCl | 8 | 480 | 399 | 798 | 676 |
 
 </div>
+
+- `tools/stress/list_check.py` compared the lists with all pairs that have a force (150 states, 1 to 4 threads, `f32`, `mixed` and `f64`): 0 pairs were not in the list, and there were 0 double pairs.
+- Clusters that contain only ions give no more speed. One division for the Coulomb term and 1/r also gives no more speed.
+- With `--skin-outer 0.45 --skin-inner 0.08`, the `f32` times are 2 to 4 % shorter. The default values stay the same.
 
 TIP4P/2005 on the RTX 5070 with a Core Ultra 9 285 (µs per step, best of 3, `-nb gpu -pme gpu`):
 
@@ -1499,10 +1508,11 @@ Time per step in µs, best of 3, Core Ultra 9 285 and RTX 5070. "Fixed" is a pai
 
 <div align="center">
 
-| Threads | rattle cluster-f32 | rattle `mixed` | rattle cluster-f64 | GROMACS mixed, fixed | GROMACS mixed, default |
-|---|---|---|---|---|---|
-| 1 | 2216 | 2260 | 4191 | 2292 | **1716** |
-| 4 | 778 | 794 | 1357 | 878 | **714** |
+| System | Threads | rattle `f32` | rattle `mixed` | GROMACS mixed, fixed | GROMACS mixed, default | rattle `f64` | GROMACS double, fixed | GROMACS double, default |
+|---|---|---|---|---|---|---|---|---|
+| 2 mol/kg NaCl | 1 | 1812 | 1861 | 2277 | **1696** | 3212 | 4342 | **3205** |
+| 2 mol/kg NaCl | 4 | **625** | 643 | 889 | 710 | **1107** | 1458 | 1142 |
+| 2 mol/kg NaCl | 8 | **399** | 413 | 559 | 464 | **676** | 936 | 716 |
 
 </div>
 
@@ -1515,7 +1525,7 @@ Time per step in µs, best of 3, Core Ultra 9 285 and RTX 5070. "Fixed" is a pai
 
 </div>
 
-GROMACS with its default buffer is the fastest on the CPU: 1.29× on 1 thread and 1.09× on 4 threads. On the GPU, rattle is 1.38× and 1.48× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
+On the CPU, rattle `f32` is 1.14× and 1.16× faster than GROMACS with its default buffer on 4 and 8 threads. On 1 thread, GROMACS is 1.07× faster. In `f64`, the two programs have the same speed on 1 thread, and rattle is 1.03× and 1.06× faster on 4 and 8 threads. On the GPU, rattle is 1.38× and 1.48× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
 
 Drift: NVE at 2 fs, mean temperature 295 to 300 K, slope in 1e-7 kJ/mol/ps per atom with mass. The error is the larger of the scatter of the runs and the random walk of the energy.
 
@@ -1523,9 +1533,9 @@ Drift: NVE at 2 fs, mean temperature 295 to 300 K, slope in 1e-7 kJ/mol/ps per a
 
 | Engine | Length | Slope |
 |---|---|---|
-| cluster-f32 | 1 × 2 ns | +1.1 ± 1.6 |
-| cluster-f32, `--precision mixed` | 1 × 2 ns | +0.3 ± 1.4 |
-| cluster-f64 | 1 × 2 ns | −0.06 (no random walk) |
+| cluster-f32 | 2 × 2 ns | +0.4 ± 2.0 |
+| cluster-f32, `--precision mixed` | 1 × 2 ns | +0.8 ± 1.1 |
+| cluster-f64 | 1 × 1 ns | −0.5 (no random walk) |
 | md_gpu | 3 × 3 ns | −2.5 ± 1.8 |
 
 </div>
