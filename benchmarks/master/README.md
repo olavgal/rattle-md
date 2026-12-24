@@ -1363,6 +1363,22 @@ u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r
 - LJ/spline, OpenMM CPU single against LAMMPS double, same start state: g(r) χ²/bin 1.37 (p = 0.27); T\* 1.9902 and 1.9897; PE/N −2.8740 and −2.8733.
 - All engines of rattle have the LJ/spline potential (`--potential lj-spline`). The forces agree with LAMMPS double: relative difference 2.0e-15 (`cluster-f64`), 7.8e-6 (`cluster-f32`) and 1.1e-5 (`md_gpu` against `cluster-f64`).
 
+### Energy of LJ/spline in long NVE simulations
+
+5 simulations of 1000 τ for each engine (4000 atoms, T\* = 2.0, ρ\* = 0.7). `D` is the coefficient of the random walk of the total energy. The slopes are zero in approximately 2 standard errors.
+
+<div align="center">
+
+| Engine | D (1e-3) |
+|---|---:|
+| cluster-f32 | 0.98 ± 0.29 |
+| cluster-f32, mixed | 0.48 ± 0.09 |
+| cluster-f64 | 0.54 ± 0.10 |
+| `md_gpu` | 1.11 ± 0.25 |
+| LAMMPS `lj/cubic` | 0.77 ± 0.23 |
+
+</div>
+
 ### Thermostat `csvr` with LJ/spline
 
 4000 atoms, T\* = 2.0, ρ\* = 0.7, step 0.005 τ, time constant 0.5 τ, one scaling every 10 steps. One simulation of 10000 τ for each engine (the first 50 τ are not used). Core Ultra 9 285 and RTX 5070. Tool: [`tools/spline/csvr_stats.py`](tools/spline/csvr_stats.py). The errors are 1 standard error from 40 blocks.
