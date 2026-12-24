@@ -39,7 +39,7 @@ def build_gpu():
         subprocess.run(["spirv-val", spv], check=True)
 
     gpu_src = os.path.join(ROOT_DIR, "gpu", "src")
-    flags = ["--edition=2024", "-C", "opt-level=3", "-C", "target-cpu=native", "-A", "warnings"]
+    flags = ["--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "target-cpu=native", "-A", "warnings"]
     lib_md = os.path.join(bd, "libmd.rlib")
     lib_gpu = os.path.join(bd, "libmd_gpu.rlib")
     bin_gpu = os.path.join(bd, "md_gpu")

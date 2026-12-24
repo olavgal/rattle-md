@@ -21,13 +21,19 @@ InBox r box_len = (lt r zero ≡ false) × (le box_len r ≡ false)
 abbrev pub InHalf : (r half : Float) → Type 0
 InHalf r half = (lt half r ≡ false) × (lt r (neg half) ≡ false)
 
-abbrev pub AllInBox : (r : Vec3) (box_len : Float) → Type 0
-AllInBox r box_len = InBox r.x box_len × InBox r.y box_len × InBox r.z box_len
+-- Each length of the box is above zero.
+abbrev pub PositiveBox : (box_len : Vec3) → Type 0
+PositiveBox box_len = Positive box_len.x × Positive box_len.y × Positive box_len.z
+
+abbrev pub AllInBox : (r box_len : Vec3) → Type 0
+AllInBox r box_len = InBox r.x box_len.x × InBox r.y box_len.y × InBox r.z box_len.z
 
 abbrev pub one_half : Float
 one_half = of_bits binary64 4602678819172646912
 
--- Each component is in `[-half, half]`. Here `half` is the `binary64` product of 0.5 and `box_len`, and it is above zero.
-abbrev pub AllInHalfBox : (r : Vec3) (box_len : Float) → Type 0
-AllInHalfBox r box_len = (half : Float) × Product one_half box_len half
-    × (Positive half → InHalf r.x half × InHalf r.y half × InHalf r.z half)
+-- `r` is in `[-half, half]`. Here `half` is the `binary64` product of 0.5 and `length`, and it is above zero.
+abbrev pub InHalfOf : (r length : Float) → Type 0
+InHalfOf r length = (half : Float) × Product one_half length half × (Positive half → InHalf r half)
+
+abbrev pub AllInHalfBox : (r box_len : Vec3) → Type 0
+AllInHalfBox r box_len = InHalfOf r.x box_len.x × InHalfOf r.y box_len.y × InHalfOf r.z box_len.z

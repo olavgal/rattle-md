@@ -11,6 +11,12 @@ layout(constant_id = 4) const uint N_IONS = 0u;
 bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
 uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+
 layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
 layout(std430, set = 0, binding = 2) readonly buffer ForcePe { vec4 force_pe[]; };
@@ -24,7 +30,6 @@ layout(push_constant) uniform PC {
     uint mode;
     uint compute_vir; // Value `1` on output steps.
     float dt;         // The time step of the drift. SETTLE uses the same value.
-    float box_len;
     float inv_mo;
     float inv_mh;
     float d_oh2; // The square of the oxygen-hydrogen distance.
@@ -45,8 +50,8 @@ struct Bonds {
 };
 
 vec3 min_image(vec3 d) {
-    float hl = 0.5 * pc.box_len;
-    return d - pc.box_len * (vec3(greaterThan(d, vec3(hl))) - vec3(lessThan(d, vec3(-hl))));
+    vec3 hl = 0.5 * BOX;
+    return d - BOX * (vec3(greaterThan(d, hl)) - vec3(lessThan(d, -hl)));
 }
 
 // The effect of the three constraint forces `l` along the bonds `q`: `da` is added to `H1 - O`, and `db` to `H2 - O`.
@@ -104,7 +109,7 @@ void move_water(uint io) {
 
         // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
         // The atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
-        vec3 wsh = pc.box_len * (vec3(greaterThanEqual(r[0], vec3(pc.box_len))) - vec3(lessThan(r[0], vec3(0.0))));
+        vec3 wsh = BOX * (vec3(greaterThanEqual(r[0], BOX)) - vec3(lessThan(r[0], vec3(0.0))));
         for (uint k = 0u; k < 3u; k++) r[k] -= wsh;
         if (pc.mode == 1u) {
             for (uint k = 0u; k < 3u; k++) {
@@ -155,9 +160,9 @@ void move_ion(uint i) {
     vec3 v = vel_im[i].xyz + force_pe[i].xyz * (kick * vel_im[i].w);
     vel_im[i].xyz = v;
     if (pc.mode != 1u) {
-        float l = pc.box_len;
+        vec3 l = BOX;
         vec3 p = pos_q[i].xyz;
-        p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, vec3(l))));
+        p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, l)));
         pos_q[i].xyz = p + v * pc.dt;
         if (pc.compute_vir != 0u) old_pos_vir[i].w = 0.0;
     }

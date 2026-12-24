@@ -2,6 +2,16 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
@@ -11,8 +21,6 @@ layout(std430, set = 0, binding = 17) readonly buffer ListRef { vec4 list_ref[];
 
 layout(push_constant) uniform PC {
     uint n_atoms;
-    float box_len;
-    float inv_box_len;
     float steps_check;
     float move_max;
 } pc;
@@ -35,7 +43,7 @@ void write_max(vec4 v) {
 
 float move2(vec3 a, vec3 b) {
     vec3 d = a - b;
-    d -= pc.box_len * round(d * pc.inv_box_len);
+    d -= BOX * round(d * INV_BOX);
     return dot(d, d);
 }
 
@@ -54,8 +62,8 @@ void main() {
     if (s < pc.n_atoms) {
         uint orig = sorted_meta[s].x;
         vec4 pq = pos_q[orig];
-        vec3 f = pq.xyz * pc.inv_box_len;
-        vec3 w = (f - floor(f)) * pc.box_len;
+        vec3 f = pq.xyz * INV_BOX;
+        vec3 w = (f - floor(f)) * BOX;
         m = check(w, sorted_pos_q[s].xyz, list_ref[s].xyz, 0.0);
         sorted_pos_q[s] = vec4(w, pq.w);
     }

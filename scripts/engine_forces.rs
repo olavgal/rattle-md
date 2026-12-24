@@ -24,13 +24,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let state = rows(&args[2]);
     let reference: Vec<Vec3> = rows(&args[3]).iter().map(|r| Vec3::new(r[0], r[1], r[2])).collect();
-    let h = &state[0];
+    let mut h = state[0].clone();
+    // A box that is not a cube has three lengths, thus 12 columns.
+    let side = if h.len() >= 12 { Vec3::new(h[1], h[2], h[3]) } else { Vec3::cube(h[1]) };
+    if h.len() >= 12 {
+        h.drain(2..4);
+    }
     let pos: Vec<Vec3> = state[1..].iter().map(|r| Vec3::new(r[0], r[1], r[2])).collect();
     assert!(pos.len() == h[0] as usize && reference.len() == pos.len());
     let dt = 1.0e-12;
     let params = match args[1].as_str() {
-        "lj-spline" => SimParams::lj_spline(dt, h[1], h[4], h[5], h[6]),
-        _ => SimParams::new(dt, h[1], h[2], h[4], h[5], h[6]),
+        "lj-spline" => SimParams::lj_spline(dt, side, h[4], h[5], h[6]),
+        _ => SimParams::new(dt, side, h[2], h[4], h[5], h[6]),
     }
     .ok()
     .expect("the parameters are not correct");

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Compare Lennard-Jones forces and energies of all CPU engines with LAMMPS in double precision.
 
-The script makes one liquid state for each pair potential (`lj-cut` and `lj-spline`). LAMMPS (`lj/cut` and `lj/cubic`)
+The script makes two systems for each pair potential (`lj-cut` and `lj-spline`). One box is a cube. The other box contains
+a slab and has three different sides. LAMMPS (`lj/cut` and `lj/cubic`)
 and the engines of Rattle then calculate the forces at the same positions. `engine_forces.rs` measures the difference.
 """
 
 from __future__ import annotations
 
+import itertools
 import os
 import subprocess
 import sys
@@ -20,6 +22,8 @@ if SCRIPTS_DIR not in sys.path:
 import ci_check
 
 CASES = {"lj-cut": "lj/cut", "lj-spline": "lj/cubic"}
+# The lattice is a cube with the side 17.88. In the `slab` box, a large part along `Z` has no atoms.
+BOXES = {"cube": [], "slab": ["--box", "18.5,0,53.7"]}
 
 # The largest relative error of the forces of the `f64` engines, of the forces of the `f32` engine, and of the energy.
 # The rounding of the `f32` positions causes an error of `8e-6` for the two potentials.
@@ -32,11 +36,14 @@ def lammps_forces(lmp: str, work: str, state: str, style: str) -> tuple[str, flo
     """Calculate the forces of a state file with LAMMPS. The result is the path of the force file and the energy."""
     with open(state, encoding="utf-8") as fh:
         rows = [line.split() for line in fh if line.strip()]
-    n, box, cutoff, _, sigma, epsilon, mass = rows[0][:7]
+    head = rows[0]
+    # A box that is not a cube has three lengths, thus 12 columns.
+    sides = head[1:4] if len(head) >= 12 else [head[1]] * 3
+    n, (cutoff, _, sigma, epsilon, mass) = head[0], head[4 if len(head) >= 12 else 2 :][:5]
     with open(os.path.join(work, "init.data"), "w", encoding="utf-8") as fh:
         fh.write(f"LJ\n\n{n} atoms\n1 atom types\n\n")
-        for axis in "xyz":
-            fh.write(f"0.0 {box} {axis}lo {axis}hi\n")
+        for axis, side in zip("xyz", sides):
+            fh.write(f"0.0 {side} {axis}lo {axis}hi\n")
         fh.write(f"\nMasses\n\n1 {mass}\n\nAtoms # atomic\n\n")
         for i, row in enumerate(rows[1:]):
             fh.write(f"{i + 1} 1 {row[0]} {row[1]} {row[2]}\n")
@@ -85,11 +92,11 @@ def main() -> None:
         jobs = [subprocess.Popen(["rustc", *flags, "--extern", f"md={lib}", src, "-o", out]) for src, out in ((sim_rs, sim), (source, tool))]
         if any([job.wait() for job in jobs]):
             raise RuntimeError("rustc failed")
-        for name, style in CASES.items():
-            work = os.path.join(tmp, name)
+        for (name, style), (shape, box) in itertools.product(CASES.items(), BOXES.items()):
+            work = os.path.join(tmp, f"{name}-{shape}")
             os.mkdir(work)
             state = os.path.join(work, "liquid.state")
-            cmd = [sim, "--potential", name, "--cells", "10", "--density", "0.7", "--temp", "2.0", "--equil", "300"]
+            cmd = [sim, "--potential", name, "--cells", "10", "--density", "0.7", "--temp", "2.0", "--equil", "300", *box]
             subprocess.run([*cmd, "--steps", "0", "--threads", "1", "--dump-state", state], check=True, stdout=subprocess.DEVNULL)
             forces, energy = lammps_forces(lmp, work, state, style)
             res = subprocess.run([tool, name, state, forces], check=True, capture_output=True, text=True).stdout
@@ -100,7 +107,7 @@ def main() -> None:
                     error, limit = float(value), TOL_F32 if "f32" in key else TOL_F64
                 good = error < limit
                 failed |= not good
-                print(f"  {name:<10} {key:<14} relative error {error:.2e} (limit {limit:.0e})  {'PASS' if good else 'FAIL'}")
+                print(f"  {name:<10} {shape:<5} {key:<14} relative error {error:.2e} (limit {limit:.0e})  {'PASS' if good else 'FAIL'}")
     if failed:
         raise SystemExit("LAMMPS force gate failed")
     print("  LAMMPS force gate: OK")

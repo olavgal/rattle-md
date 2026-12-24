@@ -1733,12 +1733,22 @@ No slope is different from zero by more than 1.3 errors. Thus the lower thermal 
 
 ### Cases that are not measured
 
-**Liquid–vapor slab.** The box of rattle has one length `L`, thus a box of 1 × 1 × 3 is not possible. These files use one length:
+**Liquid–vapor slab.** The speed of water slabs is not measured. The engines can simulate a box with three different sides (`--box Lx,Ly,Lz`, `--pme-grid Kx,Ky,Kz`).
 
-- `md/src/`: `params.rt`, `vec3.rt`, `neighbor.rt`, `system.rt`, `topology.rt`, `pme.rt` (also one grid size) and `cluster.rt`.
-- `sim/src/main.rt`: the options and the header of the state file.
-- `gpu/src/`: `main.rs` and `vulkan_md.rs`.
-- `gpu/shaders/`: `bonded_excl`, `cell_count`, `cell_scatter`, `nb_forces`, `nlist_build`, `pme_gather`, `pme_spread`, `settle`, `sync_sorted_pos`, `vv_step`, `water_nb` and `water_pack`.
+### Three box lengths: no cost for a cube
+
+Each engine has three box lengths and three PME grid sizes. A cube gives the same digits as before (24 test cases on the CPU). The table gives the time per step on the Core Ultra 9 285 (4 threads) and the RTX 5070, before (`6abe136`) and after. The change also includes the LJ/spline potential. These builds have one codegen unit for the CPU engines.
+
+| System | Engine | Before (µs) | After (µs) | Median of the pairs (%) |
+|---|---|---:|---:|---:|
+| LJ/cut, 4000 atoms | cluster-f32 | 94.0 | 94.4 | −0.31 |
+| LJ/cut, 4000 atoms | cluster-f64 | 152.1 | 153.7 | +0.51 |
+| SPC/E, 3000 atoms | cluster-f32 | 399.0 | 401.4 | +0.46 |
+| SPC/E, 3000 atoms | cluster-f64 | 766.9 | 765.4 | +0.07 |
+| LJ/cut, 4000 atoms | `md_gpu` | 29.3 | 29.3 | +0.11 |
+| SPC/E, 3000 atoms | `md_gpu` | 57.3 | 57.1 | +0.03 |
+
+**The compiler option is important.** With the default number of codegen units, SPC/E on 4 threads (`cluster-f32`) became 7 % slower on the 285, but 4 % faster on the Core Ultra 7 258V. The two versions do the same work: timers in each phase showed no difference. With `-C codegen-units=1`, the two versions have the same speed. Thus the build scripts now use this option.
 
 ## Memory
 

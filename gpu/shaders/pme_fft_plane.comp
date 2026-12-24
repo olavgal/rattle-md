@@ -1,22 +1,29 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
 // The forward Y-axis pass, the X-axis pass with `G(k)` and the inverse Y-axis pass of `pme_fft.comp` (Modes 1, 2 and 3) in one pass.
-// Each workgroup keeps one complete `iz` plane (`K x K` complex values) in shared memory. Thus this pass is for `K <= 64` only.
+// Each workgroup keeps one complete `iz` plane (`KX x KY` complex values) in shared memory. Thus this pass is for `KX <= 64` and
+// `KY <= 64` only. `KZ` has no limit.
 // The FFT operations and the twiddle values are the same as in `pme_fft.comp`.
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+// The number of PME grid points along each axis.
+layout(constant_id = 15) const uint KX = 32u;
+layout(constant_id = 16) const uint KY = 32u;
+layout(constant_id = 17) const uint KZ = 32u;
 
 layout(std430, set = 0, binding = 13) buffer PmeFftA { vec2 pme_fft_a[]; };
 layout(std430, set = 0, binding = 14) buffer PmeFftB { vec2 pme_fft_b[]; };
 layout(std430, set = 0, binding = 15) readonly buffer PmeGTable { vec2 pme_g_table[]; };
 
 layout(push_constant) uniform PC {
-    uint k_grid;
     uint n_ev;     // Number of energy and virial entries of each `iz` plane in `pme_fft_b` (the `gy` value of `pme_fft.comp`).
-    uint n_stages;
-    uint compute_energy;
-    float inv_q_fixed;
+    uint n_stages; // The FFT stages along `Y`. `f0` and `f1` hold the radix of each stage.
     uint f0;
     uint f1;
+    uint n_stages_x;
+    uint f0_x;
+    uint f1_x;
+    uint compute_energy;
     uint ev_offset;
 } pc;
 
@@ -24,7 +31,7 @@ const uint NT = 512u;
 const uint K_MAX = 64u;
 // The maximum number of butterflies of one thread in one stage: `K_MAX * K_MAX / 2 / NT`.
 const uint MAX_BF = 4u;
-// The plane: the value `(ix, iy)` is at the index `ix * (K + 1) + iy`. The row stride `K + 1` gives faster shared memory access than `K`.
+// The plane: the value `(ix, iy)` is at the index `ix * (KY + 1) + iy`. The row stride `KY + 1` gives faster shared memory access than `KY`.
 shared vec2 s_plane[K_MAX * (K_MAX + 1u)];
 shared vec2 s_ev[NT];
 
@@ -34,42 +41,44 @@ vec2 cmul(vec2 a, vec2 b) {
     return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-uint get_factor(uint s) {
+uint get_factor(uint axis, uint s) {
     if (s < 4u) {
-        return (pc.f0 >> (s * 8u)) & 0xFFu;
+        return ((axis == 0u ? pc.f0 : pc.f0_x) >> (s * 8u)) & 0xFFu;
     } else {
-        return (pc.f1 >> ((s - 4u) * 8u)) & 0xFFu;
+        return ((axis == 0u ? pc.f1 : pc.f1_x) >> ((s - 4u) * 8u)) & 0xFFu;
     }
 }
 
 // Shared memory index of the value `e` of line `l`. Axis `0`: the lines go along `iy` (line `l = ix`). Axis `1`: the lines go along `ix` (line `l = iy`).
-uint plane_addr(uint axis, uint l, uint e, uint kp) {
-    return axis == 0u ? l * kp + e : e * kp + l;
+uint plane_addr(uint axis, uint l, uint e) {
+    return axis == 0u ? l * (KY + 1u) + e : e * (KY + 1u) + l;
 }
 
-// Stockham FFT of all `K` lines of the plane along one axis, with one buffer only.
+// Stockham FFT of all lines of the plane along one axis, with one buffer only.
 // In each stage, each thread reads the inputs of its butterflies, then a barrier, then the thread writes the outputs.
-void plane_fft(uint tid, uint K, uint axis, float dir) {
-    uint kp = K + 1u;
+void plane_fft(uint tid, uint axis, float dir) {
+    uint len = axis == 0u ? KY : KX;   // The number of values in a line.
+    uint lines = axis == 0u ? KX : KY; // The number of lines.
+    uint n_stages = axis == 0u ? pc.n_stages : pc.n_stages_x;
     uint m = 1u;
-    for (uint s = 0u; s < pc.n_stages; s++) {
-        uint r = get_factor(s);
+    for (uint s = 0u; s < n_stages; s++) {
+        uint r = get_factor(axis, s);
         uint rm = r * m;
-        uint qm = K / r;
-        uint total_bf = K * qm;
+        uint qm = len / r;
+        uint total_bf = lines * qm;
         vec2 o[MAX_BF * 5u];
         [[unroll]] for (uint j = 0u; j < MAX_BF; j++) {
             uint bf = tid + j * NT;
             if (bf < total_bf) {
                 // Axis `0`: adjacent threads do adjacent butterflies of one line. Axis `1`: adjacent threads do adjacent lines.
-                uint l = axis == 0u ? bf / qm : bf % K;
-                uint t = axis == 0u ? bf - l * qm : bf / K;
+                uint l = axis == 0u ? bf / qm : bf % lines;
+                uint t = axis == 0u ? bf - l * qm : bf / lines;
                 uint jj = t / m;
                 uint k = t - jj * m;
                 uint ib = jj * m + k;
                 float base_ang = dir * TWO_PI * float(k) / float(rm);
-                vec2 a0 = s_plane[plane_addr(axis, l, ib, kp)];
-                vec2 a1 = s_plane[plane_addr(axis, l, ib + qm, kp)];
+                vec2 a0 = s_plane[plane_addr(axis, l, ib)];
+                vec2 a1 = s_plane[plane_addr(axis, l, ib + qm)];
                 if (r == 2u) {
                     if (m > 1u && k > 0u) {
                         a1 = cmul(a1, vec2(cos(base_ang), sin(base_ang)));
@@ -77,8 +86,8 @@ void plane_fft(uint tid, uint K, uint axis, float dir) {
                     o[j * 5u] = a0 + a1;
                     o[j * 5u + 1u] = a0 - a1;
                 } else if (r == 4u) {
-                    vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm, kp)];
-                    vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm, kp)];
+                    vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
+                    vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm)];
                     if (m > 1u && k > 0u) {
                         vec2 w1 = vec2(cos(base_ang), sin(base_ang));
                         vec2 w2 = cmul(w1, w1);
@@ -97,7 +106,7 @@ void plane_fft(uint tid, uint K, uint axis, float dir) {
                     o[j * 5u + 2u] = t0 - t2;
                     o[j * 5u + 3u] = t1 - t3r;
                 } else if (r == 3u) {
-                    vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm, kp)];
+                    vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     if (m > 1u && k > 0u) {
                         vec2 w1 = vec2(cos(base_ang), sin(base_ang));
                         vec2 w2 = cmul(w1, w1);
@@ -113,9 +122,9 @@ void plane_fft(uint tid, uint K, uint axis, float dir) {
                     o[j * 5u + 1u] = mid + rot;
                     o[j * 5u + 2u] = mid - rot;
                 } else {
-                    vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm, kp)];
-                    vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm, kp)];
-                    vec2 a4 = s_plane[plane_addr(axis, l, ib + 4u * qm, kp)];
+                    vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
+                    vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm)];
+                    vec2 a4 = s_plane[plane_addr(axis, l, ib + 4u * qm)];
                     if (m > 1u && k > 0u) {
                         vec2 w1 = vec2(cos(base_ang), sin(base_ang));
                         vec2 w2 = cmul(w1, w1);
@@ -150,14 +159,14 @@ void plane_fft(uint tid, uint K, uint axis, float dir) {
         [[unroll]] for (uint j = 0u; j < MAX_BF; j++) {
             uint bf = tid + j * NT;
             if (bf < total_bf) {
-                uint l = axis == 0u ? bf / qm : bf % K;
-                uint t = axis == 0u ? bf - l * qm : bf / K;
+                uint l = axis == 0u ? bf / qm : bf % lines;
+                uint t = axis == 0u ? bf - l * qm : bf / lines;
                 uint jj = t / m;
                 uint k = t - jj * m;
                 uint ob = jj * rm + k;
                 [[unroll]] for (uint n = 0u; n < 5u; n++) {
                     if (n < r) {
-                        s_plane[plane_addr(axis, l, ob + n * m, kp)] = o[j * 5u + n];
+                        s_plane[plane_addr(axis, l, ob + n * m)] = o[j * 5u + n];
                     }
                 }
             }
@@ -170,29 +179,28 @@ void plane_fft(uint tid, uint K, uint axis, float dir) {
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint iz = gl_WorkGroupID.x;
-    uint K = pc.k_grid;
-    uint kp = K + 1u;
-    uint half_k = K >> 1u;
-    uint kh = half_k + 1u;
-    uint kk = K * K;
+    const uint kp = KY + 1u;
+    const uint half_k = KZ >> 1u;
+    const uint kh = half_k + 1u;
+    const uint kk = KX * KY;
 
-    // Read the plane `pme_fft_a[(iz*K + ix)*K + iy]` (the output of the forward Z-axis pass) with coalesced access.
+    // Read the plane `pme_fft_a[(iz*KX + ix)*KY + iy]` (the output of the forward Z-axis pass) with coalesced access.
     for (uint idx = tid; idx < kk; idx += NT) {
-        uint ix = idx / K;
-        uint iy = idx - ix * K;
+        uint ix = idx / KY;
+        uint iy = idx - ix * KY;
         s_plane[ix * kp + iy] = pme_fft_a[iz * kk + idx];
     }
     barrier();
 
-    plane_fft(tid, K, 0u, -1.0);
-    plane_fft(tid, K, 1u, -1.0);
+    plane_fft(tid, 0u, -1.0);
+    plane_fft(tid, 1u, -1.0);
 
-    // Multiply by `G(k)` from `pme_g_table[(iz*K + iy)*K + ix]`, and add the energy and the virial.
+    // Multiply by `G(k)` from `pme_g_table[(iz*KY + iy)*KX + ix]`, and add the energy and the virial.
     float mult = (iz == 0u || iz == half_k) ? 0.5 : 1.0;
     vec2 ev_local = vec2(0.0);
     for (uint idx = tid; idx < kk; idx += NT) {
-        uint iy = idx / K;
-        uint ix = idx - iy * K;
+        uint iy = idx / KX;
+        uint ix = idx - iy * KX;
         uint sa = ix * kp + iy;
         vec2 val = s_plane[sa];
         vec2 gv = pme_g_table[iz * kk + idx];
@@ -219,13 +227,13 @@ void main() {
         barrier();
     }
 
-    plane_fft(tid, K, 1u, 1.0);
-    plane_fft(tid, K, 0u, 1.0);
+    plane_fft(tid, 1u, 1.0);
+    plane_fft(tid, 0u, 1.0);
 
-    // Write `pme_fft_b[(iy*kh + iz)*K + ix]` (the input of the inverse Z-axis C2R pass) with coalesced access.
+    // Write `pme_fft_b[(iy*kh + iz)*KX + ix]` (the input of the inverse Z-axis C2R pass) with coalesced access.
     for (uint idx = tid; idx < kk; idx += NT) {
-        uint iy = idx / K;
-        uint ix = idx - iy * K;
-        pme_fft_b[(iy * kh + iz) * K + ix] = s_plane[ix * kp + iy];
+        uint iy = idx / KX;
+        uint ix = idx - iy * KX;
+        pme_fft_b[(iy * kh + iz) * KX + ix] = s_plane[ix * kp + iy];
     }
 }

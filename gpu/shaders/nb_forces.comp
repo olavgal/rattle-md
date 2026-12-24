@@ -4,6 +4,16 @@
 // - 4 parallel lanes with neighbor stride on the Y-axis keep the GPU full at `N = 4,000`.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
@@ -15,8 +25,6 @@ layout(push_constant) uniform PC {
     uint n_atoms;
     uint n_pad;
     uint flags; // Bit 0: `has_coul`, bit 1: `water_lj`, bit 2: `compute_energy`, bit 3: `add_vir`.
-    float box_len;
-    float inv_box_len;
     float rc2;
     float c6;
     float c12;
@@ -82,7 +90,7 @@ void main() {
             for (uint k = ly; k < cnt; k += 4u) {
                 uint j = nlist_idx[k * pc.n_pad + s];
                 vec3 dr = pi - sorted_pos_q[j].xyz;
-                dr -= pc.box_len * round(dr * pc.inv_box_len);
+                dr -= BOX * round(dr * INV_BOX);
                 float r2 = dot(dr, dr);
                 if (r2 < pc.rc2) {
                     float inv_r2 = 1.0 / r2;
@@ -108,7 +116,7 @@ void main() {
                 uint j = nlist_idx[k * pc.n_pad + s];
                 vec4 pjq = sorted_pos_q[j];
                 vec3 dr = pi - pjq.xyz;
-                dr -= pc.box_len * round(dr * pc.inv_box_len);
+                dr -= BOX * round(dr * INV_BOX);
                 float r2 = dot(dr, dr);
                 if (r2 < pc.rc2) {
                     float inv_r = inversesqrt(r2);

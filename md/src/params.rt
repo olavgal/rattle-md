@@ -2,6 +2,8 @@
 
 #![dialect(Rust)]
 
+use crate::vec3::Vec3;
+
 #[derive(Clone, Copy)]
 pub enum ParamsError {
     InvalidTimestep,
@@ -32,6 +34,11 @@ impl ParamsError {
             ParamsError::InvalidTemperature => "specified temperature must be finite and >= 0",
         }
     }
+}
+
+#[total]
+fn positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
 }
 
 /// `LjSpline` holds the values of the Lennard-Jones/spline potential (`Hafskjold et al. 2019`). For `r < r_s`,
@@ -69,7 +76,8 @@ impl LjSpline {
 #[derive(Clone, Copy)]
 pub struct SimParams {
     pub dt: f64,
-    pub box_len: f64,
+    /// The lengths of the periodic box along `X`, `Y` and `Z`.
+    pub box_len: Vec3,
     pub cutoff: f64,
     pub cutoff_sq: f64,
     pub sigma: f64,
@@ -86,7 +94,7 @@ impl SimParams {
     #[total]
     pub fn new(
         dt: f64,
-        box_len: f64,
+        box_len: Vec3,
         cutoff: f64,
         sigma: f64,
         epsilon: f64,
@@ -95,13 +103,13 @@ impl SimParams {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(ParamsError::InvalidTimestep);
         }
-        if !(box_len.is_finite() && box_len > 0.0) {
+        if !(positive(box_len.x) && positive(box_len.y) && positive(box_len.z)) {
             return Err(ParamsError::InvalidBoxLength);
         }
         if !(cutoff.is_finite() && cutoff > 0.0) {
             return Err(ParamsError::InvalidCutoff);
         }
-        if cutoff > 0.5 * box_len {
+        if cutoff > 0.5 * box_len.smallest() {
             return Err(ParamsError::CutoffExceedsHalfBox);
         }
         if !(sigma.is_finite() && sigma > 0.0) {
@@ -137,7 +145,7 @@ impl SimParams {
     /// `SimParams::lj_spline` makes `SimParams` for the Lennard-Jones/spline potential. The potential
     /// sets the cutoff `r_c = 1.737 * sigma`, and `energy_shift` is zero.
     #[total]
-    pub fn lj_spline(dt: f64, box_len: f64, sigma: f64, epsilon: f64, mass: f64) -> Result<SimParams, ParamsError> {
+    pub fn lj_spline(dt: f64, box_len: Vec3, sigma: f64, epsilon: f64, mass: f64) -> Result<SimParams, ParamsError> {
         let spline = LjSpline::new(sigma, epsilon);
         let mut params = SimParams::new(dt, box_len, spline.r_c, sigma, epsilon, mass)?;
         params.energy_shift = 0.0;
@@ -146,13 +154,13 @@ impl SimParams {
     }
 
     /// `SimParams::lj_reduced` makes `SimParams` in dimensionless Lennard-Jones units (`sigma = 1`,
-    /// `epsilon = 1`, `mass = 1`) with cutoff `min(2.5, 0.49 * box_len)`.
+    /// `epsilon = 1`, `mass = 1`) with cutoff `min(2.5, 0.49 * length)`, where `length` is the smallest side.
     #[total]
-    pub fn lj_reduced(box_len: f64, dt: f64) -> Result<SimParams, ParamsError> {
-        if !(box_len.is_finite() && box_len > 0.0) {
+    pub fn lj_reduced(box_len: Vec3, dt: f64) -> Result<SimParams, ParamsError> {
+        if !(positive(box_len.x) && positive(box_len.y) && positive(box_len.z)) {
             return Err(ParamsError::InvalidBoxLength);
         }
-        let half_box_safe = 0.49 * box_len;
+        let half_box_safe = 0.49 * box_len.smallest();
         let cutoff = if 2.5 < half_box_safe { 2.5 } else { half_box_safe };
         SimParams::new(dt, box_len, cutoff, 1.0, 1.0, 1.0)
     }
@@ -160,6 +168,6 @@ impl SimParams {
     #[inline]
     #[total]
     pub fn volume(&self) -> f64 {
-        self.box_len * self.box_len * self.box_len
+        self.box_len.x * self.box_len.y * self.box_len.z
     }
 }

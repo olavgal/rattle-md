@@ -31,7 +31,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
   - Flexible models use harmonic bonds and angles ($\Delta t = 0.5\text{ fs}$): `spcfw`, `spce-flex`, and `tip3p-flex`.
   - Rigid 4-site models have a virtual site `M` without mass: `tip4p2005`, `tip4pice`, and `opc`. All engines simulate these models. Each molecule has 4 rows in a state file (`O`, `H1`, `H2`, `M`).
 - **Salt Water** (`--water tip4p2005 --nacl N`): `N` pairs of sodium and chloride ions with the `Madrid-2019` parameters and TIP4P/2005 water. A table gives the Lennard-Jones parameters of each pair of atom types. In a state file, the ions come after the water molecules (all `Na`, then all `Cl`).
-- **Boundary Conditions and Integration**: The simulator uses cubic PBC with the minimum-image convention, symplectic **Velocity-Verlet** NVE integration, and optional Berendsen NVT equilibration. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
+- **Boundary Conditions and Integration**: The periodic box has a different length along each axis if necessary. The simulator uses the minimum-image convention. The integrator is the symplectic **Velocity-Verlet** method (NVE), with optional Berendsen NVT equilibration. With `--box Lx,Ly,Lz`, the atoms go into the center of a larger box, for example for a liquid slab. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
 
 ## Simulation Backends
 
@@ -48,7 +48,7 @@ Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd
 
 The benchmark suite measured all times on an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
 
-> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. With the same `simd_ops.rt`, the results are equal. All benchmark results here are from `rustc`, thus there is no proof of these binaries. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
+> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. With the same `simd_ops.rt`, the results are equal. All benchmark results here are from `rustc`, thus there is no proof of these binaries. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C codegen-units=1 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
 
 ### 1. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
@@ -108,7 +108,7 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 | SPC/E, 3,000 atoms, 238 K | **397** | 544 / 415 | 50.1 | **40.5** / 122 | 78.0 |
 | LJ, 4,000 atoms, $T^{\ast}=4$ | **117** | 135 / 128 | **31.4** | 32.4 / 67.8 | 62.5 |
 | LJ, 32,000 atoms, $T^{\ast}=4$ | 862 | 745 / **677** | **92.8** | 153 / 297 | 98.1 |
-| Slab, SPC/E, $1\times1\times3$ box | not possible (cubic boxes only) | – | not possible | – | – |
+| Slab, SPC/E, $1\times1\times3$ box | possible, not measured | – | possible, not measured | – | – |
 | 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **625** | 889 / 710 | **70.7** | 117 / 206 | – |
 
 - **Rattle is faster**: On 4 CPU threads, Rattle is the fastest engine for cold water and for 4,000 hot LJ atoms. On the GPU, it is the fastest for the two hot LJ systems.
@@ -129,6 +129,9 @@ md_sim --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --thr
 
 # The same number of atoms with the Lennard-Jones/spline potential
 md_sim --potential lj-spline --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --threads 4
+
+# A liquid slab of 4,000 atoms with vacuum along Z (a value of 0 keeps the side of the liquid)
+md_sim --potential lj-spline --cells 10 --density 0.7 --temp 0.8 --box 0,0,54 --engine cluster-f32 --threads 4
 
 # 1,000 rigid SPC/E water molecules (3,000 atoms) on all CPU cores
 md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0
@@ -187,7 +190,7 @@ All modules in `md/src/` and `sim/src/main.rt` have a proof that they have no me
 |---|---|---|
 | All atom arrays keep one length. Some operations do not change the positions or velocities. | `system.rt`, `cluster.rt` | |
 | Each atom is in one and only one slot of the clusters between two steps. The engines give each atom the values of its slot. | `cluster.rt`, `md/specs/Slots.antt` | After each sort, the code examines the slots and stops if they are not correct. The proof uses this check. It does not show that the sort is correct. |
-| `wrap_box` and the wrap functions of the engines give positions in `[0, L)`. `min_image` gives components in `[-L/2, L/2]`. | `vec3.rt`, `md/specs/Box.antt` | A `NaN` stays a `NaN`. The proof does not show that the result is the nearest image. It does not apply to the wrap and minimum-image code in the SIMD kernels. |
+| `wrap_box` and the wrap functions of the engines give positions in `[0, L)`. `min_image` gives components in `[-L/2, L/2]`. `L` is the side of the box along each axis. | `vec3.rt`, `md/specs/Box.antt` | A `NaN` stays a `NaN`. The proof does not show that the result is the nearest image. It does not apply to the wrap and minimum-image code in the SIMD kernels. |
 | The search for near columns and cells finds each periodic image in its range one time, also in small boxes. | `neighbor.rt`, `cluster.rt`, `md/specs/Columns.antt` | The proof applies to the numbers of the columns and boxes. It does not apply to the distance tests in floating point, the images along `z`, or the range. Tests compare the pairs with all pairs. |
 | The atom indices of bonds, angles, water molecules and `M` sites, the rows of the exclusion list, and the pair table for salt water stay in their arrays. | `topology.rt`, `md/specs/Indices.antt` | The code examines a new topology one time and stops if an index is not correct. The kernels in `cluster.rt` have an `f32` or `f64` copy of the pair table. For this copy, the proof shows only that there are no memory errors. |
 | `Vec3` operators do the correct `IEEE-754` operations. | `vec3.rt`, `md/specs/Operators.antt` | |

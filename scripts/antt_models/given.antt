@@ -80,7 +80,8 @@ pub record fcc_lattice-cell_x : Type 0 where
   pub args : fcc_lattice-args
   pub cells_per_side : ℕ
   pub n_particles : ℕ
-  pub box_len : Float
+  pub side : Float
+  pub box_len : Vec3
   pub cell_len : Float
   pub positions : List Vec3
   pub velocities : List Vec3
@@ -91,7 +92,8 @@ pub record fcc_lattice-cell_y : Type 0 where
   pub args : fcc_lattice-args
   pub cells_per_side : ℕ
   pub n_particles : ℕ
-  pub box_len : Float
+  pub side : Float
+  pub box_len : Vec3
   pub cell_len : Float
   pub positions : List Vec3
   pub velocities : List Vec3
@@ -103,7 +105,8 @@ pub record fcc_lattice-cell_z : Type 0 where
   pub args : fcc_lattice-args
   pub cells_per_side : ℕ
   pub n_particles : ℕ
-  pub box_len : Float
+  pub side : Float
+  pub box_len : Vec3
   pub cell_len : Float
   pub positions : List Vec3
   pub velocities : List Vec3
@@ -116,7 +119,8 @@ pub record fcc_lattice-basis_loop : Type 0 where
   pub args : fcc_lattice-args
   pub cells_per_side : ℕ
   pub n_particles : ℕ
-  pub box_len : Float
+  pub side : Float
+  pub box_len : Vec3
   pub cell_len : Float
   pub positions : List Vec3
   pub velocities : List Vec3
@@ -170,7 +174,7 @@ pub record system-impl-System-total_momentum-given {𝓁 κ} : Type (κ + 1) whe
 pub record place_virtual_sites-place : Type 0 where
   pub args : unique-args
   pub self : MutValue System
-  pub box_len : Float
+  pub box_len : Vec3
 
 pub record system-impl-System-place_virtual_sites-given {𝓁 κ} : Type (κ + 1) where
   pub place : place_virtual_sites-place → Type κ
@@ -306,7 +310,7 @@ pub record compute_forces_neighbor_list-sum_atoms : Type 0 where
   pub self : MutValue System
   pub n : ℕ
   pub cutoff : Float
-  pub box_len : Float
+  pub box_len : Vec3
   pub total_potential : Float
   pub total_virial : Float
   pub i : ℕ
@@ -319,14 +323,14 @@ pub record compute_forces_all_pairs-zero_f : Type 0 where
   pub args : unique-args
   pub self : MutValue System
   pub n : ℕ
-  pub box_len : Float
+  pub box_len : Vec3
   pub k : ℕ
 
 pub record compute_forces_all_pairs-pair_outer : Type 0 where
   pub args : unique-args
   pub self : MutValue System
   pub n : ℕ
-  pub box_len : Float
+  pub box_len : Vec3
   pub k : ℕ
   pub total_potential : Float
   pub total_virial : Float
@@ -336,7 +340,7 @@ pub record compute_forces_all_pairs-pair_inner : Type 0 where
   pub args : unique-args
   pub self : MutValue System
   pub n : ℕ
-  pub box_len : Float
+  pub box_len : Vec3
   pub k : ℕ
   pub total_potential : Float
   pub total_virial : Float
@@ -358,7 +362,7 @@ pub record step_velocity_verlet-while : Type 0 where
   pub n : ℕ
   pub dt : Float
   pub inv_dt : Float
-  pub box_len : Float
+  pub box_len : Vec3
   pub i : ℕ
 
 pub record step_velocity_verlet-for : Type 0 where
@@ -367,7 +371,7 @@ pub record step_velocity_verlet-for : Type 0 where
   pub n : ℕ
   pub dt : Float
   pub inv_dt : Float
-  pub box_len : Float
+  pub box_len : Vec3
 
 pub record step_velocity_verlet-second_kick : Type 0 where
   pub args : unique-args
@@ -375,7 +379,7 @@ pub record step_velocity_verlet-second_kick : Type 0 where
   pub n : ℕ
   pub dt : Float
   pub inv_dt : Float
-  pub box_len : Float
+  pub box_len : Vec3
   pub potential_energy : Float
   pub virial_raw : Float
   pub j : ℕ

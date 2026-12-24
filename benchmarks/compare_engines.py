@@ -66,13 +66,13 @@ def build_rattle_md():
     lib_out = os.path.join(build_dir, "libmd.rlib")
     bin_out = os.path.join(build_dir, "md_sim")
     subprocess.run(
-        ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "target-cpu=native",
+        ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "target-cpu=native",
          "-A", "warnings", "--crate-type=lib", "--crate-name=md",
          os.path.join(build_dir, "md/src/lib.rs"), "-o", lib_out],
         check=True,
     )
     subprocess.run(
-        ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "target-cpu=native",
+        ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "target-cpu=native",
          "-A", "warnings", "--extern", f"md={lib_out}",
          os.path.join(build_dir, "sim/src/main.rs"), "-o", bin_out],
         check=True,

@@ -43,51 +43,44 @@ pub const DEFAULT_FOURIER_SPACING_NM: f64 = 0.12;
 pub struct PmeParams {
     /// Ewald parameter `alpha` (inverse length).
     pub alpha: f64,
-    /// Count `K` of cubic PME grid cells for each side (`K >= 8`, multiple of 2, `2^a * 3^b * 5^c`).
-    pub grid_n: usize,
+    /// Counts of PME grid cells along `X`, `Y` and `Z` (each count `>= 8`, multiple of 2, `2^a * 3^b * 5^c`).
+    pub grid_n: [usize; 3],
     /// Coulomb constant `k_e` (`1.0` in dimensionless Lennard-Jones units, `138.93545764438198` in GROMACS units).
     pub coulomb_const: f64,
 }
 
 impl PmeParams {
-    /// This method assembles PME parameters and increases `grid_n` to the next 5-smooth multiple of 2 (`>= 8`).
-    pub fn new(alpha: f64, grid_n: usize, coulomb_const: f64) -> PmeParams {
-        let k = next_smooth_even(if grid_n < 8 { 8 } else { grid_n });
+    /// This method assembles PME parameters and increases each `grid_n` to the next 5-smooth multiple of 2 (`>= 8`).
+    pub fn new(alpha: f64, grid_n: [usize; 3], coulomb_const: f64) -> PmeParams {
         PmeParams {
             alpha,
-            grid_n: k,
+            grid_n: [smooth_grid(grid_n[0]), smooth_grid(grid_n[1]), smooth_grid(grid_n[2])],
             coulomb_const,
         }
     }
 
     /// This method selects `alpha` from `erfc(alpha * cutoff) = rtol` and a 5-smooth grid count `K`
-    /// (multiple of 2). The grid obeys `alpha * (L / K) <= 0.42`, which agrees with the GROMACS
+    /// (multiple of 2) for each axis. The grid obeys `alpha * (L / K) <= 0.42`, which agrees with the GROMACS
     /// default interval of `0.12 nm` for `rc = 0.9 nm` and `rtol = 1e-5`.
-    pub fn auto(box_len: f64, cutoff: f64, rtol: f64, coulomb_const: f64) -> PmeParams {
+    pub fn auto(box_len: Vec3, cutoff: f64, rtol: f64, coulomb_const: f64) -> PmeParams {
         let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
         let alpha = solve_alpha_from_rtol(cutoff, tol);
-        let raw_k = (alpha * box_len / 0.42).ceil() as usize;
-        let k = next_smooth_even(if raw_k < 8 { 8 } else { raw_k });
-        PmeParams {
-            alpha,
-            grid_n: k,
-            coulomb_const,
-        }
+        let count = |l: f64| (alpha * l / 0.42).ceil() as usize;
+        PmeParams::new(alpha, [count(box_len.x), count(box_len.y), count(box_len.z)], coulomb_const)
     }
 
-    /// This method selects `alpha` from `erfc(alpha * cutoff) = rtol` as `auto` does. The grid count `K` is the
+    /// This method selects `alpha` from `erfc(alpha * cutoff) = rtol` as `auto` does. The grid count `K` of each axis is the
     /// smallest 5-smooth multiple of 2 with `L / K <= spacing`, as GROMACS `fourierspacing` (`K >= 8`).
-    pub fn auto_spacing(box_len: f64, cutoff: f64, rtol: f64, coulomb_const: f64, spacing: f64) -> PmeParams {
+    pub fn auto_spacing(box_len: Vec3, cutoff: f64, rtol: f64, coulomb_const: f64, spacing: f64) -> PmeParams {
         let tol = if rtol > 0.0 && rtol < 0.1 { rtol } else { DEFAULT_PME_RTOL };
         let alpha = solve_alpha_from_rtol(cutoff, tol);
-        let raw_k = (box_len / spacing).ceil() as usize;
-        let k = next_smooth_even(if raw_k < 8 { 8 } else { raw_k });
-        PmeParams {
-            alpha,
-            grid_n: k,
-            coulomb_const,
-        }
+        let count = |l: f64| (l / spacing).ceil() as usize;
+        PmeParams::new(alpha, [count(box_len.x), count(box_len.y), count(box_len.z)], coulomb_const)
     }
+}
+
+fn smooth_grid(n: usize) -> usize {
+    next_smooth_even(if n < 8 { 8 } else { n })
 }
 
 /// Gives the smallest 5-smooth multiple of 2 (`2^a * 3^b * 5^c`, `a >= 1`) that is `>= n`.
@@ -1322,25 +1315,29 @@ fn neg_v4(v: V4) -> V4 {
 
 pub struct PmeGridF64 {
     pub pme: PmeParams,
-    box_len: f64,
-    k: usize,
-    kh: usize, // `k / 2 + 1`
-    // Periodic halo-padded grid in spatial coordinates: `(k + 3) * (k + 3) * (k + 4)`.
+    box_len: Vec3,
+    // Grid counts along `X`, `Y` and `Z`.
+    kx: usize,
+    ky: usize,
+    kz: usize,
+    kh: usize, // `kz / 2 + 1`
+    // Periodic halo-padded grid in spatial coordinates: `(kx + 3) * (ky + 3) * (kz + 4)`.
     stride_y: usize,
     stride_x: usize,
     real_grid: Vec<f64>,
-    // Half-complex reciprocal grid of length `k * k * kh`.
+    // Half-complex reciprocal grid of length `kx * ky * kh`.
     freq_re: Vec<f64>,
     freq_im: Vec<f64>,
     // Precomputed k-space kernel `G(m)` and virial table `1 - k^2 / (2 * alpha^2)`.
     g_table: Vec<f64>,
     vir_factor: Vec<f64>,
-    // `R2C` and `C2R` twiddles along the Z-axis (length `k / 2 + 1`).
+    // `R2C` and `C2R` twiddles along the Z-axis (length `kz / 2 + 1`).
     r2c_cos: Vec<f64>,
     r2c_sin: Vec<f64>,
-    // 1D FFT stages: half-length `M = k / 2` for Z-axis `R2C`/`C2R`, full length `k` for `X` and `Y`.
+    // 1D FFT stages: half-length `M = kz / 2` for Z-axis `R2C`/`C2R`, full lengths `kx` and `ky` for `X` and `Y`.
     plan_half: FftPlanF64,
-    plan_full: FftPlanF64,
+    plan_x: FftPlanF64,
+    plan_y: FftPlanF64,
     // Scratch buffers for 4 FFT lines at a time, shared across steps.
     lines: V4Lines,
     // Cached B-spline values and index values for each atom during a step.
@@ -1357,41 +1354,44 @@ pub struct PmeGridF64 {
 }
 
 impl PmeGridF64 {
-    pub fn new(box_len: f64, pme: PmeParams, charges: &[f64]) -> PmeGridF64 {
-        let k = pme.grid_n;
-        let m = k / 2;
+    pub fn new(box_len: Vec3, pme: PmeParams, charges: &[f64]) -> PmeGridF64 {
+        let [kx, ky, kz] = pme.grid_n;
+        let k_max = kx.max(ky).max(kz);
+        let m = kz / 2;
         let kh = m + 1;
-        let stride_y = k + 4;
-        let stride_x = (k + 3) * stride_y;
-        let real_grid = vec![0.0_f64; (k + 3) * stride_x];
-        let freq_len = k * k * kh;
+        let stride_y = kz + 4;
+        let stride_x = (ky + 3) * stride_y;
+        let real_grid = vec![0.0_f64; (kx + 3) * stride_x];
+        let freq_len = kx * ky * kh;
         let freq_re = vec![0.0_f64; freq_len];
         let freq_im = vec![0.0_f64; freq_len];
 
-        let b2 = bspline4_moduli_sq(k);
+        let b2x = bspline4_moduli_sq(kx);
+        let b2y = bspline4_moduli_sq(ky);
+        let b2z = bspline4_moduli_sq(kz);
         let mut g_table = vec![0.0_f64; freq_len];
         let mut vir_factor = vec![0.0_f64; freq_len];
-        let vol = box_len * box_len * box_len;
-        let two_pi_over_l = 2.0 * PI / box_len;
+        let vol = box_len.x * box_len.y * box_len.z;
+        let unit = Vec3 { x: 2.0 * PI / box_len.x, y: 2.0 * PI / box_len.y, z: 2.0 * PI / box_len.z };
         let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
         let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
         let pre = 4.0 * PI * pme.coulomb_const / vol;
 
-        for ix in 0..k {
-            let mx = if ix <= m { ix as f64 } else { (ix as isize - k as isize) as f64 };
-            let kx = two_pi_over_l * mx;
-            let bx2 = b2[ix];
-            for iy in 0..k {
-                let my = if iy <= m { iy as f64 } else { (iy as isize - k as isize) as f64 };
-                let ky = two_pi_over_l * my;
-                let bxy2 = bx2 * b2[iy];
-                let row = (ix * k + iy) * kh;
+        for ix in 0..kx {
+            let mx = if ix <= kx / 2 { ix as f64 } else { (ix as isize - kx as isize) as f64 };
+            let gx = unit.x * mx;
+            let bx2 = b2x[ix];
+            for iy in 0..ky {
+                let my = if iy <= ky / 2 { iy as f64 } else { (iy as isize - ky as isize) as f64 };
+                let gy = unit.y * my;
+                let bxy2 = bx2 * b2y[iy];
+                let row = (ix * ky + iy) * kh;
                 for iz in 0..kh {
                     let mz = iz as f64;
-                    let kz = two_pi_over_l * mz;
-                    let k2 = kx * kx + ky * ky + kz * kz;
+                    let gz = unit.z * mz;
+                    let k2 = gx * gx + gy * gy + gz * gz;
                     if k2 > 0.0 {
-                        g_table[row + iz] = pre * ((-k2 * inv_4a2).exp() / k2) * bxy2 * b2[iz];
+                        g_table[row + iz] = pre * ((-k2 * inv_4a2).exp() / k2) * bxy2 * b2z[iz];
                         vir_factor[row + iz] = 1.0 - k2 * inv_2a2;
                     }
                 }
@@ -1409,7 +1409,9 @@ impl PmeGridF64 {
         let mut grid = PmeGridF64 {
             pme,
             box_len,
-            k,
+            kx,
+            ky,
+            kz,
             kh,
             stride_y,
             stride_x,
@@ -1421,8 +1423,9 @@ impl PmeGridF64 {
             r2c_cos,
             r2c_sin,
             plan_half: FftPlanF64::new(m),
-            plan_full: FftPlanF64::new(k),
-            lines: V4Lines::new(k),
+            plan_x: FftPlanF64::new(kx),
+            plan_y: FftPlanF64::new(ky),
+            lines: V4Lines::new(k_max),
             atom_idx: Vec::new(),
             atom_wx: Vec::new(),
             atom_wy: Vec::new(),
@@ -1444,7 +1447,7 @@ impl PmeGridF64 {
             sum_q += q;
             sum_q2 += q * q;
         }
-        let vol = self.box_len * self.box_len * self.box_len;
+        let vol = self.box_len.x * self.box_len.y * self.box_len.z;
         self.e_self = -self.pme.coulomb_const * (self.pme.alpha * INV_SQRT_PI) * sum_q2;
         self.e_bg =
             -self.pme.coulomb_const * (PI / (2.0 * self.pme.alpha * self.pme.alpha * vol)) * sum_q * sum_q;
@@ -1463,7 +1466,7 @@ impl PmeGridF64 {
         dst: [usize; 4],
         v: &mut V4Lines,
     ) {
-        let k = self.k;
+        let k = self.kz;
         let m = k / 2;
         let half_m = m / 2;
         for n in 0..m {
@@ -1519,7 +1522,7 @@ impl PmeGridF64 {
         dst: [usize; 4],
         v: &mut V4Lines,
     ) {
-        let k = self.k;
+        let k = self.kz;
         let m = k / 2;
         let half_m = m / 2;
         let get = |inp: &[f64], j: usize| V4::from_array(core::array::from_fn(|b| inp[src[b] + j]));
@@ -1567,14 +1570,13 @@ impl PmeGridF64 {
     /// Calculates the complex FFT of the `k` lines `x[base + i * stride + iz0 + c]` (`i = 0..k`) for the columns `c < w`.
     /// The result goes to the same positions.
     #[inline]
-    fn lines_v4(&self, re: &mut [f64], im: &mut [f64], base: usize, stride: usize, iz0: usize, w: usize, dir: f64, v: &mut V4Lines) {
-        let k = self.k;
+    fn lines_v4(plan: &FftPlanF64, k: usize, re: &mut [f64], im: &mut [f64], base: usize, stride: usize, iz0: usize, w: usize, dir: f64, v: &mut V4Lines) {
         for i in 0..k {
             let o = base + i * stride + iz0;
             v.re[i] = load_v4(re, o, w);
             v.im[i] = load_v4(im, o, w);
         }
-        self.plan_full.exec_v4(&mut v.re[..k], &mut v.im[..k], &mut v.wre[..k], &mut v.wim[..k], dir);
+        plan.exec_v4(&mut v.re[..k], &mut v.im[..k], &mut v.wre[..k], &mut v.wim[..k], dir);
         for i in 0..k {
             let o = base + i * stride + iz0;
             store_v4(v.re[i], re, o, w);
@@ -1586,12 +1588,12 @@ impl PmeGridF64 {
     /// after charge spread and halo sum. This function gives `(e_recip + e_self + e_bg, w_recip + e_bg)`.
     /// The FFTs operate on 4 lines at a time in `V4` lanes.
     fn solve_grid(&mut self) -> (f64, f64) {
-        let k = self.k;
-        let m = k / 2;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let m = kz / 2;
         let kh = self.kh;
         let sy = self.stride_y;
         let sx = self.stride_x;
-        let plane = k * kh;
+        let plane = ky * kh;
         // Move the buffers out of `self`. Then the methods of `self` can use them as arguments.
         let mut real = core::mem::take(&mut self.real_grid);
         let mut fre = core::mem::take(&mut self.freq_re);
@@ -1599,67 +1601,67 @@ impl PmeGridF64 {
         let mut v = core::mem::replace(&mut self.lines, V4Lines::new(0));
 
         // Step 1: Fold the periodic halo `[k..k+3]` back into `[0..3]` along `Z`, `Y`, and `X`.
-        for ix in 0..(k + 3) {
+        for ix in 0..(kx + 3) {
             let bx = ix * sx;
-            for iy in 0..(k + 3) {
+            for iy in 0..(ky + 3) {
                 let b = bx + iy * sy;
-                real[b] += real[b + k];
-                real[b + 1] += real[b + k + 1];
-                real[b + 2] += real[b + k + 2];
+                real[b] += real[b + kz];
+                real[b + 1] += real[b + kz + 1];
+                real[b + 2] += real[b + kz + 2];
             }
         }
-        for ix in 0..(k + 3) {
+        for ix in 0..(kx + 3) {
             let bx = ix * sx;
             for dy in 0..3 {
                 let dst = bx + dy * sy;
-                let src = bx + (k + dy) * sy;
-                for iz in 0..k {
+                let src = bx + (ky + dy) * sy;
+                for iz in 0..kz {
                     real[dst + iz] += real[src + iz];
                 }
             }
         }
         for dx in 0..3 {
             let dst_x = dx * sx;
-            let src_x = (k + dx) * sx;
-            for iy in 0..k {
+            let src_x = (kx + dx) * sx;
+            for iy in 0..ky {
                 let dst = dst_x + iy * sy;
                 let src = src_x + iy * sy;
-                for iz in 0..k {
+                for iz in 0..kz {
                     real[dst + iz] += real[src + iz];
                 }
             }
         }
 
         // Step 2: Forward `Z`-axis `R2C` FFT from `real[ix, iy, 0..k]` to `freq[ix, iy, 0..kh]`, 4 rows at a time.
-        for ix in 0..k {
+        for ix in 0..kx {
             let mut iy0 = 0usize;
-            while iy0 < k {
-                let w = (k - iy0).min(4);
+            while iy0 < ky {
+                let w = (ky - iy0).min(4);
                 let src = core::array::from_fn(|b| ix * sx + (iy0 + b.min(w - 1)) * sy);
-                let dst = core::array::from_fn(|b| (ix * k + iy0 + b.min(w - 1)) * kh);
+                let dst = core::array::from_fn(|b| (ix * ky + iy0 + b.min(w - 1)) * kh);
                 self.r2c_rows_v4(&real, src, w, &mut fre, &mut fim, dst, &mut v);
                 iy0 += 4;
             }
         }
 
         // Steps 3 and 4: Forward `Y`-axis and `X`-axis complex FFTs, 4 `iz` columns at a time.
-        for ix in 0..k {
+        for ix in 0..kx {
             for iz0 in (0..kh).step_by(4) {
-                self.lines_v4(&mut fre, &mut fim, ix * plane, kh, iz0, (kh - iz0).min(4), -1.0, &mut v);
+                Self::lines_v4(&self.plan_y, ky, &mut fre, &mut fim, ix * plane, kh, iz0, (kh - iz0).min(4), -1.0, &mut v);
             }
         }
-        for iy in 0..k {
+        for iy in 0..ky {
             for iz0 in (0..kh).step_by(4) {
-                self.lines_v4(&mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), -1.0, &mut v);
+                Self::lines_v4(&self.plan_x, kx, &mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), -1.0, &mut v);
             }
         }
 
         // Step 5: Multiply by the k-space kernel and accumulate reciprocal energy and virial.
         let mut e_recip = 0.0_f64;
         let mut w_recip = 0.0_f64;
-        for ix in 0..k {
-            for iy in 0..k {
-                let row = (ix * k + iy) * kh;
+        for ix in 0..kx {
+            for iy in 0..ky {
+                let row = (ix * ky + iy) * kh;
                 for iz in 0..kh {
                     let idx = row + iz;
                     let g = self.g_table[idx];
@@ -1676,32 +1678,32 @@ impl PmeGridF64 {
         }
 
         // Steps 6 and 7: Inverse `X`-axis and `Y`-axis complex FFTs.
-        for iy in 0..k {
+        for iy in 0..ky {
             for iz0 in (0..kh).step_by(4) {
-                self.lines_v4(&mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), 1.0, &mut v);
+                Self::lines_v4(&self.plan_x, kx, &mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), 1.0, &mut v);
             }
         }
-        for ix in 0..k {
+        for ix in 0..kx {
             for iz0 in (0..kh).step_by(4) {
-                self.lines_v4(&mut fre, &mut fim, ix * plane, kh, iz0, (kh - iz0).min(4), 1.0, &mut v);
+                Self::lines_v4(&self.plan_y, ky, &mut fre, &mut fim, ix * plane, kh, iz0, (kh - iz0).min(4), 1.0, &mut v);
             }
         }
 
         // Step 8: Inverse `Z`-axis `C2R` FFT from `freq[ix, iy, 0..kh]` to `real[ix, iy, 0..k + 3]`, and the `Y` halo.
-        for ix in 0..k {
+        for ix in 0..kx {
             let bx = ix * sx;
             let mut iy0 = 0usize;
-            while iy0 < k {
-                let w = (k - iy0).min(4);
-                let src = core::array::from_fn(|b| (ix * k + iy0 + b.min(w - 1)) * kh);
+            while iy0 < ky {
+                let w = (ky - iy0).min(4);
+                let src = core::array::from_fn(|b| (ix * ky + iy0 + b.min(w - 1)) * kh);
                 let dst = core::array::from_fn(|b| bx + (iy0 + b.min(w - 1)) * sy);
                 self.c2r_rows_v4(&fre, &fim, src, w, &mut real, dst, &mut v);
                 iy0 += 4;
             }
             for dy in 0..3 {
                 let src = bx + dy * sy;
-                let dst = bx + (k + dy) * sy;
-                for iz in 0..(k + 3) {
+                let dst = bx + (ky + dy) * sy;
+                for iz in 0..(kz + 3) {
                     real[dst + iz] = real[src + iz];
                 }
             }
@@ -1709,11 +1711,11 @@ impl PmeGridF64 {
         // Write the periodic X halo `[0..3]` into `[k..k+3]`.
         for dx in 0..3 {
             let src_x = dx * sx;
-            let dst_x = (k + dx) * sx;
-            for iy in 0..(k + 3) {
+            let dst_x = (kx + dx) * sx;
+            for iy in 0..(ky + 3) {
                 let src = src_x + iy * sy;
                 let dst = dst_x + iy * sy;
-                for iz in 0..(k + 3) {
+                for iz in 0..(kz + 3) {
                     real[dst + iz] = real[src + iz];
                 }
             }
@@ -1734,10 +1736,10 @@ impl PmeGridF64 {
         forces: &mut [Vec3],
     ) -> (f64, f64) {
         let n = positions.len();
-        let k = self.k;
-        let kf = k as f64;
-        let inv_l = 1.0 / self.box_len;
-        let scale = kf * inv_l;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let kf = Vec3 { x: kx as f64, y: ky as f64, z: kz as f64 };
+        let inv_l = Vec3 { x: 1.0 / self.box_len.x, y: 1.0 / self.box_len.y, z: 1.0 / self.box_len.z };
+        let scale = Vec3 { x: kf.x * inv_l.x, y: kf.y * inv_l.y, z: kf.z * inv_l.z };
         let sy = self.stride_y;
         let sx = self.stride_x;
 
@@ -1754,18 +1756,18 @@ impl PmeGridF64 {
         for i in 0..n {
             let q = charges[i];
             let p = positions[i];
-            let sx_p = p.x * inv_l;
-            let sy_p = p.y * inv_l;
-            let sz_p = p.z * inv_l;
-            let ux = (sx_p - sx_p.floor()) * kf;
-            let uy = (sy_p - sy_p.floor()) * kf;
-            let uz = (sz_p - sz_p.floor()) * kf;
+            let sx_p = p.x * inv_l.x;
+            let sy_p = p.y * inv_l.y;
+            let sz_p = p.z * inv_l.z;
+            let ux = (sx_p - sx_p.floor()) * kf.x;
+            let uy = (sy_p - sy_p.floor()) * kf.y;
+            let uz = (sz_p - sz_p.floor()) * kf.z;
             let mut ix = ux.floor() as usize;
             let mut iy = uy.floor() as usize;
             let mut iz = uz.floor() as usize;
-            if ix >= k { ix = k - 1; }
-            if iy >= k { iy = k - 1; }
-            if iz >= k { iz = k - 1; }
+            if ix >= kx { ix = kx - 1; }
+            if iy >= ky { iy = ky - 1; }
+            if iz >= kz { iz = kz - 1; }
             let fx = ux - (ix as f64);
             let fy = uy - (iy as f64);
             let fz = uz - (iz as f64);
@@ -1833,10 +1835,10 @@ impl PmeGridF64 {
                     fz_acc += wxa * wy[b] * dsz;
                 }
             }
-            let fac = -q * scale;
-            forces[i].x += fac * fx_acc;
-            forces[i].y += fac * fy_acc;
-            forces[i].z += fac * fz_acc;
+            let fac = Vec3 { x: -q * scale.x, y: -q * scale.y, z: -q * scale.z };
+            forces[i].x += fac.x * fx_acc;
+            forces[i].y += fac.y * fy_acc;
+            forces[i].z += fac.z * fz_acc;
         }
 
         (energy, virial)
@@ -1854,10 +1856,10 @@ impl PmeGridF64 {
         fz: &mut [F64x4],
     ) -> (f64, f64) {
         let nc = x.len();
-        let k = self.k;
-        let kf = k as f64;
-        let inv_l = 1.0 / self.box_len;
-        let scale = kf * inv_l;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let kf = Vec3 { x: kx as f64, y: ky as f64, z: kz as f64 };
+        let inv_l = Vec3 { x: 1.0 / self.box_len.x, y: 1.0 / self.box_len.y, z: 1.0 / self.box_len.z };
+        let scale = Vec3 { x: kf.x * inv_l.x, y: kf.y * inv_l.y, z: kf.z * inv_l.z };
         let sy = self.stride_y;
         let sx = self.stride_x;
 
@@ -1876,18 +1878,18 @@ impl PmeGridF64 {
                 if q == 0.0 {
                     continue;
                 }
-                let sx_p = x[c].0[lane] * inv_l;
-                let sy_p = y[c].0[lane] * inv_l;
-                let sz_p = z[c].0[lane] * inv_l;
-                let ux = (sx_p - sx_p.floor()) * kf;
-                let uy = (sy_p - sy_p.floor()) * kf;
-                let uz = (sz_p - sz_p.floor()) * kf;
+                let sx_p = x[c].0[lane] * inv_l.x;
+                let sy_p = y[c].0[lane] * inv_l.y;
+                let sz_p = z[c].0[lane] * inv_l.z;
+                let ux = (sx_p - sx_p.floor()) * kf.x;
+                let uy = (sy_p - sy_p.floor()) * kf.y;
+                let uz = (sz_p - sz_p.floor()) * kf.z;
                 let mut ix = ux.floor() as usize;
                 let mut iy = uy.floor() as usize;
                 let mut iz = uz.floor() as usize;
-                if ix >= k { ix = k - 1; }
-                if iy >= k { iy = k - 1; }
-                if iz >= k { iz = k - 1; }
+                if ix >= kx { ix = kx - 1; }
+                if iy >= ky { iy = ky - 1; }
+                if iz >= kz { iz = kz - 1; }
                 let (wx, dwx) = bspline4_f64(ux - (ix as f64));
                 let (wy, dwy) = bspline4_f64(uy - (iy as f64));
                 let (wz, dwz) = bspline4_f64(uz - (iz as f64));
@@ -1947,10 +1949,10 @@ impl PmeGridF64 {
                         fz_v = V4::splat(wxa * wy[b]).fmadd(p.mul(dwz), fz_v);
                     }
                 }
-                let fac = -q * scale;
-                fx[c].0[lane] += fac * fx_v.reduce_sum();
-                fy[c].0[lane] += fac * fy_v.reduce_sum();
-                fz[c].0[lane] += fac * fz_v.reduce_sum();
+                let fac = Vec3 { x: -q * scale.x, y: -q * scale.y, z: -q * scale.z };
+                fx[c].0[lane] += fac.x * fx_v.reduce_sum();
+                fy[c].0[lane] += fac.y * fy_v.reduce_sum();
+                fz[c].0[lane] += fac.z * fz_v.reduce_sum();
             }
         }
 
@@ -1962,8 +1964,9 @@ impl PmeGridF64 {
     // ---------------------------------------------------------------------------------------------
 
     #[inline]
-    pub fn k(&self) -> usize {
-        self.k
+    /// The grid counts along `X`, `Y` and `Z`.
+    pub fn counts(&self) -> [usize; 3] {
+        [self.kx, self.ky, self.kz]
     }
 
     #[inline]
@@ -1971,10 +1974,16 @@ impl PmeGridF64 {
         self.real_grid.len()
     }
 
-    /// Length of one half-complex plane `[k][k / 2 + 1]`.
+    /// Length of one half-complex plane `[ky][kz / 2 + 1]`.
     #[inline]
     pub fn plane_len(&self) -> usize {
-        self.k * self.kh
+        self.ky * self.kh
+    }
+
+    /// Length of one plane `[kx][iz]`: the output of pass 2.
+    #[inline]
+    pub fn plane2_len(&self) -> usize {
+        self.kx * self.kh
     }
 
     /// Length of one `X` slab of the grid in `r` space, with the `Y` and `Z` halos.
@@ -1984,12 +1993,12 @@ impl PmeGridF64 {
     }
 
     pub fn new_worker_scratch(&self) -> PmeWorkerScratchF64 {
-        let k = self.k;
+        let k_max = self.kx.max(self.ky).max(self.kz);
         PmeWorkerScratchF64 {
             real_slab: vec![0.0_f64; self.stride_x],
-            tmp_re: vec![0.0_f64; k * self.kh],
-            tmp_im: vec![0.0_f64; k * self.kh],
-            lines: V4Lines::new(k),
+            tmp_re: vec![0.0_f64; self.ky * self.kh],
+            tmp_im: vec![0.0_f64; self.ky * self.kh],
+            lines: V4Lines::new(k_max),
         }
     }
 
@@ -1997,7 +2006,7 @@ impl PmeGridF64 {
     #[inline]
     pub fn clear_touched_slabs(&self, grid: &mut [f64], touched: &mut [bool]) {
         let sx = self.stride_x;
-        let slab_len = (self.k + 3) * self.stride_y;
+        let slab_len = (self.ky + 3) * self.stride_y;
         for ix in 0..touched.len() {
             if touched[ix] {
                 let start = ix * sx;
@@ -2019,9 +2028,9 @@ impl PmeGridF64 {
         grid: &mut [f64],
         touched: &mut [bool],
     ) {
-        let k = self.k;
-        let kf = k as f64;
-        let inv_l = 1.0 / self.box_len;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let kf = Vec3 { x: kx as f64, y: ky as f64, z: kz as f64 };
+        let inv_l = Vec3 { x: 1.0 / self.box_len.x, y: 1.0 / self.box_len.y, z: 1.0 / self.box_len.z };
         let sy = self.stride_y;
         let sx = self.stride_x;
         for lane in 0..4 {
@@ -2029,18 +2038,18 @@ impl PmeGridF64 {
             if q == 0.0 {
                 continue;
             }
-            let sx_p = x.0[lane] * inv_l;
-            let sy_p = y.0[lane] * inv_l;
-            let sz_p = z.0[lane] * inv_l;
-            let ux = (sx_p - sx_p.floor()) * kf;
-            let uy = (sy_p - sy_p.floor()) * kf;
-            let uz = (sz_p - sz_p.floor()) * kf;
+            let sx_p = x.0[lane] * inv_l.x;
+            let sy_p = y.0[lane] * inv_l.y;
+            let sz_p = z.0[lane] * inv_l.z;
+            let ux = (sx_p - sx_p.floor()) * kf.x;
+            let uy = (sy_p - sy_p.floor()) * kf.y;
+            let uz = (sz_p - sz_p.floor()) * kf.z;
             let mut ix = ux.floor() as usize;
             let mut iy = uy.floor() as usize;
             let mut iz = uz.floor() as usize;
-            if ix >= k { ix = k - 1; }
-            if iy >= k { iy = k - 1; }
-            if iz >= k { iz = k - 1; }
+            if ix >= kx { ix = kx - 1; }
+            if iy >= ky { iy = ky - 1; }
+            if iz >= kz { iz = kz - 1; }
             let (wx, _) = bspline4_f64(ux - (ix as f64));
             let (wy, _) = bspline4_f64(uy - (iy as f64));
             let (wz, _) = bspline4_f64(uz - (iz as f64));
@@ -2071,13 +2080,13 @@ impl PmeGridF64 {
         out_re: &mut [f64],
         out_im: &mut [f64],
     ) {
-        let k = self.k;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
         let kh = self.kh;
         let sy = self.stride_y;
         let sx = self.stride_x;
-        let slab_len = (k + 3) * sy;
+        let slab_len = (ky + 3) * sy;
         let base_ix = ix * sx;
-        let halo_ix = (k + ix) * sx;
+        let halo_ix = (kx + ix) * sx;
 
         scr.real_slab[..slab_len].fill(0.0_f64);
         for t in 0..grids.len() {
@@ -2087,31 +2096,31 @@ impl PmeGridF64 {
                     scr.real_slab[p] += src[p];
                 }
             }
-            if ix < 3 && touched[t][k + ix] {
+            if ix < 3 && touched[t][kx + ix] {
                 let src = &grids[t][halo_ix..halo_ix + slab_len];
                 for p in 0..slab_len {
                     scr.real_slab[p] += src[p];
                 }
             }
         }
-        for iy in 0..(k + 3) {
+        for iy in 0..(ky + 3) {
             let row = iy * sy;
-            scr.real_slab[row] += scr.real_slab[row + k];
-            scr.real_slab[row + 1] += scr.real_slab[row + k + 1];
-            scr.real_slab[row + 2] += scr.real_slab[row + k + 2];
+            scr.real_slab[row] += scr.real_slab[row + kz];
+            scr.real_slab[row + 1] += scr.real_slab[row + kz + 1];
+            scr.real_slab[row + 2] += scr.real_slab[row + kz + 2];
         }
         for dy in 0..3 {
             let dst = dy * sy;
-            let src = (k + dy) * sy;
-            for iz in 0..k {
+            let src = (ky + dy) * sy;
+            for iz in 0..kz {
                 scr.real_slab[dst + iz] += scr.real_slab[src + iz];
             }
         }
 
         // `Z`-axis `R2C` FFT of each `iy` row into `tmp[iy][0..kh]`, for 4 rows at the same time.
         let mut iy0 = 0usize;
-        while iy0 < k {
-            let w = (k - iy0).min(4);
+        while iy0 < ky {
+            let w = (ky - iy0).min(4);
             let src = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * sy);
             let dst = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * kh);
             self.r2c_rows_v4(&scr.real_slab, src, w, &mut scr.tmp_re, &mut scr.tmp_im, dst, &mut scr.lines);
@@ -2123,12 +2132,12 @@ impl PmeGridF64 {
         let mut iz0 = 0usize;
         while iz0 < kh {
             let w = (kh - iz0).min(4);
-            for iy in 0..k {
+            for iy in 0..ky {
                 v.re[iy] = load_v4(&scr.tmp_re, iy * kh + iz0, w);
                 v.im[iy] = load_v4(&scr.tmp_im, iy * kh + iz0, w);
             }
-            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, -1.0);
-            for iy in 0..k {
+            self.plan_y.exec_v4(&mut v.re[..ky], &mut v.im[..ky], &mut v.wre[..ky], &mut v.wim[..ky], -1.0);
+            for iy in 0..ky {
                 store_v4(v.re[iy], out_re, iy * kh + iz0, w);
                 store_v4(v.im[iy], out_im, iy * kh + iz0, w);
             }
@@ -2147,25 +2156,25 @@ impl PmeGridF64 {
         out_re: &mut [f64],
         out_im: &mut [f64],
     ) {
-        let k = self.k;
+        let (kx, ky) = (self.kx, self.ky);
         let kh = self.kh;
         let v = &mut scr.lines;
         let mut iz0 = 0usize;
         while iz0 < kh {
             let w = (kh - iz0).min(4);
             let row = iy * kh + iz0;
-            for ix in 0..k {
+            for ix in 0..kx {
                 v.re[ix] = load_v4(planes_re[ix], row, w);
                 v.im[ix] = load_v4(planes_im[ix], row, w);
             }
-            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, -1.0);
-            for ix in 0..k {
-                let g = load_v4(&self.g_table, (ix * k + iy) * kh + iz0, w);
+            self.plan_x.exec_v4(&mut v.re[..kx], &mut v.im[..kx], &mut v.wre[..kx], &mut v.wim[..kx], -1.0);
+            for ix in 0..kx {
+                let g = load_v4(&self.g_table, (ix * ky + iy) * kh + iz0, w);
                 v.re[ix] = v.re[ix].mul(g);
                 v.im[ix] = v.im[ix].mul(g);
             }
-            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, 1.0);
-            for ix in 0..k {
+            self.plan_x.exec_v4(&mut v.re[..kx], &mut v.im[..kx], &mut v.wre[..kx], &mut v.wim[..kx], 1.0);
+            for ix in 0..kx {
                 store_v4(v.re[ix], out_re, ix * kh + iz0, w);
                 store_v4(v.im[ix], out_im, ix * kh + iz0, w);
             }
@@ -2183,7 +2192,7 @@ impl PmeGridF64 {
         scr: &mut PmeWorkerScratchF64,
         out_real_slab: &mut [f64],
     ) {
-        let k = self.k;
+        let (ky, kz) = (self.ky, self.kz);
         let kh = self.kh;
         let sy = self.stride_y;
 
@@ -2193,12 +2202,12 @@ impl PmeGridF64 {
         while iz0 < kh {
             let w = (kh - iz0).min(4);
             let row = ix * kh + iz0;
-            for iy in 0..k {
+            for iy in 0..ky {
                 v.re[iy] = load_v4(planes2_re[iy], row, w);
                 v.im[iy] = load_v4(planes2_im[iy], row, w);
             }
-            self.plan_full.exec_v4(&mut v.re, &mut v.im, &mut v.wre, &mut v.wim, 1.0);
-            for iy in 0..k {
+            self.plan_y.exec_v4(&mut v.re[..ky], &mut v.im[..ky], &mut v.wre[..ky], &mut v.wim[..ky], 1.0);
+            for iy in 0..ky {
                 store_v4(v.re[iy], &mut scr.tmp_re, iy * kh + iz0, w);
                 store_v4(v.im[iy], &mut scr.tmp_im, iy * kh + iz0, w);
             }
@@ -2207,8 +2216,8 @@ impl PmeGridF64 {
 
         // Inverse `Z`-axis `C2R` FFT of the `iy` rows, 4 rows at a time.
         let mut iy0 = 0usize;
-        while iy0 < k {
-            let w = (k - iy0).min(4);
+        while iy0 < ky {
+            let w = (ky - iy0).min(4);
             let src = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * kh);
             let dst = core::array::from_fn(|b| (iy0 + b.min(w - 1)) * sy);
             self.c2r_rows_v4(&scr.tmp_re, &scr.tmp_im, src, w, out_real_slab, dst, &mut scr.lines);
@@ -2216,8 +2225,8 @@ impl PmeGridF64 {
         }
         for dy in 0..3 {
             let src = dy * sy;
-            let dst = (k + dy) * sy;
-            for iz in 0..(k + 3) {
+            let dst = (ky + dy) * sy;
+            for iz in 0..(kz + 3) {
                 out_real_slab[dst + iz] = out_real_slab[src + iz];
             }
         }
@@ -2236,28 +2245,28 @@ impl PmeGridF64 {
         fy: &mut F64x4,
         fz: &mut F64x4,
     ) {
-        let k = self.k;
-        let kf = k as f64;
-        let inv_l = 1.0 / self.box_len;
-        let scale = kf * inv_l;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let kf = Vec3 { x: kx as f64, y: ky as f64, z: kz as f64 };
+        let inv_l = Vec3 { x: 1.0 / self.box_len.x, y: 1.0 / self.box_len.y, z: 1.0 / self.box_len.z };
+        let scale = Vec3 { x: kf.x * inv_l.x, y: kf.y * inv_l.y, z: kf.z * inv_l.z };
         let sy = self.stride_y;
         for lane in 0..4 {
             let q = q_arr.0[lane];
             if q == 0.0 {
                 continue;
             }
-            let sx_p = x.0[lane] * inv_l;
-            let sy_p = y.0[lane] * inv_l;
-            let sz_p = z.0[lane] * inv_l;
-            let ux = (sx_p - sx_p.floor()) * kf;
-            let uy = (sy_p - sy_p.floor()) * kf;
-            let uz = (sz_p - sz_p.floor()) * kf;
+            let sx_p = x.0[lane] * inv_l.x;
+            let sy_p = y.0[lane] * inv_l.y;
+            let sz_p = z.0[lane] * inv_l.z;
+            let ux = (sx_p - sx_p.floor()) * kf.x;
+            let uy = (sy_p - sy_p.floor()) * kf.y;
+            let uz = (sz_p - sz_p.floor()) * kf.z;
             let mut ix = ux.floor() as usize;
             let mut iy = uy.floor() as usize;
             let mut iz = uz.floor() as usize;
-            if ix >= k { ix = k - 1; }
-            if iy >= k { iy = k - 1; }
-            if iz >= k { iz = k - 1; }
+            if ix >= kx { ix = kx - 1; }
+            if iy >= ky { iy = ky - 1; }
+            if iz >= kz { iz = kz - 1; }
             let (wx, dwx) = bspline4_f64(ux - (ix as f64));
             let (wy, dwy) = bspline4_f64(uy - (iy as f64));
             let (wz, dwz) = bspline4_f64(uz - (iz as f64));
@@ -2267,7 +2276,7 @@ impl PmeGridF64 {
             let mut fy_v = V4::zero();
             let mut fz_v = V4::zero();
             for a in 0..4 {
-                let ix_a = if ix + a < k { ix + a } else { ix + a - k };
+                let ix_a = if ix + a < kx { ix + a } else { ix + a - kx };
                 let slab = real_slabs[ix_a];
                 let wxa = wx[a];
                 let dwxa = dwx[a];
@@ -2279,10 +2288,10 @@ impl PmeGridF64 {
                     fz_v = V4::splat(wxa * wy[b]).fmadd(p.mul(dwz), fz_v);
                 }
             }
-            let fac = -q * scale;
-            fx.0[lane] += fac * fx_v.reduce_sum();
-            fy.0[lane] += fac * fy_v.reduce_sum();
-            fz.0[lane] += fac * fz_v.reduce_sum();
+            let fac = Vec3 { x: -q * scale.x, y: -q * scale.y, z: -q * scale.z };
+            fx.0[lane] += fac.x * fx_v.reduce_sum();
+            fy.0[lane] += fac.y * fy_v.reduce_sum();
+            fz.0[lane] += fac.z * fz_v.reduce_sum();
         }
     }
 }
@@ -2301,15 +2310,18 @@ pub struct PmeWorkerScratchF64 {
 
 pub struct PmeGridF32 {
     pub pme: PmeParams,
-    box_len: f64,
-    k: usize,
+    box_len: Vec3,
+    // Grid counts along `X`, `Y` and `Z`.
+    kx: usize,
+    ky: usize,
+    kz: usize,
     kh: usize,
     kh_pad: usize, // Multiple of 8 (`>= kh`) for unit-stride `V8` batched FFTs along `Y` and `X`.
     n_z_blocks: usize,
     stride_y: usize,
     stride_x: usize,
     real_grid: Vec<f32>,
-    // Reciprocal half-grid kept in layout `[ix * k + iy][zb * 8 + lane]`.
+    // Reciprocal half-grid kept in layout `[ix * ky + iy][zb * 8 + lane]`.
     freq_re: Vec<f32>,
     freq_im: Vec<f32>,
     // Kernel and virial tables kept in X-pencil sequence `[iy][zb][ix][8]` for the fused X-axis FFT.
@@ -2318,7 +2330,8 @@ pub struct PmeGridF32 {
     r2c_cos: Vec<f32>,
     r2c_sin: Vec<f32>,
     plan_half: FftPlanF32,
-    plan_full: FftPlanF32,
+    plan_x: FftPlanF32,
+    plan_y: FftPlanF32,
     // Shared `V8` scratch buffers for 8-wide batched 1D FFTs and L1-hot X-slab transpose.
     v_re: Vec<V8>,
     v_im: Vec<V8>,
@@ -2333,48 +2346,51 @@ pub struct PmeGridF32 {
 }
 
 impl PmeGridF32 {
-    pub fn new(box_len: f64, pme: PmeParams, charges: &[f64]) -> PmeGridF32 {
-        let k = pme.grid_n;
-        let m = k / 2;
+    pub fn new(box_len: Vec3, pme: PmeParams, charges: &[f64]) -> PmeGridF32 {
+        let [kx, ky, kz] = pme.grid_n;
+        let k_max = kx.max(ky).max(kz);
+        let m = kz / 2;
         let kh = m + 1;
         let n_z_blocks = (kh + 7) / 8;
         let kh_pad = n_z_blocks * 8;
         // Pad each Z-row to `k + 8` to keep 8-wide `V8` and 4-wide `F4` memory operations in limits.
-        let stride_y = k + 8;
-        let stride_x = (k + 3) * stride_y;
-        let real_grid = vec![0.0_f32; (k + 3) * stride_x];
-        let freq_len = k * k * kh_pad;
+        let stride_y = kz + 8;
+        let stride_x = (ky + 3) * stride_y;
+        let real_grid = vec![0.0_f32; (kx + 3) * stride_x];
+        let freq_len = kx * ky * kh_pad;
         let freq_re = vec![0.0_f32; freq_len];
         let freq_im = vec![0.0_f32; freq_len];
 
-        let b2 = bspline4_moduli_sq(k);
+        let b2x = bspline4_moduli_sq(kx);
+        let b2y = bspline4_moduli_sq(ky);
+        let b2z = bspline4_moduli_sq(kz);
         let mut g_table = vec![0.0_f32; freq_len];
         let mut vir_factor = vec![0.0_f32; freq_len];
-        let vol = box_len * box_len * box_len;
-        let two_pi_over_l = 2.0 * PI / box_len;
+        let vol = box_len.x * box_len.y * box_len.z;
+        let unit = Vec3 { x: 2.0 * PI / box_len.x, y: 2.0 * PI / box_len.y, z: 2.0 * PI / box_len.z };
         let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
         let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
         let pre = 4.0 * PI * pme.coulomb_const / vol;
 
         // Keep `g_table` and `vir_factor` in `[iy][zb][ix][8]` layout for the unit-stride fused X-axis pass.
-        for iy in 0..k {
-            let my = if iy <= m { iy as f64 } else { (iy as isize - k as isize) as f64 };
-            let ky = two_pi_over_l * my;
-            let by2 = b2[iy];
+        for iy in 0..ky {
+            let my = if iy <= ky / 2 { iy as f64 } else { (iy as isize - ky as isize) as f64 };
+            let gy = unit.y * my;
+            let by2 = b2y[iy];
             for zb in 0..n_z_blocks {
-                let g_base = (iy * n_z_blocks + zb) * k * 8;
-                for ix in 0..k {
-                    let mx = if ix <= m { ix as f64 } else { (ix as isize - k as isize) as f64 };
-                    let kx = two_pi_over_l * mx;
-                    let bxy2 = b2[ix] * by2;
+                let g_base = (iy * n_z_blocks + zb) * kx * 8;
+                for ix in 0..kx {
+                    let mx = if ix <= kx / 2 { ix as f64 } else { (ix as isize - kx as isize) as f64 };
+                    let gx = unit.x * mx;
+                    let bxy2 = b2x[ix] * by2;
                     for lane in 0..8 {
                         let iz = zb * 8 + lane;
                         if iz < kh {
-                            let kz = two_pi_over_l * (iz as f64);
-                            let k2 = kx * kx + ky * ky + kz * kz;
+                            let gz = unit.z * (iz as f64);
+                            let k2 = gx * gx + gy * gy + gz * gz;
                             if k2 > 0.0 {
                                 g_table[g_base + ix * 8 + lane] =
-                                    (pre * ((-k2 * inv_4a2).exp() / k2) * bxy2 * b2[iz]) as f32;
+                                    (pre * ((-k2 * inv_4a2).exp() / k2) * bxy2 * b2z[iz]) as f32;
                                 vir_factor[g_base + ix * 8 + lane] = (1.0 - k2 * inv_2a2) as f32;
                             }
                         }
@@ -2403,7 +2419,9 @@ impl PmeGridF32 {
         PmeGridF32 {
             pme,
             box_len,
-            k,
+            kx,
+            ky,
+            kz,
             kh,
             kh_pad,
             n_z_blocks,
@@ -2417,15 +2435,16 @@ impl PmeGridF32 {
             r2c_cos,
             r2c_sin,
             plan_half: FftPlanF32::new(m),
-            plan_full: FftPlanF32::new(k),
-            v_re: vec![V8::zero(); k + 8],
-            v_im: vec![V8::zero(); k + 8],
-            v_wre: vec![V8::zero(); k + 8],
-            v_wim: vec![V8::zero(); k + 8],
+            plan_x: FftPlanF32::new(kx),
+            plan_y: FftPlanF32::new(ky),
+            v_re: vec![V8::zero(); k_max + 8],
+            v_im: vec![V8::zero(); k_max + 8],
+            v_wre: vec![V8::zero(); k_max + 8],
+            v_wim: vec![V8::zero(); k_max + 8],
             z_tmp_re: vec![V8::zero(); kh_pad],
             z_tmp_im: vec![V8::zero(); kh_pad],
-            slab_re: vec![0.0_f32; k * kh_pad],
-            slab_im: vec![0.0_f32; k * kh_pad],
+            slab_re: vec![0.0_f32; ky * kh_pad],
+            slab_im: vec![0.0_f32; ky * kh_pad],
             e_self,
             e_bg,
         }
@@ -2436,55 +2455,55 @@ impl PmeGridF32 {
     /// - Pass 2 (for each `(iy, zb)` pencil in L1): forward X-axis FFT, k-space product, and inverse X-axis FFT.
     /// - Pass 3 (for each `ix` slab in L1): inverse Y-axis FFT fused with Z-axis `C2R` (`V8::transpose8`).
     fn solve_grid(&mut self, compute_energy: bool) -> (f64, f64) {
-        let k = self.k;
-        let m = k / 2;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let m = kz / 2;
         let kh = self.kh;
         let khp = self.kh_pad;
         let sy = self.stride_y;
         let sx = self.stride_x;
-        let plane = k * khp;
+        let plane = ky * khp;
         let half_v = V8::splat(0.5_f32);
         let zero_v = V8::zero();
         let half_m = m / 2;
 
         // Step 1: Fold the periodic halo `[k..k+3]` back into `[0..3]`.
-        for ix in 0..(k + 3) {
+        for ix in 0..(kx + 3) {
             let bx = ix * sx;
-            for iy in 0..(k + 3) {
+            for iy in 0..(ky + 3) {
                 let b = bx + iy * sy;
-                self.real_grid[b] += self.real_grid[b + k];
-                self.real_grid[b + 1] += self.real_grid[b + k + 1];
-                self.real_grid[b + 2] += self.real_grid[b + k + 2];
+                self.real_grid[b] += self.real_grid[b + kz];
+                self.real_grid[b + 1] += self.real_grid[b + kz + 1];
+                self.real_grid[b + 2] += self.real_grid[b + kz + 2];
             }
         }
-        for ix in 0..(k + 3) {
+        for ix in 0..(kx + 3) {
             let bx = ix * sx;
             for dy in 0..3 {
                 let dst = bx + dy * sy;
-                let src = bx + (k + dy) * sy;
-                for iz in 0..k {
+                let src = bx + (ky + dy) * sy;
+                for iz in 0..kz {
                     self.real_grid[dst + iz] += self.real_grid[src + iz];
                 }
             }
         }
         for dx in 0..3 {
             let dst_x = dx * sx;
-            let src_x = (k + dx) * sx;
-            for iy in 0..k {
+            let src_x = (kx + dx) * sx;
+            for iy in 0..ky {
                 let dst = dst_x + iy * sy;
                 let src = src_x + iy * sy;
-                for iz in 0..k {
+                for iz in 0..kz {
                     self.real_grid[dst + iz] += self.real_grid[src + iz];
                 }
             }
         }
 
         // Step 2: Fused Pass 1 for each `ix` slab in L1 (forward Z-axis `R2C` and forward Y-axis FFT).
-        for ix in 0..k {
+        for ix in 0..kx {
             let bx_real = ix * sx;
             let mut iy0 = 0usize;
-            while iy0 < k {
-                let batch = if iy0 + 8 <= k { 8 } else { k - iy0 };
+            while iy0 < ky {
+                let batch = if iy0 + 8 <= ky { 8 } else { ky - iy0 };
                 let mut srcs = [0usize; 8];
                 for b in 0..batch {
                     srcs[b] = bx_real + (iy0 + b) * sy;
@@ -2580,18 +2599,18 @@ impl PmeGridF32 {
             let bx_freq = ix * plane;
             for zb in 0..self.n_z_blocks {
                 let zoff = zb * 8;
-                for iy in 0..k {
+                for iy in 0..ky {
                     let sidx = iy * khp + zoff;
                     self.v_re[iy] = V8::from_slice(&self.slab_re[sidx..sidx + 8]);
                     self.v_im[iy] = V8::from_slice(&self.slab_im[sidx..sidx + 8]);
                 }
-                self.plan_full.exec_v8::<true>(
-                    &mut self.v_re[..k],
-                    &mut self.v_im[..k],
-                    &mut self.v_wre[..k],
-                    &mut self.v_wim[..k],
+                self.plan_y.exec_v8::<true>(
+                    &mut self.v_re[..ky],
+                    &mut self.v_im[..ky],
+                    &mut self.v_wre[..ky],
+                    &mut self.v_wim[..ky],
                 );
-                for iy in 0..k {
+                for iy in 0..ky {
                     let didx = bx_freq + iy * khp + zoff;
                     self.v_re[iy].store_slice(&mut self.freq_re[didx..didx + 8]);
                     self.v_im[iy].store_slice(&mut self.freq_im[didx..didx + 8]);
@@ -2602,25 +2621,25 @@ impl PmeGridF32 {
         // Step 3: Fused Pass 2 for each `(iy, zb)` X-pencil in L1 (forward X-axis FFT, k-space product, inverse X-axis FFT).
         let mut e_recip = 0.0_f64;
         let mut w_recip = 0.0_f64;
-        for iy in 0..k {
+        for iy in 0..ky {
             for zb in 0..self.n_z_blocks {
                 let zoff = zb * 8;
                 let off = iy * khp + zoff;
-                for ix in 0..k {
+                for ix in 0..kx {
                     let idx = ix * plane + off;
                     self.v_re[ix] = V8::from_slice(&self.freq_re[idx..idx + 8]);
                     self.v_im[ix] = V8::from_slice(&self.freq_im[idx..idx + 8]);
                 }
-                self.plan_full.exec_v8::<true>(
-                    &mut self.v_re[..k],
-                    &mut self.v_im[..k],
-                    &mut self.v_wre[..k],
-                    &mut self.v_wim[..k],
+                self.plan_x.exec_v8::<true>(
+                    &mut self.v_re[..kx],
+                    &mut self.v_im[..kx],
+                    &mut self.v_wre[..kx],
+                    &mut self.v_wim[..kx],
                 );
 
-                let g_base = (iy * self.n_z_blocks + zb) * k * 8;
+                let g_base = (iy * self.n_z_blocks + zb) * kx * 8;
                 if compute_energy {
-                    for ix in 0..k {
+                    for ix in 0..kx {
                         let go = g_base + ix * 8;
                         let re_a = self.v_re[ix].to_array();
                         let im_a = self.v_im[ix].to_array();
@@ -2644,7 +2663,7 @@ impl PmeGridF32 {
                         self.v_im[ix] = V8::from_array(out_i);
                     }
                 } else {
-                    for ix in 0..k {
+                    for ix in 0..kx {
                         let go = g_base + ix * 8;
                         let g = V8::from_slice(&self.g_table[go..go + 8]);
                         self.v_re[ix] = self.v_re[ix].mul(g);
@@ -2652,13 +2671,13 @@ impl PmeGridF32 {
                     }
                 }
 
-                self.plan_full.exec_v8::<false>(
-                    &mut self.v_re[..k],
-                    &mut self.v_im[..k],
-                    &mut self.v_wre[..k],
-                    &mut self.v_wim[..k],
+                self.plan_x.exec_v8::<false>(
+                    &mut self.v_re[..kx],
+                    &mut self.v_im[..kx],
+                    &mut self.v_wre[..kx],
+                    &mut self.v_wim[..kx],
                 );
-                for ix in 0..k {
+                for ix in 0..kx {
                     let idx = ix * plane + off;
                     self.v_re[ix].store_slice(&mut self.freq_re[idx..idx + 8]);
                     self.v_im[ix].store_slice(&mut self.freq_im[idx..idx + 8]);
@@ -2667,22 +2686,22 @@ impl PmeGridF32 {
         }
 
         // Step 4: Fused Pass 3 for each `ix` slab in L1 (inverse Y-axis FFT and inverse Z-axis `C2R`).
-        for ix in 0..k {
+        for ix in 0..kx {
             let bx_freq = ix * plane;
             for zb in 0..self.n_z_blocks {
                 let zoff = zb * 8;
-                for iy in 0..k {
+                for iy in 0..ky {
                     let sidx = bx_freq + iy * khp + zoff;
                     self.v_re[iy] = V8::from_slice(&self.freq_re[sidx..sidx + 8]);
                     self.v_im[iy] = V8::from_slice(&self.freq_im[sidx..sidx + 8]);
                 }
-                self.plan_full.exec_v8::<false>(
-                    &mut self.v_re[..k],
-                    &mut self.v_im[..k],
-                    &mut self.v_wre[..k],
-                    &mut self.v_wim[..k],
+                self.plan_y.exec_v8::<false>(
+                    &mut self.v_re[..ky],
+                    &mut self.v_im[..ky],
+                    &mut self.v_wre[..ky],
+                    &mut self.v_wim[..ky],
                 );
-                for iy in 0..k {
+                for iy in 0..ky {
                     let didx = iy * khp + zoff;
                     self.v_re[iy].store_slice(&mut self.slab_re[didx..didx + 8]);
                     self.v_im[iy].store_slice(&mut self.slab_im[didx..didx + 8]);
@@ -2691,8 +2710,8 @@ impl PmeGridF32 {
 
             let bx_real = ix * sx;
             let mut iy0 = 0usize;
-            while iy0 < k {
-                let batch = if iy0 + 8 <= k { 8 } else { k - iy0 };
+            while iy0 < ky {
+                let batch = if iy0 + 8 <= ky { 8 } else { ky - iy0 };
                 let mut dsts = [0usize; 8];
                 let mut inps = [0usize; 8];
                 for b in 0..batch {
@@ -2787,9 +2806,9 @@ impl PmeGridF32 {
                 // Write the periodic Z halo `[0..3]` into `[k..k+3]` to replace padded tail values.
                 for b in 0..batch {
                     let d = dsts[b];
-                    self.real_grid[d + k] = self.real_grid[d];
-                    self.real_grid[d + k + 1] = self.real_grid[d + 1];
-                    self.real_grid[d + k + 2] = self.real_grid[d + 2];
+                    self.real_grid[d + kz] = self.real_grid[d];
+                    self.real_grid[d + kz + 1] = self.real_grid[d + 1];
+                    self.real_grid[d + kz + 2] = self.real_grid[d + 2];
                 }
                 iy0 += 8;
             }
@@ -2797,8 +2816,8 @@ impl PmeGridF32 {
             // Write the periodic Y halo `[0..3]` into `[k..k+3]` while the `ix` slab stays hot in L1.
             for dy in 0..3 {
                 let src = bx_real + dy * sy;
-                let dst = bx_real + (k + dy) * sy;
-                for iz in 0..(k + 3) {
+                let dst = bx_real + (ky + dy) * sy;
+                for iz in 0..(kz + 3) {
                     self.real_grid[dst + iz] = self.real_grid[src + iz];
                 }
             }
@@ -2807,11 +2826,11 @@ impl PmeGridF32 {
         // Write the periodic X halo `[0..3]` into `[k..k+3]`.
         for dx in 0..3 {
             let src_x = dx * sx;
-            let dst_x = (k + dx) * sx;
-            for iy in 0..(k + 3) {
+            let dst_x = (kx + dx) * sx;
+            for iy in 0..(ky + 3) {
                 let src = src_x + iy * sy;
                 let dst = dst_x + iy * sy;
-                for iz in 0..(k + 3) {
+                for iz in 0..(kz + 3) {
                     self.real_grid[dst + iz] = self.real_grid[src + iz];
                 }
             }
@@ -2824,6 +2843,12 @@ impl PmeGridF32 {
         }
     }
 
+    /// The inverse box lengths, with one rounding from `f64` to `f32`.
+    #[inline(always)]
+    fn inv_box_f32(&self) -> [f32; 3] {
+        [(1.0 / self.box_len.x) as f32, (1.0 / self.box_len.y) as f32, (1.0 / self.box_len.z) as f32]
+    }
+
     /// Calculates order-4 B-spline values for all 8 lanes of cluster `c` in `V8`.
     /// This function gives the flat halo-grid offset for each lane and `(w, dw)[dim][a][lane]`.
     #[inline(always)]
@@ -2833,10 +2858,8 @@ impl PmeGridF32 {
         y: &F32x8,
         z: &F32x8,
     ) -> ([usize; 8], [[[f32; 8]; 4]; 3], [[[f32; 8]; 4]; 3]) {
-        let kf = self.k as f32;
-        let inv_l_v = V8::splat((1.0 / self.box_len) as f32);
-        let kf_v = V8::splat(kf);
-        let kmax_v = V8::splat(kf - 1.0);
+        let inv_l = self.inv_box_f32();
+        let kf = [self.kx as f32, self.ky as f32, self.kz as f32];
         let one = V8::splat(1.0_f32);
         let inv6 = V8::splat(1.0_f32 / 6.0_f32);
         let c3 = V8::splat(3.0_f32);
@@ -2851,10 +2874,10 @@ impl PmeGridF32 {
         let mut idx = [[0.0_f32; 8]; 3];
         let coords = [V8::from_array(x.0), V8::from_array(y.0), V8::from_array(z.0)];
         for d in 0..3 {
-            let s = coords[d].mul(inv_l_v);
-            let u = s.sub(s.floor()).mul(kf_v);
+            let s = coords[d].mul(V8::splat(inv_l[d]));
+            let u = s.sub(s.floor()).mul(V8::splat(kf[d]));
             // Map rounded `u == K` into cell `K - 1` with `f = 1`, which gives the same spline value.
-            let i_f = u.floor().min(kmax_v);
+            let i_f = u.floor().min(V8::splat(kf[d] - 1.0));
             let f = u.sub(i_f);
             let om = one.sub(f);
             let f2 = f.mul(f);
@@ -2895,7 +2918,8 @@ impl PmeGridF32 {
         compute_energy: bool,
     ) -> (f64, f64) {
         let nc = x.len();
-        let scale = (self.k as f32) * ((1.0 / self.box_len) as f32);
+        let inv_l = self.inv_box_f32();
+        let scale = [(self.kx as f32) * inv_l[0], (self.ky as f32) * inv_l[1], (self.kz as f32) * inv_l[2]];
         let sy = self.stride_y;
         let sx = self.stride_x;
 
@@ -2964,10 +2988,9 @@ impl PmeGridF32 {
                     fyv = wxa.fmadd(d_a, fyv);
                     fzv = wxa.fmadd(s_a, fzv);
                 }
-                let fac = -q * scale;
-                fx[c].0[lane] += fac * fxv.mul(wz).reduce_sum();
-                fy[c].0[lane] += fac * fyv.mul(wz).reduce_sum();
-                fz[c].0[lane] += fac * fzv.mul(dwz).reduce_sum();
+                fx[c].0[lane] += -q * scale[0] * fxv.mul(wz).reduce_sum();
+                fy[c].0[lane] += -q * scale[1] * fyv.mul(wz).reduce_sum();
+                fz[c].0[lane] += -q * scale[2] * fzv.mul(dwz).reduce_sum();
             }
         }
 
@@ -2975,8 +2998,9 @@ impl PmeGridF32 {
     }
 
     #[inline]
-    pub fn k(&self) -> usize {
-        self.k
+    /// The grid counts along `X`, `Y` and `Z`.
+    pub fn counts(&self) -> [usize; 3] {
+        [self.kx, self.ky, self.kz]
     }
 
     #[inline]
@@ -2986,7 +3010,13 @@ impl PmeGridF32 {
 
     #[inline]
     pub fn plane_len(&self) -> usize {
-        self.k * self.kh_pad
+        self.ky * self.kh_pad
+    }
+
+    /// Length of one plane `[kx][iz]`: the output of pass 2.
+    #[inline]
+    pub fn plane2_len(&self) -> usize {
+        self.kx * self.kh_pad
     }
 
     #[inline]
@@ -2995,13 +3025,12 @@ impl PmeGridF32 {
     }
 
     pub fn new_worker_scratch(&self) -> PmeWorkerScratchF32 {
-        let k = self.k;
-        let vlen = k + 4;
+        let vlen = self.kx.max(self.ky).max(self.kz) + 4;
         PmeWorkerScratchF32 {
             real_grid: vec![0.0_f32; self.real_grid.len()],
             real_slab: vec![0.0_f32; self.stride_x],
-            slab_re: vec![0.0_f32; k * self.kh_pad],
-            slab_im: vec![0.0_f32; k * self.kh_pad],
+            slab_re: vec![0.0_f32; self.ky * self.kh_pad],
+            slab_im: vec![0.0_f32; self.ky * self.kh_pad],
             v_re: vec![V8::zero(); vlen],
             v_im: vec![V8::zero(); vlen],
             v_wre: vec![V8::zero(); vlen],
@@ -3015,7 +3044,7 @@ impl PmeGridF32 {
     #[inline]
     pub fn clear_touched_slabs(&self, grid: &mut [f32], touched: &mut [bool]) {
         let sx = self.stride_x;
-        let slab_len = (self.k + 3) * self.stride_y;
+        let slab_len = (self.ky + 3) * self.stride_y;
         for ix in 0..touched.len() {
             if touched[ix] {
                 let start = ix * sx;
@@ -3039,8 +3068,8 @@ impl PmeGridF32 {
     ) {
         let sy = self.stride_y;
         let sx = self.stride_x;
-        let inv_l = (1.0 / self.box_len) as f32;
-        let kf = self.k as f32;
+        let inv_l = (1.0 / self.box_len.x) as f32;
+        let kf = self.kx as f32;
         let kmax = kf - 1.0;
         let (base, w, _) = self.cluster_splines(x, y, z);
         for lane in 0..8 {
@@ -3080,17 +3109,17 @@ impl PmeGridF32 {
         out_re: &mut [f32],
         out_im: &mut [f32],
     ) {
-        let k = self.k;
-        let m = k / 2;
+        let (kx, ky, kz) = (self.kx, self.ky, self.kz);
+        let m = kz / 2;
         let half_m = m / 2;
         let kh = self.kh;
         let khp = self.kh_pad;
         let sy = self.stride_y;
         let sx = self.stride_x;
-        let slab_len = (k + 3) * sy;
+        let slab_len = (ky + 3) * sy;
         let base_ix = ix * sx;
         let has_x_halo = ix < 3;
-        let halo_ix = (k + ix) * sx;
+        let halo_ix = (kx + ix) * sx;
 
         // Collect active slab slices for this `ix` (usually 1 or 2 threads, not all `nt`).
         let mut active: [&[f32]; 64] = [&[]; 64];
@@ -3100,7 +3129,7 @@ impl PmeGridF32 {
                 active[n_act] = &grids[t][base_ix..base_ix + slab_len];
                 n_act += 1;
             }
-            if has_x_halo && touched[t][k + ix] {
+            if has_x_halo && touched[t][kx + ix] {
                 active[n_act] = &grids[t][halo_ix..halo_ix + slab_len];
                 n_act += 1;
             }
@@ -3133,16 +3162,16 @@ impl PmeGridF32 {
         }
 
         // Fold the Z halo and Y halo in L1-hot `real_slab`.
-        for iy in 0..(k + 3) {
+        for iy in 0..(ky + 3) {
             let row = iy * sy;
-            scr.real_slab[row] += scr.real_slab[row + k];
-            scr.real_slab[row + 1] += scr.real_slab[row + k + 1];
-            scr.real_slab[row + 2] += scr.real_slab[row + k + 2];
+            scr.real_slab[row] += scr.real_slab[row + kz];
+            scr.real_slab[row + 1] += scr.real_slab[row + kz + 1];
+            scr.real_slab[row + 2] += scr.real_slab[row + kz + 2];
         }
         for dy in 0..3 {
             let dst = dy * sy;
-            let src = (k + dy) * sy;
-            for iz in 0..k {
+            let src = (ky + dy) * sy;
+            for iz in 0..kz {
                 scr.real_slab[dst + iz] += scr.real_slab[src + iz];
             }
         }
@@ -3151,8 +3180,8 @@ impl PmeGridF32 {
         let half_v = V8::splat(0.5_f32);
         let zero_v = V8::zero();
         let mut iy0 = 0usize;
-        while iy0 < k {
-            let batch = if iy0 + 8 <= k { 8 } else { k - iy0 };
+        while iy0 < ky {
+            let batch = if iy0 + 8 <= ky { 8 } else { ky - iy0 };
             let mut srcs = [0usize; 8];
             for b in 0..batch {
                 srcs[b] = (iy0 + b) * sy;
@@ -3222,15 +3251,15 @@ impl PmeGridF32 {
 
         for zb in 0..self.n_z_blocks {
             let zoff = zb * 8;
-            for iy in 0..k {
+            for iy in 0..ky {
                 let sidx = iy * khp + zoff;
                 scr.v_re[iy] = V8::from_slice(&scr.slab_re[sidx..sidx + 8]);
                 scr.v_im[iy] = V8::from_slice(&scr.slab_im[sidx..sidx + 8]);
             }
-            self.plan_full.exec_v8::<true>(
-                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            self.plan_y.exec_v8::<true>(
+                &mut scr.v_re[..ky], &mut scr.v_im[..ky], &mut scr.v_wre[..ky], &mut scr.v_wim[..ky],
             );
-            for iy in 0..k {
+            for iy in 0..ky {
                 let didx = iy * khp + zoff;
                 scr.v_re[iy].store_slice(&mut out_re[didx..didx + 8]);
                 scr.v_im[iy].store_slice(&mut out_im[didx..didx + 8]);
@@ -3248,29 +3277,29 @@ impl PmeGridF32 {
         out_re: &mut [f32],
         out_im: &mut [f32],
     ) {
-        let k = self.k;
+        let kx = self.kx;
         let khp = self.kh_pad;
         for zb in 0..self.n_z_blocks {
             let zoff = zb * 8;
             let row = iy * khp + zoff;
-            for ix in 0..k {
+            for ix in 0..kx {
                 scr.v_re[ix] = V8::from_slice(&planes_re[ix][row..row + 8]);
                 scr.v_im[ix] = V8::from_slice(&planes_im[ix][row..row + 8]);
             }
-            self.plan_full.exec_v8::<true>(
-                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            self.plan_x.exec_v8::<true>(
+                &mut scr.v_re[..kx], &mut scr.v_im[..kx], &mut scr.v_wre[..kx], &mut scr.v_wim[..kx],
             );
-            let g_base = (iy * self.n_z_blocks + zb) * k * 8;
-            for ix in 0..k {
+            let g_base = (iy * self.n_z_blocks + zb) * kx * 8;
+            for ix in 0..kx {
                 let go = g_base + ix * 8;
                 let g = V8::from_slice(&self.g_table[go..go + 8]);
                 scr.v_re[ix] = scr.v_re[ix].mul(g);
                 scr.v_im[ix] = scr.v_im[ix].mul(g);
             }
-            self.plan_full.exec_v8::<false>(
-                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            self.plan_x.exec_v8::<false>(
+                &mut scr.v_re[..kx], &mut scr.v_im[..kx], &mut scr.v_wre[..kx], &mut scr.v_wim[..kx],
             );
-            for ix in 0..k {
+            for ix in 0..kx {
                 let didx = ix * khp + zoff;
                 scr.v_re[ix].store_slice(&mut out_re[didx..didx + 8]);
                 scr.v_im[ix].store_slice(&mut out_im[didx..didx + 8]);
@@ -3287,8 +3316,8 @@ impl PmeGridF32 {
         scr: &mut PmeWorkerScratchF32,
         out_real_slab: &mut [f32],
     ) {
-        let k = self.k;
-        let m = k / 2;
+        let (ky, kz) = (self.ky, self.kz);
+        let m = kz / 2;
         let half_m = m / 2;
         let khp = self.kh_pad;
         let sy = self.stride_y;
@@ -3297,14 +3326,14 @@ impl PmeGridF32 {
         for zb in 0..self.n_z_blocks {
             let zoff = zb * 8;
             let row = ix * khp + zoff;
-            for iy in 0..k {
+            for iy in 0..ky {
                 scr.v_re[iy] = V8::from_slice(&planes2_re[iy][row..row + 8]);
                 scr.v_im[iy] = V8::from_slice(&planes2_im[iy][row..row + 8]);
             }
-            self.plan_full.exec_v8::<false>(
-                &mut scr.v_re[..k], &mut scr.v_im[..k], &mut scr.v_wre[..k], &mut scr.v_wim[..k],
+            self.plan_y.exec_v8::<false>(
+                &mut scr.v_re[..ky], &mut scr.v_im[..ky], &mut scr.v_wre[..ky], &mut scr.v_wim[..ky],
             );
-            for iy in 0..k {
+            for iy in 0..ky {
                 let didx = iy * khp + zoff;
                 scr.v_re[iy].store_slice(&mut scr.slab_re[didx..didx + 8]);
                 scr.v_im[iy].store_slice(&mut scr.slab_im[didx..didx + 8]);
@@ -3312,8 +3341,8 @@ impl PmeGridF32 {
         }
 
         let mut iy0 = 0usize;
-        while iy0 < k {
-            let batch = if iy0 + 8 <= k { 8 } else { k - iy0 };
+        while iy0 < ky {
+            let batch = if iy0 + 8 <= ky { 8 } else { ky - iy0 };
             let mut dsts = [0usize; 8];
             let mut inps = [0usize; 8];
             for b in 0..batch {
@@ -3387,16 +3416,16 @@ impl PmeGridF32 {
             }
             for b in 0..batch {
                 let d = dsts[b];
-                out_real_slab[d + k] = out_real_slab[d];
-                out_real_slab[d + k + 1] = out_real_slab[d + 1];
-                out_real_slab[d + k + 2] = out_real_slab[d + 2];
+                out_real_slab[d + kz] = out_real_slab[d];
+                out_real_slab[d + kz + 1] = out_real_slab[d + 1];
+                out_real_slab[d + kz + 2] = out_real_slab[d + 2];
             }
             iy0 += 8;
         }
         for dy in 0..3 {
             let src = dy * sy;
-            let dst = (k + dy) * sy;
-            for iz in 0..(k + 3) {
+            let dst = (ky + dy) * sy;
+            for iz in 0..(kz + 3) {
                 out_real_slab[dst + iz] = out_real_slab[src + iz];
             }
         }
@@ -3415,11 +3444,9 @@ impl PmeGridF32 {
         fy: &mut F32x8,
         fz: &mut F32x8,
     ) {
-        let k = self.k;
-        let kf = k as f32;
-        let inv_l_v = V8::splat((1.0 / self.box_len) as f32);
-        let kf_v = V8::splat(kf);
-        let kmax_v = V8::splat(kf - 1.0);
+        let kx = self.kx;
+        let inv_l = self.inv_box_f32();
+        let kf = [self.kx as f32, self.ky as f32, self.kz as f32];
         let one = V8::splat(1.0_f32);
         let inv6 = V8::splat(1.0_f32 / 6.0_f32);
         let c3 = V8::splat(3.0_f32);
@@ -3434,9 +3461,9 @@ impl PmeGridF32 {
         let mut idx = [[0.0_f32; 8]; 3];
         let coords = [V8::from_array(x.0), V8::from_array(y.0), V8::from_array(z.0)];
         for d in 0..3 {
-            let s = coords[d].mul(inv_l_v);
-            let u = s.sub(s.floor()).mul(kf_v);
-            let i_f = u.floor().min(kmax_v);
+            let s = coords[d].mul(V8::splat(inv_l[d]));
+            let u = s.sub(s.floor()).mul(V8::splat(kf[d]));
+            let i_f = u.floor().min(V8::splat(kf[d] - 1.0));
             let f = u.sub(i_f);
             let om = one.sub(f);
             let f2 = f.mul(f);
@@ -3452,7 +3479,7 @@ impl PmeGridF32 {
             idx[d] = i_f.to_array();
         }
 
-        let scale = (k as f32) * ((1.0 / self.box_len) as f32);
+        let scale = [(self.kx as f32) * inv_l[0], (self.ky as f32) * inv_l[1], (self.kz as f32) * inv_l[2]];
         let sy = self.stride_y;
         for lane in 0..8 {
             let q = q_arr.0[lane];
@@ -3475,7 +3502,7 @@ impl PmeGridF32 {
             let mut fyv = F4::zero();
             let mut fzv = F4::zero();
             for a in 0..4 {
-                let ix_a = if ix0 + a < k { ix0 + a } else { ix0 + a - k };
+                let ix_a = if ix0 + a < kx { ix0 + a } else { ix0 + a - kx };
                 let slab = real_slabs[ix_a];
                 let p0 = F4::from_slice(&slab[yz0..yz0 + 4]);
                 let p1 = F4::from_slice(&slab[yz0 + sy..yz0 + sy + 4]);
@@ -3488,10 +3515,9 @@ impl PmeGridF32 {
                 fyv = wxa.fmadd(d_a, fyv);
                 fzv = wxa.fmadd(s_a, fzv);
             }
-            let fac = -q * scale;
-            fx.0[lane] += fac * fxv.mul(wz).reduce_sum();
-            fy.0[lane] += fac * fyv.mul(wz).reduce_sum();
-            fz.0[lane] += fac * fzv.mul(dwz).reduce_sum();
+            fx.0[lane] += -q * scale[0] * fxv.mul(wz).reduce_sum();
+            fy.0[lane] += -q * scale[1] * fyv.mul(wz).reduce_sum();
+            fz.0[lane] += -q * scale[2] * fzv.mul(dwz).reduce_sum();
         }
     }
 }
@@ -3620,15 +3646,15 @@ mod tests {
     fn direct_ewald(
         positions: &[Vec3],
         charges: &[f64],
-        box_len: f64,
+        box_len: Vec3,
         cutoff: f64,
         alpha: f64,
-        kmax: isize,
+        kmax: [isize; 3],
         ke: f64,
     ) -> (f64, f64, Vec<Vec3>) {
         let n = positions.len();
         let params = SimParams::new(0.005, box_len, cutoff, 1.0, 1.0, 1.0).ok().unwrap();
-        let pme = PmeParams::new(alpha, 16, ke);
+        let pme = PmeParams::new(alpha, [16; 3], ke);
         let mut forces = vec![ZERO; n];
         let mut e_real = 0.0;
         let mut w_real = 0.0;
@@ -3642,22 +3668,21 @@ mod tests {
                 forces[j] = forces[j] - ev.force;
             }
         }
-        let vol = box_len * box_len * box_len;
-        let two_pi_l = 2.0 * PI / box_len;
+        let vol = box_len.x * box_len.y * box_len.z;
         let inv_4a2 = 1.0 / (4.0 * alpha * alpha);
         let inv_2a2 = 1.0 / (2.0 * alpha * alpha);
         let pre = 2.0 * PI * ke / vol;
         let mut e_recip = 0.0;
         let mut w_recip = 0.0;
-        for mx in -kmax..=kmax {
-            for my in -kmax..=kmax {
-                for mz in -kmax..=kmax {
+        for mx in -kmax[0]..=kmax[0] {
+            for my in -kmax[1]..=kmax[1] {
+                for mz in -kmax[2]..=kmax[2] {
                     if mx == 0 && my == 0 && mz == 0 {
                         continue;
                     }
-                    let kx = two_pi_l * (mx as f64);
-                    let ky = two_pi_l * (my as f64);
-                    let kz = two_pi_l * (mz as f64);
+                    let kx = 2.0 * PI / box_len.x * (mx as f64);
+                    let ky = 2.0 * PI / box_len.y * (my as f64);
+                    let kz = 2.0 * PI / box_len.z * (mz as f64);
                     let k2 = kx * kx + ky * ky + kz * kz;
                     let fac = pre * ((-k2 * inv_4a2).exp() / k2);
                     let mut sum_c = 0.0;
@@ -3692,16 +3717,26 @@ mod tests {
 
     #[test]
     fn pme_matches_direct_ewald_and_virial_theorem_and_finite_diff() {
-        let box_len = 8.0_f64;
+        compare_with_direct_ewald(Vec3::cube(8.0), [64; 3], [10; 3]);
+    }
+
+    /// Three different lengths, and a different grid along each axis.
+    #[test]
+    fn pme_matches_direct_ewald_in_a_box_with_different_sides() {
+        compare_with_direct_ewald(Vec3::new(8.0, 9.5, 24.0), [64, 80, 180], [10, 12, 30]);
+        compare_with_direct_ewald(Vec3::new(20.0, 8.0, 9.0), [240, 90, 108], [30, 12, 14]);
+    }
+
+    fn compare_with_direct_ewald(box_len: Vec3, grid_n: [usize; 3], kmax: [isize; 3]) {
         let n = 32usize;
         let mut rng = Rng::new(777);
         let mut positions = Vec::with_capacity(n);
         let mut charges = Vec::with_capacity(n);
         for i in 0..n {
             positions.push(Vec3::new(
-                rng.next_unit_open_zero() * box_len,
-                rng.next_unit_open_zero() * box_len,
-                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len.x,
+                rng.next_unit_open_zero() * box_len.y,
+                rng.next_unit_open_zero() * box_len.z,
             ));
             charges.push(if i % 2 == 0 { 1.0 } else { -1.0 });
         }
@@ -3709,10 +3744,10 @@ mod tests {
         let cutoff = 3.5;
         let alpha = 0.9;
         let ke = 1.0;
-        let pme = PmeParams::new(alpha, 64, ke);
+        let pme = PmeParams::new(alpha, grid_n, ke);
         let params = SimParams::new(0.005, box_len, cutoff, 1.0, 1.0, 1.0).ok().unwrap();
 
-        let (e_ref, w_ref, f_ref) = direct_ewald(&positions, &charges, box_len, cutoff, alpha, 10, ke);
+        let (e_ref, w_ref, f_ref) = direct_ewald(&positions, &charges, box_len, cutoff, alpha, kmax, ke);
 
         let mut grid = PmeGridF64::new(box_len, pme, &charges);
         let mut f_pme = vec![ZERO; n];
@@ -3739,8 +3774,9 @@ mod tests {
         assert!(w_rel < 1e-4, "PME vs Direct Ewald virial rel err = {w_rel} ({w_pme} vs {w_ref})");
 
         // Step 2: Do a check of the virial theorem `W_elec == E_elec` for a neutral `1/r` system.
-        let vir_thm = (w_pme - e_pme).abs() / e_pme.abs();
-        assert!(vir_thm < 1e-4, "Virial theorem W==E violated: W={w_pme}, E={e_pme}");
+        // The limit applies to the difference, because the energy can be near zero.
+        let vir_thm = (w_pme - e_pme).abs();
+        assert!(vir_thm < 5e-4, "Virial theorem W==E violated: W={w_pme}, E={e_pme}");
 
         // Step 3: This test compares PME forces against the Ewald sum.
         let mut max_df = 0.0_f64;
@@ -3780,16 +3816,16 @@ mod tests {
 
     #[test]
     fn pme_f32_matches_pme_f64_across_smooth_grid_sizes() {
-        let box_len = 10.0_f64;
+        let box_len = Vec3::new(10.0, 11.0, 13.0);
         let n = 64usize;
         let mut rng = Rng::new(999);
         let mut pos = Vec::with_capacity(n);
         let mut chg = Vec::with_capacity(n);
         for i in 0..n {
             pos.push(Vec3::new(
-                rng.next_unit_open_zero() * box_len,
-                rng.next_unit_open_zero() * box_len,
-                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len.x,
+                rng.next_unit_open_zero() * box_len.y,
+                rng.next_unit_open_zero() * box_len.z,
             ));
             chg.push(if i % 2 == 0 { 1.0 } else { -1.0 });
         }
@@ -3805,7 +3841,10 @@ mod tests {
             z[i / 8].0[i % 8] = pos[i].z as f32;
             q[i / 8].0[i % 8] = chg[i] as f32;
         }
-        for &grid_n in &[16usize, 18, 20, 24, 30, 32, 36, 40, 48] {
+        let counts = [16usize, 18, 20, 24, 30, 32, 36, 40, 48];
+        for g in 0..counts.len() {
+            // Each axis has a different count.
+            let grid_n = [counts[g], counts[(g + 2) % 9], counts[(g + 5) % 9]];
             let pme = PmeParams::new(0.8, grid_n, 1.0);
             let mut g64 = PmeGridF64::new(box_len, pme, &chg);
             let mut f64_out = vec![ZERO; n];
@@ -3817,8 +3856,8 @@ mod tests {
             let mut fz32 = vec![F32x8([0.0_f32; 8]); nc];
             let (e32, w32) = g32.compute_clusters_f32(&x, &y, &z, &q, &mut fx32, &mut fy32, &mut fz32, true);
 
-            assert!((e32 - e64).abs() / e64.abs().max(1.0) < 1e-5, "grid_n={grid_n} e32={e32} e64={e64}");
-            assert!((w32 - w64).abs() / w64.abs().max(1.0) < 1e-5, "grid_n={grid_n} w32={w32} w64={w64}");
+            assert!((e32 - e64).abs() / e64.abs().max(1.0) < 1e-5, "grid_n={grid_n:?} e32={e32} e64={e64}");
+            assert!((w32 - w64).abs() / w64.abs().max(1.0) < 1e-5, "grid_n={grid_n:?} w32={w32} w64={w64}");
             let mut max_df = 0.0_f64;
             for i in 0..n {
                 let dx = fx32[i / 8].0[i % 8] as f64 - f64_out[i].x;
@@ -3827,7 +3866,7 @@ mod tests {
                 let d = (dx * dx + dy * dy + dz * dz).sqrt();
                 if d > max_df { max_df = d; }
             }
-            assert!(max_df < 1e-4, "grid_n={grid_n} max_df={max_df}");
+            assert!(max_df < 1e-4, "grid_n={grid_n:?} max_df={max_df}");
         }
     }
 }

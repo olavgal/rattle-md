@@ -14,6 +14,16 @@ layout(constant_id = 4) const uint N_IONS = 0u;
 bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
 uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 4) readonly buffer AtomMeta { uvec4 atom_meta[]; };
 layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
@@ -26,8 +36,6 @@ layout(std430, set = 0, binding = 17) buffer ListRef { vec4 list_ref[]; };
 layout(push_constant) uniform PC {
     uint n_items;
     uint mode; // Mode `0`: scatter after `cell_prefix`. Mode `1`: write the positions again and measure the displacements.
-    float box_len;
-    float inv_box_len;
     float center_w;
     float steps_check;
     float move_max;
@@ -51,7 +59,7 @@ void write_max(vec4 v) {
 
 float move2(vec3 a, vec3 b) {
     vec3 d = a - b;
-    d -= pc.box_len * round(d * pc.inv_box_len);
+    d -= BOX * round(d * INV_BOX);
     return dot(d, d);
 }
 
@@ -90,12 +98,12 @@ void main() {
         float qn = (SITES == 4u && !ion) ? pos_q[io + 3u].w : po.w;
 
         // Wrap oxygen into `[0, L)` and keep `H1` and `H2` in the same periodic image as oxygen.
-        vec3 f = po.xyz * pc.inv_box_len;
-        vec3 ow = (f - floor(f)) * pc.box_len;
+        vec3 f = po.xyz * INV_BOX;
+        vec3 ow = (f - floor(f)) * BOX;
         vec3 d1 = p1.xyz - po.xyz;
-        d1 -= pc.box_len * round(d1 * pc.inv_box_len);
+        d1 -= BOX * round(d1 * INV_BOX);
         vec3 d2 = p2.xyz - po.xyz;
-        d2 -= pc.box_len * round(d2 * pc.inv_box_len);
+        d2 -= BOX * round(d2 * INV_BOX);
         vec3 dc = pc.center_w * (d1 + d2);
         vec3 c = ow + dc;
 

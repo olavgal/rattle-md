@@ -5,7 +5,7 @@
 
 use crate::neighbor::{NeighborList, DEFAULT_SKIN};
 use crate::params::{ParamsError, SimParams};
-use crate::pme::{ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL};
+use crate::pme::{next_smooth_even, ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL};
 use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::topology::{
@@ -324,6 +324,43 @@ impl System {
         };
     }
 
+    /// `enlarge_box` puts the atoms in the center of a larger box. A length of zero in `box_len` keeps the length of the box.
+    /// The first `n_mol * sites` atoms are molecules with `sites` atoms. The atoms of a molecule stay together.
+    pub fn enlarge_box(&mut self, box_len: Vec3, sites: usize, n_mol: usize) -> Result<(), ParamsError> {
+        let old = self.params.box_len;
+        let new_side = |old: f64, new: f64| if new == 0.0 { old } else { new };
+        let side = Vec3::new(new_side(old.x, box_len.x), new_side(old.y, box_len.y), new_side(old.z, box_len.z));
+        if !(side.x >= old.x && side.y >= old.y && side.z >= old.z) {
+            return Err(ParamsError::InvalidBoxLength);
+        }
+        let move_by = (side - old) * 0.5;
+        let p = self.params;
+        let mut params = SimParams::new(p.dt, side, p.cutoff, p.sigma, p.epsilon, p.mass)?;
+        params.energy_shift = p.energy_shift;
+        params.spline = p.spline;
+        let first = |i: usize| if sites > 0 && i < n_mol * sites { i - i % sites } else { i };
+        let mut moved = Vec::with_capacity(self.positions.len());
+        for i in 0..self.positions.len() {
+            let r0 = self.positions[first(i)].wrap_box(old);
+            let r = r0 + (self.positions[i] - self.positions[first(i)]).min_image(old);
+            moved.push((r + move_by).wrap_box(side));
+        }
+        assert!(moved.len() == self.positions.len());
+        self.positions = moved;
+        self.set_pair_params(params);
+        if let Some(mut pme) = self.pme {
+            // The distance from one grid line to the next stays the same, or becomes smaller.
+            let count = |n: usize, old: f64, new: f64| {
+                if new == old { n } else { next_smooth_even(((n as f64) * new / old).ceil() as usize) }
+            };
+            let [nx, ny, nz] = pme.grid_n;
+            pme.grid_n = [count(nx, old.x, side.x), count(ny, old.y, side.y), count(nz, old.z, side.z)];
+            self.pme_grid = Some(PmeGridF64::new(side, pme, &self.charges));
+            self.pme = Some(pme);
+        }
+        Ok(())
+    }
+
     /// `from_state` makes a `System` from `positions`, `velocities`, and validated `params` with
     /// skin `DEFAULT_SKIN`. The function evaluates initial forces for Velocity-Verlet integration.
     pub fn from_state(
@@ -421,7 +458,7 @@ impl System {
         if velocities.len() != positions.len() || charges.len() != positions.len() {
             return Err(ParamsError::InvalidCells);
         }
-        let rc = cutoff_nm.min(0.49 * box_len);
+        let rc = cutoff_nm.min(0.49 * box_len.smallest());
         let params = SimParams::new(dt_ps, box_len, rc, s.sigma_o, s.epsilon_o, s.m_o)?;
         let pme = PmeParams::auto_spacing(box_len, rc, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, DEFAULT_FOURIER_SPACING_NM);
         let n = positions.len();
@@ -472,9 +509,10 @@ impl System {
         }
 
         let n_particles = 4 * cells_per_side * cells_per_side * cells_per_side;
-        let box_len = ((n_particles as f64) / density).cbrt();
+        let side = ((n_particles as f64) / density).cbrt();
+        let box_len = Vec3::cube(side);
         let params = SimParams::lj_reduced(box_len, dt)?;
-        let cell_len = box_len / (cells_per_side as f64);
+        let cell_len = side / (cells_per_side as f64);
 
         let mut positions = Vec::with_capacity(n_particles);
         let mut velocities = Vec::with_capacity(n_particles);
@@ -1241,7 +1279,7 @@ mod tests {
         }
     }
 
-    fn brute_neighbors(positions: &[Vec3], box_len: f64, r_list: f64) -> Vec<Vec<usize>> {
+    fn brute_neighbors(positions: &[Vec3], box_len: Vec3, r_list: f64) -> Vec<Vec<usize>> {
         let mut all = Vec::new();
         for i in 0..positions.len() {
             let mut near = Vec::new();
@@ -1285,9 +1323,9 @@ mod tests {
     fn neighbor_list_is_exact_on_both_build_paths() {
         // With 3 cells, `L / r_list < 3` and assembly examines all atoms. With 5 cells, assembly
         // uses a `3^3` cell grid.
-        for &(cells, grid) in &[(3usize, 0usize), (5, 3)] {
+        for &(cells, grid) in &[(3usize, [0usize; 3]), (5, [3; 3])] {
             let sys = System::fcc_lattice(cells, 0.8, 1.0, 0.005, 3).ok().unwrap();
-            assert_eq!(sys.neighbor_list().unwrap().cells_per_side(), grid);
+            assert_eq!(sys.neighbor_list().unwrap().cells(), grid);
             assert_list_is_exact(&sys);
         }
     }
@@ -1298,7 +1336,7 @@ mod tests {
         let sys = System::fcc_lattice(3, 0.8, 1.0, 0.005, 3).ok().unwrap();
         let p = *sys.params();
         let skin = sys.neighbor_list().unwrap().skin();
-        assert!((skin - (0.5 * p.box_len - p.cutoff)).abs() < 1.0e-12);
+        assert!((skin - (0.5 * p.box_len.smallest() - p.cutoff)).abs() < 1.0e-12);
         assert!(skin < 0.3);
     }
 

@@ -2,7 +2,8 @@
 
 use md::{
     DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams,
-    StepMetrics, System, Vec3, WaterModel, alternating_charges, select_water_charges,
+    StepMetrics, System, Vec3, WaterModel, alternating_charges, box_label, parse_box, parse_grid,
+    parse_state_header, select_water_charges,
 };
 use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
@@ -41,7 +42,9 @@ struct Config {
     coulomb_const: f64,
     coulomb_const_set: bool,
     pme_alpha: Option<f64>,
-    pme_grid: Option<usize>,
+    pme_grid: Option<[usize; 3]>,
+    /// The lengths of the box, or zero for a length that stays the same.
+    box_len: Option<Vec3>,
     pme_rtol: f64,
     gpu_index: Option<usize>,
     validate: bool,
@@ -86,6 +89,7 @@ impl Config {
             coulomb_const_set: false,
             pme_alpha: None,
             pme_grid: None,
+            box_len: None,
             pme_rtol: DEFAULT_PME_RTOL,
             gpu_index: None,
             validate: false,
@@ -105,20 +109,7 @@ fn load_state_file(
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().ok_or("empty state file")?;
-    let parts: Vec<&str> = header.split_whitespace().collect();
-    if parts.len() < 7 {
-        return Err("invalid state header".to_string());
-    }
-    let n: usize = parts[0].parse().map_err(|_| "bad N")?;
-    let box_len: f64 = parts[1].parse().map_err(|_| "bad L")?;
-    let cutoff: f64 = parts[2].parse().map_err(|_| "bad rc")?;
-    let dt_file: f64 = parts[3].parse().map_err(|_| "bad dt")?;
-    let sigma: f64 = parts[4].parse().map_err(|_| "bad sigma")?;
-    let epsilon: f64 = parts[5].parse().map_err(|_| "bad epsilon")?;
-    let mass: f64 = parts[6].parse().map_err(|_| "bad mass")?;
-    let dt = dt_override.unwrap_or(dt_file);
-    let params = SimParams::new(dt, box_len, cutoff, sigma, epsilon, mass)
-        .map_err(|e| format!("invalid params: {}", e.describe()))?;
+    let (n, params) = parse_state_header(header, dt_override)?;
 
     let mut pos = Vec::with_capacity(n);
     let mut vel = Vec::with_capacity(n);
@@ -244,7 +235,8 @@ fn parse_args() -> Result<Config, String> {
                 cfg.coulomb_const_set = true;
             }
             "--pme-alpha" => cfg.pme_alpha = Some(val.parse().map_err(|_| "bad --pme-alpha")?),
-            "--pme-grid" => cfg.pme_grid = Some(val.parse().map_err(|_| "bad --pme-grid")?),
+            "--pme-grid" => cfg.pme_grid = Some(parse_grid(&val)?),
+            "--box" => cfg.box_len = Some(parse_box(&val)?),
             "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| "bad --pme-rtol")?,
             "--gpu-index" => cfg.gpu_index = Some(val.parse().map_err(|_| "bad --gpu-index")?),
             other => return Err(format!("unknown option: {other}")),
@@ -365,6 +357,21 @@ fn main() {
         },
     };
 
+    if let Some(l) = cfg.box_len {
+        let sites = cfg.water.map_or(1, |w| w.spec().sites());
+        let n_mol = system.len().saturating_sub(2 * cfg.ion_pairs) / sites;
+        if system.enlarge_box(l, sites, n_mol).is_err() {
+            eprintln!(
+                "error: each side of --box must be zero or not less than the side of the box ({})",
+                box_label(system.params().box_len)
+            );
+            std::process::exit(1);
+        }
+        if scalar_forces {
+            let _ = system.compute_forces();
+        }
+    }
+
     let has_charges = loaded_charges.iter().any(|&q| q != 0.0);
     match pair_params(&cfg, system.params()) {
         Ok(Some(params)) => {
@@ -423,7 +430,7 @@ fn main() {
             } else {
                 system.install_topology_and_pme(topo, q, pme);
             }
-        } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() {
+        } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() || cfg.box_len.is_some() {
             let q = system.charges().to_vec();
             let topo = system.topology().unwrap().clone();
             if scalar_forces {
@@ -506,11 +513,11 @@ fn main() {
         "unified-zero-copy"
     };
     println!(
-        "# Vulkan GPU MD ({}, {}) | N={} L={:.4} rc={:.3} dt={} skin={:.3} nstlist={} batch={}",
+        "# Vulkan GPU MD ({}, {}) | N={} L={} rc={:.3} dt={} skin={:.3} nstlist={} batch={}",
         gpu.device_name(),
         mem_mode,
         system.len(),
-        p.box_len,
+        box_label(p.box_len),
         p.cutoff,
         p.dt,
         cfg.skin,
@@ -727,12 +734,13 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
         "# VALIDATE step-{STEPS} vs CPU f64: max|dr|={max_dr:.3e} velocity_change_rel_rms={dv:.3e} vir_rel={dvir:.3e}"
     );
     // If a value is not a number, the result is also an error.
-    if max_dr < MAX_POSITION * box_len && dv < MAX_VELOCITY && dvir < MAX_VIRIAL {
+    let max_position = MAX_POSITION * box_len.x.max(box_len.y).max(box_len.z);
+    if max_dr < max_position && dv < MAX_VELOCITY && dvir < MAX_VIRIAL {
         Ok(())
     } else {
         Err(format!(
             "the GPU and the CPU are different after {STEPS} steps (limits: position {:.1e}, velocity {MAX_VELOCITY:.0e}, virial {MAX_VIRIAL:.0e})",
-            MAX_POSITION * box_len
+            max_position
         ))
     }
 }
@@ -742,7 +750,7 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
 fn check_list(
     gpu: &mut VulkanMdSystem,
     n_atoms: usize,
-    box_len: f64,
+    box_len: Vec3,
     cutoff: f64,
     steps: usize,
 ) -> Result<(), String> {
@@ -751,10 +759,11 @@ fn check_list(
     let sites = n_atoms / n;
     // If a site pair is nearer than `cutoff`, the first atoms of the two items are nearer than `reach`.
     let reach = cutoff + if sites > 1 { 0.35 } else { 0.0 };
-    let nc = match (box_len / reach) as usize {
+    let sides = [box_len.x, box_len.y, box_len.z];
+    let nc = sides.map(|l| match (l / reach) as usize {
         nc if nc < 3 => 1,
         nc => nc,
-    };
+    });
     let (center_w, r_center) = gpu.list_center();
     let mut calculated = 0u64;
     let (mut pairs, mut missed, mut double, mut entries) = (0u64, 0u64, 0u64, 0u64);
@@ -778,16 +787,18 @@ fn check_list(
         let pos = gpu.positions();
         for i in 0..n_atoms {
             let d = pos[i] - before[i];
-            wraps += (d.norm() > 0.5 * box_len) as u64;
+            wraps += (d.norm() > 0.5 * box_len.smallest()) as u64;
         }
         let cell = |p: Vec3| {
-            [p.x, p.y, p.z]
-                .map(|x| (((x / box_len).rem_euclid(1.0) * nc as f64) as usize).min(nc - 1))
+            let r = [p.x, p.y, p.z];
+            [0, 1, 2].map(|a| {
+                (((r[a] / sides[a]).rem_euclid(1.0) * nc[a] as f64) as usize).min(nc[a] - 1)
+            })
         };
-        let mut cells = vec![Vec::new(); nc * nc * nc];
+        let mut cells = vec![Vec::new(); nc[0] * nc[1] * nc[2]];
         for i in 0..n {
             let c = cell(pos[sites * i]);
-            cells[(c[0] * nc + c[1]) * nc + c[2]].push(i);
+            cells[(c[0] * nc[1] + c[1]) * nc[2] + c[2]].push(i);
         }
         let center = |i: usize| {
             let o = pos[sites * i];
@@ -803,11 +814,12 @@ fn check_list(
             }
             entries += list[i].len() as u64;
             let c = cell(pos[sites * i]);
-            let near_cells = (0..27)
+            // An axis with one cell has no adjacent cells.
+            let near_cells: Vec<usize> = (0..27)
                 .map(|k| [k / 9, k / 3 % 3, k % 3])
-                .map(|d| (0..3).fold(0, |a, x| a * nc + (c[x] + d[x] + nc - 1) % nc));
-            let all = if nc < 3 { 0..1 } else { 0..27 };
-            let near_cells: Vec<usize> = near_cells.take(all.end).collect();
+                .filter(|d| (0..3).all(|x| nc[x] >= 3 || d[x] == 1))
+                .map(|d| (0..3).fold(0, |a, x| a * nc[x] + (c[x] + d[x] + nc[x] - 1) % nc[x]))
+                .collect();
             for j in near_cells.iter().flat_map(|&c| cells[c].iter().copied()) {
                 if j == i {
                     continue;

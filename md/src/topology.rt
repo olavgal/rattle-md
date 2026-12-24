@@ -134,7 +134,7 @@ pub struct VirtualSite {
 /// periodic image that is nearest to `r_m_old`. Thus the coordinates of the site stay smooth.
 #[inline]
 #[total]
-pub fn place_virtual_site(a: f64, r_m_old: Vec3, r_o: Vec3, r_h1: Vec3, r_h2: Vec3, box_len: f64) -> Vec3 {
+pub fn place_virtual_site(a: f64, r_m_old: Vec3, r_o: Vec3, r_h1: Vec3, r_h2: Vec3, box_len: Vec3) -> Vec3 {
     let d1 = (r_h1 - r_o).min_image(box_len);
     let d2 = (r_h2 - r_o).min_image(box_len);
     let r_m = r_o + (d1 + d2) * a;
@@ -626,7 +626,7 @@ pub fn eval_bonded_and_exclusions_vec3(
     positions: &[Vec3],
     charges: &[f64],
     topo: &Topology,
-    box_len: f64,
+    box_len: Vec3,
     pme: Option<&PmeParams>,
     forces: &mut [Vec3],
 ) -> (f64, f64) {
@@ -685,7 +685,7 @@ pub fn settle_positions_one(
     r_o1: Vec3,
     r_h11_raw: Vec3,
     r_h21_raw: Vec3,
-    box_len: f64,
+    box_len: Vec3,
 ) -> (Vec3, Vec3, Vec3, f64) {
     // Unwrap the `H1` and `H2` positions relative to atom `O` at `t0` and keep the periodic image offsets.
     // The offsets keep coordinates smooth for neighbor-list displacement checks.
@@ -793,7 +793,7 @@ pub fn settle_velocities_one(
     v_o: Vec3,
     v_h1: Vec3,
     v_h2: Vec3,
-    box_len: f64,
+    box_len: Vec3,
 ) -> (Vec3, Vec3, Vec3, f64) {
     let e1_raw = (r_h1 - r_o).min_image(box_len);
     let e2_raw = (r_h2 - r_o).min_image(box_len);
@@ -825,7 +825,7 @@ pub fn settle_velocities_one(
 /// `v` must obey the constraints. `f` must contain all forces on the atoms, but not the constraint forces.
 #[inline]
 #[total]
-pub fn rigid_water_constraint_virial(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3], f: [Vec3; 3], box_len: f64) -> f64 {
+pub fn rigid_water_constraint_virial(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3], f: [Vec3; 3], box_len: Vec3) -> f64 {
     let inv_m = 1.0 / (p.m_o + 2.0 * p.m_h);
     let d1 = (r[1] - r[0]).min_image(box_len);
     let d2 = (r[2] - r[0]).min_image(box_len);
@@ -1227,7 +1227,7 @@ pub fn build_water_lattice(
     temp_k: f64,
     cutoff_nm: f64,
     seed: u64,
-) -> (f64, Vec<Vec3>, Vec<Vec3>, Vec<f64>, Topology) {
+) -> (Vec3, Vec<Vec3>, Vec<Vec3>, Vec<f64>, Topology) {
     let s = model.spec();
     let n_points = n_side * n_side * n_side;
     let n_pairs = n_pairs.min(n_points / 2);
@@ -1236,8 +1236,9 @@ pub fn build_water_lattice(
     let ions_mass_g = (n_pairs as f64) * (SODIUM.mass + CHLORIDE.mass) / AVOGADRO;
     let vol_cm3 = ((n_mol as f64) * mol_mass_g + ions_mass_g) / density_g_cm3;
     // Calculate the cubic box length from volume in `cm^3` (`1 cm = 1e7 nm`, `1 cm^3 = 1e21 nm^3`).
-    let box_len = (vol_cm3 * 1.0e21).cbrt();
-    let spacing = box_len / (n_side as f64);
+    let side = (vol_cm3 * 1.0e21).cbrt();
+    let box_len = Vec3::cube(side);
+    let spacing = side / (n_side as f64);
 
     let (topo, charges) = model.build_solution(n_mol, n_pairs, cutoff_nm);
     // A different sequence of random numbers selects the positions of the ions.
@@ -1374,7 +1375,7 @@ mod tests {
 
     #[test]
     fn harmonic_bond_and_angle_match_finite_differences() {
-        let box_len = 5.0;
+        let box_len = Vec3::new(5.0, 5.7, 6.1);
         let eps = 1.0e-6;
         let mut pos = vec![
             Vec3::new(1.0, 1.0, 1.0),
@@ -1427,7 +1428,7 @@ mod tests {
         }
 
         // Do a finite-difference check of the PME exclusion force.
-        let pme = PmeParams::new(3.47, 32, KE_KJ_NM_MOL_E2);
+        let pme = PmeParams::new(3.47, [32; 3], KE_KJ_NM_MOL_E2);
         let qij = -0.8476 * 0.4238;
         let ev_ex = eval_pme_exclusion(dr, qij, &pme);
         for axis in 0..3 {
@@ -1451,7 +1452,7 @@ mod tests {
     fn settle_constraints_are_exact_across_random_orientations_and_pbc() {
         let s = WaterModel::Spce.spec();
         let sp = SettleParams::new(s.r_oh, s.d_hh, s.m_o, s.m_h);
-        let box_len = 2.0;
+        let box_len = Vec3::new(2.0, 2.3, 3.1);
         let mut rng = Rng::new(2026);
         let th_w = 2.0 * (0.5 * s.d_hh / s.r_oh).asin();
 
@@ -1464,9 +1465,9 @@ mod tests {
 
             // Put `O` near a box boundary to move `H1` and `H2` across periodic boundaries.
             let ro0 = Vec3::new(
-                rng.next_unit_open_zero() * box_len,
-                rng.next_unit_open_zero() * box_len,
-                rng.next_unit_open_zero() * box_len,
+                rng.next_unit_open_zero() * box_len.x,
+                rng.next_unit_open_zero() * box_len.y,
+                rng.next_unit_open_zero() * box_len.z,
             );
             let rh10 = (ro0 + e1 * s.r_oh).wrap_box(box_len);
             let rh20 = (ro0 + (e1 * th_w.cos() + e2 * th_w.sin()) * s.r_oh).wrap_box(box_len);

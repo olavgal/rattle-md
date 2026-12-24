@@ -1,6 +1,16 @@
 #version 450
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
 layout(std430, set = 0, binding = 2) readonly buffer ForcePe { vec4 force_pe[]; };
@@ -12,8 +22,6 @@ layout(push_constant) uniform PC {
     uint save_old;
     float kick_dt;
     float drift_dt;
-    float box_len;     // Value `0.0` turns off the wrap (rigid water: `settle.comp` wraps each molecule).
-    float inv_box_len;
 } pc;
 
 void main() {
@@ -29,7 +37,7 @@ void main() {
     if (pc.mode == 0u) {
         vec3 p = pos_q[i].xyz;
         // Put the atom back into `[0, L)` before the drift. For an atom in the box, `floor` gives 0, and the position stays the same.
-        p -= pc.box_len * floor(p * pc.inv_box_len);
+        p -= BOX * floor(p * INV_BOX);
         if (pc.save_old != 0u) {
             old_pos_vir[i] = vec4(p, 0.0);
         }

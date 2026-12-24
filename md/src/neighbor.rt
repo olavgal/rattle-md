@@ -16,7 +16,7 @@
 
 #![dialect(Rust)]
 
-use crate::vec3::Vec3;
+use crate::vec3::{Vec3, ZERO};
 
 /// `DEFAULT_SKIN` is the default Verlet skin in dimensionless units, as in LAMMPS `units lj`.
 pub const DEFAULT_SKIN: f64 = 0.3;
@@ -25,10 +25,10 @@ pub const DEFAULT_SKIN: f64 = 0.3;
 /// use cells larger than `r_list`, which stays correct.
 const MAX_CELLS_PER_SIDE: usize = 64;
 
-/// `CellGrid` bins atoms into cubic cells with side `>= r_list` and sorts atoms by cell.
+/// `CellGrid` bins atoms into cells and sorts atoms by cell. The sides of a cell are `>= r_list`.
 struct CellGrid {
-    /// `cells_per_side` is the cell count for each side, or `0` when the assembly examines all atoms.
-    cells_per_side: usize,
+    /// The cell counts along `X`, `Y` and `Z`. They are `0` if the assembly examines all atoms.
+    cells: [usize; 3],
     atom_cell: Vec<usize>,
     /// `cell_atoms[cell_start[c] .. cell_start[c + 1]]` holds the atoms of cell `c`, sorted by index.
     cell_start: Vec<usize>,
@@ -40,7 +40,7 @@ impl CellGrid {
     #[total]
     fn new() -> CellGrid {
         CellGrid {
-            cells_per_side: 0,
+            cells: [0; 3],
             atom_cell: Vec::new(),
             cell_start: Vec::new(),
             cell_fill: Vec::new(),
@@ -48,12 +48,16 @@ impl CellGrid {
         }
     }
 
-    /// `bin` bins `positions` in `[0, box_len)^3` into cubic cells and sorts the atoms by cell index.
-    fn bin(&mut self, positions: &[Vec3], box_len: f64, cells: usize) {
+    /// `bin` bins `positions` in the box into cells and sorts the atoms by cell index.
+    fn bin(&mut self, positions: &[Vec3], box_len: Vec3, cells: [usize; 3]) {
         let n = positions.len();
-        let total_cells = cells * cells * cells;
-        let inv_cell_len = (cells as f64) / box_len;
-        self.cells_per_side = cells;
+        let total_cells = cells[0] * cells[1] * cells[2];
+        let inv_cell_len = Vec3 {
+            x: (cells[0] as f64) / box_len.x,
+            y: (cells[1] as f64) / box_len.y,
+            z: (cells[2] as f64) / box_len.z,
+        };
+        self.cells = cells;
 
         self.atom_cell.clear();
         for i in 0..n {
@@ -89,7 +93,7 @@ pub struct NeighborList {
     skin: f64,
     list_cutoff_sq: f64,
     built_cutoff: f64,
-    built_box_len: f64,
+    built_box_len: Vec3,
     /// `stride` holds the slot count for each atom. The count only increases to use the memory again.
     stride: usize,
     /// `counts[i]` holds the neighbor count of atom `i`, which is `<= stride` after assembly.
@@ -114,7 +118,7 @@ impl NeighborList {
             skin: 0.0,
             list_cutoff_sq: 0.0,
             built_cutoff: 0.0,
-            built_box_len: 0.0,
+            built_box_len: ZERO,
             stride: 0,
             counts: Vec::new(),
             neighbors: Vec::new(),
@@ -129,8 +133,8 @@ impl NeighborList {
     /// Above the half-box limit, an atom can be in `r_list` of two periodic images, while the
     /// minimum image convention finds only one image.
     #[total]
-    pub fn effective_skin(&self, cutoff: f64, box_len: f64) -> f64 {
-        let room = 0.5 * box_len - cutoff;
+    pub fn effective_skin(&self, cutoff: f64, box_len: Vec3) -> f64 {
+        let room = 0.5 * box_len.smallest() - cutoff;
         if !(room > 0.0) {
             0.0
         } else if self.requested_skin < room {
@@ -186,22 +190,24 @@ impl NeighborList {
         self.skin
     }
 
-    /// `cells_per_side` gives the cell count for each side from the previous assembly, or `0` for
+    /// `cells` gives the cell counts along `X`, `Y` and `Z` from the previous assembly. The counts are `0` for
     /// an all-atom pass.
     #[inline]
     #[total]
-    pub fn cells_per_side(&self) -> usize {
-        self.grid.cells_per_side
+    pub fn cells(&self) -> [usize; 3] {
+        self.grid.cells
     }
 
     /// `needs_rebuild` gives `true` if the list does not include all pairs. Assembly is necessary
     /// when the list is empty, when `cutoff`, `box_len`, or atom count is different, or when an
     /// atom moves more than `skin / 2`.
-    pub fn needs_rebuild(&self, positions: &[Vec3], cutoff: f64, box_len: f64) -> bool {
+    pub fn needs_rebuild(&self, positions: &[Vec3], cutoff: f64, box_len: Vec3) -> bool {
         if !self.built
             || self.ref_positions.len() != positions.len()
             || cutoff != self.built_cutoff
-            || box_len != self.built_box_len
+            || box_len.x != self.built_box_len.x
+            || box_len.y != self.built_box_len.y
+            || box_len.z != self.built_box_len.z
         {
             return true;
         }
@@ -217,8 +223,8 @@ impl NeighborList {
         false
     }
 
-    /// `build` assembles the neighbor list for `positions` in `[0, box_len)^3`.
-    pub fn build(&mut self, positions: &[Vec3], cutoff: f64, box_len: f64) {
+    /// `build` assembles the neighbor list for `positions` in the box.
+    pub fn build(&mut self, positions: &[Vec3], cutoff: f64, box_len: Vec3) {
         let n = positions.len();
         let skin = self.effective_skin(cutoff, box_len);
         let r_list = cutoff + skin;
@@ -227,18 +233,11 @@ impl NeighborList {
         self.built_cutoff = cutoff;
         self.built_box_len = box_len;
 
-        let per_side = (box_len / r_list).floor();
-        let cells = if !(per_side >= 3.0) {
-            0
-        } else if per_side >= MAX_CELLS_PER_SIDE as f64 {
-            MAX_CELLS_PER_SIDE
-        } else {
-            per_side as usize
-        };
-        if cells >= 3 {
+        let cells = [cell_count(box_len.x, r_list), cell_count(box_len.y, r_list), cell_count(box_len.z, r_list)];
+        if cells[0] >= 3 && cells[1] >= 3 && cells[2] >= 3 {
             self.grid.bin(positions, box_len, cells);
         } else {
-            self.grid.cells_per_side = 0;
+            self.grid.cells = [0; 3];
         }
 
         if self.stride == 0 {
@@ -260,7 +259,7 @@ impl NeighborList {
 
     /// `fill_slots` fills the slots of each atom and gives the maximum neighbor count, which can
     /// be more than `stride`.
-    fn fill_slots(&mut self, positions: &[Vec3], box_len: f64) -> usize {
+    fn fill_slots(&mut self, positions: &[Vec3], box_len: Vec3) -> usize {
         let n = positions.len();
         let stride = self.stride;
         self.counts.clear();
@@ -287,6 +286,19 @@ impl NeighborList {
             }
         }
         most
+    }
+}
+
+/// `cell_count` gives the number of cells with a side `>= r_list` along one side of the box. The result is `0` for less than 3 cells.
+#[total]
+fn cell_count(length: f64, r_list: f64) -> usize {
+    let cells = (length / r_list).floor();
+    if !(cells >= 3.0) {
+        0
+    } else if cells >= MAX_CELLS_PER_SIDE as f64 {
+        MAX_CELLS_PER_SIDE
+    } else {
+        cells as usize
     }
 }
 
@@ -330,28 +342,28 @@ fn gather_neighbors(
     i: usize,
     positions: &[Vec3],
     grid: &CellGrid,
-    box_len: f64,
+    box_len: Vec3,
     list_cutoff_sq: f64,
     slots: &mut [usize],
 ) -> usize {
     let n = positions.len();
     let ri = positions[i];
     let mut count = 0;
-    let cells = grid.cells_per_side;
-    if cells >= 3 {
-        // With 3 or more cells for each side, the 27 adjacent cells around atom `i` are different
+    let [nx, ny, nz] = grid.cells;
+    if nx >= 3 && ny >= 3 && nz >= 3 {
+        // With 3 or more cells along each side, the 27 adjacent cells around atom `i` are different
         // and find each neighbor one time.
         let c = grid.atom_cell[i];
-        let cx = c / (cells * cells) % cells;
-        let cy = (c / cells) % cells;
-        let cz = c % cells;
+        let cx = c / (ny * nz) % nx;
+        let cy = (c / nz) % ny;
+        let cz = c % nz;
         for dx in 0..3 {
-            let nx = image_of(cx + cells + dx - 1, cells).0;
+            let jx = image_of(cx + nx + dx - 1, nx).0;
             for dy in 0..3 {
-                let ny = image_of(cy + cells + dy - 1, cells).0;
+                let jy = image_of(cy + ny + dy - 1, ny).0;
                 for dz in 0..3 {
-                    let nz = image_of(cz + cells + dz - 1, cells).0;
-                    let nc = (nx * cells + ny) * cells + nz;
+                    let jz = image_of(cz + nz + dz - 1, nz).0;
+                    let nc = (jx * ny + jy) * nz + jz;
                     for k in grid.cell_start[nc]..grid.cell_start[nc + 1] {
                         let j = grid.cell_atoms[k];
                         if j != i {
@@ -377,7 +389,7 @@ fn keep_if_near(
     ri: Vec3,
     j: usize,
     positions: &[Vec3],
-    box_len: f64,
+    box_len: Vec3,
     list_cutoff_sq: f64,
     slots: &mut [usize],
     count: usize,
@@ -397,11 +409,11 @@ fn keep_if_near(
 /// radius `r_list`. The function adds 25% headroom for density fluctuations and clamps the
 /// result to `n - 1`.
 #[total]
-fn initial_stride(n: usize, r_list: f64, box_len: f64) -> usize {
+fn initial_stride(n: usize, r_list: f64, box_len: Vec3) -> usize {
     if n <= 1 {
         return 1;
     }
-    let density = (n as f64) / (box_len * box_len * box_len);
+    let density = (n as f64) / (box_len.x * box_len.y * box_len.z);
     let expected = 4.188_790_204_786_391 * r_list * r_list * r_list * density;
     let guess = (1.25 * expected).ceil() + 8.0;
     let most = n - 1;
@@ -415,12 +427,11 @@ fn initial_stride(n: usize, r_list: f64, box_len: f64) -> usize {
 }
 
 #[inline]
-fn cell_of(p: Vec3, inv_cell_len: f64, cells: usize) -> usize {
-    let last = cells.saturating_sub(1);
-    let cx = clamp_cell(p.x * inv_cell_len, last);
-    let cy = clamp_cell(p.y * inv_cell_len, last);
-    let cz = clamp_cell(p.z * inv_cell_len, last);
-    (cx * cells + cy) * cells + cz
+fn cell_of(p: Vec3, inv_cell_len: Vec3, cells: [usize; 3]) -> usize {
+    let cx = clamp_cell(p.x * inv_cell_len.x, cells[0].saturating_sub(1));
+    let cy = clamp_cell(p.y * inv_cell_len.y, cells[1].saturating_sub(1));
+    let cz = clamp_cell(p.z * inv_cell_len.z, cells[2].saturating_sub(1));
+    (cx * cells[1] + cy) * cells[2] + cz
 }
 
 /// `clamp_cell` keeps a cell coordinate in `[0, last]`. Because a cast to `usize` gives `0`

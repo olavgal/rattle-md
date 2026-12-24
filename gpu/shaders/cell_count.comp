@@ -9,18 +9,28 @@ layout(constant_id = 4) const uint N_IONS = 0u;
 bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
 uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+// The number of cells along each axis.
+layout(constant_id = 12) const uint NCX = 1u;
+layout(constant_id = 13) const uint NCY = 1u;
+layout(constant_id = 14) const uint NCZ = 1u;
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 7) buffer CellCounts { uint cell_counts[]; };
 layout(std430, set = 0, binding = 9) writeonly buffer AtomCellSlot { uvec2 atom_cell_slot[]; };
 
 layout(push_constant) uniform PC {
     uint n_items;   // `n_atoms` (`stride=1`), or the molecules and ions (`stride=3` or `4`).
-    uint nc;
     uint stride;    // 1, 3 or 4.
-    float box_len;
-    float inv_box_len;
     float center_w;
-    uint nz;
 } pc;
 
 void main() {
@@ -33,14 +43,14 @@ void main() {
         // Water: the cell comes from the list center of the molecule (see `water_pack.comp`).
         vec3 d1 = pos_q[b + 1u].xyz - p;
         vec3 d2 = pos_q[b + 2u].xyz - p;
-        d1 -= pc.box_len * round(d1 * pc.inv_box_len);
-        d2 -= pc.box_len * round(d2 * pc.inv_box_len);
+        d1 -= BOX * round(d1 * INV_BOX);
+        d2 -= BOX * round(d2 * INV_BOX);
         p += pc.center_w * (d1 + d2);
     }
-    vec3 s = p * pc.inv_box_len;
-    uvec3 n = uvec3(pc.nc, pc.nc, pc.nz);
+    vec3 s = p * INV_BOX;
+    uvec3 n = uvec3(NCX, NCY, NCZ);
     uvec3 c = min(uvec3((s - floor(s)) * vec3(n)), n - 1u);
-    uint cid = (c.x * pc.nc + c.y) * pc.nz + c.z;
+    uint cid = (c.x * NCY + c.y) * NCZ + c.z;
     uint slot = atomicAdd(cell_counts[cid], 1u);
     atom_cell_slot[i] = uvec2(cid, slot);
 }

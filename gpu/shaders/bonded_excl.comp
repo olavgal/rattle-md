@@ -6,6 +6,16 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SITES = 3u;
 layout(constant_id = 1) const float VSITE_A = 0.0;
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 2) buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
@@ -13,8 +23,6 @@ layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 layout(push_constant) uniform PC {
     uint n_mol;
     uint flags; // Bit 0: `has_coul`, bit 1: `is_flexible`, bit 2: `compute_energy`.
-    float box_len;
-    float inv_box_len;
     float r0;
     float kb;
     float theta0;
@@ -48,7 +56,7 @@ float ewald_ecorr(float v) {
 }
 
 vec3 min_image(vec3 d) {
-    return d - pc.box_len * round(d * pc.inv_box_len);
+    return d - BOX * round(d * INV_BOX);
 }
 
 void main() {

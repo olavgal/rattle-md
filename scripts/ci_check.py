@@ -792,6 +792,10 @@ def check_vulkan_shader_abi() -> list[str]:
     n_bufs = int(m_bufs.group(1))
 
     binding_names: dict[int, tuple[str, str]] = {}
+    # The host gives one `spec_data` table to all shaders. Thus each `constant_id` must have one name and type.
+    m_spec = re.search(r"let spec_data = \[(.*?)\n\s*\];", vmd, re.S)
+    n_spec = len(re.findall(r",\s*(?=\n|$)", m_spec.group(1))) if m_spec else 0
+    spec_names: dict[int, tuple[str, str]] = {}
     shaders = sorted(glob.glob(os.path.join(ROOT, "gpu", "shaders", "*.comp")))
     for sp in shaders:
         base = os.path.basename(sp)
@@ -814,6 +818,13 @@ def check_vulkan_shader_abi() -> list[str]:
                 )
             else:
                 binding_names[idx] = (bname, base)
+
+        for cm in re.finditer(r"constant_id\s*=\s*(\d+)\s*\)\s*const\s+(\w+\s+\w+)", txt):
+            idx, name = int(cm.group(1)), " ".join(cm.group(2).split())
+            if idx >= n_spec:
+                errors.append(f"gpu/shaders/{base}: constant_id {idx} is not in `spec_data` ({n_spec} values)")
+            elif spec_names.setdefault(idx, (name, base))[0] != name:
+                errors.append(f"gpu/shaders/{base}: constant_id {idx} is `{name}`, but {spec_names[idx][1]} uses `{spec_names[idx][0]}`")
 
         # Compare push-constant layout with the `#[repr(C)]` Rust struct.
         pc_match = re.search(r"layout\s*\(\s*push_constant\s*\)\s*uniform\s+\w+\s*\{([^}]*)\}", txt, re.S)

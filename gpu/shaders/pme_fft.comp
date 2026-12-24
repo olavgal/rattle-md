@@ -1,15 +1,19 @@
 #version 450
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// The number of PME grid points along each axis.
+layout(constant_id = 15) const uint KX = 32u;
+layout(constant_id = 16) const uint KY = 32u;
+layout(constant_id = 17) const uint KZ = 32u;
+
 layout(std430, set = 0, binding = 12) buffer PmeQI32 { int pme_q_i32[]; };
 layout(std430, set = 0, binding = 13) buffer PmeFftA { vec2 pme_fft_a[]; };
 layout(std430, set = 0, binding = 14) buffer PmeFftB { vec2 pme_fft_b[]; };
 layout(std430, set = 0, binding = 15) readonly buffer PmeGTable { vec2 pme_g_table[]; };
 
 layout(push_constant) uniform PC {
-    uint k_grid;
     uint mode; // Mode `0`: forward Z-axis, `1`: forward Y-axis, `2`: X-axis pass with `G(k)`, `3`: inverse Y-axis, `4`: inverse Z-axis C2R.
-    uint n_stages;
+    uint n_stages; // The FFT stages of the axis of this mode. `f0` and `f1` hold the radix of each stage.
     uint compute_energy;
     float inv_q_fixed;
     uint f0;
@@ -17,8 +21,11 @@ layout(push_constant) uniform PC {
     uint ev_offset; // Initial index in `pme_fft_b` for the energy and virial tail of each workgroup.
 } pc;
 
-// Shared memory tile for 8 coalesced pencils (stride 129 prevents shared memory latency; 16.5 KiB).
-shared vec2 s_tile[2][8][129];
+// Shared memory tile for 8 coalesced pencils. The stride `TILE` is 129, or `K + 1` for a longer axis. Access
+// to shared memory is slower with a stride of 128.
+layout(constant_id = 18) const uint TILE = 129u;
+shared vec2 s_tile[16u * TILE];
+#define T(buf, pencil, i) s_tile[((buf) * 8u + (pencil)) * TILE + (i)]
 shared vec2 s_ev[128];
 
 const float TWO_PI = 6.28318530717958647692;
@@ -55,18 +62,18 @@ uint run_stockham_tile(uint tid, uint K, uint nb_tile, float dir, uint src_idx) 
             float base_ang = dir * TWO_PI * float(k) / float(rm);
 
             if (r == 2u) {
-                vec2 a0 = s_tile[cur][p][ib];
-                vec2 a1 = s_tile[cur][p][ib + qm];
+                vec2 a0 = T(cur, p, ib);
+                vec2 a1 = T(cur, p, ib + qm);
                 if (m > 1u && k > 0u) {
                     a1 = cmul(a1, vec2(cos(base_ang), sin(base_ang)));
                 }
-                s_tile[nxt][p][ob] = a0 + a1;
-                s_tile[nxt][p][ob + m] = a0 - a1;
+                T(nxt, p, ob) = a0 + a1;
+                T(nxt, p, ob + m) = a0 - a1;
             } else if (r == 4u) {
-                vec2 a0 = s_tile[cur][p][ib];
-                vec2 a1 = s_tile[cur][p][ib + qm];
-                vec2 a2 = s_tile[cur][p][ib + 2u * qm];
-                vec2 a3 = s_tile[cur][p][ib + 3u * qm];
+                vec2 a0 = T(cur, p, ib);
+                vec2 a1 = T(cur, p, ib + qm);
+                vec2 a2 = T(cur, p, ib + 2u * qm);
+                vec2 a3 = T(cur, p, ib + 3u * qm);
                 if (m > 1u && k > 0u) {
                     vec2 w1 = vec2(cos(base_ang), sin(base_ang));
                     vec2 w2 = cmul(w1, w1);
@@ -80,14 +87,14 @@ uint run_stockham_tile(uint tid, uint K, uint nb_tile, float dir, uint src_idx) 
                 vec2 t2 = a1 + a3;
                 vec2 t3 = a1 - a3;
                 vec2 t3r = vec2(-dir * t3.y, dir * t3.x);
-                s_tile[nxt][p][ob] = t0 + t2;
-                s_tile[nxt][p][ob + m] = t1 + t3r;
-                s_tile[nxt][p][ob + 2u * m] = t0 - t2;
-                s_tile[nxt][p][ob + 3u * m] = t1 - t3r;
+                T(nxt, p, ob) = t0 + t2;
+                T(nxt, p, ob + m) = t1 + t3r;
+                T(nxt, p, ob + 2u * m) = t0 - t2;
+                T(nxt, p, ob + 3u * m) = t1 - t3r;
             } else if (r == 3u) {
-                vec2 a0 = s_tile[cur][p][ib];
-                vec2 a1 = s_tile[cur][p][ib + qm];
-                vec2 a2 = s_tile[cur][p][ib + 2u * qm];
+                vec2 a0 = T(cur, p, ib);
+                vec2 a1 = T(cur, p, ib + qm);
+                vec2 a2 = T(cur, p, ib + 2u * qm);
                 if (m > 1u && k > 0u) {
                     vec2 w1 = vec2(cos(base_ang), sin(base_ang));
                     vec2 w2 = cmul(w1, w1);
@@ -99,15 +106,15 @@ uint run_stockham_tile(uint tid, uint K, uint nb_tile, float dir, uint src_idx) 
                 vec2 mid = a0 - 0.5 * sum12;
                 float s3 = dir * 0.8660254037844386;
                 vec2 rot = vec2(-s3 * dif12.y, s3 * dif12.x);
-                s_tile[nxt][p][ob] = a0 + sum12;
-                s_tile[nxt][p][ob + m] = mid + rot;
-                s_tile[nxt][p][ob + 2u * m] = mid - rot;
+                T(nxt, p, ob) = a0 + sum12;
+                T(nxt, p, ob + m) = mid + rot;
+                T(nxt, p, ob + 2u * m) = mid - rot;
             } else if (r == 5u) {
-                vec2 a0 = s_tile[cur][p][ib];
-                vec2 a1 = s_tile[cur][p][ib + qm];
-                vec2 a2 = s_tile[cur][p][ib + 2u * qm];
-                vec2 a3 = s_tile[cur][p][ib + 3u * qm];
-                vec2 a4 = s_tile[cur][p][ib + 4u * qm];
+                vec2 a0 = T(cur, p, ib);
+                vec2 a1 = T(cur, p, ib + qm);
+                vec2 a2 = T(cur, p, ib + 2u * qm);
+                vec2 a3 = T(cur, p, ib + 3u * qm);
+                vec2 a4 = T(cur, p, ib + 4u * qm);
                 if (m > 1u && k > 0u) {
                     vec2 w1 = vec2(cos(base_ang), sin(base_ang));
                     vec2 w2 = cmul(w1, w1);
@@ -130,11 +137,11 @@ uint run_stockham_tile(uint tid, uint K, uint nb_tile, float dir, uint src_idx) 
                 vec2 r1 = vec2(-(s51 * d14.y + s52 * d23.y), (s51 * d14.x + s52 * d23.x));
                 vec2 m2 = a0 + c52 * s14 + c51 * s23;
                 vec2 r2 = vec2(-(s52 * d14.y - s51 * d23.y), (s52 * d14.x - s51 * d23.x));
-                s_tile[nxt][p][ob] = a0 + s14 + s23;
-                s_tile[nxt][p][ob + m] = m1 + r1;
-                s_tile[nxt][p][ob + 2u * m] = m2 + r2;
-                s_tile[nxt][p][ob + 3u * m] = m2 - r2;
-                s_tile[nxt][p][ob + 4u * m] = m1 - r1;
+                T(nxt, p, ob) = a0 + s14 + s23;
+                T(nxt, p, ob + m) = m1 + r1;
+                T(nxt, p, ob + 2u * m) = m2 + r2;
+                T(nxt, p, ob + 3u * m) = m2 - r2;
+                T(nxt, p, ob + 4u * m) = m1 - r1;
             }
         }
         barrier();
@@ -148,73 +155,74 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint a = gl_WorkGroupID.x;
     uint b0 = gl_WorkGroupID.y * 8u;
-    uint K = pc.k_grid;
-    uint half_k = K >> 1u;
-    uint kh = half_k + 1u;
-    uint nb_tile = min(8u, K - b0);
+    const uint half_k = KZ >> 1u;
+    const uint kh = half_k + 1u;
 
     if (pc.mode == 0u) {
         // Forward Z-axis pass (`a = ix`, `b = iy` from `b0` to `b0 + nb_tile`).
-        // Read `pme_q_i32[(ix*K + iy)*K + iz]` with coalesced access.
-        uint total_in = nb_tile * K;
+        uint nb_tile = min(8u, KY - b0);
+        // Read `pme_q_i32[(ix*KY + iy)*KZ + iz]` with coalesced access.
+        uint total_in = nb_tile * KZ;
         for (uint idx = tid; idx < total_in; idx += 128u) {
-            uint p = idx / K;
-            uint iz = idx - p * K;
-            uint q_idx = (a * K + (b0 + p)) * K + iz;
+            uint p = idx / KZ;
+            uint iz = idx - p * KZ;
+            uint q_idx = (a * KY + (b0 + p)) * KZ + iz;
             int qv = pme_q_i32[q_idx];
             pme_q_i32[q_idx] = 0;
-            s_tile[0][p][iz] = vec2(float(qv) * pc.inv_q_fixed, 0.0);
+            T(0, p, iz) = vec2(float(qv) * pc.inv_q_fixed, 0.0);
         }
         barrier();
-        uint cur = run_stockham_tile(tid, K, nb_tile, -1.0, 0u);
-        // Write `pme_fft_a[(iz*K + ix)*K + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
+        uint cur = run_stockham_tile(tid, KZ, nb_tile, -1.0, 0u);
+        // Write `pme_fft_a[(iz*KX + ix)*KY + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
         uint total_out = kh * nb_tile;
         for (uint idx = tid; idx < total_out; idx += 128u) {
             uint iz = idx / nb_tile;
             uint p = idx - iz * nb_tile;
-            pme_fft_a[(iz * K + a) * K + (b0 + p)] = s_tile[cur][p][iz];
+            pme_fft_a[(iz * KX + a) * KY + (b0 + p)] = T(cur, p, iz);
         }
     } else if (pc.mode == 1u) {
         // Forward Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
-        // Read `pme_fft_a[(iz*K + ix)*K + iy]` with coalesced access.
-        uint total = nb_tile * K;
+        uint nb_tile = min(8u, KX - b0);
+        // Read `pme_fft_a[(iz*KX + ix)*KY + iy]` with coalesced access.
+        uint total = nb_tile * KY;
         for (uint idx = tid; idx < total; idx += 128u) {
-            uint p = idx / K;
-            uint iy = idx - p * K;
-            s_tile[0][p][iy] = pme_fft_a[(a * K + (b0 + p)) * K + iy];
+            uint p = idx / KY;
+            uint iy = idx - p * KY;
+            T(0, p, iy) = pme_fft_a[(a * KX + (b0 + p)) * KY + iy];
         }
         barrier();
-        uint cur = run_stockham_tile(tid, K, nb_tile, -1.0, 0u);
-        // Write `pme_fft_b[(iz*K + iy)*K + (b0 + p)]` with coalesced access.
+        uint cur = run_stockham_tile(tid, KY, nb_tile, -1.0, 0u);
+        // Write `pme_fft_b[(iz*KY + iy)*KX + (b0 + p)]` with coalesced access.
         for (uint idx = tid; idx < total; idx += 128u) {
             uint iy = idx / nb_tile;
             uint p = idx - iy * nb_tile;
-            pme_fft_b[(a * K + iy) * K + (b0 + p)] = s_tile[cur][p][iy];
+            pme_fft_b[(a * KY + iy) * KX + (b0 + p)] = T(cur, p, iy);
         }
     } else if (pc.mode == 2u) {
         // Forward X-axis pass, `G(k)` multiply, and inverse X-axis pass (`a = iz` in `0..kh`, `b = iy`).
-        // Read `pme_fft_b[(iz*K + iy)*K + ix]` with coalesced access.
-        uint total = nb_tile * K;
+        uint nb_tile = min(8u, KY - b0);
+        // Read `pme_fft_b[(iz*KY + iy)*KX + ix]` with coalesced access.
+        uint total = nb_tile * KX;
         for (uint idx = tid; idx < total; idx += 128u) {
-            uint p = idx / K;
-            uint ix = idx - p * K;
-            s_tile[0][p][ix] = pme_fft_b[(a * K + (b0 + p)) * K + ix];
+            uint p = idx / KX;
+            uint ix = idx - p * KX;
+            T(0, p, ix) = pme_fft_b[(a * KY + (b0 + p)) * KX + ix];
         }
         barrier();
-        uint cur = run_stockham_tile(tid, K, nb_tile, -1.0, 0u);
+        uint cur = run_stockham_tile(tid, KX, nb_tile, -1.0, 0u);
 
         float mult = (a == 0u || a == half_k) ? 0.5 : 1.0;
         vec2 ev_local = vec2(0.0);
         for (uint idx = tid; idx < total; idx += 128u) {
-            uint p = idx / K;
-            uint ix = idx - p * K;
-            vec2 val = s_tile[cur][p][ix];
-            vec2 gv = pme_g_table[(a * K + (b0 + p)) * K + ix];
+            uint p = idx / KX;
+            uint ix = idx - p * KX;
+            vec2 val = T(cur, p, ix);
+            vec2 gv = pme_g_table[(a * KY + (b0 + p)) * KX + ix];
             if (pc.compute_energy != 0u) {
                 float e = mult * gv.x * dot(val, val);
                 ev_local += vec2(e, e * gv.y);
             }
-            s_tile[cur][p][ix] = val * gv.x;
+            T(cur, p, ix) = val * gv.x;
         }
         if (pc.compute_energy != 0u) {
             s_ev[tid] = ev_local;
@@ -233,50 +241,52 @@ void main() {
             barrier();
         }
 
-        uint cur2 = run_stockham_tile(tid, K, nb_tile, 1.0, cur);
-        // Write `pme_fft_a[(iz*K + ix)*K + (b0 + p)]` with coalesced access.
+        uint cur2 = run_stockham_tile(tid, KX, nb_tile, 1.0, cur);
+        // Write `pme_fft_a[(iz*KX + ix)*KY + (b0 + p)]` with coalesced access.
         for (uint idx = tid; idx < total; idx += 128u) {
             uint ix = idx / nb_tile;
             uint p = idx - ix * nb_tile;
-            pme_fft_a[(a * K + ix) * K + (b0 + p)] = s_tile[cur2][p][ix];
+            pme_fft_a[(a * KX + ix) * KY + (b0 + p)] = T(cur2, p, ix);
         }
     } else if (pc.mode == 3u) {
         // Inverse Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
-        uint total = nb_tile * K;
+        uint nb_tile = min(8u, KX - b0);
+        uint total = nb_tile * KY;
         for (uint idx = tid; idx < total; idx += 128u) {
-            uint p = idx / K;
-            uint iy = idx - p * K;
-            s_tile[0][p][iy] = pme_fft_a[(a * K + (b0 + p)) * K + iy];
+            uint p = idx / KY;
+            uint iy = idx - p * KY;
+            T(0, p, iy) = pme_fft_a[(a * KX + (b0 + p)) * KY + iy];
         }
         barrier();
-        uint cur = run_stockham_tile(tid, K, nb_tile, 1.0, 0u);
-        // Write `pme_fft_b[(iy*kh + iz)*K + (b0 + p)]` with coalesced access.
+        uint cur = run_stockham_tile(tid, KY, nb_tile, 1.0, 0u);
+        // Write `pme_fft_b[(iy*kh + iz)*KX + (b0 + p)]` with coalesced access.
         for (uint idx = tid; idx < total; idx += 128u) {
             uint iy = idx / nb_tile;
             uint p = idx - iy * nb_tile;
-            pme_fft_b[(iy * kh + a) * K + (b0 + p)] = s_tile[cur][p][iy];
+            pme_fft_b[(iy * kh + a) * KX + (b0 + p)] = T(cur, p, iy);
         }
     } else {
-        // Inverse Z-axis C2R pass (`a = iy` in `0..K`, `b = ix` from `b0` to `b0 + nb_tile`).
-        // Read `pme_fft_b[(iy*kh + iz)*K + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
+        // Inverse Z-axis C2R pass (`a = iy` in `0..KY`, `b = ix` from `b0` to `b0 + nb_tile`).
+        uint nb_tile = min(8u, KX - b0);
+        // Read `pme_fft_b[(iy*kh + iz)*KX + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
         uint total_in = kh * nb_tile;
         for (uint idx = tid; idx < total_in; idx += 128u) {
             uint iz = idx / nb_tile;
             uint p = idx - iz * nb_tile;
-            vec2 v = pme_fft_b[(a * kh + iz) * K + (b0 + p)];
-            s_tile[0][p][iz] = v;
+            vec2 v = pme_fft_b[(a * kh + iz) * KX + (b0 + p)];
+            T(0, p, iz) = v;
             if (iz > 0u && iz < half_k) {
-                s_tile[0][p][K - iz] = vec2(v.x, -v.y);
+                T(0, p, KZ - iz) = vec2(v.x, -v.y);
             }
         }
         barrier();
-        uint cur = run_stockham_tile(tid, K, nb_tile, 1.0, 0u);
-        // Write scalar `phi` into the `pme_fft_a[((b0 + p)*K + iy)*K + iz]` array with coalesced access.
-        uint total_out = nb_tile * K;
+        uint cur = run_stockham_tile(tid, KZ, nb_tile, 1.0, 0u);
+        // Write scalar `phi` into the `pme_fft_a[((b0 + p)*KY + iy)*KZ + iz]` array with coalesced access.
+        uint total_out = nb_tile * KZ;
         for (uint idx = tid; idx < total_out; idx += 128u) {
-            uint p = idx / K;
-            uint iz = idx - p * K;
-            pme_fft_a[((b0 + p) * K + a) * K + iz] = vec2(s_tile[cur][p][iz].x, 0.0);
+            uint p = idx / KZ;
+            uint iz = idx - p * KZ;
+            pme_fft_a[((b0 + p) * KY + a) * KZ + iz] = vec2(T(cur, p, iz).x, 0.0);
         }
     }
 }

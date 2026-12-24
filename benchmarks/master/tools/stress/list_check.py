@@ -46,21 +46,23 @@ open(sys.argv[2],'w').write('''
 use md::*;
 fn load(path: &str) -> (Vec<Vec3>, Vec<Vec3>, SimParams) {
     let t = std::fs::read_to_string(path).unwrap(); let mut l = t.lines();
-    let h: Vec<f64> = l.next().unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+    let mut h: Vec<f64> = l.next().unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+    // 12 columns: a box with three lengths. 10 columns: a cubic box.
+    let side = if h.len() >= 12 { let b = Vec3::new(h[1], h[2], h[3]); h.drain(2..4); b } else { Vec3::cube(h[1]) };
     let (mut p, mut v) = (vec![], vec![]);
     for r in l { let f: Vec<f64> = r.split_whitespace().map(|x| x.parse().unwrap()).collect(); if f.len() < 6 { continue; }
         p.push(Vec3::new(f[0], f[1], f[2])); v.push(Vec3::new(f[3], f[4], f[5])); }
     assert_eq!(p.len(), h[0] as usize);
-    (p, v, SimParams::new(h[3], h[1], h[2], h[4], h[5], h[6]).ok().unwrap())
+    (p, v, SimParams::new(h[3], side, h[2], h[4], h[5], h[6]).ok().unwrap())
 }
 /// All pairs with r2 < rc2 + tol, with the flag "near the cut-off", on nt threads.
-fn brute(pos: &[[f64; 3]], l: f64, rc2: f64, tol: f64, water: bool, nt: usize) -> Vec<(u32, u32, bool)> {
-    let n = pos.len(); let next = std::sync::atomic::AtomicUsize::new(0);
+fn brute(pos: &[[f64; 3]], b: Vec3, rc2: f64, tol: f64, water: bool, nt: usize) -> Vec<(u32, u32, bool)> {
+    let l = [b.x, b.y, b.z]; let n = pos.len(); let next = std::sync::atomic::AtomicUsize::new(0);
     let mut all: Vec<(u32, u32, bool)> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..nt).map(|_| s.spawn(|| { let mut o = vec![];
             loop { let b = next.fetch_add(64, std::sync::atomic::Ordering::Relaxed); if b >= n { break; }
                 for i in b..(b + 64).min(n) { let a = pos[i]; for j in (i + 1)..n {
-                    let mut r2 = 0.0; for k in 0..3 { let mut d = a[k] - pos[j][k]; d -= l * (d / l).round_ties_even(); r2 += d * d; }
+                    let mut r2 = 0.0; for k in 0..3 { let mut d = a[k] - pos[j][k]; d -= l[k] * (d / l[k]).round_ties_even(); r2 += d * d; }
                     if r2 < rc2 + tol && !(water && i / 3 == j / 3) { o.push((i as u32, j as u32, r2 > rc2 - tol)); } } } }
             o })).collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect() });
@@ -77,7 +79,7 @@ fn main() {
         let ions: usize = name.next().map_or(0, |x| x.parse().unwrap()); let sites = model.spec().sites();
         let (t, q) = model.build_solution((n - 2 * ions) / sites, ions, par.cutoff);
         if sites == 4 { four = Some((t.clone(), q.clone())); }
-        sys.install_topology_and_pme(t, q, PmeParams::new(3.470459193712083, 32, KE_KJ_NM_MOL_E2)); }
+        sys.install_topology_and_pme(t, q, PmeParams::auto_spacing(par.box_len, par.cutoff, 1e-5, KE_KJ_NM_MOL_E2, 0.12)); }
     // The default list buffers of md_sim.
     let (so, si) = if water { (0.35, 0.10) } else { (DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER) };
     let mut e32 = if f32e { let e = ClusterSystemF32::from_system(&sys, so, si); Some(if a[3] == "mixed" { e.with_mixed_precision(&sys) } else { e }) } else { None };
@@ -89,7 +91,7 @@ fn main() {
     for _ in 0..checks {
         let (mut lp, pos) = if let Some(e) = e32.as_mut() { e.run_nve_parallel(chunk, nt); e.list_pairs(rc2) } else { let e = e64.as_mut().unwrap(); e.run_nve_parallel(chunk, nt); e.list_pairs(rc2) };
         if std::env::var("SABOTAGE").is_ok() { lp.remove(1234); let d = lp[99]; lp.push(d); lp.sort_unstable(); }
-        let mut b = brute(&pos, par.box_len, rc2, tol, water && four.is_none(), 16);
+        let mut b = brute(&pos, par.box_len, rc2, tol, water && four.is_none(), std::thread::available_parallelism().map_or(4, |c| (c.get() / 2).max(1)));
         lp.retain(|x| force(x.0, x.1)); b.retain(|x| force(x.0, x.1));
         for w in lp.windows(2) { if w[0] == w[1] { dbl += 1; } }
         let mut u = lp.clone(); u.dedup();

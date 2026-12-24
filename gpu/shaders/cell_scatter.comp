@@ -1,6 +1,16 @@
 #version 450
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 4) readonly buffer AtomMeta { uvec4 atom_meta[]; };
 layout(std430, set = 0, binding = 5) writeonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
@@ -11,8 +21,6 @@ layout(std430, set = 0, binding = 17) writeonly buffer ListRef { vec4 list_ref[]
 
 layout(push_constant) uniform PC {
     uint n_atoms;
-    float box_len;
-    float inv_box_len;
     float steps_check;
     float move_max;
 } pc;
@@ -24,8 +32,8 @@ void main() {
     uvec2 cs = atom_cell_slot[i];
     uint dst = cell_offsets[cs.x] + cs.y;
     vec4 pq = pos_q[i];
-    vec3 s = pq.xyz * pc.inv_box_len;
-    vec3 w = (s - floor(s)) * pc.box_len;
+    vec3 s = pq.xyz * INV_BOX;
+    vec3 w = (s - floor(s)) * BOX;
     sorted_pos_q[dst] = vec4(w, pq.w);
     list_ref[dst] = vec4(w, 0.0);
     uvec4 m = atom_meta[i];

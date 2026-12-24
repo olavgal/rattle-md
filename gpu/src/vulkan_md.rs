@@ -62,8 +62,8 @@ fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
 
 /// Factorizes a smooth grid dimension `k <= 128` into radix values from `{4, 3, 5, 2}` for `pme_fft.comp`.
 fn factorize_fft(mut k: usize) -> Result<Vec<u8>, String> {
-    if k == 0 || k > 128 {
-        return Err(format!("GPU PME FFT requires 1 <= K <= 128, got {k}"));
+    if k == 0 || k > 512 {
+        return Err(format!("GPU PME FFT requires 1 <= K <= 512, got {k}"));
     }
     let mut factors = Vec::new();
     while k % 4 == 0 {
@@ -121,12 +121,8 @@ struct ComputePipe {
 #[derive(Clone, Copy)]
 struct PcCellCount {
     n_items: u32,
-    nc: u32,
     stride: u32,
-    box_len: f32,
-    inv_box_len: f32,
     center_w: f32,
-    nz: u32,
 }
 
 #[repr(C)]
@@ -142,8 +138,6 @@ struct PcCellPrefix {
 #[derive(Clone, Copy)]
 struct PcCellScatter {
     n_atoms: u32,
-    box_len: f32,
-    inv_box_len: f32,
     steps_check: f32,
     move_max: f32,
 }
@@ -153,8 +147,6 @@ struct PcCellScatter {
 struct PcWaterPack {
     n_items: u32,
     mode: u32,
-    box_len: f32,
-    inv_box_len: f32,
     center_w: f32,
     steps_check: f32,
     move_max: f32,
@@ -165,14 +157,11 @@ struct PcWaterPack {
 struct PcNlistBuild {
     n_items: u32,
     n_pad: u32,
-    nc: u32,
     max_nbr: u32,
-    box_len: f32,
-    inv_box_len: f32,
     rlist_sq: f32,
     lanes_log2: u32,
-    nz: u32,
-    reach: i32,
+    reach_x: i32,
+    reach_y: i32,
     reach_z: i32,
 }
 
@@ -192,8 +181,6 @@ struct PcWaterNb {
     n_items: u32,
     n_items_pad: u32,
     flags: u32,
-    box_len: f32,
-    inv_box_len: f32,
     rc2: f32,
     r2_center_max: f32,
     c6: f32,
@@ -217,8 +204,6 @@ struct PcNbForces {
     n_atoms: u32,
     n_pad: u32,
     flags: u32,
-    box_len: f32,
-    inv_box_len: f32,
     rc2: f32,
     c6: f32,
     c12: f32,
@@ -240,8 +225,6 @@ struct PcNbForces {
 struct PcBondedExcl {
     n_mol: u32,
     flags: u32,
-    box_len: f32,
-    inv_box_len: f32,
     r0: f32,
     kb: f32,
     theta0: f32,
@@ -258,29 +241,26 @@ struct PcBondedExcl {
 #[derive(Clone, Copy)]
 struct PcPmeSpread {
     n_atoms: u32,
-    k_grid: u32,
-    inv_box_len: f32,
     q_fixed_scale: f32,
 }
 
-/// Push constants of `pme_fft_plane.comp`: the same layout as `PcPmeFft`, with `n_ev` in the position of `mode`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcPmeFftPlane {
-    k_grid: u32,
     n_ev: u32,
     n_stages: u32,
-    compute_energy: u32,
-    inv_q_fixed: f32,
     f0: u32,
     f1: u32,
+    n_stages_x: u32,
+    f0_x: u32,
+    f1_x: u32,
+    compute_energy: u32,
     ev_offset: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcPmeFft {
-    k_grid: u32,
     mode: u32,
     n_stages: u32,
     compute_energy: u32,
@@ -294,9 +274,6 @@ struct PcPmeFft {
 #[derive(Clone, Copy)]
 struct PcPmeGather {
     n_atoms: u32,
-    k_grid: u32,
-    inv_box_len: f32,
-    scale: f32,
 }
 
 #[repr(C)]
@@ -307,8 +284,6 @@ struct PcVvStep {
     save_old: u32,
     kick_dt: f32,
     drift_dt: f32,
-    box_len: f32,
-    inv_box_len: f32,
 }
 
 /// GPU timestamps for the parts of a time step between two barriers (`md_gpu --profile`).
@@ -345,7 +320,6 @@ struct PcSettle {
     mode: u32,
     compute_vir: u32,
     dt: f32,
-    box_len: f32,
     inv_mo: f32,
     inv_mh: f32,
     d_oh2: f32,
@@ -402,15 +376,13 @@ pub struct VulkanMdSystem {
     n_items: usize,
     n_items_pad: usize,
     use_water_mol: bool,
-    nc: usize,
     n_cells: usize,
     n_blocks: usize,
     block_base: usize,
     max_nbr: usize,
     // Cells along Z. `nlist_build.comp` examines the cells from `-reach` to `+reach` (X, Y) and `-reach_z` to `+reach_z`.
-    nz: usize,
-    reach: i32,
-    reach_z: i32,
+    /// The cells from `-reach` to `+reach` along each axis contain all neighbors.
+    reach: [i32; 3],
     // Steps between two list checks. At a check, the GPU makes a new list only if the displacements are too large.
     nstlist: usize,
     // The next pass of the list (see `list_pass`).
@@ -422,7 +394,7 @@ pub struct VulkanMdSystem {
     // Lanes for each item in the passes that make the lists.
     lanes_list: u32,
 
-    box_len: f64,
+    box_len: Vec3,
     dt: f64,
     cutoff: f64,
     // The list distance.
@@ -450,15 +422,14 @@ pub struct VulkanMdSystem {
     is_rigid: bool,
     is_flexible: bool,
     pme: Option<PmeParams>,
-    pme_k: usize,
+    pme_k: [usize; 3],
     pme_kh: usize,
     pme_ev_offset: usize,
     pme_ev_count: usize,
-    fft_n_stages: u32,
+    /// For each axis: `n_stages`, `f0` and `f1` of the FFT.
+    fft: [(u32, u32, u32); 3],
     /// With `fft_plane`, `pme_fft_plane.comp` does the FFT passes 1, 2 and 3 in one pass (grids with `K <= 64`).
     fft_plane: bool,
-    fft_f0: u32,
-    fft_f1: u32,
     e_self_bg: f64,
 
     // Water bonded / SETTLE parameters
@@ -617,23 +588,27 @@ impl VulkanMdSystem {
                     .to_string(),
             );
         }
-        let (pme_k, fft_n_stages, fft_f0, fft_f1, e_self_bg) = if let Some(pme) = pme_opt {
+        let (pme_k, fft, e_self_bg) = if let Some(pme) = pme_opt {
             let k = pme.grid_n;
-            let facs = factorize_fft(k)?;
-            let (f0, f1) = pack_factors(&facs);
+            let mut fft = [(0, 0, 0); 3];
+            for a in 0..3 {
+                let facs = factorize_fft(k[a])?;
+                let (f0, f1) = pack_factors(&facs);
+                fft[a] = (facs.len() as u32, f0, f1);
+            }
             let mut sum_q = 0.0_f64;
             let mut sum_q2 = 0.0_f64;
             for &q in sys.charges() {
                 sum_q += q;
                 sum_q2 += q * q;
             }
-            let vol = box_len * box_len * box_len;
+            let vol = params.volume();
             let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
             let e_bg =
                 -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
-            (k, facs.len() as u32, f0, f1, e_self + e_bg)
+            (k, fft, e_self + e_bg)
         } else {
-            (4, 1, 4, 0, 0.0)
+            ([4; 3], [(1, 4, 0); 3], 0.0)
         };
 
         let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
@@ -679,9 +654,9 @@ impl VulkanMdSystem {
         } else {
             (0.0, 0.0)
         };
-        let pme_kh = pme_k / 2 + 1;
-        let pme_gy = (pme_k + 7) / 8;
-        let pme_ev_offset = pme_kh * pme_k * pme_k;
+        let pme_kh = pme_k[2] / 2 + 1;
+        let pme_gy = (pme_k[1] + 7) / 8;
+        let pme_ev_offset = pme_kh * pme_k[1] * pme_k[0];
         let pme_ev_count = pme_kh * pme_gy;
 
         // Calculate dimensions of the cell grid and the Verlet neighbor list (by molecule for 3-site water; if not, by atom).
@@ -706,38 +681,66 @@ impl VulkanMdSystem {
             site + if is_rigid { 0.0025 } else { 0.0238 }
         };
         let r_center = cutoff + 2.0 * site_max;
-        let r_list = (r_center + skin).min(0.49 * box_len);
+        let r_list = (r_center + skin).min(0.49 * box_len.smallest());
         if r_list <= r_center {
             return Err(format!(
-                "the box ({box_len:.3} nm or sigma) is too small: the pair list needs an edge of more than {:.3}",
+                "the box ({:.3} nm or sigma) is too small: the pair list needs an edge of more than {:.3}",
+                box_len.smallest(),
                 r_center / 0.49
             ));
         }
         // With thin cells, `nlist_build.comp` examines a smaller volume. Water: 2 cells along X and Y have the list distance.
         // Atoms: 1 cell, because the pair forces are faster if adjacent items are near each other in all directions.
         // `cell_prefix.comp` can use 65,536 cells or less.
-        let cells = |k: f64, max: usize| ((box_len / r_list * k).floor() as usize).min(max);
+        // Each axis has its value. An axis with less than 3 cells of the list distance has one cell.
+        let sides = [box_len.x, box_len.y, box_len.z];
+        let cells =
+            |a: usize, k: f64, max: usize| ((sides[a] / r_list * k).floor() as usize).min(max);
         let want = if use_water_mol { 2 } else { 1 };
-        let reach = if cells(want as f64, 64) > 2 * want {
-            want
-        } else {
-            1
+        let across = |a: usize| {
+            if cells(a, 1.0, 64) < 3 {
+                (1, 0)
+            } else if cells(a, want as f64, 64) > 2 * want {
+                (cells(a, want as f64, 64), want as i32)
+            } else {
+                (cells(a, 1.0, 64), 1)
+            }
         };
-        let nc = if cells(1.0, 64) < 3 {
-            1
+        let ((ncx, reach_x), (ncy, reach_y)) = (across(0), across(1));
+        let (ncz, reach_z) = if cells(2, 1.0, 64) < 3 {
+            (1, 0)
         } else {
-            cells(reach as f64, 64)
+            let n = cells(2, 4.0, 65_536 / (ncx * ncy));
+            (n, (r_list * n as f64 / box_len.z).ceil() as i32)
         };
-        let (nc, nz, reach) = if nc < 3 {
-            (1, 1, 1)
-        } else {
-            (nc, cells(4.0, 65_536 / (nc * nc)), reach as i32)
-        };
-        let reach_z = (r_list * nz as f64 / box_len).ceil() as i32;
-        let n_cells = nc * nc * nz;
+        let reach = [reach_x, reach_y, reach_z];
+        let n_cells = ncx * ncy * ncz;
         let n_blocks = ((n_cells + 255) / 256).max(1);
         let block_base = n_cells + 1;
-        let rho_items = (n_items as f64) / (box_len * box_len * box_len);
+        // The list must have sufficient space for the part of the system with the highest density, for example the liquid of a slab.
+        let rho_items = {
+            let mean = (n_items as f64) / params.volume();
+            let first = |i: usize| {
+                if i < n_mol && use_water_mol {
+                    sites * i
+                } else if use_water_mol {
+                    sites * n_mol + (i - n_mol)
+                } else {
+                    i
+                }
+            };
+            let bins = [0, 1, 2].map(|a| cells(a, 1.0, 64).max(1));
+            let mut count = vec![0usize; bins[0] * bins[1] * bins[2]];
+            for i in 0..n_items {
+                let p = sys.positions()[first(i)].wrap_box(box_len);
+                let bin =
+                    |x: f64, a: usize| ((x / sides[a] * bins[a] as f64) as usize).min(bins[a] - 1);
+                count[(bin(p.x, 0) * bins[1] + bin(p.y, 1)) * bins[2] + bin(p.z, 2)] += 1;
+            }
+            let bin_volume = params.volume() / count.len() as f64;
+            let dense = count.iter().copied().max().unwrap_or(0) as f64 / bin_volume;
+            if dense > 2.0 * mean { dense } else { mean }
+        };
         let max_of = |r: f64| {
             let avg = rho_items * (4.0 / 3.0) * PI * r.powi(3);
             (((avg * 1.65) as usize + 96 + 63) / 64) * 64
@@ -861,7 +864,18 @@ impl VulkanMdSystem {
                 )
             };
             // The shared memory of `pme_fft_plane.comp`: one `64 x 65` plane and 512 energy entries, 8 bytes each.
-            let fft_plane = has_coul && pme_k <= 64 && max_shared >= (64 * 65 + 512) * 8;
+            let fft_plane =
+                has_coul && pme_k[0] <= 64 && pme_k[1] <= 64 && max_shared >= (64 * 65 + 512) * 8;
+            // The shared memory of `pme_fft.comp`: two tiles of 8 lines, and 128 energy entries.
+            let fft_tile = (pme_k[0].max(pme_k[1]).max(pme_k[2]) + 1).max(129);
+            if has_coul && fft_tile > 129 {
+                let need = (16 * fft_tile + 128) * 8;
+                if need > max_shared as usize {
+                    return Err(format!(
+                        "the PME grid {pme_k:?} needs {need} bytes of shared memory, the GPU has {max_shared}"
+                    ));
+                }
+            }
 
             let prio = 1.0_f32;
             let q_ci = VkDeviceQueueCreateInfo {
@@ -995,8 +1009,8 @@ impl VulkanMdSystem {
             };
 
             // Allocate all SSBO buffers (`DEVICE_LOCAL` VRAM on discrete GPUs, unified memory on shared-memory GPUs).
-            let k3 = pme_k * pme_k * pme_k;
-            let k_half3 = pme_kh * pme_k * pme_k;
+            let k3 = pme_k[0] * pme_k[1] * pme_k[2];
+            let k_half3 = pme_kh * pme_k[1] * pme_k[0];
             let item_stride = if use_water_mol { 4 } else { 1 };
             let buf_sizes = [
                 n_pad * 16,                                       // 0: `pos_q`.
@@ -1074,36 +1088,35 @@ impl VulkanMdSystem {
             // Calculate the PME `G(k)` and `virial_factor(k)` table in `(iz, iy, ix)` layout for `pme_fft` Mode 2.
             let mut init_gtab = vec![[0.0_f32; 2]; k_half3];
             if let Some(pme) = pme_opt {
-                let k = pme_k;
-                let half_k = k / 2;
-                let b2 = bspline4_moduli_sq(k);
-                let vol = box_len * box_len * box_len;
-                let two_pi_l = 2.0 * PI / box_len;
+                let [kx_n, ky_n, _] = pme_k;
+                let b2 = pme_k.map(bspline4_moduli_sq);
+                let unit = [
+                    2.0 * PI / box_len.x,
+                    2.0 * PI / box_len.y,
+                    2.0 * PI / box_len.z,
+                ];
+                let wave = |i: usize, n: usize| {
+                    if i <= n / 2 {
+                        i as f64
+                    } else {
+                        (i as isize - n as isize) as f64
+                    }
+                };
                 let inv_4a2 = 1.0 / (4.0 * pme.alpha * pme.alpha);
                 let inv_2a2 = 1.0 / (2.0 * pme.alpha * pme.alpha);
-                let pre = 4.0 * PI * pme.coulomb_const / vol;
+                let pre = 4.0 * PI * pme.coulomb_const / params.volume();
                 for iz in 0..pme_kh {
-                    let kz = two_pi_l * (iz as f64);
-                    let bz2 = b2[iz];
-                    for iy in 0..k {
-                        let my = if iy <= half_k {
-                            iy as f64
-                        } else {
-                            (iy as isize - k as isize) as f64
-                        };
-                        let ky = two_pi_l * my;
-                        let byz2 = bz2 * b2[iy];
-                        let base = (iz * k + iy) * k;
-                        for ix in 0..k {
-                            let mx = if ix <= half_k {
-                                ix as f64
-                            } else {
-                                (ix as isize - k as isize) as f64
-                            };
-                            let kx = two_pi_l * mx;
+                    let kz = unit[2] * (iz as f64);
+                    let bz2 = b2[2][iz];
+                    for iy in 0..ky_n {
+                        let ky = unit[1] * wave(iy, ky_n);
+                        let byz2 = bz2 * b2[1][iy];
+                        let base = (iz * ky_n + iy) * kx_n;
+                        for ix in 0..kx_n {
+                            let kx = unit[0] * wave(ix, kx_n);
                             let k2 = kx * kx + ky * ky + kz * kz;
                             if k2 > 0.0 {
-                                let g = pre * ((-k2 * inv_4a2).exp() / k2) * byz2 * b2[ix];
+                                let g = pre * ((-k2 * inv_4a2).exp() / k2) * byz2 * b2[0][ix];
                                 let vf = 1.0 - k2 * inv_2a2;
                                 init_gtab[base + ix] = [g as f32, vf as f32];
                             }
@@ -1192,7 +1205,7 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
-            // The values of `constant_id` 0 to 5 in the shaders. Vulkan ignores a value that a shader does not use.
+            // The values of `constant_id` 0 to 18 in the shaders. Vulkan ignores a value that a shader does not use.
             let m_on_line = if use_water_mol {
                 vsite_a / center_w as f32
             } else {
@@ -1206,16 +1219,31 @@ impl VulkanMdSystem {
                 n_water,
                 n_ions as u32,
                 params.spline.is_some() as u32,
+                (box_len.x as f32).to_bits(),
+                (box_len.y as f32).to_bits(),
+                (box_len.z as f32).to_bits(),
+                ((1.0 / box_len.x) as f32).to_bits(),
+                ((1.0 / box_len.y) as f32).to_bits(),
+                ((1.0 / box_len.z) as f32).to_bits(),
+                ncx as u32,
+                ncy as u32,
+                ncz as u32,
+                pme_k[0] as u32,
+                pme_k[1] as u32,
+                pme_k[2] as u32,
+                fft_tile as u32,
             ];
-            let spec_map = [0u32, 1, 2, 3, 4, 5].map(|c| VkSpecializationMapEntry {
-                constantID: c,
-                offset: 4 * c,
-                size: 4,
-            });
+            let spec_map: Vec<VkSpecializationMapEntry> = (0..spec_data.len() as u32)
+                .map(|c| VkSpecializationMapEntry {
+                    constantID: c,
+                    offset: 4 * c,
+                    size: 4,
+                })
+                .collect();
             let spec_info = VkSpecializationInfo {
-                mapEntryCount: 6,
+                mapEntryCount: spec_data.len() as u32,
                 pMapEntries: spec_map.as_ptr(),
-                dataSize: 24,
+                dataSize: std::mem::size_of_val(&spec_data),
                 pData: spec_data.as_ptr() as *const c_void,
             };
             let load_pipe = |name: &str, pc_size: u32| -> Result<ComputePipe, String> {
@@ -1394,14 +1422,11 @@ impl VulkanMdSystem {
                 n_items,
                 n_items_pad,
                 use_water_mol,
-                nc,
                 n_cells,
                 n_blocks,
                 block_base,
                 max_nbr,
-                nz,
                 reach,
-                reach_z,
                 nstlist: nstlist.max(1),
                 list_next: Cell::new(LIST_PASSES),
                 batch_steps: batch_steps.max(1),
@@ -1434,10 +1459,8 @@ impl VulkanMdSystem {
                 pme_kh,
                 pme_ev_offset,
                 pme_ev_count,
-                fft_n_stages,
+                fft,
                 fft_plane,
-                fft_f0,
-                fft_f1,
                 e_self_bg,
                 r0,
                 kb_bond,
@@ -1797,8 +1820,6 @@ impl VulkanMdSystem {
         } else {
             1u32
         };
-        let l = self.box_len as f32;
-        let inv_l = (1.0 / self.box_len) as f32;
         let go = |arg: usize| if always { None } else { Some(arg) };
         let pass = self.list_next.get();
         if pass >= LIST_PASSES {
@@ -1816,12 +1837,8 @@ impl VulkanMdSystem {
                     &self.p_cell_count,
                     &PcCellCount {
                         n_items: self.n_items as u32,
-                        nc: self.nc as u32,
                         stride,
-                        box_len: l,
-                        inv_box_len: inv_l,
                         center_w: self.center_w as f32,
-                        nz: self.nz as u32,
                     },
                     wg_items,
                     go(0),
@@ -1866,8 +1883,6 @@ impl VulkanMdSystem {
                             &PcWaterPack {
                                 n_items: self.n_items as u32,
                                 mode: 0,
-                                box_len: l,
-                                inv_box_len: inv_l,
                                 center_w: self.center_w as f32,
                                 steps_check: self.steps_check(),
                                 move_max: self.move_max as f32,
@@ -1880,8 +1895,6 @@ impl VulkanMdSystem {
                             &self.p_cell_scatter,
                             &PcCellScatter {
                                 n_atoms: self.n_atoms as u32,
-                                box_len: l,
-                                inv_box_len: inv_l,
                                 steps_check: self.steps_check(),
                                 move_max: self.move_max as f32,
                             },
@@ -1895,15 +1908,12 @@ impl VulkanMdSystem {
                     &PcNlistBuild {
                         n_items: self.n_items as u32,
                         n_pad: self.n_items_pad as u32,
-                        nc: self.nc as u32,
                         max_nbr: self.max_nbr as u32,
-                        box_len: l,
-                        inv_box_len: inv_l,
                         rlist_sq: (self.r_list * self.r_list) as f32,
                         lanes_log2: self.lanes_list,
-                        nz: self.nz as u32,
-                        reach: self.reach,
-                        reach_z: self.reach_z,
+                        reach_x: self.reach[0],
+                        reach_y: self.reach[1],
+                        reach_z: self.reach[2],
                     },
                     self.wg_list(),
                     go(5),
@@ -1952,8 +1962,6 @@ impl VulkanMdSystem {
     unsafe fn record_forces(&self, list: Option<bool>, compute_energy: bool, add_vir: bool) {
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let wg_mol = ((self.n_mol + 127) / 128) as u32;
-        let l = self.box_len as f32;
-        let inv_l = (1.0 / self.box_len) as f32;
 
         unsafe {
             // Stage A: sync sorted positions while PME charge spread operates at the same time.
@@ -1969,8 +1977,6 @@ impl VulkanMdSystem {
                         &PcWaterPack {
                             n_items: self.n_items as u32,
                             mode: 1,
-                            box_len: l,
-                            inv_box_len: inv_l,
                             center_w: self.center_w as f32,
                             steps_check: self.steps_check(),
                             move_max: self.move_max as f32,
@@ -1982,8 +1988,6 @@ impl VulkanMdSystem {
                         &self.p_sync_pos,
                         &PcCellScatter {
                             n_atoms: self.n_atoms as u32,
-                            box_len: l,
-                            inv_box_len: inv_l,
                             steps_check: self.steps_check(),
                             move_max: self.move_max as f32,
                         },
@@ -2000,8 +2004,6 @@ impl VulkanMdSystem {
                         &self.p_pme_spread,
                         &PcPmeSpread {
                             n_atoms: self.n_atoms as u32,
-                            k_grid: self.pme_k as u32,
-                            inv_box_len: inv_l,
                             q_fixed_scale: Q_FIXED_SCALE,
                         },
                         wg_atoms,
@@ -2048,10 +2050,12 @@ impl VulkanMdSystem {
                 (0.0, 0.0, 0.0, 0.0)
             };
 
-            let k = self.pme_k as u32;
+            let [kx, ky, _] = self.pme_k.map(|k| k as u32);
             let kh = self.pme_kh as u32;
-            let gy = ((self.pme_k + 7) / 8) as u32;
-            let gx_modes = [k, kh, kh, kh, k];
+            // For each mode of `pme_fft.comp`: the number of workgroups, and the axis of its FFT.
+            let gx_modes = [kx, kh, kh, kh, ky];
+            let gy_modes = [ky, kx, ky, kx, kx].map(|k| k.div_ceil(8));
+            let fft_modes = [2, 1, 0, 1, 2].map(|a: usize| self.fft[a]);
 
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
@@ -2063,8 +2067,6 @@ impl VulkanMdSystem {
                         n_items: self.n_items as u32,
                         n_items_pad: self.n_items_pad as u32,
                         flags,
-                        box_len: l,
-                        inv_box_len: inv_l,
                         rc2: (self.cutoff * self.cutoff) as f32,
                         r2_center_max: r_center * r_center,
                         c6: self.c6,
@@ -2091,8 +2093,6 @@ impl VulkanMdSystem {
                         n_atoms: self.n_atoms as u32,
                         n_pad: self.n_pad as u32,
                         flags,
-                        box_len: l,
-                        inv_box_len: inv_l,
                         rc2: (self.cutoff * self.cutoff) as f32,
                         c6: self.c6,
                         c12: self.c12,
@@ -2120,17 +2120,16 @@ impl VulkanMdSystem {
                 self.dispatch_2d(
                     &self.p_pme_fft,
                     &PcPmeFft {
-                        k_grid: k,
                         mode: 0,
-                        n_stages: self.fft_n_stages,
+                        n_stages: fft_modes[0].0,
                         compute_energy: 0,
                         inv_q_fixed: INV_Q_FIXED_SCALE,
-                        f0: self.fft_f0,
-                        f1: self.fft_f1,
+                        f0: fft_modes[0].1,
+                        f1: fft_modes[0].2,
                         ev_offset: self.pme_ev_offset as u32,
                     },
                     gx_modes[0],
-                    gy,
+                    gy_modes[0],
                 );
             }
             self.mark(if self.has_coul && self.profile_split() {
@@ -2167,8 +2166,6 @@ impl VulkanMdSystem {
                     &PcBondedExcl {
                         n_mol: self.n_mol as u32,
                         flags: bflags,
-                        box_len: l,
-                        inv_box_len: inv_l,
                         r0: self.r0,
                         kb: self.kb_bond,
                         theta0: self.theta0,
@@ -2191,13 +2188,14 @@ impl VulkanMdSystem {
                     self.dispatch(
                         &self.p_pme_fft_plane,
                         &PcPmeFftPlane {
-                            k_grid: k,
-                            n_ev: gy,
-                            n_stages: self.fft_n_stages,
+                            n_ev: gy_modes[2],
+                            n_stages: self.fft[1].0,
+                            f0: self.fft[1].1,
+                            f1: self.fft[1].2,
+                            n_stages_x: self.fft[0].0,
+                            f0_x: self.fft[0].1,
+                            f1_x: self.fft[0].2,
                             compute_energy: compute_energy as u32,
-                            inv_q_fixed: INV_Q_FIXED_SCALE,
-                            f0: self.fft_f0,
-                            f1: self.fft_f1,
                             ev_offset: self.pme_ev_offset as u32,
                         },
                         kh,
@@ -2217,17 +2215,16 @@ impl VulkanMdSystem {
                     self.dispatch_2d(
                         &self.p_pme_fft,
                         &PcPmeFft {
-                            k_grid: k,
                             mode,
-                            n_stages: self.fft_n_stages,
+                            n_stages: fft_modes[mode as usize].0,
                             compute_energy: if compute_energy && mode == 2 { 1 } else { 0 },
                             inv_q_fixed: INV_Q_FIXED_SCALE,
-                            f0: self.fft_f0,
-                            f1: self.fft_f1,
+                            f0: fft_modes[mode as usize].1,
+                            f1: fft_modes[mode as usize].2,
                             ev_offset: self.pme_ev_offset as u32,
                         },
                         gx_modes[mode as usize],
-                        gy,
+                        gy_modes[mode as usize],
                     );
                     self.mark(match mode {
                         1 if run_bonded && !self.profile_split() => {
@@ -2246,9 +2243,6 @@ impl VulkanMdSystem {
                     &self.p_pme_gather,
                     &PcPmeGather {
                         n_atoms: self.n_atoms as u32,
-                        k_grid: k,
-                        inv_box_len: inv_l,
-                        scale: (self.pme_k as f32) * inv_l,
                     },
                     wg_atoms,
                 );
@@ -2271,7 +2265,6 @@ impl VulkanMdSystem {
             mode,
             compute_vir: compute_vir as u32,
             dt: dt_f32,
-            box_len: self.box_len as f32,
             inv_mo: (1.0 / self.m_o) as f32,
             inv_mh: (1.0 / self.m_h) as f32,
             d_oh2: (self.d_oh * self.d_oh) as f32,
@@ -2469,7 +2462,7 @@ impl VulkanMdSystem {
         }
         let ke = 0.5 * ke2;
         let temp = (2.0 * ke) / ((self.n_dof as f64) * self.kb_thermo);
-        let vol = self.box_len * self.box_len * self.box_len;
+        let vol = self.box_len.x * self.box_len.y * self.box_len.z;
         let pressure = if self.is_water {
             ((2.0 * ke + vir) / (3.0 * vol)) * self.pressure_scale
         } else {
@@ -2693,8 +2686,6 @@ impl VulkanMdSystem {
                                 save_old: 0,
                                 kick_dt: kdt,
                                 drift_dt: dt_f32,
-                                box_len: self.box_len as f32,
-                                inv_box_len: (1.0 / self.box_len) as f32,
                             },
                             wg_atoms,
                         );
@@ -2715,8 +2706,6 @@ impl VulkanMdSystem {
                                     save_old: 0,
                                     kick_dt: hdt_f32,
                                     drift_dt: 0.0,
-                                    box_len: 0.0,
-                                    inv_box_len: 0.0,
                                 },
                                 wg_atoms,
                             );

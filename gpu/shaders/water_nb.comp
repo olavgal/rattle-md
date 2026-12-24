@@ -17,6 +17,16 @@ layout(constant_id = 4) const uint N_IONS = 0u;
 bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
 uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
 
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
 layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
@@ -30,8 +40,6 @@ layout(push_constant) uniform PC {
     uint n_items;
     uint n_items_pad;
     uint flags; // Bit 2: `compute_energy`, bit 3: `add_vir`.
-    float box_len;
-    float inv_box_len;
     float rc2;
     float r2_center_max;
     float c6;
@@ -158,7 +166,7 @@ void main() {
 
             // With a center distance larger than this value, all site pairs are at a larger distance than the cut-off distance.
             vec3 dc = ci - sorted_pos_q[bj + 3u].xyz;
-            vec3 shift = -pc.box_len * round(dc * pc.inv_box_len);
+            vec3 shift = -BOX * round(dc * INV_BOX);
             dc += shift;
             if (dot(dc, dc) >= pc.r2_center_max) continue;
 
