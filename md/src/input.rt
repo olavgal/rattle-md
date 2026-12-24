@@ -4,6 +4,7 @@
 #![dialect(Rust)]
 
 use crate::params::SimParams;
+use crate::system::System;
 use crate::vec3::Vec3;
 
 /// `three` divides `a,b,c` into three parts.
@@ -78,6 +79,27 @@ pub fn parse_state_header(header: &str, dt: Option<f64>) -> Result<(usize, SimPa
     };
     let params = SimParams::new(dt, box_len, v[k], v[k + 2], v[k + 3], v[k + 4]).map_err(|e| e.describe().to_string())?;
     Ok((n, params))
+}
+
+/// The state file of a system. The function calculates the forces first.
+pub fn state_file(system: &mut System) -> String {
+    let (pe, virial) = system.compute_forces();
+    let p = *system.params();
+    let mut out = format!(
+        "{} {} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}\n",
+        system.len(), state_sides(p.box_len), p.cutoff, p.dt, p.sigma, p.epsilon, p.mass, system.kinetic_energy(), pe, virial,
+    );
+    let has_q = system.pme_params().is_some();
+    let rows = system.positions().iter().zip(system.velocities()).zip(system.forces()).zip(system.charges());
+    for (((r, v), f), q) in rows {
+        let row = [r.x, r.y, r.z, v.x, v.y, v.z, f.x, f.y, f.z].map(|x| format!("{x:.17e}"));
+        out.push_str(&row.join(" "));
+        if has_q {
+            out.push_str(&format!(" {q:.17e}"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]

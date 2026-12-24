@@ -32,6 +32,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
   - Rigid 4-site models have a virtual site `M` without mass: `tip4p2005`, `tip4pice`, and `opc`. All engines simulate these models. Each molecule has 4 rows in a state file (`O`, `H1`, `H2`, `M`).
 - **Salt Water** (`--water tip4p2005 --nacl N`): `N` pairs of sodium and chloride ions with the `Madrid-2019` parameters and TIP4P/2005 water. A table gives the Lennard-Jones parameters of each pair of atom types. In a state file, the ions come after the water molecules (all `Na`, then all `Cl`).
 - **Boundary Conditions and Integration**: The periodic box has a different length along each axis if necessary. The simulator uses the minimum-image convention. The integrator is the symplectic **Velocity-Verlet** method (NVE), with optional Berendsen NVT equilibration. The thermostat `--thermostat csvr` (`Bussi, Donadio and Parrinello 2007`) gives the canonical distribution, and the energy minus the heat stays constant. With `--box Lx,Ly,Lz`, the atoms go into the center of a larger box, for example for a liquid slab. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
+- **Analysis during the simulation**: For Lennard-Jones atoms, `--sample-every M` measures the pressure tensor, slab profiles, spherical profiles, surface waves, and the largest cluster or cavity. All pressures use the straight contour of `Irving and Kirkwood`. The other steps have the same speed as before. The analysis is not available for charges and molecules. [`tools/infretis`](tools/infretis/rattle_engine.py) connects `md_sim` with `infretis`.
 
 ## Simulation Backends
 
@@ -132,6 +133,12 @@ md_sim --potential lj-spline --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --en
 
 # The canonical ensemble at T = 2.0. The two last columns are the heat and the constant energy
 md_sim --potential lj-spline --cells 10 --density 0.7 --temp 2.0 --dt 0.0025 --thermostat csvr --tau-t 0.5 --threads 4
+
+# A slab with the profiles of the density, the temperature and the pressure, the surface tension, and the surface waves
+md_gpu --potential lj-spline --cells 10 --density 0.75 --temp 0.7 --box 0,0,52.4 --thermostat csvr --tau-t 0.5 --steps 600000 --sample-every 50 --pressure-tensor --analyze-slab --dz 0.2 --cw-grid 16,16 --analysis-out slab.json
+
+# A droplet with the pressure in spherical shells and the number of atoms in the largest cluster
+md_gpu --potential lj-spline --cells 10 --density 0.75 --temp 0.7 --box 32,32,32 --thermostat csvr --tau-t 0.5 --steps 600000 --sample-every 50 --analyze-sphere droplet --dr 0.25 --order-param stillinger --analysis-out droplet.json
 
 # A liquid slab of 4,000 atoms with vacuum along Z (a value of 0 keeps the side of the liquid)
 md_sim --potential lj-spline --cells 10 --density 0.7 --temp 0.8 --box 0,0,54 --engine cluster-f32 --threads 4

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """The script operates the full GitHub CI suite locally before you push the code.
 
-The runner does four stages in sequence:
+The runner does five stages in sequence:
 1. The script operates standard checks (`style`, `antt`, `typecheck`, `consistency`, `trust`, `test`, `energy`, `proof`) with `python3 -S`.
 2. The script operates ASD-STE100 validation on all prose with `ste_check.py`.
 3. The script compares Lennard-Jones forces of all CPU engines with LAMMPS with `ci_lammps_gate.py`.
-4. The script operates energy drift and speed checks against GROMACS with `ci_gromacs_gate.py`.
+4. The script examines the analysis, the thermostat and `infretis` with `ci_analysis_gate.py`.
+5. The script operates energy drift and speed checks against GROMACS with `ci_gromacs_gate.py`.
 """
 
 from __future__ import annotations
@@ -67,16 +68,18 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=0, help="Thread count for GROMACS checks")
     parser.add_argument("--skip-gromacs", action="store_true", help="Omit the GROMACS benchmark stage")
     parser.add_argument("--skip-lammps", action="store_true", help="Omit the LAMMPS force stage")
+    parser.add_argument("--skip-analysis", action="store_true", help="Omit the analysis stage")
+    parser.add_argument("--skip-infretis", action="store_true", help="Omit infretis in the analysis stage")
     args = parser.parse_args()
 
-    print("=== [1/4] ci_check.py --check all (stdlib-only python3 -S) ===", flush=True)
+    print("=== [1/5] ci_check.py --check all (stdlib-only python3 -S) ===", flush=True)
     subprocess.run(
         [sys.executable, "-S", os.path.join(SCRIPTS, "ci_check.py"), "--check", "all"],
         cwd=ROOT,
         check=True,
     )
 
-    print("\n=== [2/4] ASD-STE100 prose validation ===", flush=True)
+    print("\n=== [2/5] ASD-STE100 prose validation ===", flush=True)
     ste_py = find_ste_python()
     subprocess.run(
         [ste_py, os.path.join(SCRIPTS, "ste_check.py"), "--fail-on", "error", "--summary-only"],
@@ -85,11 +88,16 @@ def main() -> None:
     )
 
     if not args.skip_lammps:
-        print("\n=== [3/4] LAMMPS force gate ===", flush=True)
+        print("\n=== [3/5] LAMMPS force gate ===", flush=True)
         subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_lammps_gate.py")], cwd=ROOT, check=True)
 
+    if not args.skip_analysis:
+        print("\n=== [4/5] Analysis, thermostat and infretis gate ===", flush=True)
+        extra = ["--skip-infretis"] if args.skip_infretis else []
+        subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_analysis_gate.py"), *extra], cwd=ROOT, check=True)
+
     if not args.skip_gromacs:
-        print("\n=== [4/4] GROMACS energy-drift and speed gate ===", flush=True)
+        print("\n=== [5/5] GROMACS energy-drift and speed gate ===", flush=True)
         env = dict(os.environ, GMX_BIN=find_gmx_bin())
         cmd = [
             sys.executable,

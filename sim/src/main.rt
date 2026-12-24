@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use md::{
-    alternating_charges, box_label, grid_label, parse_box, parse_grid, parse_state_header, select_water_charges, state_sides, ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, WaterModel, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL,
+    alternating_charges, box_label, grid_label, parse_box, parse_grid, next_stop, parse_state_header, select_water_charges, state_file, AnalysisConfig, Recorder, ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, WaterModel, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL,
     DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
     System, Vec3, TWO_STAGE_MIN_ERROR_LAMBDA,
 };
@@ -50,6 +50,8 @@ struct Config {
     state_charges: bool,
     comm_every: usize,
     csvr: bool,
+    analysis: AnalysisConfig,
+    reverse_velocities: bool,
     tau_t: Option<f64>,
     tcouple_every: usize,
     dump_final: Option<String>,
@@ -105,6 +107,8 @@ impl Config {
             state_charges: false,
             comm_every: 100,
             csvr: false,
+            analysis: AnalysisConfig::new(),
+            reverse_velocities: false,
             tau_t: None,
             tcouple_every: 10,
             dump_final: None,
@@ -158,6 +162,20 @@ fn usage() {
     eprintln!("                    and Parrinello 2007, canonical distribution at --temp)");
     eprintln!("  --tau-t TAU       Time constant of csvr (default: 0.5 / 0.1 ps)");
     eprintln!("  --tcouple-every N Steps between two scalings of the velocities by csvr (default: 10, as GROMACS nsttcouple)");
+    eprintln!("  --reverse-velocities  Multiply all velocities of the start state by -1");
+    eprintln!("  --sample-every M  Steps between two samples of the analysis (LJ atoms; default: 0 = no analysis)");
+    eprintln!("  --pressure-tensor Pxx, Pyy and Pzz in each log row and in the samples (contour of Irving and Kirkwood)");
+    eprintln!("  --analyze-slab    Density, T, pN and pT along Z, and the surface tension of a slab; --dz DZ: bin width (0.1)");
+    eprintln!("  --cw-grid NX,NY   Spectrum of the surface waves of the slab on a lateral grid; --cw-window W (default: 3)");
+    eprintln!("  --analyze-sphere droplet|bubble  Density, T, pN and pT in spherical shells; --dr DR: shell width (0.1)");
+    eprintln!("  --center atoms|box  Center of the profiles: from the atoms, or the center of the box (default: atoms)");
+    eprintln!("  --order-param stillinger|cavity  Largest cluster (--r-bond RB 1.5, --n-min K 5) or volume of the largest");
+    eprintln!("                    cavity (--grid-spacing H 0.5, --r-void RV 1.5)");
+    eprintln!("  --stop-lambda LO:HI  Stop when the order parameter is not between LO and HI");
+    eprintln!("  --lambda-trace PATH  Write a row `step lambda` for each sample");
+    eprintln!("  --analysis-out PATH  Write the means and standard errors of the analysis as JSON");
+    eprintln!("  --traj PATH       Positions as f32 values, x y z for each atom; --traj-every K (default: --print-every)");
+    eprintln!("  --traj-format f32|f64  f64: x y z vx vy vz of each atom as f64 values (default: f32)");
     eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
     eprintln!("  --xyz-every K     Write XYZ frame every K production steps (default: 50)");
     eprintln!("  --load-state PATH Load initial phase-space state instead of building a lattice");
@@ -204,6 +222,15 @@ fn parse_args() -> Result<Config, String> {
             i += 1;
             continue;
         }
+        if flag == "--reverse-velocities" {
+            cfg.reverse_velocities = true;
+            i += 1;
+            continue;
+        }
+        if cfg.analysis.set_switch(flag) {
+            i += 1;
+            continue;
+        }
         if flag == "--state-charges" {
             cfg.state_charges = true;
             i += 1;
@@ -213,6 +240,10 @@ fn parse_args() -> Result<Config, String> {
             return Err(format!("missing value for {flag}"));
         }
         let val = args[i + 1].as_str();
+        if cfg.analysis.set_option(flag, val)? {
+            i += 2;
+            continue;
+        }
         match flag {
             "--nacl" => cfg.ion_pairs = val.parse().map_err(|_| format!("bad --nacl: {val}"))?,
             "--water" => {
@@ -391,56 +422,7 @@ fn parse_args() -> Result<Config, String> {
 }
 
 fn dump_state_file(path: &str, system: &mut System) -> Result<(), String> {
-    let (pe, virial) = system.compute_forces();
-    let ke = system.kinetic_energy();
-    let p = *system.params();
-    let mut file = File::create(path).map_err(|e| format!("create '{path}': {e}"))?;
-    writeln!(
-        file,
-        "{} {} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
-        system.len(),
-        state_sides(p.box_len),
-        p.cutoff,
-        p.dt,
-        p.sigma,
-        p.epsilon,
-        p.mass,
-        ke,
-        pe,
-        virial,
-    )
-    .map_err(|e| format!("write header: {e}"))?;
-
-    let pos = system.positions();
-    let vel = system.velocities();
-    let frc = system.forces();
-    let chg = system.charges();
-    let has_q = system.pme_params().is_some();
-    let mut i = 0;
-    while i < pos.len() {
-        if has_q {
-            writeln!(
-                file,
-                "{:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
-                pos[i].x, pos[i].y, pos[i].z,
-                vel[i].x, vel[i].y, vel[i].z,
-                frc[i].x, frc[i].y, frc[i].z,
-                chg[i],
-            )
-            .map_err(|e| format!("write atom {i}: {e}"))?;
-        } else {
-            writeln!(
-                file,
-                "{:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}",
-                pos[i].x, pos[i].y, pos[i].z,
-                vel[i].x, vel[i].y, vel[i].z,
-                frc[i].x, frc[i].y, frc[i].z,
-            )
-            .map_err(|e| format!("write atom {i}: {e}"))?;
-        }
-        i += 1;
-    }
-    Ok(())
+    fs::write(path, state_file(system)).map_err(|e| format!("write '{path}': {e}"))
 }
 
 fn load_state_file(
@@ -532,19 +514,8 @@ fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics
     Ok(())
 }
 
-/// `next_stop` gives the step where the NVE loop must stop next. The loop stops for a log row
-/// (`print_every`) and for a removal of the center-of-mass velocity (`comm_every`, 0 = no removal).
-/// It also stops at the last step.
-fn next_stop(done: usize, last: usize, print_every: usize, comm_every: usize) -> usize {
-    let mut next = (done / print_every + 1) * print_every;
-    if comm_every > 0 {
-        next = next.min((done / comm_every + 1) * comm_every);
-    }
-    next.min(last)
-}
-
 /// `t_half` is the temperature from the mean kinetic energy of the two adjacent half steps, as in GROMACS `md`.
-fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64, q_bath: Option<f64>) {
+fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64, extra: &[f64]) {
     print!(
         "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
         ke = m.kinetic_energy,
@@ -554,10 +525,10 @@ fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t
         press = m.pressure,
         p = p_norm,
     );
-    match q_bath {
-        Some(q) => println!(" {q:>13.6} {:>13.6}", m.total_energy - q),
-        None => println!(),
+    for x in extra {
+        print!(" {x:>13.6}");
     }
+    println!();
 }
 
 /// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.
@@ -571,6 +542,65 @@ fn pair_params(cfg: &Config, p: &SimParams) -> Result<Option<SimParams>, String>
         return Ok(None);
     };
     params.map(Some).map_err(|e| e.describe().to_string())
+}
+
+/// The last columns of a log row: `Q_bath` and `E_tot - Q_bath` with a thermostat, and the pressure tensor.
+fn extra_columns(e_tot: f64, q_bath: Option<f64>, tensor: Option<[f64; 3]>) -> Vec<f64> {
+    let mut out = Vec::new();
+    if let Some(q) = q_bath {
+        out.extend_from_slice(&[q, e_tot - q]);
+    }
+    out.extend(tensor.iter().flatten());
+    out
+}
+
+/// Gives the value, or writes the error and stops `md_sim`.
+fn or_exit<T>(r: Result<T, String>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Does the work of the step `done`: a sample or a frame of the trajectory. `state` gives the positions and the
+/// velocities. The result is `true` if the simulation must stop.
+fn record<F: FnOnce() -> (Vec<Vec3>, Vec<Vec3>)>(rec: &mut Recorder, done: usize, state: F) -> bool {
+    let [sample, frame] = rec.due(done);
+    if !sample && !frame {
+        return false;
+    }
+    let start = Instant::now();
+    let (pos, vel) = state();
+    if let (true, Some(path)) = (frame, rec.traj()) {
+        let bytes = rec.frame(&pos, &vel);
+        let file = fs::OpenOptions::new().append(true).open(path);
+        or_exit(file.and_then(|mut f| f.write_all(&bytes)).map_err(|e| format!("--traj '{path}': {e}")));
+    }
+    let stop = sample && rec.sample(done, &pos, &vel);
+    rec.add_seconds(start.elapsed().as_secs_f64());
+    stop
+}
+
+/// Makes the `Recorder` and an empty trajectory.
+fn start_recorder(cfg: &AnalysisConfig, system: &System, threads: usize, print_every: usize) -> Recorder {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let rec = or_exit(Recorder::new(cfg, system, if threads == 0 { cores } else { threads }, print_every));
+    if let Some(path) = rec.traj() {
+        or_exit(fs::write(path, []).map_err(|e| format!("--traj '{path}': {e}")));
+    }
+    rec
+}
+
+/// Writes the files of the analysis and the summary.
+fn finish_recorder(rec: &Recorder) {
+    let (summary, files) = rec.finish();
+    for (path, contents) in files {
+        or_exit(fs::write(&path, contents).map_err(|e| format!("write '{path}': {e}")));
+    }
+    print!("{summary}");
 }
 
 fn main() {
@@ -757,6 +787,9 @@ fn main() {
         None => None,
     };
 
+    if cfg.reverse_velocities {
+        system.scale_velocities(-1.0);
+    }
     let p = *system.params();
     if let Some(topo) = system.topology() {
         let pme_desc = match system.pme_params() {
@@ -803,7 +836,7 @@ fn main() {
         system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
         if step % cfg.print_every == 0 || step == cfg.equil_steps {
             let t = (step as f64) * p.dt;
-            print_row("NVT", step, t, m, system.total_momentum().norm(), t_half, None);
+            print_row("NVT", step, t, m, system.total_momentum().norm(), t_half, &[]);
         }
         step += 1;
     }
@@ -820,6 +853,8 @@ fn main() {
     }
 
     let tau_t = cfg.tau_t.unwrap_or(if cfg.water.is_some() { 0.1 } else { 0.5 });
+    let mut rec = start_recorder(&cfg.analysis, &system, cfg.threads, cfg.print_every);
+    let [sample_every, traj_every] = rec.intervals();
     let mut bath = if cfg.csvr {
         println!("# Thermostat csvr: T={} tau={} every {} steps; the last two columns are Q_bath and E_tot - Q_bath", cfg.temperature, tau_t, cfg.tcouple_every);
         Some(Csvr::for_system(&system, cfg.temperature, tau_t, cfg.tcouple_every, cfg.comm_every, cfg.seed))
@@ -846,22 +881,29 @@ fn main() {
             }
             let m0_c = cl.metrics();
             let t_half0 = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
-            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0, cl.bath_energy());
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
+            let mut last = cfg.prod_steps;
+            if record(&mut rec, 0, || (cl.positions_by_original_id(), cl.velocities_by_original_id())) {
+                last = 0;
+            }
             let mut max_abs_de = 0.0_f64;
             // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
-            'steps_f32: while done < cfg.prod_steps {
-                let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
+            'steps_f32: while done < last {
+                let next = next_stop(done, last, &[cfg.print_every, cfg.comm_every, sample_every, traj_every]);
                 let m_last = cl.run_nve_parallel(next - done, cfg.threads);
                 done = next;
                 if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
                     cl.remove_com_velocity();
                 }
-                if done % cfg.print_every != 0 && done != cfg.prod_steps {
+                if record(&mut rec, done, || (cl.positions_by_original_id(), cl.velocities_by_original_id())) {
+                    last = done;
+                }
+                if done % cfg.print_every != 0 && done != last {
                     continue;
                 }
                 let q = cl.bath_energy();
@@ -874,16 +916,16 @@ fn main() {
                 let t_half = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
                 sums[4] += t_half;
                 n_samples += 1;
-                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half, q);
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half, &extra_columns(m_last.total_energy, q, rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
-            if cfg.prod_steps > 0 {
+            if done > 0 {
                 let st = cl.stats();
                 let rel_drift = max_abs_de / e0.abs().max(1.0);
                 println!();
                 println!(
                     "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
-                    cfg.prod_steps,
+                    done,
                     n_samples,
                     sums[0] / n_samples as f64,
                     sums[1] / n_samples as f64,
@@ -901,6 +943,7 @@ fn main() {
                     if cl.is_mixed_precision() { "mixed" } else { "f32" },
                 );
             }
+            finish_recorder(&rec);
             if let Some(ref path) = cfg.dump_final {
                 // The scalar system gets the state of the cluster engine. It calculates the forces and writes the state.
                 system.set_positions_and_velocities(cl.positions_by_original_id(), cl.velocities_by_original_id());
@@ -922,22 +965,29 @@ fn main() {
             }
             let m0_c = cl.metrics();
             let t_half0 = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
-            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0, cl.bath_energy());
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
+            let mut last = cfg.prod_steps;
+            if record(&mut rec, 0, || (cl.positions_by_original_id(), cl.velocities_by_original_id())) {
+                last = 0;
+            }
             let mut max_abs_de = 0.0_f64;
             // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
-            'steps_f64: while done < cfg.prod_steps {
-                let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
+            'steps_f64: while done < last {
+                let next = next_stop(done, last, &[cfg.print_every, cfg.comm_every, sample_every, traj_every]);
                 let m_last = cl.run_nve_parallel(next - done, cfg.threads);
                 done = next;
                 if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
                     cl.remove_com_velocity();
                 }
-                if done % cfg.print_every != 0 && done != cfg.prod_steps {
+                if record(&mut rec, done, || (cl.positions_by_original_id(), cl.velocities_by_original_id())) {
+                    last = done;
+                }
+                if done % cfg.print_every != 0 && done != last {
                     continue;
                 }
                 let q = cl.bath_energy();
@@ -950,16 +1000,16 @@ fn main() {
                 let t_half = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
                 sums[4] += t_half;
                 n_samples += 1;
-                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half, q);
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half, &extra_columns(m_last.total_energy, q, rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
-            if cfg.prod_steps > 0 {
+            if done > 0 {
                 let st = cl.stats();
                 let rel_drift = max_abs_de / e0.abs().max(1.0);
                 println!();
                 println!(
                     "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
-                    cfg.prod_steps,
+                    done,
                     n_samples,
                     sums[0] / n_samples as f64,
                     sums[1] / n_samples as f64,
@@ -976,6 +1026,7 @@ fn main() {
                     st.n_clusters, st.skin_outer, st.skin_inner,
                 );
             }
+            finish_recorder(&rec);
             if let Some(ref path) = cfg.dump_final {
                 // The scalar system gets the state of the cluster engine. It calculates the forces and writes the state.
                 system.set_positions_and_velocities(cl.positions_by_original_id(), cl.velocities_by_original_id());
@@ -1008,7 +1059,7 @@ fn main() {
         virial: vir0,
     };
     let t_half0 = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
-    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm(), t_half0, bath.map(|b| b.q_bath()));
+    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm(), t_half0, &extra_columns(m0.total_energy, bath.map(|b| b.q_bath()), rec.log_tensor(system.positions(), system.velocities())));
 
     let t_start = Instant::now();
     let e0 = m0.total_energy;
@@ -1020,7 +1071,11 @@ fn main() {
     let mut sum_t_half = 0.0;
 
     let mut prod = 1;
-    'prod: while prod <= cfg.prod_steps {
+    let mut last = cfg.prod_steps;
+    if record(&mut rec, 0, || (system.positions().to_vec(), system.velocities().to_vec())) {
+        last = 0;
+    }
+    'prod: while prod <= last {
         let m = system.step_velocity_verlet();
         if cfg.comm_every > 0 && prod % cfg.comm_every == 0 {
             system.zero_momentum();
@@ -1037,13 +1092,16 @@ fn main() {
         let t_half = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
         sum_t_half += t_half;
 
-        if prod % cfg.print_every == 0 || prod == cfg.prod_steps {
+        if record(&mut rec, prod, || (system.positions().to_vec(), system.velocities().to_vec())) {
+            last = prod;
+        }
+        if prod % cfg.print_every == 0 || prod == last {
             let t = (prod as f64) * p.dt;
-            print_row("NVE", prod, t, m, system.total_momentum().norm(), t_half, q);
+            print_row("NVE", prod, t, m, system.total_momentum().norm(), t_half, &extra_columns(m.total_energy, q, rec.log_tensor(system.positions(), system.velocities())));
         }
 
         if let Some(ref mut file) = xyz_file {
-            if prod == 1 || prod % cfg.xyz_every == 0 || prod == cfg.prod_steps {
+            if prod == 1 || prod % cfg.xyz_every == 0 || prod == last {
                 if let Err(err) = write_xyz_frame(file, &system, prod, m) {
                     eprintln!("failed to write XYZ frame: {err}");
                     std::process::exit(1);
@@ -1062,6 +1120,7 @@ fn main() {
         prod += 1;
     }
     let elapsed_s = t_start.elapsed().as_secs_f64();
+    finish_recorder(&rec);
 
     if let Some(ref path) = cfg.dump_final {
         if let Err(err) = dump_state_file(path, &mut system) {
@@ -1070,13 +1129,13 @@ fn main() {
         }
     }
 
-    if cfg.prod_steps > 0 {
-        let denom = cfg.prod_steps as f64;
+    if last > 0 {
+        let denom = last as f64;
         let rel_drift = max_abs_de / e0.abs().max(1.0);
         println!();
         println!(
             "# NVE summary ({} steps): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
-            cfg.prod_steps,
+            last,
             sum_ke / denom,
             sum_pe / denom,
             sum_temp / denom,

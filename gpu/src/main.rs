@@ -1,19 +1,20 @@
 //! The `md_gpu` CLI executable operates the molecular dynamics engine on a Vulkan GPU.
 
 use md::{
-    Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams,
-    StepMetrics, System, Vec3, WaterModel, alternating_charges, box_label, parse_box, parse_grid,
-    parse_state_header, select_water_charges,
+    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams,
+    Recorder, SimParams, StepMetrics, System, Vec3, WaterModel, alternating_charges, box_label,
+    next_stop, parse_box, parse_grid, parse_state_header, select_water_charges, state_file,
 };
 use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
 struct Config {
     water: Option<WaterModel>,
     ion_pairs: usize,
-    traj: Option<String>,
+    dump_final: Option<String>,
     molecules_side: usize,
     cells: usize,
     density: f64,
@@ -53,6 +54,8 @@ struct Config {
     state_charges: bool,
     comm_every: usize,
     csvr: bool,
+    analysis: AnalysisConfig,
+    reverse_velocities: bool,
     tau_t: Option<f64>,
     tcouple_every: usize,
 }
@@ -62,7 +65,7 @@ impl Config {
         Config {
             water: None,
             ion_pairs: 0,
-            traj: None,
+            dump_final: None,
             molecules_side: 8,
             cells: 10,
             density: 0.7,
@@ -101,6 +104,8 @@ impl Config {
             state_charges: false,
             comm_every: 100,
             csvr: false,
+            analysis: AnalysisConfig::new(),
+            reverse_velocities: false,
             tau_t: None,
             tcouple_every: 10,
         }
@@ -173,6 +178,15 @@ fn parse_args() -> Result<Config, String> {
             i += 1;
             continue;
         }
+        if flag == "--reverse-velocities" {
+            cfg.reverse_velocities = true;
+            i += 1;
+            continue;
+        }
+        if cfg.analysis.set_switch(flag) {
+            i += 1;
+            continue;
+        }
         if flag == "--state-charges" {
             cfg.state_charges = true;
             i += 1;
@@ -182,8 +196,12 @@ fn parse_args() -> Result<Config, String> {
             return Err(format!("missing value for {flag}"));
         }
         let val = args[i + 1].as_str();
+        if cfg.analysis.set_option(flag, val)? {
+            i += 2;
+            continue;
+        }
         match flag {
-            "--traj" => cfg.traj = Some(val.to_string()),
+            "--dump-final" => cfg.dump_final = Some(val.to_string()),
             "--nacl" => cfg.ion_pairs = val.parse().map_err(|_| "bad --nacl")?,
             "--water" => {
                 cfg.water = Some(
@@ -315,7 +333,7 @@ fn print_row(
     m: StepMetrics,
     p_norm: f64,
     t_half: f64,
-    q_bath: Option<f64>,
+    extra: &[f64],
 ) {
     print!(
         "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
@@ -326,10 +344,10 @@ fn print_row(
         press = m.pressure,
         p = p_norm,
     );
-    match q_bath {
-        Some(q) => println!(" {q:>13.6} {:>13.6}", m.total_energy - q),
-        None => println!(),
+    for x in extra {
+        print!(" {x:>13.6}");
     }
+    println!();
 }
 
 /// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.
@@ -343,6 +361,79 @@ fn pair_params(cfg: &Config, p: &SimParams) -> Result<Option<SimParams>, String>
         return Ok(None);
     };
     params.map(Some).map_err(|e| e.describe().to_string())
+}
+
+/// The last columns of a log row: `Q_bath` and `E_tot - Q_bath` with a thermostat, and the pressure tensor.
+fn extra_columns(e_tot: f64, q_bath: Option<f64>, tensor: Option<[f64; 3]>) -> Vec<f64> {
+    let bath = q_bath.map(|q| [q, e_tot - q]);
+    bath.iter()
+        .flatten()
+        .chain(tensor.iter().flatten())
+        .copied()
+        .collect()
+}
+
+/// Gives the value, or writes the error and stops `md_gpu`.
+fn or_exit<T>(r: Result<T, String>) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// Does the work of the step `done`: a sample or a frame of the trajectory. `state` gives the positions and the
+/// velocities. The result is `true` if the simulation must stop.
+fn record<F: FnOnce() -> (Vec<Vec3>, Vec<Vec3>)>(
+    rec: &mut Recorder,
+    done: usize,
+    state: F,
+) -> bool {
+    let [sample, frame] = rec.due(done);
+    if !sample && !frame {
+        return false;
+    }
+    let start = Instant::now();
+    let (pos, vel) = state();
+    if let (true, Some(path)) = (frame, rec.traj()) {
+        let bytes = rec.frame(&pos, &vel);
+        let file = fs::OpenOptions::new().append(true).open(path);
+        or_exit(
+            file.and_then(|mut f| f.write_all(&bytes))
+                .map_err(|e| format!("--traj '{path}': {e}")),
+        );
+    }
+    let stop = sample && rec.sample(done, &pos, &vel);
+    rec.add_seconds(start.elapsed().as_secs_f64());
+    stop
+}
+
+/// Makes the `Recorder` and an empty trajectory.
+fn start_recorder(
+    cfg: &AnalysisConfig,
+    system: &System,
+    threads: usize,
+    print_every: usize,
+) -> Recorder {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let rec = or_exit(Recorder::new(
+        cfg,
+        system,
+        if threads == 0 { cores } else { threads },
+        print_every,
+    ));
+    if let Some(path) = rec.traj() {
+        or_exit(fs::write(path, []).map_err(|e| format!("--traj '{path}': {e}")));
+    }
+    rec
+}
+
+/// Writes the files of the analysis and the summary.
+fn finish_recorder(rec: &Recorder) {
+    let (summary, files) = rec.finish();
+    for (path, contents) in files {
+        or_exit(fs::write(&path, contents).map_err(|e| format!("write '{path}': {e}")));
+    }
+    print!("{summary}");
 }
 
 fn main() {
@@ -501,6 +592,9 @@ fn main() {
         }
     }
 
+    if cfg.reverse_velocities {
+        system.scale_velocities(-1.0);
+    }
     for _ in 0..cfg.equil_steps {
         let _ = system.step_velocity_verlet();
         system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
@@ -617,6 +711,8 @@ fn main() {
             std::process::exit(1);
         });
     }
+    let mut rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
+    let [sample_every, traj_every] = rec.intervals();
     let t_half0 = system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
     print_row(
         "NVE",
@@ -625,7 +721,11 @@ fn main() {
         m0,
         gpu.total_momentum().norm(),
         t_half0,
-        cfg.csvr.then_some(0.0),
+        &extra_columns(
+            m0.total_energy,
+            cfg.csvr.then_some(0.0),
+            rec.log_tensor(&gpu.positions(), &gpu.velocities()),
+        ),
     );
     let e0 = m0.total_energy;
     if cfg.profile {
@@ -634,26 +734,23 @@ fn main() {
             std::process::exit(1);
         });
     }
-    // `--traj`: the positions of all atoms at each log row, as `f32` values: `x y z` for each atom.
-    let mut traj = cfg.traj.as_ref().map(|path| {
-        std::io::BufWriter::new(fs::File::create(path).unwrap_or_else(|e| {
-            eprintln!("error: --traj '{path}': {e}");
-            std::process::exit(1);
-        }))
-    });
     let t_start = Instant::now();
     let mut done = 0usize;
     let mut max_abs_de = 0.0_f64;
     // The GPU gives the metrics at the end of each chunk. The summary gives the means of these samples.
     let mut sums = [0.0_f64; 5];
     let mut n_samples = 0_usize;
-    while done < cfg.prod_steps {
-        // Stop at the next log row, the next removal of the center-of-mass velocity, or the last step.
-        let mut next = (done / cfg.print_every + 1) * cfg.print_every;
-        if cfg.comm_every > 0 {
-            next = next.min((done / cfg.comm_every + 1) * cfg.comm_every);
-        }
-        let next = next.min(cfg.prod_steps);
+    let mut last = cfg.prod_steps;
+    if record(&mut rec, 0, || (gpu.positions(), gpu.velocities())) {
+        last = 0;
+    }
+    while done < last {
+        // Stop at the next log row, the next removal of the center-of-mass velocity, the next sample, or the last step.
+        let next = next_stop(
+            done,
+            last,
+            &[cfg.print_every, cfg.comm_every, sample_every, traj_every],
+        );
         let m_last = gpu.run_nve(next - done).unwrap_or_else(|e| {
             eprintln!("Vulkan GPU run_nve failed: {e}");
             std::process::exit(1);
@@ -665,7 +762,10 @@ fn main() {
                 std::process::exit(1);
             });
         }
-        if done % cfg.print_every != 0 && done != cfg.prod_steps {
+        if record(&mut rec, done, || (gpu.positions(), gpu.velocities())) {
+            last = done;
+        }
+        if done % cfg.print_every != 0 && done != last {
             continue;
         }
         sums[0] += m_last.kinetic_energy;
@@ -681,18 +781,6 @@ fn main() {
         if de > max_abs_de {
             max_abs_de = de;
         }
-        if let Some(file) = traj.as_mut() {
-            let bytes: Vec<u8> = gpu
-                .positions()
-                .iter()
-                .flat_map(|r| [r.x as f32, r.y as f32, r.z as f32])
-                .flat_map(f32::to_le_bytes)
-                .collect();
-            if let Err(e) = std::io::Write::write_all(file, &bytes) {
-                eprintln!("error: --traj: {e}");
-                std::process::exit(1);
-            }
-        }
         print_row(
             "NVE",
             done,
@@ -700,10 +788,21 @@ fn main() {
             m_last,
             gpu.total_momentum().norm(),
             t_half,
-            q,
+            &extra_columns(
+                m_last.total_energy,
+                q,
+                rec.log_tensor(&gpu.positions(), &gpu.velocities()),
+            ),
         );
     }
     let elapsed_s = t_start.elapsed().as_secs_f64();
+    finish_recorder(&rec);
+    if let Some(path) = &cfg.dump_final {
+        system.set_positions_and_velocities(gpu.positions(), gpu.velocities());
+        or_exit(
+            fs::write(path, state_file(&mut system)).map_err(|e| format!("write '{path}': {e}")),
+        );
+    }
 
     if cfg.validate {
         if let Some(model) = cfg.water {
@@ -729,12 +828,12 @@ fn main() {
         }
     }
 
-    if cfg.prod_steps > 0 {
+    if done > 0 {
         let rel_drift = max_abs_de / e0.abs().max(1.0);
         println!();
         println!(
             "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
-            cfg.prod_steps,
+            done,
             n_samples,
             sums[0] / n_samples as f64,
             sums[1] / n_samples as f64,
@@ -750,7 +849,7 @@ fn main() {
         println!("# Pair list: {n} steps, {lists} new lists, 0 errors");
     }
     if let Some(prof) = gpu.profile() {
-        print_profile(&prof, gpu.timestamp_properties(), elapsed_s, cfg.prod_steps);
+        print_profile(&prof, gpu.timestamp_properties(), elapsed_s, done);
     }
 }
 

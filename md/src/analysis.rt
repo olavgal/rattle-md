@@ -1,0 +1,1438 @@
+//! `analysis` measures the pressure tensor, profiles in bins along `Z` and in spherical shells, surface waves, and
+//! `lambda` (see `OrderParam`) during a simulation. It operates only on sample steps, on the positions and velocities of an engine. All sums
+//! are in `f64`.
+//!
+//! The pressure of the pairs uses the contour of `Irving and Kirkwood 1950`: the straight line between the two atoms.
+
+#![dialect(Rust)]
+
+use core::f64::consts::PI;
+
+use crate::params::SimParams;
+use crate::potential::lj_pair;
+use crate::system::System;
+use crate::vec3::{Vec3, ZERO};
+
+/// The largest number of blocks for the standard errors. If there are more samples, two blocks become one block.
+const MAX_BLOCKS: usize = 64;
+
+/// The object at the center of the spherical shells.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sphere {
+    Droplet,
+    Bubble,
+}
+
+/// The type of `lambda` for `--order-param`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OrderParam {
+    /// The number of atoms in the largest cluster (`Stillinger 1963`).
+    Stillinger,
+    /// The volume of the largest cavity.
+    Cavity,
+}
+
+/// The options of the analysis on the command line. `md_sim` and `md_gpu` use the same options.
+#[derive(Clone, Debug)]
+pub struct AnalysisConfig {
+    pub sample_every: usize,
+    pub tensor: bool,
+    pub slab: bool,
+    pub dz: f64,
+    pub cw_grid: Option<[usize; 2]>,
+    pub cw_window: f64,
+    /// `--center box`: the center of the profiles is the center of the box, and the atoms have no effect on it.
+    pub center_box: bool,
+    pub sphere: Option<Sphere>,
+    pub dr: f64,
+    pub order: Option<OrderParam>,
+    pub r_bond: f64,
+    pub n_min: usize,
+    pub grid_spacing: f64,
+    pub r_void: f64,
+    pub stop_lambda: Option<[f64; 2]>,
+    pub lambda_trace: Option<String>,
+    pub out: Option<String>,
+    pub traj: Option<String>,
+    pub traj_every: usize,
+    /// `--traj-format f64`: positions and velocities as `f64` values. The default is the positions as `f32` values.
+    pub traj_f64: bool,
+}
+
+impl AnalysisConfig {
+    pub fn new() -> AnalysisConfig {
+        AnalysisConfig {
+            sample_every: 0,
+            tensor: false,
+            slab: false,
+            dz: 0.1,
+            cw_grid: None,
+            cw_window: 3.0,
+            center_box: false,
+            sphere: None,
+            dr: 0.1,
+            order: None,
+            r_bond: 1.5,
+            n_min: 5,
+            grid_spacing: 0.5,
+            r_void: 1.5,
+            stop_lambda: None,
+            lambda_trace: None,
+            out: None,
+            traj: None,
+            traj_every: 0,
+            traj_f64: false,
+        }
+    }
+
+    /// Reads one flag without a value. The result is `true` if the flag is an option of the analysis.
+    pub fn set_switch(&mut self, flag: &str) -> bool {
+        match flag {
+            "--pressure-tensor" => self.tensor = true,
+            "--analyze-slab" => self.slab = true,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Reads one flag with its value. The result is `Ok(true)` if the flag is an option of the analysis.
+    pub fn set_option(&mut self, flag: &str, val: &str) -> Result<bool, String> {
+        let bad = || format!("invalid {flag}: {val}");
+        match flag {
+            "--sample-every" => self.sample_every = val.parse().map_err(|_| bad())?,
+            "--dz" => self.dz = val.parse().map_err(|_| bad())?,
+            "--cw-grid" => {
+                let (a, b) = val.split_once(',').ok_or_else(bad)?;
+                self.cw_grid = Some([a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?]);
+            }
+            "--center" => {
+                self.center_box = match val {
+                    "atoms" => false,
+                    "box" => true,
+                    _ => return Err(bad()),
+                }
+            }
+            "--cw-window" => self.cw_window = val.parse().map_err(|_| bad())?,
+            "--analyze-sphere" => {
+                self.sphere = Some(match val {
+                    "droplet" => Sphere::Droplet,
+                    "bubble" => Sphere::Bubble,
+                    _ => return Err(bad()),
+                })
+            }
+            "--dr" => self.dr = val.parse().map_err(|_| bad())?,
+            "--order-param" => {
+                self.order = Some(match val {
+                    "stillinger" => OrderParam::Stillinger,
+                    "cavity" => OrderParam::Cavity,
+                    _ => return Err(bad()),
+                })
+            }
+            "--r-bond" => self.r_bond = val.parse().map_err(|_| bad())?,
+            "--n-min" => self.n_min = val.parse().map_err(|_| bad())?,
+            "--grid-spacing" => self.grid_spacing = val.parse().map_err(|_| bad())?,
+            "--r-void" => self.r_void = val.parse().map_err(|_| bad())?,
+            "--stop-lambda" => {
+                let (a, b) = val.split_once(':').ok_or_else(bad)?;
+                self.stop_lambda = Some([a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?]);
+            }
+            "--lambda-trace" => self.lambda_trace = Some(val.to_string()),
+            "--analysis-out" => self.out = Some(val.to_string()),
+            "--traj" => self.traj = Some(val.to_string()),
+            "--traj-format" => {
+                self.traj_f64 = match val {
+                    "f32" => false,
+                    "f64" => true,
+                    _ => return Err(bad()),
+                }
+            }
+            "--traj-every" => self.traj_every = val.parse().map_err(|_| bad())?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// `true` if the simulation must stop for samples.
+    pub fn active(&self) -> bool {
+        self.sample_every > 0 && (self.tensor || self.slab || self.sphere.is_some() || self.order.is_some())
+    }
+
+    /// Examines the options together.
+    pub fn check(&self) -> Result<(), String> {
+        let needs = self.slab || self.sphere.is_some() || self.order.is_some() || self.out.is_some();
+        if needs && !self.active() {
+            return Err("--analyze-slab, --analyze-sphere, --order-param and --analysis-out need --sample-every".to_string());
+        }
+        if self.cw_grid.is_some() && !self.slab {
+            return Err("--cw-grid needs --analyze-slab".to_string());
+        }
+        if (self.stop_lambda.is_some() || self.lambda_trace.is_some()) && self.order.is_none() {
+            return Err("--stop-lambda and --lambda-trace need --order-param".to_string());
+        }
+        let lengths = [self.dz, self.dr, self.r_bond, self.grid_spacing, self.r_void, self.cw_window];
+        if lengths.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
+            return Err("the lengths of the analysis must be above zero".to_string());
+        }
+        if self.cw_grid.is_some_and(|g| g[0] < 2 || g[1] < 2 || g[0] > 256 || g[1] > 256) {
+            return Err("--cw-grid must have 2 to 256 cells along each axis".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// The positions in the box, in the sequence of the cells. Each side of a cell is not less than the distance `r_max`.
+struct Cells {
+    n: [usize; 3],
+    start: Vec<usize>,
+    id: Vec<usize>,
+    r: Vec<Vec3>,
+    box_len: Vec3,
+    r2_max: f64,
+}
+
+impl Cells {
+    fn new(pos: &[Vec3], box_len: Vec3, r_max: f64) -> Cells {
+        // An axis with less than 3 cells has one cell. Then `pairs` examines all atoms along this axis.
+        let count = |l: f64| {
+            let k = (l / r_max).floor() as usize;
+            if k < 3 { 1 } else { k.min(128) }
+        };
+        let n = [count(box_len.x), count(box_len.y), count(box_len.z)];
+        let at = |x: f64, l: f64, k: usize| ((x / l * k as f64) as usize).min(k - 1);
+        let wrapped: Vec<Vec3> = pos.iter().map(|p| p.wrap_box(box_len)).collect();
+        let cell = |p: &Vec3| (at(p.x, box_len.x, n[0]) * n[1] + at(p.y, box_len.y, n[1])) * n[2] + at(p.z, box_len.z, n[2]);
+        let mut start = vec![0usize; n[0] * n[1] * n[2] + 1];
+        for p in &wrapped {
+            start[cell(p) + 1] += 1;
+        }
+        for c in 1..start.len() {
+            start[c] += start[c - 1];
+        }
+        let mut next = start.clone();
+        let mut id = vec![0usize; pos.len()];
+        let mut r = vec![ZERO; pos.len()];
+        for (i, p) in wrapped.iter().enumerate() {
+            let c = cell(p);
+            id[next[c]] = i;
+            r[next[c]] = *p;
+            next[c] += 1;
+        }
+        Cells { n, start, id, r, box_len, r2_max: r_max * r_max }
+    }
+
+    fn len(&self) -> usize {
+        self.start.len() - 1
+    }
+
+    /// Gives each pair with a distance less than `r_max` one time: `f(i, j, r_i - r_j)`. `i` is in a cell of `first..last`.
+    fn pairs<F: FnMut(usize, usize, Vec3)>(&self, first: usize, last: usize, mut f: F) {
+        let near = |c: usize, n: usize| -> Vec<usize> {
+            if n == 1 { vec![0] } else { vec![(c + n - 1) % n, c, (c + 1) % n] }
+        };
+        for c in first..last {
+            let (cx, cy, cz) = (c / (self.n[1] * self.n[2]), c / self.n[2] % self.n[1], c % self.n[2]);
+            for &ox in &near(cx, self.n[0]) {
+                for &oy in &near(cy, self.n[1]) {
+                    for &oz in &near(cz, self.n[2]) {
+                        let o = (ox * self.n[1] + oy) * self.n[2] + oz;
+                        if o < c {
+                            continue;
+                        }
+                        for i in self.start[c]..self.start[c + 1] {
+                            let j0 = if o == c { i + 1 } else { self.start[o] };
+                            for j in j0..self.start[o + 1] {
+                                let d = (self.r[i] - self.r[j]).min_image(self.box_len);
+                                if d.norm_sq() < self.r2_max {
+                                    f(i, j, d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The center of the points `r` in a periodic box, from the mean of the angles `2 pi r / L`.
+pub fn circular_mean(r: impl Iterator<Item = Vec3>, box_len: Vec3) -> Vec3 {
+    let k = [2.0 * PI / box_len.x, 2.0 * PI / box_len.y, 2.0 * PI / box_len.z];
+    let mut s = [[0.0_f64; 2]; 3];
+    for p in r {
+        for (d, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+            let (sn, cs) = (k[d] * x).sin_cos();
+            s[d][0] += sn;
+            s[d][1] += cs;
+        }
+    }
+    let at = |d: usize| s[d][0].atan2(s[d][1]) / k[d];
+    Vec3 { x: at(0), y: at(1), z: at(2) }.wrap_box(box_len)
+}
+
+/// The largest cluster. An atom is in a cluster only if it has `n_min` or more neighbors nearer than `r_bond`. Two such
+/// atoms with a distance less than `r_bond` are in the same cluster. The result contains the numbers of the atoms.
+pub fn largest_cluster(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> Vec<usize> {
+    let cells = Cells::new(pos, box_len, r_bond);
+    let n = pos.len();
+    let mut n_near = vec![0usize; n];
+    let mut bonds: Vec<(usize, usize)> = Vec::with_capacity(8 * n);
+    cells.pairs(0, cells.len(), |i, j, _| {
+        n_near[i] += 1;
+        n_near[j] += 1;
+        bonds.push((i, j));
+    });
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (i, j) in bonds {
+        if n_near[i] >= n_min && n_near[j] >= n_min {
+            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+            parent[a.max(b)] = a.min(b);
+        }
+    }
+    let mut size = vec![0usize; n];
+    for i in 0..n {
+        if n_near[i] >= n_min {
+            size[root(&mut parent, i)] += 1;
+        }
+    }
+    let mut best = 0;
+    for i in 1..n {
+        if size[i] > size[best] {
+            best = i;
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        if n_near[i] >= n_min && root(&mut parent, i) == best {
+            out.push(cells.id[i]);
+        }
+    }
+    out
+}
+
+fn root(parent: &mut [usize], i: usize) -> usize {
+    let mut k = i;
+    while parent[k] != k {
+        parent[k] = parent[parent[k]];
+        k = parent[k];
+    }
+    k
+}
+
+/// The largest cavity: its volume and its center. A grid point is empty if no atom is nearer than `r_void`. Two empty points
+/// are in the same cavity if they are adjacent along one axis.
+pub fn largest_cavity(pos: &[Vec3], box_len: Vec3, spacing: f64, r_void: f64) -> (f64, Vec3) {
+    let count = |l: f64| ((l / spacing).ceil() as usize).max(1);
+    let n = [count(box_len.x), count(box_len.y), count(box_len.z)];
+    let h = Vec3 { x: box_len.x / n[0] as f64, y: box_len.y / n[1] as f64, z: box_len.z / n[2] as f64 };
+    let mut full = vec![false; n[0] * n[1] * n[2]];
+    let r2 = r_void * r_void;
+    // The grid points near `x` along one axis, with the square of the distance. For a small box, a point can come two times.
+    let near = |x: f64, h: f64, n: usize| -> Vec<(usize, f64)> {
+        let (lo, hi) = (((x - r_void) / h).ceil() as isize, ((x + r_void) / h).floor() as isize);
+        (lo..=hi).map(|k| (k.rem_euclid(n as isize) as usize, (k as f64 * h - x) * (k as f64 * h - x))).collect()
+    };
+    for p in pos {
+        let q = p.wrap_box(box_len);
+        let (nx, ny, nz) = (near(q.x, h.x, n[0]), near(q.y, h.y, n[1]), near(q.z, h.z, n[2]));
+        for &(ix, dx) in &nx {
+            for &(iy, dy) in &ny {
+                for &(iz, dz) in &nz {
+                    if dx + dy + dz < r2 {
+                        full[(ix * n[1] + iy) * n[2] + iz] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut best: Vec<usize> = Vec::new();
+    for s in 0..full.len() {
+        if full[s] {
+            continue;
+        }
+        full[s] = true;
+        let mut found = vec![s];
+        let mut k = 0;
+        while k < found.len() {
+            let g = found[k];
+            k += 1;
+            let c = [g / (n[1] * n[2]), g / n[2] % n[1], g % n[2]];
+            for d in 0..3 {
+                for step in [1, n[d] - 1] {
+                    let mut o = c;
+                    o[d] = (c[d] + step) % n[d];
+                    let t = (o[0] * n[1] + o[1]) * n[2] + o[2];
+                    if !full[t] {
+                        full[t] = true;
+                        found.push(t);
+                    }
+                }
+            }
+        }
+        if found.len() > best.len() {
+            best = found;
+        }
+    }
+    let point = |g: &usize| Vec3 { x: (g / (n[1] * n[2])) as f64 * h.x, y: (g / n[2] % n[1]) as f64 * h.y, z: (g % n[2]) as f64 * h.z };
+    let center = if best.is_empty() { ZERO } else { circular_mean(best.iter().map(point), box_len) };
+    (best.len() as f64 * h.x * h.y * h.z, center)
+}
+
+/// Divides the contour from `z` to `z + dz` between bins with the width `w`: `f(bin, part of the contour)`.
+#[inline]
+fn split_planar<F: FnMut(usize, f64)>(z: f64, dz: f64, w: f64, n: usize, mut f: F) {
+    let (lo, hi) = if dz < 0.0 { (z + dz, z) } else { (z, z + dz) };
+    let (first, last) = ((lo / w).floor() as isize, (hi / w).floor() as isize);
+    if first == last {
+        f(first.rem_euclid(n as isize) as usize, 1.0);
+        return;
+    }
+    let inv = 1.0 / (hi - lo);
+    for k in first..=last {
+        let a = lo.max(k as f64 * w);
+        let b = hi.min((k + 1) as f64 * w);
+        f(k.rem_euclid(n as isize) as usize, (b - a) * inv);
+    }
+}
+
+/// Divides the contour from `a` to `a + d` between `n` spherical shells with the width `dr` (`Ikeshoji, Hafskjold and
+/// Furuholt 2003`). `fr` is the pair force along the contour. The result `f(shell, p_N V, p_T V)` has the pressure
+/// `p_N` along the radius and the pressure `p_T` across it, multiplied by the volume `V` of the shell.
+///
+/// `l` is the position on the line from the point nearest to the center, and `p` is the distance of this point. Then
+/// `r^2 = l^2 + p^2`. `p_N V` is the integral of `fr l^2 / r^2 dl`, and `p_T V` is that of `fr p^2 / (2 r^2) dl`.
+#[inline]
+fn split_shells<F: FnMut(usize, f64, f64)>(a: Vec3, d: Vec3, fr: f64, dr: f64, n: usize, mut f: F) {
+    let len = d.norm();
+    let u = d * (1.0 / len);
+    let l1 = a.dot(u);
+    let l2 = l1 + len;
+    let p = a.cross(u).norm();
+    let p2 = p * p;
+    // The distance from the center increases along each half of the line.
+    for (s1, s2) in [((-l2).max(0.0), -l1), (l1.max(0.0), l2)] {
+        if s2 <= s1 {
+            continue;
+        }
+        let mut s = s1;
+        let mut k = ((s1 * s1 + p2).sqrt() / dr) as usize;
+        while k < n && s < s2 {
+            let edge = (k + 1) as f64 * dr;
+            let cut2 = edge * edge - p2;
+            let e = if cut2 > 0.0 { cut2.sqrt().clamp(s, s2) } else { s };
+            let angle = (p * (e - s)).atan2(p2 + e * s);
+            f(k, fr * ((e - s) - p * angle), 0.5 * fr * p * angle);
+            s = e;
+            k += 1;
+        }
+    }
+}
+
+/// The sums of one sample, or of the part of one thread.
+struct Sums {
+    // Sums of `r_a F_a` for all pairs.
+    virial: [f64; 3],
+    // For each bin along `Z`: number of atoms, `m (vx^2 + vy^2)`, `m vz^2`, and the sums of the pairs along `X Y` and `Z`.
+    slab: Vec<[f64; 5]>,
+    // For each shell: number of atoms, `m v_t^2`, `m v_r^2`, and the sums of the pairs: `2 p_T` and `p_N`.
+    shells: Vec<[f64; 5]>,
+}
+
+impl Sums {
+    fn new(n_slab: usize, n_shell: usize) -> Sums {
+        Sums { virial: [0.0; 3], slab: vec![[0.0; 5]; n_slab], shells: vec![[0.0; 5]; n_shell] }
+    }
+
+    fn add(&mut self, o: &Sums) {
+        for d in 0..3 {
+            self.virial[d] += o.virial[d];
+        }
+        for (a, b) in self.slab.iter_mut().zip(&o.slab).chain(self.shells.iter_mut().zip(&o.shells)) {
+            for k in 0..5 {
+                a[k] += b[k];
+            }
+        }
+    }
+}
+
+/// The geometry of the profiles of one sample.
+#[derive(Clone, Copy)]
+struct Frame {
+    // The position of the center of the slab goes to `Lz / 2`.
+    shift_z: f64,
+    n_slab: usize,
+    center: Vec3,
+    n_shell: usize,
+    dr: f64,
+}
+
+/// The pair sums of the cells `first..last`.
+fn pair_sums(cells: &Cells, params: &SimParams, fr: &Frame, first: usize, last: usize) -> Sums {
+    let mut s = Sums::new(fr.n_slab, fr.n_shell);
+    let l = cells.box_len;
+    let w = if fr.n_slab > 0 { l.z / fr.n_slab as f64 } else { 1.0 };
+    let r_max = fr.n_shell as f64 * fr.dr;
+    cells.pairs(first, last, |_i, j, d| {
+        let e = lj_pair(d, params);
+        let v = [d.x * e.force.x, d.y * e.force.y, d.z * e.force.z];
+        for k in 0..3 {
+            s.virial[k] += v[k];
+        }
+        if fr.n_slab > 0 {
+            split_planar(cells.r[j].z + fr.shift_z, d.z, w, fr.n_slab, |b, part| {
+                s.slab[b][3] += part * (v[0] + v[1]);
+                s.slab[b][4] += part * v[2];
+            });
+        }
+        if fr.n_shell > 0 {
+            // The contour can go out of the box. Then a different image of the contour can also be in the shells.
+            let a = (cells.r[j] - fr.center).min_image(l);
+            let b = a + d;
+            let force = e.virial / d.norm();
+            let out = |x: f64, half: f64, len: f64| if x > half { -len } else if x < -half { len } else { 0.0 };
+            let o = [out(b.x, 0.5 * l.x, l.x), out(b.y, 0.5 * l.y, l.y), out(b.z, 0.5 * l.z, l.z)];
+            for image in 0..8usize {
+                if (0..3).any(|k| image >> k & 1 == 1 && o[k] == 0.0) {
+                    continue;
+                }
+                let at = |k: usize| if image >> k & 1 == 1 { o[k] } else { 0.0 };
+                let a1 = a + Vec3 { x: at(0), y: at(1), z: at(2) };
+                // The contour is out of all shells if the distance of its center is too large.
+                if (a1 + d * 0.5).norm() - 0.5 * d.norm() < r_max {
+                    split_shells(a1, d, force, fr.dr, fr.n_shell, |k, normal, tangential| {
+                        s.shells[k][3] += 2.0 * tangential;
+                        s.shells[k][4] += normal;
+                    });
+                }
+            }
+        }
+    });
+    s
+}
+
+/// All pair sums and the kinetic sums of one sample, with `n_threads` threads.
+fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threads: usize) -> (Sums, [f64; 3]) {
+    let nt = n_threads.max(1).min(cells.len());
+    let mut total = Sums::new(fr.n_slab, fr.n_shell);
+    if nt == 1 {
+        total = pair_sums(cells, params, fr, 0, cells.len());
+    } else {
+        // More parts than threads, because the vapor has less work. The sum has always the same sequence.
+        let n_parts = (4 * nt).min(cells.len());
+        let bound = |k: usize| k * cells.len() / n_parts;
+        let mut parts: Vec<Option<Sums>> = (0..n_parts).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..nt {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    let mut k = t;
+                    while k < n_parts {
+                        out.push((k, pair_sums(cells, params, fr, bound(k), bound(k + 1))));
+                        k += nt;
+                    }
+                    out
+                }));
+            }
+            for h in handles {
+                for (k, s) in h.join().unwrap() {
+                    parts[k] = Some(s);
+                }
+            }
+        });
+        for p in parts.iter().flatten() {
+            total.add(p);
+        }
+    }
+    let l = cells.box_len;
+    let mut kin = [0.0_f64; 3];
+    for (i, r) in cells.r.iter().enumerate() {
+        let v = vel[cells.id[i]];
+        let mv = [params.mass * v.x * v.x, params.mass * v.y * v.y, params.mass * v.z * v.z];
+        for d in 0..3 {
+            kin[d] += mv[d];
+        }
+        if fr.n_slab > 0 {
+            let z = Vec3 { x: 0.0, y: 0.0, z: r.z + fr.shift_z }.wrap_box(l).z;
+            let b = ((z / l.z * fr.n_slab as f64) as usize).min(fr.n_slab - 1);
+            total.slab[b][0] += 1.0;
+            total.slab[b][1] += mv[0] + mv[1];
+            total.slab[b][2] += mv[2];
+        }
+        if fr.n_shell > 0 {
+            let a = (*r - fr.center).min_image(l);
+            let dist = a.norm();
+            let k = (dist / fr.dr) as usize;
+            if k < fr.n_shell {
+                let v_r = if dist > 0.0 { a.dot(v) / dist } else { v.x };
+                let m_r = params.mass * v_r * v_r;
+                total.shells[k][0] += 1.0;
+                total.shells[k][1] += mv[0] + mv[1] + mv[2] - m_r;
+                total.shells[k][2] += m_r;
+            }
+        }
+    }
+    (total, kin)
+}
+
+/// The volume of the shell `k`.
+fn shell_volume(k: usize, dr: f64) -> f64 {
+    let (a, b) = (k as f64 * dr, (k + 1) as f64 * dr);
+    4.0 / 3.0 * PI * (b - a) * (a * a + a * b + b * b)
+}
+
+/// The means of blocks of samples with many values.
+#[derive(Clone, Debug)]
+struct Blocks {
+    sum: Vec<f64>,
+    n_sum: usize,
+    per_block: usize,
+    done: Vec<Vec<f64>>,
+}
+
+impl Blocks {
+    fn new(n: usize) -> Blocks {
+        Blocks { sum: vec![0.0; n], n_sum: 0, per_block: 1, done: Vec::new() }
+    }
+
+    fn add(&mut self, x: &[f64]) {
+        for (s, v) in self.sum.iter_mut().zip(x) {
+            *s += v;
+        }
+        self.n_sum += 1;
+        if self.n_sum < self.per_block {
+            return;
+        }
+        let w = 1.0 / self.per_block as f64;
+        self.done.push(self.sum.iter().map(|s| s * w).collect());
+        self.sum.iter_mut().for_each(|s| *s = 0.0);
+        self.n_sum = 0;
+        if self.done.len() == MAX_BLOCKS {
+            let half: Vec<Vec<f64>> =
+                self.done.chunks_exact(2).map(|p| p[0].iter().zip(&p[1]).map(|(a, b)| 0.5 * (a + b)).collect()).collect();
+            self.done = half;
+            self.per_block *= 2;
+        }
+    }
+
+    fn n_samples(&self) -> usize {
+        self.done.len() * self.per_block + self.n_sum
+    }
+
+    /// The mean of all samples, also of the samples in the last block that is not full.
+    fn mean(&self) -> Vec<f64> {
+        let n = self.n_samples().max(1) as f64;
+        let mut m = self.sum.clone();
+        for b in &self.done {
+            for (s, v) in m.iter_mut().zip(b) {
+                *s += v * self.per_block as f64;
+            }
+        }
+        m.iter_mut().for_each(|s| *s /= n);
+        m
+    }
+
+    /// The values `f(mean)`, with the standard errors from the full blocks (`jackknife`).
+    fn derived<F: Fn(&[f64]) -> Vec<f64>>(&self, f: F) -> Vec<(f64, f64)> {
+        let all = f(&self.mean());
+        let n = self.done.len();
+        if n < 2 {
+            return all.into_iter().map(|v| (v, f64::NAN)).collect();
+        }
+        let mut total = vec![0.0_f64; self.sum.len()];
+        for b in &self.done {
+            for (s, v) in total.iter_mut().zip(b) {
+                *s += v;
+            }
+        }
+        let parts: Vec<Vec<f64>> = self
+            .done
+            .iter()
+            .map(|b| f(&total.iter().zip(b).map(|(s, v)| (s - v) / (n - 1) as f64).collect::<Vec<f64>>()))
+            .collect();
+        all.iter()
+            .enumerate()
+            .map(|(k, v)| {
+                let m = parts.iter().map(|p| p[k]).sum::<f64>() / n as f64;
+                let s2 = parts.iter().map(|p| (p[k] - m) * (p[k] - m)).sum::<f64>();
+                (*v, (s2 * (n - 1) as f64 / n as f64).sqrt())
+            })
+            .collect()
+    }
+}
+
+/// The liquid film in one density profile along `Z`: half its thickness, and the densities of the liquid and the vapor.
+/// `count` is the number of atoms in each bin with the volume `vol`. The film is at the center of the profile.
+fn film(count: &[f64], width: f64, vol: f64) -> (f64, f64, f64) {
+    let n = count.len();
+    let half = 0.5 * n as f64 * width;
+    let total: f64 = count.iter().sum::<f64>() / vol * width;
+    let mean = |lo: f64, hi: f64| {
+        let (mut s, mut m) = (0.0_f64, 0.0_f64);
+        for (k, c) in count.iter().enumerate() {
+            let z = ((k as f64 + 0.5) * width - half).abs();
+            if z >= lo && z <= hi {
+                s += c / vol;
+                m += 1.0;
+            }
+        }
+        if m > 0.0 { s / m } else { 0.0 }
+    };
+    let mut h = 0.25 * half;
+    let (mut liquid, mut vapor) = (0.0_f64, 0.0_f64);
+    for _ in 0..8 {
+        liquid = mean(0.0, (0.5 * h).max(width));
+        vapor = mean(h + 0.5 * (half - h), half);
+        if !(liquid > vapor) {
+            break;
+        }
+        h = (0.5 * (total - 2.0 * half * vapor) / (liquid - vapor)).clamp(width, half - width);
+    }
+    (h, liquid, vapor)
+}
+
+/// `|h(q)|^2` of the heights `h[ix * ny + iy]`, with `h(q) = sum h exp(-i q r) / (nx ny)`.
+fn power_2d(h: &[f64], nx: usize, ny: usize) -> Vec<f64> {
+    let mut rows = vec![(0.0_f64, 0.0_f64); nx * ny];
+    for ix in 0..nx {
+        for my in 0..ny {
+            for iy in 0..ny {
+                let (s, c) = (-2.0 * PI * ((my * iy) % ny) as f64 / ny as f64).sin_cos();
+                rows[ix * ny + my].0 += h[ix * ny + iy] * c;
+                rows[ix * ny + my].1 += h[ix * ny + iy] * s;
+            }
+        }
+    }
+    let w = 1.0 / (nx * ny) as f64;
+    let mut out = vec![0.0_f64; nx * ny];
+    for mx in 0..nx {
+        for my in 0..ny {
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for ix in 0..nx {
+                let (s, c) = (-2.0 * PI * ((mx * ix) % nx) as f64 / nx as f64).sin_cos();
+                let (a, b) = rows[ix * ny + my];
+                re += a * c - b * s;
+                im += a * s + b * c;
+            }
+            out[mx * ny + my] = (re * re + im * im) * w * w;
+        }
+    }
+    out
+}
+
+/// The analysis during a simulation: it collects the samples and calculates the results.
+pub struct Analysis {
+    cfg: AnalysisConfig,
+    params: SimParams,
+    n_atoms: usize,
+    threads: usize,
+    n_slab: usize,
+    n_shell: usize,
+    tensor: Blocks,
+    slab: Blocks,
+    waves: Blocks,
+    shells: Blocks,
+    order: Blocks,
+    // The rows of `--lambda-trace`.
+    trace: Vec<(usize, f64)>,
+    stopped: bool,
+}
+
+impl Analysis {
+    pub fn new(cfg: &AnalysisConfig, sys: &System, threads: usize) -> Result<Analysis, String> {
+        cfg.check()?;
+        if sys.topology().is_some() || sys.charges().iter().any(|q| *q != 0.0) {
+            return Err("the analysis options are only for Lennard-Jones atoms without charges".to_string());
+        }
+        let params = *sys.params();
+        let l = params.box_len;
+        if cfg.r_bond > 0.5 * l.smallest() || cfg.r_void > 0.5 * l.smallest() {
+            return Err("--r-bond and --r-void must be less than half the box".to_string());
+        }
+        let n_slab = if cfg.slab { ((l.z / cfg.dz).round() as usize).clamp(4, 100_000) } else { 0 };
+        let n_shell = if cfg.sphere.is_some() { (0.5 * l.smallest() / cfg.dr * (1.0 + 1.0e-12)).floor() as usize } else { 0 };
+        if cfg.sphere.is_some() && n_shell < 2 {
+            return Err("--dr is too large for the box".to_string());
+        }
+        let n_waves = cfg.cw_grid.map_or(0, |g| g[0] * g[1] + 3);
+        Ok(Analysis {
+            cfg: cfg.clone(),
+            params,
+            n_atoms: sys.len(),
+            threads,
+            n_slab,
+            n_shell,
+            tensor: Blocks::new(6),
+            slab: Blocks::new(5 * n_slab),
+            waves: Blocks::new(n_waves),
+            shells: Blocks::new(5 * n_shell + 4),
+            order: Blocks::new(5),
+            trace: Vec::new(),
+            stopped: false,
+        })
+    }
+
+    /// The diagonal of the pressure tensor: `(sum m v_a^2 + sum r_a F_a) / V`.
+    pub fn pressure_tensor(&self, pos: &[Vec3], vel: &[Vec3]) -> [f64; 3] {
+        let (s, kin) = self.sums(pos, vel, 0, 0, ZERO, 0.0);
+        let w = 1.0 / self.params.volume();
+        [0, 1, 2].map(|d| (kin[d] + s.virial[d]) * w)
+    }
+
+    fn sums(&self, pos: &[Vec3], vel: &[Vec3], n_slab: usize, n_shell: usize, center: Vec3, shift_z: f64) -> (Sums, [f64; 3]) {
+        let cells = Cells::new(pos, self.params.box_len, self.params.cutoff);
+        let fr = Frame { shift_z, n_slab, center, n_shell, dr: self.cfg.dr };
+        all_sums(&cells, vel, &self.params, &fr, self.threads)
+    }
+
+    /// Adds one sample. The result is `true` if the simulation must stop, because `lambda` is out of its limits.
+    pub fn sample(&mut self, step: usize, pos: &[Vec3], vel: &[Vec3]) -> bool {
+        let l = self.params.box_len;
+        let cfg = &self.cfg;
+        let needs_cluster = cfg.order == Some(OrderParam::Stillinger) || (cfg.sphere == Some(Sphere::Droplet) && !cfg.center_box);
+        let cluster = if needs_cluster { largest_cluster(pos, l, cfg.r_bond, cfg.n_min) } else { Vec::new() };
+        let cavity =
+            if cfg.order == Some(OrderParam::Cavity) { Some(largest_cavity(pos, l, cfg.grid_spacing, cfg.r_void)) } else { None };
+        let center = match cfg.sphere {
+            _ if cfg.center_box => l * 0.5,
+            Some(Sphere::Droplet) if !cluster.is_empty() => circular_mean(cluster.iter().map(|&i| pos[i]), l),
+            Some(Sphere::Bubble) => {
+                // The atoms are around the bubble. Thus the center of all atoms is half a box from its center.
+                (circular_mean(pos.iter().copied(), l) + l * 0.5).wrap_box(l)
+            }
+            Some(_) => circular_mean(pos.iter().copied(), l),
+            None => ZERO,
+        };
+        let shift_z = if self.n_slab > 0 && !cfg.center_box { 0.5 * l.z - circular_mean(pos.iter().copied(), l).z } else { 0.0 };
+        if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 {
+            let (s, kin) = self.sums(pos, vel, self.n_slab, self.n_shell, center, shift_z);
+            self.tensor.add(&[kin[0], kin[1], kin[2], s.virial[0], s.virial[1], s.virial[2]]);
+            if self.n_slab > 0 {
+                self.slab.add(s.slab.as_flattened());
+                if self.cfg.cw_grid.is_some() {
+                    let row = self.waves_sample(&s, pos, shift_z);
+                    self.waves.add(&row);
+                }
+            }
+            if self.n_shell > 0 {
+                let mut row = s.shells.as_flattened().to_vec();
+                // The distance between the center and the center of the largest cavity examines the center of a bubble.
+                let off = cavity.map_or(0.0, |(_, c)| (c - center).min_image(l).norm());
+                row.extend_from_slice(&[center.x, center.y, center.z, off]);
+                self.shells.add(&row);
+            }
+        }
+        let Some(kind) = self.cfg.order else { return false };
+        let (lambda, c) = match (kind, cavity) {
+            (OrderParam::Cavity, Some((v, c))) => (v, c),
+            _ => (cluster.len() as f64, if cluster.is_empty() { ZERO } else { circular_mean(cluster.iter().map(|&i| pos[i]), l) }),
+        };
+        self.order.add(&[lambda, lambda * lambda, c.x, c.y, c.z]);
+        self.trace.push((step, lambda));
+        if let Some([lo, hi]) = self.cfg.stop_lambda {
+            self.stopped = !(lambda > lo && lambda < hi);
+        }
+        self.stopped
+    }
+
+    /// The heights of the two surfaces in each column, and their spectrum. The height is that of the `Gibbs` surface. A sharp
+    /// surface at this position gives the same number of atoms between `h - w` and `h + w` as the column has.
+    fn waves_sample(&self, s: &Sums, pos: &[Vec3], shift_z: f64) -> Vec<f64> {
+        let l = self.params.box_len;
+        let [nx, ny] = self.cfg.cw_grid.unwrap_or([1, 1]);
+        let width = l.z / self.n_slab as f64;
+        let count: Vec<f64> = s.slab.iter().map(|b| b[0]).collect();
+        let (h, liquid, vapor) = film(&count, width, l.x * l.y * width);
+        let mut out = vec![0.0_f64; nx * ny + 3];
+        let w = self.cfg.cw_window.min(h).min(0.5 * l.z - h);
+        if liquid > vapor && w > 0.0 {
+            let area = l.x * l.y / (nx * ny) as f64;
+            let mut n_top = vec![0.0_f64; nx * ny];
+            let mut n_low = vec![0.0_f64; nx * ny];
+            for p in pos {
+                let q = Vec3 { x: p.x, y: p.y, z: p.z + shift_z }.wrap_box(l);
+                let z = q.z - 0.5 * l.z;
+                if z.abs() > h - w && z.abs() <= h + w {
+                    let c = ((q.x / l.x * nx as f64) as usize).min(nx - 1) * ny + ((q.y / l.y * ny as f64) as usize).min(ny - 1);
+                    if z > 0.0 { n_top[c] += 1.0 } else { n_low[c] += 1.0 }
+                }
+            }
+            for side in [n_top, n_low] {
+                let height: Vec<f64> = side.iter().map(|n| (n / area - 2.0 * w * vapor) / (liquid - vapor) - w).collect();
+                for (o, v) in out.iter_mut().zip(power_2d(&height, nx, ny)) {
+                    *o += 0.5 * v;
+                }
+            }
+        }
+        out[nx * ny] = h;
+        out[nx * ny + 1] = liquid;
+        out[nx * ny + 2] = vapor;
+        out
+    }
+
+    pub fn n_samples(&self) -> usize {
+        self.tensor.n_samples().max(self.order.n_samples())
+    }
+
+    /// `true` if `lambda` is out of the limits of `--stop-lambda`.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// The rows `step lambda` of all samples.
+    pub fn trace(&self) -> &[(usize, f64)] {
+        &self.trace
+    }
+
+    /// For each bin along `Z`: `z`, density, temperature, `p_N` and `p_T`. The slab is at `Lz / 2`.
+    pub fn slab_profile(&self) -> Vec<[(f64, f64); 5]> {
+        let l = self.params.box_len;
+        let width = l.z / self.n_slab.max(1) as f64;
+        let vol = l.x * l.y * width;
+        let v = self.slab.derived(|m| {
+            m.chunks_exact(5)
+                .flat_map(|b| [b[0] / vol, (b[1] + b[2]) / (3.0 * b[0]), (b[2] + b[4]) / vol, 0.5 * (b[1] + b[3]) / vol])
+                .collect()
+        });
+        v.chunks_exact(4).enumerate().map(|(k, c)| [((k as f64 + 0.5) * width, 0.0), c[0], c[1], c[2], c[3]]).collect()
+    }
+
+    /// `P_xx`, `P_yy`, `P_zz`, their mean, and the tension of two flat surfaces: `Lz / 2 (P_zz - (P_xx + P_yy) / 2)`.
+    pub fn tensor_result(&self) -> Vec<(f64, f64)> {
+        let (vol, lz) = (self.params.volume(), self.params.box_len.z);
+        self.tensor.derived(|m| {
+            let p = [0, 1, 2].map(|d| (m[d] + m[d + 3]) / vol);
+            vec![p[0], p[1], p[2], (p[0] + p[1] + p[2]) / 3.0, 0.5 * lz * (p[2] - 0.5 * (p[0] + p[1]))]
+        })
+    }
+
+    /// For each shell: `r`, density, temperature, `p_N` and `p_T`.
+    pub fn sphere_profile(&self) -> Vec<[(f64, f64); 5]> {
+        let (n, dr) = (self.n_shell, self.cfg.dr);
+        let v = self.shells.derived(|m| {
+            (0..n)
+                .flat_map(|k| {
+                    let (b, vol) = (&m[5 * k..5 * k + 5], shell_volume(k, dr));
+                    [b[0] / vol, (b[1] + b[2]) / (3.0 * b[0]), (b[2] + b[4]) / vol, 0.5 * (b[1] + b[3]) / vol]
+                })
+                .collect()
+        });
+        v.chunks_exact(4).enumerate().map(|(k, c)| [((k as f64 + 0.5) * dr, 0.0), c[0], c[1], c[2], c[3]]).collect()
+    }
+
+    /// `R_e` from the density, `I_-1` and `I_2`, then `R_s` and `gamma_s` from these integrals, and `R_e - R_s`. The last
+    /// values are the densities in the center and far from the center.
+    pub fn sphere_result(&self) -> Vec<(f64, f64)> {
+        let (n, dr) = (self.n_shell, self.cfg.dr);
+        self.shells.derived(|m| {
+            let rho = |k: usize| m[5 * k] / shell_volume(k, dr);
+            let range = |lo: usize, hi: usize| {
+                let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
+                let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + m[5 * k], v + shell_volume(k, dr)));
+                c / v
+            };
+            let (atoms, r_max) = ((0..n).map(|k| m[5 * k]).sum::<f64>(), n as f64 * dr);
+            // The density in the center uses the shells up to half the radius. The density far from the center uses the outer
+            // half of the other shells.
+            let mut r_e = 0.5 * r_max;
+            let (mut inner, mut outer) = (rho(0), rho(n - 1));
+            for _ in 0..20 {
+                inner = range(0, (0.5 * r_e / dr).ceil() as usize);
+                outer = range((0.5 * (r_e + r_max) / dr) as usize, n);
+                let r3 = (atoms - outer * 4.0 / 3.0 * PI * r_max * r_max * r_max) / ((inner - outer) * 4.0 / 3.0 * PI);
+                r_e = r3.cbrt().clamp(dr, r_max - dr);
+            }
+            let (mut i_m1, mut i_2) = (0.0_f64, 0.0_f64);
+            for k in 0..n {
+                let b = &m[5 * k..5 * k + 5];
+                let diff = (b[2] + b[4]) - 0.5 * (b[1] + b[3]);
+                let ln = if k == 0 { 2.0 } else { ((k + 1) as f64 / k as f64).ln() };
+                i_m1 += diff / shell_volume(k, dr) * ln;
+                i_2 += diff / (4.0 * PI);
+            }
+            let (r_s, g_s) = ((i_2 / i_m1).cbrt(), (i_2 * i_m1 * i_m1).cbrt());
+            // `dp_N/dr = 2 (p_T - p_N) / r` gives `I_-1 = (p_N(center) - p_N(outer)) / 2`. This has a much smaller error,
+            // because the small shells near the center have only a small number of pairs.
+            let p_n = |lo: usize, hi: usize| {
+                let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
+                let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + m[5 * k + 2] + m[5 * k + 4], v + shell_volume(k, dr)));
+                c / v
+            };
+            let dp = p_n(0, (0.5 * r_e / dr).ceil() as usize) - p_n((0.5 * (r_e + r_max) / dr) as usize, n);
+            let (r_b, g_b) = ((2.0 * i_2 / dp).cbrt(), (0.25 * i_2 * dp * dp).cbrt());
+            vec![r_e, i_m1, i_2, r_s, g_s, r_e - r_s, inner, outer, dp, r_b, g_b, r_e - r_b]
+        })
+    }
+
+    /// The spectrum of the waves on the surfaces: `q`, `|h(q)|^2` and `T / (A q^2 |h(q)|^2)`, with the number of modes.
+    pub fn waves_result(&self) -> Vec<(f64, (f64, f64), (f64, f64), usize)> {
+        let Some([nx, ny]) = self.cfg.cw_grid else { return Vec::new() };
+        let l = self.params.box_len;
+        let unit = 2.0 * PI / l.x.max(l.y);
+        // The shell of modes for each `|q|`, up to the shortest wave that the grid can show.
+        let mut bin: Vec<(usize, Vec<usize>, f64)> = Vec::new();
+        let signed = |m: usize, n: usize| if 2 * m > n { m as f64 - n as f64 } else { m as f64 };
+        let q_max = PI * (nx as f64 / l.x).min(ny as f64 / l.y);
+        for mx in 0..nx {
+            for my in 0..ny {
+                let q = 2.0 * PI * ((signed(mx, nx) / l.x).powi(2) + (signed(my, ny) / l.y).powi(2)).sqrt();
+                if q == 0.0 || q > q_max * (1.0 + 1.0e-9) {
+                    continue;
+                }
+                let b = (q / unit).round() as usize;
+                match bin.iter_mut().find(|e| e.0 == b) {
+                    Some(e) => {
+                        e.1.push(mx * ny + my);
+                        e.2 += q;
+                    }
+                    None => bin.push((b, vec![mx * ny + my], q)),
+                }
+            }
+        }
+        bin.sort_by_key(|e| e.0);
+        let temp = {
+            let t = self.tensor.mean();
+            (t[0] + t[1] + t[2]) / (3.0 * self.n_atoms as f64)
+        };
+        let q2_of = |g: usize| {
+            let (a, b) = (signed(g / ny, nx) / l.x, signed(g % ny, ny) / l.y);
+            4.0 * PI * PI * (a * a + b * b)
+        };
+        let v = self.waves.derived(|m| {
+            bin.iter()
+                .flat_map(|(_, modes, _)| {
+                    let c = 1.0 / modes.len() as f64;
+                    let s = modes.iter().map(|&g| m[g]).sum::<f64>() * c;
+                    let e = modes.iter().map(|&g| m[g] * q2_of(g)).sum::<f64>() * c;
+                    [s, temp / (l.x * l.y * e)]
+                })
+                .collect()
+        });
+        bin.iter().zip(v.chunks_exact(2)).map(|(b, c)| (b.2 / b.1.len() as f64, c[0], c[1], b.1.len())).collect()
+    }
+
+    /// All results as `JSON`. `seconds` is the time of the analysis.
+    pub fn json(&self, seconds: f64) -> String {
+        let l = self.params.box_len;
+        let num = |x: f64| if x.is_finite() { format!("{x:.10e}") } else { "null".to_string() };
+        let pair = |v: &(f64, f64)| format!("[{}, {}]", num(v.0), num(v.1));
+        let table = |rows: &[[(f64, f64); 5]], names: [&str; 5]| {
+            let col = |k: usize, err: bool| rows.iter().map(|r| num(if err { r[k].1 } else { r[k].0 })).collect::<Vec<_>>().join(", ");
+            let mut parts = vec![format!("    \"{}\": [{}]", names[0], col(0, false))];
+            for k in 1..5 {
+                parts.push(format!("    \"{}\": [{}]", names[k], col(k, false)));
+                parts.push(format!("    \"{}_se\": [{}]", names[k], col(k, true)));
+            }
+            parts.join(",\n")
+        };
+        let mut out = vec![
+            format!("  \"atoms\": {}", self.n_atoms),
+            format!("  \"box\": [{}, {}, {}]", l.x, l.y, l.z),
+            format!("  \"samples\": {}", self.n_samples()),
+            format!("  \"sample_every\": {}", self.cfg.sample_every),
+            format!("  \"seconds\": {}", num(seconds)),
+        ];
+        if self.tensor.n_samples() > 0 {
+            let t = self.tensor_result();
+            let names = ["Pxx", "Pyy", "Pzz", "P", "gamma_flat"];
+            let body: Vec<String> = names.iter().zip(&t).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
+            out.push(format!("  \"pressure_tensor\": {{\n{}\n  }}", body.join(",\n")));
+        }
+        if self.n_slab > 0 && self.slab.n_samples() > 0 {
+            let rows = self.slab_profile();
+            let width = l.z / self.n_slab as f64;
+            let vol = l.x * l.y * width;
+            let g = self.slab.derived(|m| {
+                vec![0.5 * m.chunks_exact(5).map(|b| (b[2] + b[4]) - 0.5 * (b[1] + b[3])).sum::<f64>() / vol * width]
+            });
+            out.push(format!("  \"slab\": {{\n    \"gamma\": {},\n{}\n  }}", pair(&g[0]), table(&rows, ["z", "density", "temperature", "pN", "pT"])));
+        }
+        if let (Some([nx, ny]), true) = (self.cfg.cw_grid, self.waves.n_samples() > 0) {
+            let f = self.waves.derived(|m| m[nx * ny..].to_vec());
+            let rows: Vec<String> = self
+                .waves_result()
+                .iter()
+                .map(|(q, h, g, n)| format!("      {{\"q\": {}, \"h2\": {}, \"gamma\": {}, \"modes\": {n}}}", num(*q), pair(h), pair(g)))
+                .collect();
+            out.push(format!(
+                "  \"capillary_waves\": {{\n    \"half_thickness\": {},\n    \"rho_liquid\": {},\n    \"rho_vapor\": {},\n    \"spectrum\": [\n{}\n    ]\n  }}",
+                pair(&f[0]), pair(&f[1]), pair(&f[2]), rows.join(",\n"),
+            ));
+        }
+        if self.n_shell > 0 && self.shells.n_samples() > 0 {
+            let s = self.sphere_result();
+            let names = ["R_e", "I_m1", "I_2", "R_s", "gamma_s", "tolman", "rho_inner", "rho_outer", "delta_p", "R_s_dp", "gamma_s_dp", "tolman_dp"];
+            let body: Vec<String> = names.iter().zip(&s).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
+            let off = self.shells.mean()[5 * self.n_shell + 3];
+            out.push(format!(
+                "  \"sphere\": {{\n    \"kind\": \"{}\",\n{},\n    \"cavity_distance\": {},\n{}\n  }}",
+                if self.cfg.sphere == Some(Sphere::Bubble) { "bubble" } else { "droplet" },
+                body.join(",\n"),
+                if self.cfg.order == Some(OrderParam::Cavity) { num(off) } else { "null".to_string() },
+                table(&self.sphere_profile(), ["r", "density", "temperature", "pN", "pT"]),
+            ));
+        }
+        if self.order.n_samples() > 0 {
+            let o = self.order.derived(|m| vec![m[0], (m[1] - m[0] * m[0]).max(0.0)]);
+            let last = self.trace.last().map_or(f64::NAN, |t| t.1);
+            out.push(format!(
+                "  \"order_parameter\": {{\n    \"kind\": \"{}\",\n    \"mean\": {},\n    \"variance\": {},\n    \"last\": {},\n    \"stopped\": {}\n  }}",
+                if self.cfg.order == Some(OrderParam::Cavity) { "cavity" } else { "stillinger" },
+                pair(&o[0]), pair(&o[1]), num(last), self.stopped,
+            ));
+        }
+        format!("{{\n{}\n}}\n", out.join(",\n"))
+    }
+}
+
+/// `next_stop` gives the step where the loop must stop next: the subsequent multiple of one of the numbers in `every`, or
+/// the last step. A zero in `every` has no effect.
+pub fn next_stop(done: usize, last: usize, every: &[usize]) -> usize {
+    let mut next = last;
+    for &n in every {
+        if n > 0 {
+            next = next.min((done / n + 1) * n);
+        }
+    }
+    next
+}
+
+/// `Recorder` connects the time loop of `md_sim` and `md_gpu` with the analysis. It gives the contents of the files, and
+/// `md_sim` and `md_gpu` write them.
+pub struct Recorder {
+    cfg: AnalysisConfig,
+    analysis: Option<Analysis>,
+    seconds: f64,
+}
+
+impl Recorder {
+    /// `print_every` is the interval of `--traj` if there is no `--traj-every`.
+    pub fn new(cfg: &AnalysisConfig, sys: &System, threads: usize, print_every: usize) -> Result<Recorder, String> {
+        cfg.check()?;
+        let mut cfg = cfg.clone();
+        if cfg.traj.is_none() {
+            cfg.traj_every = 0;
+        } else if cfg.traj_every == 0 {
+            cfg.traj_every = print_every;
+        }
+        let analysis = if cfg.active() || cfg.tensor { Some(Analysis::new(&cfg, sys, threads.clamp(1, 16))?) } else { None };
+        Ok(Recorder { cfg, analysis, seconds: 0.0 })
+    }
+
+    /// The intervals of the samples and of the trajectory, for `next_stop`.
+    pub fn intervals(&self) -> [usize; 2] {
+        [if self.cfg.active() { self.cfg.sample_every } else { 0 }, self.cfg.traj_every]
+    }
+
+    /// The path of the trajectory.
+    pub fn traj(&self) -> Option<&str> {
+        self.cfg.traj.as_deref()
+    }
+
+    /// Is there work after the step `done`: a sample, or a frame of the trajectory?
+    pub fn due(&self, done: usize) -> [bool; 2] {
+        let [sample, traj] = self.intervals().map(|n| n > 0 && done % n == 0);
+        [sample, traj && done > 0]
+    }
+
+    /// Adds a sample. The result is `true` if the simulation must stop.
+    pub fn sample(&mut self, done: usize, pos: &[Vec3], vel: &[Vec3]) -> bool {
+        match &mut self.analysis {
+            Some(a) => a.sample(done, pos, vel),
+            None => false,
+        }
+    }
+
+    /// One frame of the trajectory: `x y z` of each atom as `f32` values, or `x y z vx vy vz` as `f64` values.
+    pub fn frame(&self, pos: &[Vec3], vel: &[Vec3]) -> Vec<u8> {
+        if self.cfg.traj_f64 {
+            pos.iter().zip(vel).flat_map(|(r, v)| [r.x, r.y, r.z, v.x, v.y, v.z]).flat_map(f64::to_le_bytes).collect()
+        } else {
+            pos.iter().flat_map(|r| [r.x as f32, r.y as f32, r.z as f32]).flat_map(f32::to_le_bytes).collect()
+        }
+    }
+
+    /// Adds the time that `md_sim` or `md_gpu` measured for the samples.
+    pub fn add_seconds(&mut self, seconds: f64) {
+        self.seconds += seconds;
+    }
+
+    /// `P_xx`, `P_yy` and `P_zz` for a log row, with `--pressure-tensor`.
+    pub fn log_tensor(&self, pos: &[Vec3], vel: &[Vec3]) -> Option<[f64; 3]> {
+        match &self.analysis {
+            Some(a) if self.cfg.tensor => Some(a.pressure_tensor(pos, vel)),
+            _ => None,
+        }
+    }
+
+    /// A summary for the log, and the files of the analysis: `(path, contents)`.
+    pub fn finish(&self) -> (String, Vec<(String, String)>) {
+        let mut files = Vec::new();
+        let Some(a) = &self.analysis else { return (String::new(), files) };
+        if a.n_samples() == 0 {
+            return (String::new(), files);
+        }
+        if let Some(path) = &self.cfg.out {
+            files.push((path.clone(), a.json(self.seconds)));
+        }
+        if let Some(path) = &self.cfg.lambda_trace {
+            files.push((path.clone(), a.trace().iter().map(|(s, l)| format!("{s} {l}\n")).collect()));
+        }
+        let mean = 1.0e6 * self.seconds / a.n_samples() as f64;
+        let mut out = format!("# Analysis: {} samples, {:.6} s, {mean:.1} us per sample", a.n_samples(), self.seconds);
+        if let Some((step, lambda)) = a.trace().last() {
+            out.push_str(&format!(", lambda={lambda} at step {step}{}", if a.stopped() { " (out of the limits)" } else { "" }));
+        }
+        out.push('\n');
+        (out, files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Lennard-Jones/spline system after some steps: 864 atoms, in a box that is `f` times larger.
+    #[partial]
+    fn liquid(f: Vec3) -> System {
+        let start = System::fcc_lattice(6, 0.7, 2.0, 0.004, 5).ok().unwrap();
+        let p = *start.params();
+        let params = SimParams::lj_spline(0.004, p.box_len, 1.0, 1.0, 1.0).ok().unwrap();
+        assert!(start.velocities().len() == start.positions().len());
+        let mut sys = System::from_state(start.positions().to_vec(), start.velocities().to_vec(), params);
+        for _ in 0..150 {
+            sys.step_velocity_verlet();
+        }
+        let l = sys.params().box_len;
+        let new = Vec3::new(l.x * f.x, l.y * f.y, l.z * f.z);
+        sys.enlarge_box(new, 1, sys.len()).ok().unwrap();
+        sys.compute_forces();
+        sys
+    }
+
+    #[partial]
+    fn config(slab: bool, sphere: Option<Sphere>) -> AnalysisConfig {
+        let mut cfg = AnalysisConfig::new();
+        cfg.sample_every = 1;
+        cfg.tensor = true;
+        cfg.slab = slab;
+        cfg.sphere = sphere;
+        cfg
+    }
+
+    #[partial]
+    fn near(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol * a.abs().max(b.abs()).max(1.0)
+    }
+
+    /// The trace of the tensor is the pressure from the virial of the engine. The result is the same for each number of threads.
+    #[test]
+    #[partial]
+    fn tensor_agrees_with_the_virial() {
+        for f in [Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 3.0), Vec3::new(2.5, 1.1, 1.0)] {
+            let mut sys = liquid(f);
+            let (_, vir) = sys.compute_forces();
+            let want = (2.0 * sys.kinetic_energy() + vir) / (3.0 * sys.params().volume());
+            for threads in [1, 3] {
+                let a = Analysis::new(&config(false, None), &sys, threads).ok().unwrap();
+                let p = a.pressure_tensor(sys.positions(), sys.velocities());
+                assert!(near((p[0] + p[1] + p[2]) / 3.0, want, 1.0e-12), "{p:?} {want}");
+            }
+        }
+    }
+
+    /// The virial along each axis is `-dU / d ln L` of that axis, in a slab with three different sides.
+    #[test]
+    #[partial]
+    fn tensor_agrees_with_finite_differences() {
+        let sys = liquid(Vec3::new(1.0, 1.07, 3.0));
+        let l = sys.params().box_len;
+        let a = Analysis::new(&config(false, None), &sys, 1).ok().unwrap();
+        let (s, _) = a.sums(sys.positions(), sys.velocities(), 0, 0, ZERO, 0.0);
+        let energy = |e: Vec3| {
+            let g = Vec3::new(e.x.exp(), e.y.exp(), e.z.exp());
+            let params = SimParams::lj_spline(0.004, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), 1.0, 1.0, 1.0).ok().unwrap();
+            let pos: Vec<Vec3> = sys.positions().iter().map(|r| Vec3::new(r.x * g.x, r.y * g.y, r.z * g.z)).collect();
+            let vel = vec![ZERO; pos.len()];
+            let mut t = System::from_state(pos, vel, params);
+            t.compute_forces().0
+        };
+        for d in 0..3 {
+            let at = |h: f64| energy(Vec3::new(if d == 0 { h } else { 0.0 }, if d == 1 { h } else { 0.0 }, if d == 2 { h } else { 0.0 }));
+            // `u''` has a step at `r_s` and `r_c`. Thus the error decreases only as `h^2`.
+            let h = 1.0e-5;
+            let slope = (8.0 * (at(h) - at(-h)) - (at(2.0 * h) - at(-2.0 * h))) / (12.0 * h);
+            let rel = (slope + s.virial[d]).abs() / s.virial[d].abs();
+            assert!(rel < 1.0e-10, "axis {d}: {rel:e}, {} {slope}", s.virial[d]);
+        }
+    }
+
+    /// The mean of the profiles along `Z` is the pressure tensor of the box, for each bin width and each position of the slab.
+    #[test]
+    #[partial]
+    fn planar_profiles_have_the_correct_sum() {
+        let sys = liquid(Vec3::new(1.0, 1.0, 3.0));
+        for (dz, move_z) in [(0.05, 0.0), (0.37, 11.3), (4.0, 25.0)] {
+            let mut cfg = config(true, None);
+            cfg.dz = dz;
+            let mut a = Analysis::new(&cfg, &sys, 2).ok().unwrap();
+            let pos: Vec<Vec3> = sys.positions().iter().map(|r| *r + Vec3::new(0.0, 0.0, move_z)).collect();
+            a.sample(0, &pos, sys.velocities());
+            let p = a.pressure_tensor(&pos, sys.velocities());
+            let rows = a.slab_profile();
+            let n = rows.len() as f64;
+            let (pn, pt) = (rows.iter().map(|r| r[3].0).sum::<f64>() / n, rows.iter().map(|r| r[4].0).sum::<f64>() / n);
+            assert!(near(pn, p[2], 1.0e-12) && near(pt, 0.5 * (p[0] + p[1]), 1.0e-12), "dz {dz}: {pn} {pt} {p:?}");
+            // The center of the profile is the center of the liquid film.
+            let (m, z) = rows.iter().fold((0.0_f64, 0.0_f64), |(m, z), r| (m + r[1].0, z + r[1].0 * r[0].0));
+            assert!((z / m - 0.5 * sys.params().box_len.z).abs() < 0.2 * dz + 0.05);
+        }
+    }
+
+    /// For atoms in all shells, the sum of the shells is the trace of the pressure tensor.
+    #[test]
+    #[partial]
+    fn spherical_profiles_have_the_correct_sum() {
+        let sys = liquid(Vec3::new(2.4, 2.4, 2.4));
+        let l = sys.params().box_len;
+        for (dr, s) in [(0.07, ZERO), (0.5, Vec3::new(9.0, -4.0, 13.0))] {
+            let mut cfg = config(false, Some(Sphere::Droplet));
+            cfg.dr = dr;
+            let mut a = Analysis::new(&cfg, &sys, 2).ok().unwrap();
+            let pos: Vec<Vec3> = sys.positions().iter().map(|r| *r + s).collect();
+            a.sample(0, &pos, sys.velocities());
+            let p = a.pressure_tensor(&pos, sys.velocities());
+            let sum: f64 = a.sphere_profile().iter().enumerate().map(|(k, r)| shell_volume(k, dr) * (r[3].0 + 2.0 * r[4].0) / 3.0).sum();
+            let want = (p[0] + p[1] + p[2]) / 3.0;
+            assert!(near(sum / (l.x * l.y * l.z), want, 1.0e-12), "dr {dr}: {sum} {want}");
+        }
+    }
+
+    /// The parts of one contour agree with a numerical integral, also for a contour through the center.
+    #[test]
+    #[partial]
+    fn shell_parts_agree_with_a_numerical_integral() {
+        let mut rng = crate::rng::Rng::new(21);
+        for case in 0..60 {
+            let mut u = || 2.0 * rng.next_unit_open_zero() - 1.0;
+            let mut a = Vec3::new(3.0 * u(), 3.0 * u(), 3.0 * u());
+            let mut d = Vec3::new(2.0 * u(), 2.0 * u(), 2.0 * u());
+            match case % 4 {
+                1 => d = a * -1.7,
+                2 => a = ZERO,
+                3 => a = d * 0.4,
+                _ => {}
+            }
+            let (dr, n) = (0.31, 7);
+            let mut got = vec![[0.0_f64; 2]; n];
+            split_shells(a, d, 1.0, dr, n, |k, x, y| {
+                got[k][0] += x;
+                got[k][1] += y;
+            });
+            let (m, len) = (200_000, d.norm());
+            let e = d * (1.0 / len);
+            let mut want = vec![[0.0_f64; 2]; n];
+            for i in 0..m {
+                let r = a + d * ((i as f64 + 0.5) / m as f64);
+                let k = (r.norm() / dr) as usize;
+                if k < n {
+                    let c = r.dot(e) / r.norm();
+                    want[k][0] += c * c * len / m as f64;
+                    want[k][1] += 0.5 * (1.0 - c * c) * len / m as f64;
+                }
+            }
+            for k in 0..n {
+                for j in 0..2 {
+                    assert!((got[k][j] - want[k][j]).abs() < 2.0 * len / m as f64, "case {case}, shell {k}: {:?} {:?}", got[k], want[k]);
+                }
+            }
+        }
+    }
+
+    /// Without a surface, all profiles have the pressure of the full box.
+    #[test]
+    #[partial]
+    fn homogeneous_liquid_has_constant_profiles() {
+        let mut sys = liquid(Vec3::new(1.0, 1.0, 1.0));
+        for kind in [Sphere::Droplet, Sphere::Bubble] {
+            let mut cfg = config(true, Some(kind));
+            cfg.dr = 0.8;
+            cfg.dz = 1.0;
+            // The center must not follow the atoms: a mean position selects the part with the highest density.
+            cfg.center_box = true;
+            let mut a = Analysis::new(&cfg, &sys, 2).ok().unwrap();
+            for step in 0..2000 {
+                sys.step_velocity_verlet();
+                if step % 5 == 0 {
+                    a.sample(step, sys.positions(), sys.velocities());
+                }
+            }
+            let p = a.tensor_result()[3].0;
+            // `delta_p` must agree with the profile of `p_N`: the center minus the outer shells.
+            let (res, shells) = (a.sphere_result(), a.sphere_profile());
+            let (r_e, r_max) = (res[0].0, shells.len() as f64 * 0.8);
+            let mean = |lo: usize, hi: usize| {
+                let w: Vec<(f64, f64)> = (lo..hi).map(|k| (shell_volume(k, 0.8), shells[k][3].0)).collect();
+                w.iter().map(|(v, p)| v * p).sum::<f64>() / w.iter().map(|(v, _)| v).sum::<f64>()
+            };
+            let first = (((0.5 * (r_e + r_max)) / 0.8) as usize).min(shells.len() - 1);
+            let want = mean(0, ((0.5 * r_e / 0.8).ceil() as usize).max(1)) - mean(first, shells.len());
+            assert!((res[8].0 - want).abs() < 1.0e-9, "{:?} {want}", res[8]);
+            for r in a.sphere_profile().iter().skip(1).chain(&a.slab_profile()) {
+                for v in [r[3], r[4]] {
+                    assert!((v.0 - p).abs() < 4.5 * v.1 + 0.002 * p, "{kind:?} at {}: {v:?} {p}", r[0].0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_and_cavity_are_correct() {
+        // Two cubes of atoms across the edge of the box, with 27 and 64 atoms, and three single atoms.
+        let l = Vec3::new(20.0, 22.0, 24.0);
+        let mut pos = Vec::new();
+        for (n, at) in [(3, Vec3::new(5.0, 5.0, 5.0)), (4, Vec3::new(18.5, 20.5, 22.5))] {
+            for i in 0..n * n * n {
+                pos.push((at + Vec3::new((i / (n * n)) as f64, (i / n % n) as f64, (i % n) as f64)).wrap_box(l));
+            }
+        }
+        for x in [10.0, 12.0, 14.0] {
+            pos.push(Vec3::new(x, 12.0, 12.0));
+        }
+        let c = largest_cluster(&pos, l, 1.2, 3);
+        assert!(c.len() == 64 && c.iter().all(|&i| (27..91).contains(&i)));
+        let m = circular_mean(c.iter().map(|&i| pos[i]), l);
+        assert!((m - Vec3::new(20.0, 22.0, 24.0)).min_image(l).norm() < 1.0e-9);
+        // With 4 neighbors, the corners of the cubes are not in the cluster.
+        assert!(largest_cluster(&pos, l, 1.2, 4).len() == 56);
+
+        // A lattice with an empty sphere across the edge of the box.
+        let l = Vec3::new(12.0, 12.0, 12.0);
+        let hole = Vec3::new(0.5, 11.8, 6.0);
+        let mut pos = Vec::new();
+        for i in 0..1728 {
+            let r = Vec3::new((i / 144) as f64, (i / 12 % 12) as f64, (i % 12) as f64);
+            if (r - hole).min_image(l).norm() > 3.5 {
+                pos.push(r);
+            }
+        }
+        let (v, c) = largest_cavity(&pos, l, 0.25, 1.0);
+        let r = (v * 3.0 / (4.0 * PI)).cbrt();
+        // The nearest atoms are at a distance of 3.5 to 4.2 from the center.
+        assert!(r > 2.5 && r < 3.2, "radius {r}");
+        assert!((c - hole).min_image(l).norm() < 0.3, "center {} {} {}", c.x, c.y, c.z);
+    }
+
+    /// The spectrum of one wave is zero, but not for the modes of that wave.
+    #[test]
+    #[partial]
+    fn wave_has_the_correct_spectrum() {
+        let (nx, ny) = (12, 10);
+        let h: Vec<f64> = (0..nx * ny).map(|k| 0.7 * (2.0 * PI * (2 * (k / ny)) as f64 / nx as f64 + 6.0 * PI * (k % ny) as f64 / ny as f64).cos()).collect();
+        let p = power_2d(&h, nx, ny);
+        for (k, v) in p.iter().enumerate() {
+            let want = if k == 2 * ny + 3 || k == 10 * ny + 7 { 0.35 * 0.35 } else { 0.0 };
+            assert!((v - want).abs() < 1.0e-14, "mode {k}: {v}");
+        }
+    }
+}

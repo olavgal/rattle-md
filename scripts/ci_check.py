@@ -946,8 +946,10 @@ def check_modules_docs_and_cli() -> list[str]:
 
     sim_src = open(os.path.join(ROOT, "sim", "src", "main.rt"), encoding="utf-8").read()
     gpu_src = open(os.path.join(ROOT, "gpu", "src", "main.rs"), encoding="utf-8").read()
-    sim_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', sim_src))
-    gpu_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', gpu_src))
+    # `md_sim` and `md_gpu` use the same parser for the flags of the analysis.
+    ana_src = open(os.path.join(ROOT, "md", "src", "analysis.rt"), encoding="utf-8").read()
+    sim_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', sim_src + ana_src))
+    gpu_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', gpu_src + ana_src))
     for line in readme.splitlines():
         s = line.strip()
         if s.startswith("md_sim "):

@@ -18,6 +18,7 @@ pub mod neighbor;
 pub mod params;
 pub mod pme;
 pub mod potential;
+pub mod analysis;
 pub mod csvr;
 pub mod rng;
 pub mod simd_ops;
@@ -29,8 +30,9 @@ pub use cluster::{
     ClusterStats, ClusterSystemF32, ClusterSystemF64, Integrator, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
     TWO_STAGE_MIN_ERROR_LAMBDA,
 };
+pub use analysis::{next_stop, Analysis, AnalysisConfig, Recorder};
 pub use csvr::{Csvr, CsvrDraw};
-pub use input::{box_label, grid_label, parse_box, parse_grid, parse_state_header, state_sides};
+pub use input::{box_label, grid_label, parse_box, parse_grid, parse_state_header, state_file, state_sides};
 pub use neighbor::{NeighborList, DEFAULT_SKIN};
 pub use params::{LjSpline, ParamsError, SimParams};
 pub use pme::{PmeGridF32, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL};

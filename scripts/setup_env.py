@@ -4,9 +4,10 @@
 The files in `env/` give the version of each package:
 - `env/ste-env-requirements.txt`: the ASD-STE100 checker (Python 3.12).
 - `env/md-env-linux-64.txt`: GROMACS, LAMMPS and OpenMM (`conda` packages for `linux-64`).
+- `env/infretis-env-requirements.txt`: `infretis` for `tools/infretis` (Python 3.12).
 
 Usage:
-- `python3 scripts/setup_env.py [--only ste|md] [--force]` makes the environments.
+- `python3 scripts/setup_env.py [--only ste|md|infretis] [--force]` makes the environments.
 - `python3 scripts/setup_env.py --write-lock` writes the files in `env/` again from the environments in `.tools/`.
   Do this step after you install a different version in `.tools/`.
 
@@ -31,6 +32,8 @@ STE_PREFIX = os.path.join(TOOLS, "ste-env")
 MD_PREFIX = os.path.join(TOOLS, "md-env")
 STE_REQ = os.path.join(ROOT, "env", "ste-env-requirements.txt")
 MD_LOCK = os.path.join(ROOT, "env", "md-env-linux-64.txt")
+INFRETIS_PREFIX = os.path.join(TOOLS, "infretis-env")
+INFRETIS_REQ = os.path.join(ROOT, "env", "infretis-env-requirements.txt")
 MICROMAMBA_URL = "https://micro.mamba.pm/api/micromamba/linux-64/latest"
 STE_HEADER = (
     "# Exact versions of the ASD-STE100 checker environment (Python 3.12).\n"
@@ -70,6 +73,19 @@ def make_ste_env(prefix: str) -> str:
         run([base, "-m", "venv", prefix])
         run([python, "-m", "pip", "install", "-r", STE_REQ])
     run([python, "-c", "import ste100, spacy; spacy.load('en_core_web_sm'); print('ste100 and en_core_web_sm: OK')"])
+    return python
+
+
+def make_infretis_env(prefix: str) -> str:
+    """The function makes the environment for `tools/infretis`. `infretis` operates only with a Python version before 3.14."""
+    python = os.path.join(prefix, "bin", "python")
+    uv = shutil.which("uv")
+    if uv:
+        run([uv, "venv", "--python", "3.12", prefix])
+        run([uv, "pip", "install", "--python", python, "-r", INFRETIS_REQ])
+    else:
+        run(["python3.12", "-m", "venv", prefix])
+        run([python, "-m", "pip", "install", "-r", INFRETIS_REQ])
     return python
 
 
@@ -139,14 +155,14 @@ def write_lock() -> None:
 def main() -> None:
     """The function makes the environments that the arguments select."""
     parser = argparse.ArgumentParser(description="Make the tool environments in .tools/.")
-    parser.add_argument("--only", choices=("ste", "md"), help="make only this environment")
+    parser.add_argument("--only", choices=("ste", "md", "infretis"), help="make only this environment")
     parser.add_argument("--force", action="store_true", help="remove an environment that exists and make it again")
     parser.add_argument("--write-lock", action="store_true", help="write the files in env/ again from .tools/")
     args = parser.parse_args()
     if args.write_lock:
         write_lock()
         return
-    for name, make, prefix in (("ste", make_ste_env, STE_PREFIX), ("md", make_md_env, MD_PREFIX)):
+    for name, make, prefix in (("ste", make_ste_env, STE_PREFIX), ("md", make_md_env, MD_PREFIX), ("infretis", make_infretis_env, INFRETIS_PREFIX)):
         if args.only and args.only != name:
             continue
         if os.path.exists(prefix):

@@ -1402,6 +1402,77 @@ Slope of the constant energy (E − Q_bath, or E for NVE) per atom, 5 simulation
 - The host draws the random numbers in `f64` when it records the commands. They do not depend on the kinetic energy. Thus the GPU calculates the sum of K and the factor without a wait for the host, and CPU and GPU use the same random numbers.
 - With `--comm-every 0`, the thermostat uses 3N degrees of freedom. The printed temperature always uses 3N − 3.
 
+### Analysis during the simulation (LJ/spline)
+
+The analysis is one pass in `f64` on the host for all engines. It operates only on the sample steps, and all pressures use the straight contour of `Irving and Kirkwood`. `md_gpu` copies the positions and velocities to the host for each sample. Test in the CI: [`scripts/ci_analysis_gate.py`](../../scripts/ci_analysis_gate.py). All values are in LJ units, and all errors are 1 standard error.
+
+**Speed**: Steps without a sample have the same speed as before the analysis was added. The table shows the median of 12 pairs of simulations with 4000 atoms (Core Ultra 9 285 with 4 threads, and RTX 5070).
+
+<div align="center">
+
+| Engine | Before (µs/step) | After (µs/step) | Difference |
+|---|---:|---:|---:|
+| cluster-f32 | 80.43 | 79.31 | −1.5 % |
+| cluster-f32, mixed | 80.66 | 80.81 | +0.2 % |
+| cluster-f64 | 130.00 | 125.04 | −3.3 % |
+| `md_gpu` | 19.10 | 19.10 | +0.0 % |
+| `md_gpu`, slab | 17.83 | 17.87 | +0.2 % |
+
+</div>
+
+Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 10976 atoms for the bubble and the cavity):
+
+<div align="center">
+
+| Sample | Time (ms) | Time for one step, with `--sample-every 100` |
+|---|---:|---:|
+| Pressure tensor | 0.68 | +7 µs |
+| Slab and surface waves | 1.21 | +12 µs |
+| Droplet | 2.64 | +26 µs |
+| Bubble | 1.94 | +19 µs |
+| Largest cluster | 1.74 | +17 µs |
+| Largest cavity | 3.10 | +31 µs |
+
+</div>
+
+**Tensor against the energy**: The integral of the virial `W` along each side of a slab must be equal to the energy difference.
+
+- `f64` engines: 1.0e-7 of `W`. The unit test with a small strain gives less than 1e-10.
+- `f32` engines: 1.4e-5 of `W` (`cluster-f32`) and 2.6e-5 (`md_gpu`). The limit of 1e-5 was thus not possible in this test. This is the error of the `f32` energy (less than 1e-7 of `U`), because `W` is small near zero pressure. The tensor does not use the `f32` forces.
+- The mean of `P_xx`, `P_yy` and `P_zz` is lower than the scalar pressure by exactly ρT/N. The scalar pressure uses `T` with 3N − 3 degrees of freedom, and the tensor uses the sum of `m v²`.
+
+**Liquid without a surface** (T\* = 2.0, ρ\* = 0.7, 4000 atoms, 1000 τ, 17 shells with a width of 0.5): `p_N` and `p_T` must be equal to the pressure of the box in all shells.
+
+<div align="center">
+
+| Engine | P\* of the box | Mean of `p_N` | Mean of `p_T` | χ²/n of `p_N` | χ²/n of `p_T` |
+|---|---:|---:|---:|---:|---:|
+| cluster-f32 | 4.0273 ± 0.0023 | 4.0216 | 4.0283 | 0.98 | 1.30 |
+| cluster-f32, mixed | 4.0243 ± 0.0025 | 4.0239 | 4.0265 | 0.95 | 0.90 |
+| cluster-f64 | 4.0275 ± 0.0028 | 4.0267 | 4.0247 | 0.52 | 1.20 |
+| `md_gpu` | 4.0284 ± 0.0027 | 4.0263 | 4.0262 | 0.57 | 0.69 |
+
+</div>
+
+- **Use `--center box` for a liquid without a surface.** The usual center is a mean position of the atoms, thus it selects the part with the highest density. In our first test, this gave a density that was 2 % too high near the center, and a pressure that was 0.3 too high. The profile was correct for this density, but it was not the profile of the bulk liquid.
+
+**Slab** (T\* = 0.7, 4000 atoms, 17.47 × 17.47 × 52.4, 4 simulations of 3000 τ, the same start and thermostat in LAMMPS `lj/cubic`):
+
+<div align="center">
+
+| Quantity | `md_gpu` | LAMMPS |
+|---|---:|---:|
+| γ from the pressure tensor | 0.2460 ± 0.0034 | 0.2503 ± 0.0031 |
+| Mean of `P_zz` | 0.0156 | 0.0156 |
+| γ from the surface waves, q = 0.43 | 0.244 ± 0.008 | – |
+
+</div>
+
+- The difference is 0.9 standard errors. The mean of `p_N(z)` is equal to `P_zz`, and the integral of `p_T(z)` agrees with `P_xx` and `P_yy` (less than 1e-9).
+- For larger `q`, the waves give a lower tension (0.22 at q = 0.78). Thus use only the smallest `q`.
+
+**Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in the opposite sequence.
+
 ## Correctness
 
 <div align="center">

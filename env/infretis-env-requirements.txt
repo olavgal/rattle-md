@@ -1,0 +1,17 @@
+# Python packages for tools/infretis. scripts/setup_env.py makes .tools/infretis-env from this file.
+ase==3.30.0
+contourpy==1.3.3
+cycler==0.12.1
+fonttools==4.69.1
+infretis @ git+https://github.com/infretis/infretis@67e2926db9726373831e0d03bf4adca79ac27355
+kiwisolver==1.5.1
+matplotlib==3.11.2
+numpy==1.26.4
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.4
+python-dateutil==4.0.0
+scipy==1.17.1
+tomli==2.5.0
+tomli-w==1.2.0
+tzdata==2026.6
