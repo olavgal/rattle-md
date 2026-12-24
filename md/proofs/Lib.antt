@@ -6,8 +6,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Floats
+
 from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.md.crate.proofs.Floats use le-zero, lt-itself, lt-neg
 from native.List use get_or-append, get_or-append_right
 
--- The two added lemmas read a list after a `push`.
-pub ruleset default_tactic = (with_elements, get_or-append, get_or-append_right)
+-- Two of the added lemmas read a list after a `push`. The other three compare floats.
+pub ruleset default_tactic = (with_elements, get_or-append, get_or-append_right, le-zero, lt-itself, lt-neg)

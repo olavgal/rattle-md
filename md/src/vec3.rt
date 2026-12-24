@@ -61,11 +61,13 @@ impl Vec3 {
     /// `wrap_box` wraps coordinates into the primary cubic periodic box `[0, box_len)^3`.
     #[inline]
     #[total]
-    pub fn wrap_box(self, box_len: f64) -> Vec3 {
+    pub fn wrap_box(self, box_len: f64) -> Vec3
+        ensures { specs.Positive box_len → specs.AllInBox result box_len }
+    {
         Vec3 {
-            x: self.x - box_len * (self.x / box_len).floor(),
-            y: self.y - box_len * (self.y / box_len).floor(),
-            z: self.z - box_len * (self.z / box_len).floor(),
+            x: into_box(self.x - box_len * (self.x / box_len).floor(), box_len),
+            y: into_box(self.y - box_len * (self.y / box_len).floor(), box_len),
+            z: into_box(self.z - box_len * (self.z / box_len).floor(), box_len),
         }
     }
 
@@ -73,13 +75,79 @@ impl Vec3 {
     /// of side `box_len`. The method maps each component into `[-box_len / 2, box_len / 2]`.
     #[inline]
     #[total]
-    pub fn min_image(self, box_len: f64) -> Vec3 {
+    pub fn min_image(self, box_len: f64) -> Vec3
+        ensures { specs.AllInHalfBox result box_len }
+    {
+        let half = 0.5 * box_len;
         Vec3 {
-            x: self.x - box_len * (self.x / box_len).round(),
-            y: self.y - box_len * (self.y / box_len).round(),
-            z: self.z - box_len * (self.z / box_len).round(),
+            x: limit_half(self.x - box_len * (self.x / box_len).round(), half),
+            y: limit_half(self.y - box_len * (self.y / box_len).round(), half),
+            z: limit_half(self.z - box_len * (self.z / box_len).round(), half),
         }
     }
+}
+
+/// `into_box` is the last step when the code puts a position into the box. Because of rounding, the value `r` can be
+/// `box_len`, or a very small negative value. For example, `-1e-20 + box_len` is `box_len`. Then the result is zero, which is
+/// the same position in the periodic box. A `NaN` stays the same.
+#[inline]
+#[total]
+pub fn into_box(r: f64, box_len: f64) -> f64
+    ensures { specs.Positive box_len → specs.InBox result box_len }
+{
+    if r >= box_len || r < 0.0 { 0.0 } else { r }
+}
+
+/// `into_box_f32` does the same as `into_box` in `f32`.
+#[inline]
+#[total]
+pub fn into_box_f32(r: f32, box_len: f32) -> f32
+    ensures { specs.Positive box_len → specs.InBox result box_len }
+{
+    if r >= box_len || r < 0.0 { 0.0 } else { r }
+}
+
+/// The last step of `min_image`. Because of rounding, a value can be larger than `half` by a very small quantity.
+#[inline]
+#[total]
+fn limit_half(r: f64, half: f64) -> f64
+    ensures { specs.Positive half → specs.InHalf result half }
+{
+    if r > half { half } else if r < -half { -half } else { r }
+}
+
+/// `wrap_near` puts a value into the box `[0, box_len)`. It is fast for a value that is less than one box length out of the box.
+#[inline]
+#[total]
+pub fn wrap_near(x: f64, box_len: f64, inv_box_len: f64) -> f64
+    ensures { specs.Positive box_len → specs.InBox result box_len }
+{
+    let mut r = x;
+    if r < 0.0 {
+        r += box_len;
+        if r < 0.0 { r -= box_len * (r * inv_box_len).floor(); }
+    } else if r >= box_len {
+        r -= box_len;
+        if r >= box_len { r -= box_len * (r * inv_box_len).floor(); }
+    }
+    into_box(r, box_len)
+}
+
+/// `wrap_near_f32` does the same as `wrap_near` in `f32`.
+#[inline]
+#[total]
+pub fn wrap_near_f32(x: f32, box_len: f32, inv_box_len: f32) -> f32
+    ensures { specs.Positive box_len → specs.InBox result box_len }
+{
+    let mut r = x;
+    if r < 0.0 {
+        r += box_len;
+        if r < 0.0 { r -= box_len * (r * inv_box_len).floor(); }
+    } else if r >= box_len {
+        r -= box_len;
+        if r >= box_len { r -= box_len * (r * inv_box_len).floor(); }
+    }
+    into_box_f32(r, box_len)
 }
 
 impl Add for Vec3 {
@@ -193,5 +261,34 @@ impl SubAssign for Vec3 {
         self.x -= v.x;
         self.y -= v.y;
         self.z -= v.z;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[partial]
+    fn wrapped_values_stay_in_the_box_after_rounding() {
+        // Without the last step, `wrap_box` gave `box_len` for the first value, and values below zero near other box limits.
+        let l = 3.1043123;
+        assert!(Vec3::new(-1e-20, 0.0, 0.0).wrap_box(l).x == 0.0);
+        assert!(Vec3::new(f64::NAN, 0.0, 0.0).wrap_box(l).x.is_nan(), "a NaN must stay a NaN");
+        assert!(Vec3::new(f64::NAN, 0.0, 0.0).min_image(l).x.is_nan(), "a NaN must stay a NaN");
+        let mut rng = crate::rng::Rng::new(7);
+        for i in 0..200_000 {
+            let l = 1.0 + 9.0 * rng.next_unit_open_zero();
+            let k = (i % 9) as f64 - 4.0;
+            let e = ((i % 33) as f64 - 16.0) * 1e-16 * l;
+            let r = Vec3::new(k * l + e, 0.0, 0.0).wrap_box(l).x;
+            assert!(r >= 0.0 && r < l, "{r} is not in the box");
+            let near = wrap_near(k * l + e, l, 1.0 / l);
+            assert!(near >= 0.0 && near < l, "{near} is not in the box");
+            let m = Vec3::new((k + 0.5) * l + e, 0.0, 0.0).min_image(l).x;
+            assert!(m >= -0.5 * l && m <= 0.5 * l, "{m} is larger than half the box");
+            let near = wrap_near_f32((k * l + e) as f32, l as f32, 1.0 / l as f32);
+            assert!(near >= 0.0 && near < l as f32, "{near} is not in the box");
+        }
     }
 }

@@ -1,0 +1,32 @@
+-- These lemmas give the properties of `lt` and `le` for the limits in `md/specs/Box.antt`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from RattleIeee.Compare use below, le, level, lt
+from RattleIeee.Float use Float, down, fin, inf, nan, neg, up
+from Rattle.md.specs.Box use Positive, zero
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+below-itself : (s : Bool) (a : ℕ) → below s a s a ≡ false
+below-itself false a = grind_qf
+below-itself true a = grind_qf
+
+pub lt-itself : (x : Float) → lt x x ≡ false
+lt-itself (nan _ _ _) = refl
+lt-itself (inf false) = refl
+lt-itself (inf true) = refl
+lt-itself (fin s m e) = below-itself s (m * up e * down e)
+
+pub le-zero : (x : Float) → Positive x → le x zero ≡ false
+le-zero (nan _ _ _) _ = refl
+le-zero (inf false) _ = refl
+le-zero (inf true) above = grind_qf
+le-zero (fin false m e) above = grind_qf
+le-zero (fin true m e) above = grind_qf
+
+pub lt-neg : (x : Float) → Positive x → lt x (neg x) ≡ false
+lt-neg (nan _ _ _) _ = refl
+lt-neg (inf false) _ = refl
+lt-neg (inf true) above = grind_qf
+lt-neg (fin false m e) _ = refl
+lt-neg (fin true m e) above = grind_qf

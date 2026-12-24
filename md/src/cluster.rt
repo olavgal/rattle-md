@@ -25,7 +25,7 @@ use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_virial,
     settle_positions_one, settle_velocities_one, spread_virtual_site_force, Topology,
 };
-use crate::vec3::{Vec3, ZERO};
+use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 
@@ -540,12 +540,9 @@ impl ClusterSystemF32 {
             // For a position in the box, `floor` gives 0, and the position stays the same.
             let lb = params.box_len;
             let lf = lb as f32;
-            let mut xf = (pos[i].x - lb * (pos[i].x / lb).floor()) as f32;
-            let mut yf = (pos[i].y - lb * (pos[i].y / lb).floor()) as f32;
-            let mut zf = (pos[i].z - lb * (pos[i].z / lb).floor()) as f32;
-            if xf >= lf { xf -= lf; }
-            if yf >= lf { yf -= lf; }
-            if zf >= lf { zf -= lf; }
+            let xf = into_box_f32((pos[i].x - lb * (pos[i].x / lb).floor()) as f32, lf);
+            let yf = into_box_f32((pos[i].y - lb * (pos[i].y / lb).floor()) as f32, lf);
+            let zf = into_box_f32((pos[i].z - lb * (pos[i].z / lb).floor()) as f32, lf);
             tmp_px.push(xf);
             tmp_py.push(yf);
             tmp_pz.push(zf);
@@ -696,9 +693,9 @@ impl ClusterSystemF32 {
         let l = self.params.box_len;
         self.m_by_id = vec![0.0; 3 * self.n];
         for (i, p) in sys.positions().iter().enumerate() {
-            self.m_by_id[3 * i] = p.x - l * (p.x / l).floor();
-            self.m_by_id[3 * i + 1] = p.y - l * (p.y / l).floor();
-            self.m_by_id[3 * i + 2] = p.z - l * (p.z / l).floor();
+            self.m_by_id[3 * i] = into_box(p.x - l * (p.x / l).floor(), l);
+            self.m_by_id[3 * i + 1] = into_box(p.y - l * (p.y / l).floor(), l);
+            self.m_by_id[3 * i + 2] = into_box(p.z - l * (p.z / l).floor(), l);
         }
         self.mixed = true;
         self.fill_master_from_ids();
@@ -973,7 +970,7 @@ impl ClusterSystemF32 {
                         let sl = jc * 8 + k;
                         let a = self.orig_id[sl];
                         for (d, m) in [self.mx[sl], self.my[sl], self.mz[sl]].into_iter().enumerate() {
-                            self.m_by_id[3 * a + d] = if (0.0..l64).contains(&m) { m } else { m - l64 * (m / l64).floor() };
+                            self.m_by_id[3 * a + d] = if (0.0..l64).contains(&m) { m } else { into_box(m - l64 * (m / l64).floor(), l64) };
                         }
                         self.tmp_px.push(self.m_by_id[3 * a] as f32);
                         self.tmp_py.push(self.m_by_id[3 * a + 1] as f32);
@@ -987,30 +984,9 @@ impl ClusterSystemF32 {
                         self.tmp_id.push(a);
                         continue;
                     }
-                    let mut x = self.x[jc].0[k];
-                    let mut y = self.y[jc].0[k];
-                    let mut z = self.z[jc].0[k];
-                    if x < 0.0 {
-                        x += l;
-                        if x < 0.0 { x -= l * (x * inv_l).floor(); }
-                    } else if x >= l {
-                        x -= l;
-                        if x >= l { x -= l * (x * inv_l).floor(); }
-                    }
-                    if y < 0.0 {
-                        y += l;
-                        if y < 0.0 { y -= l * (y * inv_l).floor(); }
-                    } else if y >= l {
-                        y -= l;
-                        if y >= l { y -= l * (y * inv_l).floor(); }
-                    }
-                    if z < 0.0 {
-                        z += l;
-                        if z < 0.0 { z -= l * (z * inv_l).floor(); }
-                    } else if z >= l {
-                        z -= l;
-                        if z >= l { z -= l * (z * inv_l).floor(); }
-                    }
+                    let x = wrap_near_f32(self.x[jc].0[k], l, inv_l);
+                    let y = wrap_near_f32(self.y[jc].0[k], l, inv_l);
+                    let z = wrap_near_f32(self.z[jc].0[k], l, inv_l);
                     self.tmp_px.push(x);
                     self.tmp_py.push(y);
                     self.tmp_pz.push(z);
@@ -5768,12 +5744,9 @@ impl ClusterSystemF64 {
         for i in 0..n {
             // Put the start position into `[0, L)`. For a position in the box, `floor` gives 0, and the position stays the same.
             let lb = params.box_len;
-            let mut xw = pos[i].x - lb * (pos[i].x / lb).floor();
-            let mut yw = pos[i].y - lb * (pos[i].y / lb).floor();
-            let mut zw = pos[i].z - lb * (pos[i].z / lb).floor();
-            if xw >= lb { xw -= lb; }
-            if yw >= lb { yw -= lb; }
-            if zw >= lb { zw -= lb; }
+            let xw = into_box(pos[i].x - lb * (pos[i].x / lb).floor(), lb);
+            let yw = into_box(pos[i].y - lb * (pos[i].y / lb).floor(), lb);
+            let zw = into_box(pos[i].z - lb * (pos[i].z / lb).floor(), lb);
             tmp_px.push(xw);
             tmp_py.push(yw);
             tmp_pz.push(zw);
@@ -5948,15 +5921,9 @@ impl ClusterSystemF64 {
         for c in 0..self.n_clusters {
             for k in 0..4 {
                 if self.orig_id[c * 4 + k] != usize::MAX {
-                    let mut x = self.x[c].0[k];
-                    let mut y = self.y[c].0[k];
-                    let mut z = self.z[c].0[k];
-                    if x < 0.0 { x += l; if x < 0.0 { x -= l * (x * inv_l).floor(); } }
-                    else if x >= l { x -= l; if x >= l { x -= l * (x * inv_l).floor(); } }
-                    if y < 0.0 { y += l; if y < 0.0 { y -= l * (y * inv_l).floor(); } }
-                    else if y >= l { y -= l; if y >= l { y -= l * (y * inv_l).floor(); } }
-                    if z < 0.0 { z += l; if z < 0.0 { z -= l * (z * inv_l).floor(); } }
-                    else if z >= l { z -= l; if z >= l { z -= l * (z * inv_l).floor(); } }
+                    let x = wrap_near(self.x[c].0[k], l, inv_l);
+                    let y = wrap_near(self.y[c].0[k], l, inv_l);
+                    let z = wrap_near(self.z[c].0[k], l, inv_l);
                     self.tmp_px.push(x); self.tmp_py.push(y); self.tmp_pz.push(z);
                     self.tmp_vx.push(self.vx[c].0[k]);
                     self.tmp_vy.push(self.vy[c].0[k]);

@@ -1,0 +1,33 @@
+-- These specifications give the limits of positions and distances in a periodic box.
+
+from Rattle.md.specs.Operators use Product, Vec3
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use le, lt
+from RattleIeee.Float use Float, binary64, neg
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+abbrev pub zero : Float
+zero = of_bits binary64 0
+
+abbrev pub Positive : Float → Type 0
+Positive x = lt zero x ≡ true
+
+-- `r` is in `[0, box_len)`, or `r` is a `NaN`. For a `NaN`, the result of `lt` and `le` is always `false`.
+abbrev pub InBox : (r box_len : Float) → Type 0
+InBox r box_len = (lt r zero ≡ false) × (le box_len r ≡ false)
+
+-- `r` is in `[-half, half]`, or `r` is a `NaN`.
+abbrev pub InHalf : (r half : Float) → Type 0
+InHalf r half = (lt half r ≡ false) × (lt r (neg half) ≡ false)
+
+abbrev pub AllInBox : (r : Vec3) (box_len : Float) → Type 0
+AllInBox r box_len = InBox r.x box_len × InBox r.y box_len × InBox r.z box_len
+
+abbrev pub one_half : Float
+one_half = of_bits binary64 4602678819172646912
+
+-- Each component is in `[-half, half]`. Here `half` is the `binary64` product of 0.5 and `box_len`, and it is above zero.
+abbrev pub AllInHalfBox : (r : Vec3) (box_len : Float) → Type 0
+AllInHalfBox r box_len = (half : Float) × Product one_half box_len half
+    × (Positive half → InHalf r.x half × InHalf r.y half × InHalf r.z half)
