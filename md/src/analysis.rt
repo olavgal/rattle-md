@@ -346,8 +346,19 @@ fn root(parent: &mut [usize], i: usize) -> usize {
     k
 }
 
+/// The positions of the atoms that have `n_min` or more neighbors nearer than `r_bond`. These atoms are in the liquid phase.
+pub fn liquid_atoms(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> Vec<Vec3> {
+    let cells = Cells::new(pos, box_len, r_bond);
+    let mut n_near = vec![0usize; pos.len()];
+    cells.pairs(0, cells.len(), |i, j, _| {
+        n_near[i] += 1;
+        n_near[j] += 1;
+    });
+    (0..pos.len()).filter(|&i| n_near[i] >= n_min).map(|i| pos[cells.id[i]]).collect()
+}
+
 /// The largest cavity: its volume and its center. A grid point is empty if no atom is nearer than `r_void`. Two empty points
-/// are in the same cavity if they are adjacent along one axis.
+/// are in the same cavity if they are adjacent along one axis. For a bubble, use the result of `liquid_atoms`.
 pub fn largest_cavity(pos: &[Vec3], box_len: Vec3, spacing: f64, r_void: f64) -> (f64, Vec3) {
     let count = |l: f64| ((l / spacing).ceil() as usize).max(1);
     let n = [count(box_len.x), count(box_len.y), count(box_len.z)];
@@ -865,8 +876,9 @@ impl Analysis {
         let cfg = &self.cfg;
         let needs_cluster = cfg.order == Some(OrderParam::Stillinger) || cfg.sphere_center() == Center::Cluster;
         let cluster = if needs_cluster { largest_cluster(pos, l, cfg.r_bond, cfg.n_min) } else { Vec::new() };
+        // The grid uses only the liquid atoms. With the vapor atoms in a bubble, the center is incorrect.
         let cavity =
-            if cfg.order == Some(OrderParam::Cavity) || cfg.sphere_center() == Center::Cavity { Some(largest_cavity(pos, l, cfg.grid_spacing, cfg.r_void)) } else { None };
+            if cfg.order == Some(OrderParam::Cavity) || cfg.sphere_center() == Center::Cavity { Some(largest_cavity(&liquid_atoms(pos, l, cfg.r_bond, cfg.n_min), l, cfg.grid_spacing, cfg.r_void)) } else { None };
         let center = match (cfg.sphere_center(), cavity) {
             (Center::Box, _) => l * 0.5,
             (Center::Cavity, Some((v, c))) if v > 0.0 => c,
@@ -1500,6 +1512,25 @@ mod tests {
         // The nearest atoms are at a distance of 3.5 to 4.2 from the center.
         assert!(r > 2.5 && r < 3.2, "radius {r}");
         assert!((c - hole).min_image(l).norm() < 0.3, "center {} {} {}", c.x, c.y, c.z);
+    }
+
+    /// Vapor atoms in a bubble have no effect on the cavity.
+    #[test]
+    #[partial]
+    fn vapor_does_not_move_the_cavity() {
+        let l = Vec3 { x: 16.0, y: 16.0, z: 16.0 };
+        let c = Vec3 { x: 8.0, y: 8.0, z: 8.0 };
+        let mut pos: Vec<Vec3> = (0..4096)
+            .map(|k| Vec3 { x: (k / 256) as f64, y: (k / 16 % 16) as f64, z: (k % 16) as f64 })
+            .filter(|p| (*p - c).dot(*p - c) > 25.0)
+            .collect();
+        let (v0, c0) = largest_cavity(&liquid_atoms(&pos, l, 1.5, 5), l, 0.5, 1.5);
+        pos.push(Vec3 { x: 10.5, y: 8.0, z: 8.0 });
+        pos.push(Vec3 { x: 8.0, y: 10.0, z: 9.0 });
+        let (v1, c1) = largest_cavity(&liquid_atoms(&pos, l, 1.5, 5), l, 0.5, 1.5);
+        let (v2, c2) = largest_cavity(&pos, l, 0.5, 1.5);
+        assert!(v0 > 100.0 && v0 == v1 && (c0 - c1).dot(c0 - c1) < 1.0e-20 && (c0 - c).dot(c0 - c) < 1.0e-6, "{v0} {v1}");
+        assert!(v2 < v0 && (c2 - c).dot(c2 - c) > 1.0e-3, "{v2}");
     }
 
     /// The fit finds the radius and the width of a known density.

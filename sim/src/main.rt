@@ -170,7 +170,7 @@ fn usage() {
     eprintln!("  --analyze-sphere droplet|bubble  Density, T, pN and pT in spherical shells; --dr DR: shell width (0.1)");
     eprintln!("  --center atoms|box|all|cluster|cavity  Center of the profiles (default: atoms = largest cluster of a droplet, largest cavity of a bubble)");
     eprintln!("  --order-param stillinger|cavity  Largest cluster (--r-bond RB 1.5, --n-min K 5) or volume of the largest");
-    eprintln!("                    cavity (--grid-spacing H 0.5, --r-void RV 1.5)");
+    eprintln!("                    cavity between liquid atoms (--grid-spacing H 0.5, --r-void RV 1.5)");
     eprintln!("  --stop-lambda LO:HI  Stop when the order parameter is not between LO and HI");
     eprintln!("  --lambda-trace PATH  Write a row `step lambda` for each sample");
     eprintln!("  --analysis-out PATH  Write the means and standard errors of the analysis as JSON");
