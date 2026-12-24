@@ -399,45 +399,33 @@ pub record constraint_virial-rigid_virial : Type 0 where
 pub record system-impl-System-constraint_virial-given {𝓁 κ} : Type (κ + 1) where
   pub rigid_virial : constraint_virial-rigid_virial → Type κ
 
--- `System::apply_berendsen_thermostat(&mut self, target_temp: f64, tau: f64)` is a `#[total]`
+-- `System::scale_velocities(&mut self, s: f64)` is a `#[total]`
 -- function.
-pub record apply_berendsen_thermostat-args : Type 0 where
+pub record scale_velocities-args : Type 0 where
   pub self : MutValue System
-  pub target_temp : Float
-  pub tau : Float
+  pub s : Float
 
-pub record apply_berendsen_thermostat-measure-args : Type 0 where
+pub record scale_velocities-measure-args : Type 0 where
   pub self : System
-  pub target_temp : Float
-  pub tau : Float
+  pub s : Float
 
-pub record apply_berendsen_thermostat-thermo_loop : Type 0 where
-  pub args : apply_berendsen_thermostat-args
+pub record scale_velocities-scale_loop : Type 0 where
+  pub args : scale_velocities-args
   pub self : MutValue System
-  pub target_temp : Float
-  pub tau : Float
+  pub s : Float
   pub n : ℕ
-  pub current_temp : Float
-  pub ratio : Float
-  pub clamped_ratio : Float
-  pub lambda : Float
   pub i : ℕ
 
-pub record apply_berendsen_thermostat-thermo_loop-measure : Type 0 where
-  pub args : apply_berendsen_thermostat-measure-args
+pub record scale_velocities-scale_loop-measure : Type 0 where
+  pub args : scale_velocities-measure-args
   pub self : System
-  pub target_temp : Float
-  pub tau : Float
+  pub s : Float
   pub n : ℕ
-  pub current_temp : Float
-  pub ratio : Float
-  pub clamped_ratio : Float
-  pub lambda : Float
   pub i : ℕ
 
-pub record system-impl-System-apply_berendsen_thermostat-given {𝓁 κ} : Type (κ + 1) where
-  pub thermo_loop : apply_berendsen_thermostat-thermo_loop → Type κ
-  pub thermo_loop-measure : apply_berendsen_thermostat-thermo_loop-measure → ℕ
+pub record system-impl-System-scale_velocities-given {𝓁 κ} : Type (κ + 1) where
+  pub scale_loop : scale_velocities-scale_loop → Type κ
+  pub scale_loop-measure : scale_velocities-scale_loop-measure → ℕ
 
 -- The `ClusterSystem` type is a model of `ClusterSystemF32` and `ClusterSystemF64`. It gives only the values that
 -- the loop invariants read.

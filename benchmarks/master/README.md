@@ -1361,7 +1361,46 @@ u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r
 
 - LJ/spline against Hafskjold et al. 2019 (Table 4, T\* = 2, n\* = 0.7), LAMMPS `lj/cubic`, NVT, 2 seeds × 300000 steps: P\* 4.0276 ± 0.0009 (paper: 4.028 ± 0.003); U/NkT −1.43459 ± 0.00011 (paper: −1.4345 ± 0.0004).
 - LJ/spline, OpenMM CPU single against LAMMPS double, same start state: g(r) χ²/bin 1.37 (p = 0.27); T\* 1.9902 and 1.9897; PE/N −2.8740 and −2.8733.
-- rattle has no LJ/spline potential (scalar `f64`, `cluster-f32`, `cluster-f64` and Vulkan: LJ/cut with potential shift only). Thus this section is a reference check with LAMMPS and OpenMM, not a benchmark of rattle.
+- All engines of rattle have the LJ/spline potential (`--potential lj-spline`). The forces agree with LAMMPS double: relative difference 2.0e-15 (`cluster-f64`), 7.8e-6 (`cluster-f32`) and 1.1e-5 (`md_gpu` against `cluster-f64`).
+
+### Thermostat `csvr` with LJ/spline
+
+4000 atoms, T\* = 2.0, ρ\* = 0.7, step 0.005 τ, time constant 0.5 τ, one scaling every 10 steps. One simulation of 10000 τ for each engine (the first 50 τ are not used). Core Ultra 9 285 and RTX 5070. Tool: [`tools/spline/csvr_stats.py`](tools/spline/csvr_stats.py). The errors are 1 standard error from 40 blocks.
+
+<div align="center">
+
+| Engine | ⟨T\*⟩ | Var(K)/⟨K⟩² × N_dof/2 | P\* | U/NkT |
+|---|---:|---:|---:|---:|
+| cluster-f32 | 2.00011 ± 0.00024 | 0.994 ± 0.010 | 4.0332 ± 0.0008 | −1.43381 ± 0.00008 |
+| cluster-f32, mixed | 1.99988 ± 0.00026 | 1.012 ± 0.011 | 4.0325 ± 0.0007 | −1.43384 ± 0.00008 |
+| cluster-f64 | 2.00023 ± 0.00024 | 1.005 ± 0.009 | 4.0334 ± 0.0009 | −1.43377 ± 0.00009 |
+| `md_gpu` | 2.00020 ± 0.00024 | 1.007 ± 0.010 | 4.0333 ± 0.0008 | −1.43375 ± 0.00009 |
+| `md_gpu`, step 0.0025 τ | 2.00009 ± 0.00027 | 0.992 ± 0.009 | 4.0278 ± 0.0008 | −1.43462 ± 0.00008 |
+| `md_gpu`, step 0.00125 τ | 2.00014 ± 0.00036 | 1.002 ± 0.012 | 4.0268 ± 0.0011 | −1.43477 ± 0.00012 |
+| Hafskjold et al. 2019, Table 4 | 2 | – | 4.028 ± 0.003 | −1.4345 ± 0.0004 |
+
+</div>
+
+- **Time step**: At 0.005 τ, the pressure is 0.0055 too high (0.14 %). All engines show this error of the integrator. Use 0.0025 τ if the pressure must be more accurate than 0.1 %.
+- **Distribution**: The mean temperature is less than 1 standard error from 2.0. The variance of K agrees with 2/N_dof (the limit was 5 %).
+
+Slope of the constant energy (E − Q_bath, or E for NVE) per atom, 5 simulations of 2000 τ for each row, in 1e-7 ε/τ:
+
+<div align="center">
+
+| Engine | NVE | `csvr` |
+|---|---:|---:|
+| cluster-f32 | −0.6 ± 0.5 | +0.4 ± 0.4 (20 simulations) |
+| cluster-f32, mixed | +1.1 ± 0.5 | +0.6 ± 0.8 |
+| cluster-f64 | +0.3 ± 0.4 | +0.4 ± 0.7 |
+| `md_gpu` | −1.1 ± 0.7 | −1.0 ± 0.6 |
+
+</div>
+
+- The first 5 simulations of `cluster-f32` with `csvr` gave +2.4 ± 0.8. Thus 20 more simulations with different random numbers followed, and the table shows these. The simulation of 10000 τ gave +0.01 ± 0.7.
+- The thermostat increases the time per step by 1 to 3 % (Core Ultra 7 258V, 4 threads, and Arc 140V). Without the thermostat, the digits on the CPU are the same as before.
+- The host draws the random numbers in `f64` when it records the commands. They do not depend on the kinetic energy. Thus the GPU calculates the sum of K and the factor without a wait for the host, and CPU and GPU use the same random numbers.
+- With `--comm-every 0`, the thermostat uses 3N degrees of freedom. The printed temperature always uses 3N − 3.
 
 ## Correctness
 

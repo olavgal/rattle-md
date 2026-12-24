@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use md::{
-    alternating_charges, box_label, grid_label, parse_box, parse_grid, parse_state_header, select_water_charges, state_sides, ClusterSystemF32, ClusterSystemF64, Integrator, WaterModel, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL,
+    alternating_charges, box_label, grid_label, parse_box, parse_grid, parse_state_header, select_water_charges, state_sides, ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, WaterModel, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL,
     DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
     System, Vec3, TWO_STAGE_MIN_ERROR_LAMBDA,
 };
@@ -49,6 +49,9 @@ struct Config {
     dump_state: Option<String>,
     state_charges: bool,
     comm_every: usize,
+    csvr: bool,
+    tau_t: Option<f64>,
+    tcouple_every: usize,
     dump_final: Option<String>,
     skin: f64,
     skin_set: bool,
@@ -101,6 +104,9 @@ impl Config {
             dump_state: None,
             state_charges: false,
             comm_every: 100,
+            csvr: false,
+            tau_t: None,
+            tcouple_every: 10,
             dump_final: None,
             skin: md::DEFAULT_SKIN,
             skin_set: false,
@@ -148,6 +154,10 @@ fn usage() {
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
     eprintln!("  --comm-every N    Remove the velocity of the center of mass every N steps, as GROMACS");
     eprintln!("                    comm-mode = Linear (default: 100, as GROMACS nstcomm; 0 = no removal)");
+    eprintln!("  --thermostat NAME Thermostat of the production steps: none | csvr (default: none; csvr = Bussi, Donadio");
+    eprintln!("                    and Parrinello 2007, canonical distribution at --temp)");
+    eprintln!("  --tau-t TAU       Time constant of csvr (default: 0.5 / 0.1 ps)");
+    eprintln!("  --tcouple-every N Steps between two scalings of the velocities by csvr (default: 10, as GROMACS nsttcouple)");
     eprintln!("  --xyz PATH        Optional output path for XYZ trajectory frames");
     eprintln!("  --xyz-every K     Write XYZ frame every K production steps (default: 50)");
     eprintln!("  --load-state PATH Load initial phase-space state instead of building a lattice");
@@ -246,6 +256,15 @@ fn parse_args() -> Result<Config, String> {
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
             "--comm-every" => cfg.comm_every = val.parse().map_err(|_| format!("invalid --comm-every: {val}"))?,
+            "--thermostat" => {
+                cfg.csvr = match val {
+                    "none" => false,
+                    "csvr" => true,
+                    other => return Err(format!("unknown --thermostat: {other}")),
+                };
+            }
+            "--tau-t" => cfg.tau_t = Some(val.parse().map_err(|_| "bad --tau-t".to_string())?),
+            "--tcouple-every" => cfg.tcouple_every = val.parse().map_err(|_| "bad --tcouple-every".to_string())?,
             "--xyz" => cfg.xyz_path = Some(val.to_string()),
             "--xyz-every" => cfg.xyz_every = val.parse().map_err(|_| format!("invalid --xyz-every: {val}"))?,
             "--load-state" => cfg.load_state = Some(val.to_string()),
@@ -364,6 +383,9 @@ fn parse_args() -> Result<Config, String> {
     }
     if cfg.xyz_every == 0 {
         cfg.xyz_every = 1;
+    }
+    if cfg.csvr && !(cfg.tcouple_every > 0 && cfg.temperature > 0.0 && cfg.tau_t.is_none_or(|t| t.is_finite() && t > 0.0)) {
+        return Err("--thermostat csvr needs --temp, --tau-t and --tcouple-every above zero".to_string());
     }
     Ok(cfg)
 }
@@ -522,8 +544,8 @@ fn next_stop(done: usize, last: usize, print_every: usize, comm_every: usize) ->
 }
 
 /// `t_half` is the temperature from the mean kinetic energy of the two adjacent half steps, as in GROMACS `md`.
-fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64) {
-    println!(
+fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64, q_bath: Option<f64>) {
+    print!(
         "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
         ke = m.kinetic_energy,
         pe = m.potential_energy,
@@ -532,6 +554,10 @@ fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t
         press = m.pressure,
         p = p_norm,
     );
+    match q_bath {
+        Some(q) => println!(" {q:>13.6} {:>13.6}", m.total_energy - q),
+        None => println!(),
+    }
 }
 
 /// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.
@@ -777,7 +803,7 @@ fn main() {
         system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
         if step % cfg.print_every == 0 || step == cfg.equil_steps {
             let t = (step as f64) * p.dt;
-            print_row("NVT", step, t, m, system.total_momentum().norm(), t_half);
+            print_row("NVT", step, t, m, system.total_momentum().norm(), t_half, None);
         }
         step += 1;
     }
@@ -793,6 +819,14 @@ fn main() {
         }
     }
 
+    let tau_t = cfg.tau_t.unwrap_or(if cfg.water.is_some() { 0.1 } else { 0.5 });
+    let mut bath = if cfg.csvr {
+        println!("# Thermostat csvr: T={} tau={} every {} steps; the last two columns are Q_bath and E_tot - Q_bath", cfg.temperature, tau_t, cfg.tcouple_every);
+        Some(Csvr::for_system(&system, cfg.temperature, tau_t, cfg.tcouple_every, cfg.comm_every, cfg.seed))
+    } else {
+        None
+    };
+
     // Phase 2 operates symplectic NVE integration (velocity Verlet, or two-stage for `cluster-f32`).
     match cfg.engine {
         EngineKind::ClusterF32 => {
@@ -807,9 +841,12 @@ fn main() {
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
+            if let Some(b) = bath {
+                cl.set_thermostat(b);
+            }
             let m0_c = cl.metrics();
             let t_half0 = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
-            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0);
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0, cl.bath_energy());
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
@@ -827,7 +864,8 @@ fn main() {
                 if done % cfg.print_every != 0 && done != cfg.prod_steps {
                     continue;
                 }
-                let de = (m_last.total_energy - e0).abs();
+                let q = cl.bath_energy();
+                let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
                 sums[0] += m_last.kinetic_energy;
                 sums[1] += m_last.potential_energy;
@@ -836,7 +874,7 @@ fn main() {
                 let t_half = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
                 sums[4] += t_half;
                 n_samples += 1;
-                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half);
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half, q);
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
             if cfg.prod_steps > 0 {
@@ -879,9 +917,12 @@ fn main() {
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
+            if let Some(b) = bath {
+                cl.set_thermostat(b);
+            }
             let m0_c = cl.metrics();
             let t_half0 = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
-            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0);
+            print_row("NVE", 0, 0.0, m0_c, cl.total_momentum().norm(), t_half0, cl.bath_energy());
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
@@ -899,7 +940,8 @@ fn main() {
                 if done % cfg.print_every != 0 && done != cfg.prod_steps {
                     continue;
                 }
-                let de = (m_last.total_energy - e0).abs();
+                let q = cl.bath_energy();
+                let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
                 sums[0] += m_last.kinetic_energy;
                 sums[1] += m_last.potential_energy;
@@ -908,7 +950,7 @@ fn main() {
                 let t_half = system.half_step_temperature(&cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
                 sums[4] += t_half;
                 n_samples += 1;
-                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half);
+                print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_half, q);
             }
             let elapsed_s = t_start.elapsed().as_secs_f64();
             if cfg.prod_steps > 0 {
@@ -966,7 +1008,7 @@ fn main() {
         virial: vir0,
     };
     let t_half0 = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
-    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm(), t_half0);
+    print_row("NVE", 0, 0.0, m0, system.total_momentum().norm(), t_half0, bath.map(|b| b.q_bath()));
 
     let t_start = Instant::now();
     let e0 = m0.total_energy;
@@ -983,7 +1025,8 @@ fn main() {
         if cfg.comm_every > 0 && prod % cfg.comm_every == 0 {
             system.zero_momentum();
         }
-        let de = (m.total_energy - e0).abs();
+        let q = bath.map(|b| b.q_bath());
+        let de = (m.total_energy - q.unwrap_or(0.0) - e0).abs();
         if de > max_abs_de {
             max_abs_de = de;
         }
@@ -996,7 +1039,7 @@ fn main() {
 
         if prod % cfg.print_every == 0 || prod == cfg.prod_steps {
             let t = (prod as f64) * p.dt;
-            print_row("NVE", prod, t, m, system.total_momentum().norm(), t_half);
+            print_row("NVE", prod, t, m, system.total_momentum().norm(), t_half, q);
         }
 
         if let Some(ref mut file) = xyz_file {
@@ -1005,6 +1048,14 @@ fn main() {
                     eprintln!("failed to write XYZ frame: {err}");
                     std::process::exit(1);
                 }
+            }
+        }
+
+        if let Some(b) = bath.as_mut() {
+            if let Some(draw) = b.tick() {
+                let ke = system.kinetic_energy();
+                system.scale_velocities(draw.factor(ke));
+                b.add_heat(ke, system.kinetic_energy());
             }
         }
 

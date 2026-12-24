@@ -1,0 +1,142 @@
+//! `csvr` contains the thermostat of `Bussi, Donadio and Parrinello 2007`. The thermostat multiplies all velocities by
+//! one number. This number gives the kinetic energy its canonical distribution.
+
+#![dialect(Rust)]
+
+use crate::rng::Rng;
+use crate::system::System;
+
+/// The seed of the thermostat is `seed ^ STREAM`. Thus its random numbers are not those of the start velocities.
+const STREAM: u64 = 0x5bd1_e995_c5a3_17d9;
+
+/// `CsvrDraw` contains the random values of one thermostat step. The kinetic energy is not necessary for them. Thus the
+/// host can calculate them in `f64` before the GPU calculates the kinetic energy.
+#[derive(Clone, Copy, Debug)]
+pub struct CsvrDraw {
+    /// `sqrt(c)` with `c = exp(-dt / tau)`.
+    pub root_c: f64,
+    /// `R * sqrt((1 - c) * kT / 2)`, where `R` is a Gaussian random number.
+    pub g: f64,
+    /// `S * (1 - c) * kT / 2`, where `S` is the sum of the squares of `n_dof - 1` Gaussian random numbers.
+    pub h: f64,
+}
+
+impl CsvrDraw {
+    /// The multiplier for the velocities if the kinetic energy is `ke`.
+    pub fn factor(&self, ke: f64) -> f64 {
+        if !(ke > 0.0) {
+            return 1.0;
+        }
+        let u = self.root_c + self.g / ke.sqrt();
+        let a = (u * u + self.h / ke).sqrt();
+        if u < 0.0 { -a } else { a }
+    }
+}
+
+/// `Csvr` contains the state of the thermostat and the energy from the heat bath.
+#[derive(Clone, Copy, Debug)]
+pub struct Csvr {
+    rng: Rng,
+    root_c: f64,
+    // `(1 - c) * kT / 2`.
+    width: f64,
+    n_dof: usize,
+    q_bath: f64,
+    // The steps between two scalings, and the steps from the start.
+    every: usize,
+    step: usize,
+}
+
+impl Csvr {
+    /// The thermostat scales the velocities one time in `every` steps with the length `dt`. `kt` is `k_B * T`, and `tau` is the time constant.
+    pub fn new(kt: f64, tau: f64, dt: f64, every: usize, n_dof: usize, seed: u64) -> Csvr {
+        let every = every.max(1);
+        let c = (-dt * (every as f64) / tau).exp();
+        Csvr { rng: Rng::new(seed ^ STREAM), root_c: c.sqrt(), width: 0.5 * kt * (1.0 - c), n_dof, q_bath: 0.0, every, step: 0 }
+    }
+
+    /// The thermostat for the system `sys`. `n_dof` of the system does not include the movement of its center of mass. If
+    /// the simulation does not remove this movement (`comm_every` is 0), `n_dof` increases by 3.
+    pub fn for_system(sys: &System, temp: f64, tau: f64, every: usize, comm_every: usize, seed: u64) -> Csvr {
+        let n_dof = if comm_every > 0 { sys.n_dof() } else { sys.n_dof().saturating_add(3) };
+        Csvr::new(sys.kb() * temp, tau, sys.params().dt, every, n_dof, seed)
+    }
+
+    /// The random values for the next step of the thermostat.
+    pub fn draw(&mut self) -> CsvrDraw {
+        let r = self.rng.next_normal();
+        let s = if self.n_dof > 1 { 2.0 * self.rng.next_gamma(0.5 * ((self.n_dof - 1) as f64)) } else { 0.0 };
+        CsvrDraw { root_c: self.root_c, g: r * self.width.sqrt(), h: s * self.width }
+    }
+
+    /// Counts one step of the integrator. It gives the random values if the thermostat must scale the velocities after this step.
+    pub fn tick(&mut self) -> Option<CsvrDraw> {
+        self.step = self.step.wrapping_add(1);
+        if self.step % self.every == 0 { Some(self.draw()) } else { None }
+    }
+
+    /// Adds the change of the kinetic energy in one step of the thermostat to `q_bath`.
+    pub fn add_heat(&mut self, ke_before: f64, ke_after: f64) {
+        self.q_bath += ke_after - ke_before;
+    }
+
+    /// The energy that the heat bath gave to the system from the start. The total energy minus this value is constant.
+    pub fn q_bath(&self) -> f64 {
+        self.q_bath
+    }
+}
+
+/// The mean of the kinetic energy, and its variance divided by the square of the mean, after many thermostat steps without forces.
+#[cfg(test)]
+#[partial]
+fn chain(n_dof: usize, kt: f64, dt: f64, n: usize) -> (f64, f64, f64) {
+    let mut bath = Csvr::new(kt, 1.0, dt, 1, n_dof, 11);
+    let start = 0.3 * kt * (n_dof as f64);
+    let mut ke = start;
+    let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+    for i in 0..(n + 100) {
+        let a = bath.draw().factor(ke);
+        let new = a * a * ke;
+        bath.add_heat(ke, new);
+        ke = new;
+        if i >= 100 {
+            s1 += ke;
+            s2 += ke * ke;
+        }
+    }
+    let mean = s1 / n as f64;
+    (mean, (s2 / n as f64 - mean * mean) / (mean * mean), start + bath.q_bath() - ke)
+}
+
+#[test]
+#[partial]
+fn kinetic_energy_has_the_canonical_distribution() {
+    for n_dof in [1_usize, 2, 3, 30, 11997] {
+        let n = 200_000;
+        let (mean, var, left) = chain(n_dof, 2.0, 2.0, n);
+        let nf = n_dof as f64;
+        // The correlation of the samples is `exp(-2)`. The limit is 5 standard errors.
+        let se = (2.0 / nf / n as f64 * 1.32).sqrt();
+        assert!((mean / nf - 1.0).abs() < 5.0 * se, "n_dof {n_dof}: mean {mean}");
+        let se_var = ((2.0 + 12.0 / nf) / n as f64 * 1.32).sqrt() + 2.0 * se;
+        assert!((var * nf / 2.0 - 1.0).abs() < 5.0 * se_var, "n_dof {n_dof}: variance {var}");
+        assert!(left.abs() < 1e-7 * mean, "n_dof {n_dof}: heat {left}");
+    }
+}
+
+#[test]
+#[partial]
+fn same_seed_gives_the_same_draws() {
+    let mut a = Csvr::new(1.0, 0.5, 0.005, 10, 100, 3);
+    let mut b = Csvr::new(1.0, 0.5, 0.005, 10, 100, 3);
+    let mut c = Csvr::new(1.0, 0.5, 0.005, 10, 100, 4);
+    let mut n_same = 0;
+    for _ in 0..100 {
+        let (x, y, z) = (a.draw().factor(50.0), b.draw().factor(50.0), c.draw().factor(50.0));
+        assert!(x.to_bits() == y.to_bits());
+        if x.to_bits() == z.to_bits() {
+            n_same += 1;
+        }
+    }
+    assert!(n_same == 0);
+}

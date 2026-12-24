@@ -1,7 +1,7 @@
 //! The `md_gpu` CLI executable operates the molecular dynamics engine on a Vulkan GPU.
 
 use md::{
-    DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams,
+    Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams, SimParams,
     StepMetrics, System, Vec3, WaterModel, alternating_charges, box_label, parse_box, parse_grid,
     parse_state_header, select_water_charges,
 };
@@ -52,6 +52,9 @@ struct Config {
     profile_split: bool,
     state_charges: bool,
     comm_every: usize,
+    csvr: bool,
+    tau_t: Option<f64>,
+    tcouple_every: usize,
 }
 
 impl Config {
@@ -97,6 +100,9 @@ impl Config {
             profile_split: false,
             state_charges: false,
             comm_every: 100,
+            csvr: false,
+            tau_t: None,
+            tcouple_every: 10,
         }
     }
 }
@@ -219,6 +225,17 @@ fn parse_args() -> Result<Config, String> {
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| "bad --print-every")?,
             "--comm-every" => cfg.comm_every = val.parse().map_err(|_| "bad --comm-every")?,
+            "--thermostat" => {
+                cfg.csvr = match val {
+                    "none" => false,
+                    "csvr" => true,
+                    other => return Err(format!("unknown --thermostat: {other}")),
+                };
+            }
+            "--tau-t" => cfg.tau_t = Some(val.parse().map_err(|_| "bad --tau-t".to_string())?),
+            "--tcouple-every" => {
+                cfg.tcouple_every = val.parse().map_err(|_| "bad --tcouple-every".to_string())?
+            }
             "--load-state" => cfg.load_state = Some(val.to_string()),
             "--spv-dir" => cfg.spv_dir = PathBuf::from(val),
             "--skin" => {
@@ -278,12 +295,29 @@ fn parse_args() -> Result<Config, String> {
     if cfg.print_every == 0 {
         cfg.print_every = 1;
     }
+    if cfg.csvr
+        && !(cfg.tcouple_every > 0
+            && cfg.temperature > 0.0
+            && cfg.tau_t.is_none_or(|t| t.is_finite() && t > 0.0))
+    {
+        return Err(
+            "--thermostat csvr needs --temp, --tau-t and --tcouple-every above zero".to_string(),
+        );
+    }
     Ok(cfg)
 }
 
 /// `t_half` is the temperature from the mean kinetic energy of the two adjacent half steps, as in GROMACS `md`.
-fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_half: f64) {
-    println!(
+fn print_row(
+    phase: &str,
+    step: usize,
+    time: f64,
+    m: StepMetrics,
+    p_norm: f64,
+    t_half: f64,
+    q_bath: Option<f64>,
+) {
+    print!(
         "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
         ke = m.kinetic_energy,
         pe = m.potential_energy,
@@ -292,6 +326,10 @@ fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t
         press = m.pressure,
         p = p_norm,
     );
+    match q_bath {
+        Some(q) => println!(" {q:>13.6} {:>13.6}", m.total_energy - q),
+        None => println!(),
+    }
 }
 
 /// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.
@@ -558,8 +596,37 @@ fn main() {
         return;
     }
 
+    if cfg.csvr {
+        let tau_t = cfg
+            .tau_t
+            .unwrap_or(if cfg.water.is_some() { 0.1 } else { 0.5 });
+        println!(
+            "# Thermostat csvr: T={} tau={} every {} steps; the last two columns are Q_bath and E_tot - Q_bath",
+            cfg.temperature, tau_t, cfg.tcouple_every
+        );
+        let bath = Csvr::for_system(
+            &system,
+            cfg.temperature,
+            tau_t,
+            cfg.tcouple_every,
+            cfg.comm_every,
+            cfg.seed,
+        );
+        gpu.set_thermostat(bath).unwrap_or_else(|e| {
+            eprintln!("GPU thermostat failed: {e}");
+            std::process::exit(1);
+        });
+    }
     let t_half0 = system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
-    print_row("NVE", 0, 0.0, m0, gpu.total_momentum().norm(), t_half0);
+    print_row(
+        "NVE",
+        0,
+        0.0,
+        m0,
+        gpu.total_momentum().norm(),
+        t_half0,
+        cfg.csvr.then_some(0.0),
+    );
     let e0 = m0.total_energy;
     if cfg.profile {
         gpu.enable_profiling(cfg.profile_split).unwrap_or_else(|e| {
@@ -609,7 +676,8 @@ fn main() {
             system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
         sums[4] += t_half;
         n_samples += 1;
-        let de = (m_last.total_energy - e0).abs();
+        let q = cfg.csvr.then(|| gpu.bath_energy());
+        let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
         if de > max_abs_de {
             max_abs_de = de;
         }
@@ -632,6 +700,7 @@ fn main() {
             m_last,
             gpu.total_momentum().norm(),
             t_half,
+            q,
         );
     }
     let elapsed_s = t_start.elapsed().as_secs_f64();

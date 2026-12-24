@@ -258,10 +258,10 @@ system-impl-System-constraint_virial = record {
   rigid_virial = λ now. length now.self.now.velocities ≡ length now.self.now.positions;
 }
 
-abbrev pub system-impl-System-apply_berendsen_thermostat {𝓁} :
-    given.system-impl-System-apply_berendsen_thermostat-given {𝓁, _}
-system-impl-System-apply_berendsen_thermostat = record {
-  thermo_loop = λ now.
+abbrev pub system-impl-System-scale_velocities {𝓁} :
+    given.system-impl-System-scale_velocities-given {𝓁, _}
+system-impl-System-scale_velocities = record {
+  scale_loop = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.self.old.velocities)
       × (now.self.old.positions ≡ now.args.self.old.positions)
@@ -270,7 +270,7 @@ system-impl-System-apply_berendsen_thermostat = record {
       × (length now.self.old.charges ≡ length now.self.old.positions)
       × (length now.self.old.atom_energy ≡ length now.self.old.positions)
       × (length now.self.old.atom_virial ≡ length now.self.old.positions);
-  thermo_loop-measure = λ now. now.n - now.i;
+  scale_loop-measure = λ now. now.n - now.i;
 }
 
 abbrev pub cluster-impl-ClusterSystemF32-run_substeps_serial {𝓁} :

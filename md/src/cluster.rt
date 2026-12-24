@@ -14,6 +14,7 @@
 
 #![dialect(Rust)]
 
+use crate::csvr::Csvr;
 use crate::params::SimParams;
 use crate::potential::{SplineV4, SplineV8, spline_tail};
 use crate::pme::{
@@ -380,6 +381,10 @@ pub struct ClusterSystemF32 {
     settle_out_scratch: Vec<(usize, [f64; 6])>,
     /// Each thread does the same chunks of work in each simulation (see `next_chunk`).
     deterministic: bool,
+    /// The thermostat of `run_nve` and `run_nve_parallel`.
+    bath: Option<Csvr>,
+    /// `true` if the thermostat scaled the velocities after the last step. Then the velocities are at a full step.
+    full_step: bool,
 }
 
 /// Causes a panic when an atom is not in one and only one slot. In `atom_slot`, each atom has its slot, and in `orig_id`,
@@ -696,6 +701,8 @@ impl ClusterSystemF32 {
             m_by_id: Vec::new(),
             settle_out_scratch: Vec::new(),
             deterministic: false,
+            bath: None,
+            full_step: false,
         };
         sim.rebuild_outer_from_tmp();
         sim.eval_forces_no_energy(2);
@@ -905,6 +912,60 @@ impl ClusterSystemF32 {
             }
         }
         Vec3::new(px, py, pz)
+    }
+
+    /// Starts the thermostat `bath`. The engine then scales the velocities in `run_nve` and `run_nve_parallel`.
+    pub fn set_thermostat(&mut self, bath: Csvr)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.bath = Some(bath);
+    }
+
+    /// The energy that the heat bath gave to the system (see `Csvr::q_bath`).
+    pub fn bath_energy(&self) -> Option<f64> {
+        self.bath.map(|b| b.q_bath())
+    }
+
+    /// The thermostat at the end of a step. `open` is the time of the last velocity change if the step did not do it.
+    /// The result is `true` if the velocities are different.
+    fn thermostat_step(&mut self, open: f32) -> bool
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.full_step = false;
+        let Some(mut bath) = self.bath else { return false };
+        if let Some(draw) = bath.tick() {
+            if open > 0.0 {
+                self.kick(open);
+            }
+            let ke = self.kinetic_energy();
+            self.scale_velocities(draw.factor(ke));
+            bath.add_heat(ke, self.kinetic_energy());
+            self.full_step = true;
+        }
+        self.bath = Some(bath);
+        self.full_step
+    }
+
+    /// `scale_velocities` multiplies all velocities by `s`. The constraints of rigid molecules stay correct.
+    pub fn scale_velocities(&mut self, s: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        for c in 0..self.n_jclusters {
+            for k in 0..8 {
+                self.vx[c].0[k] = ((self.vx[c].0[k] as f64) * s) as f32;
+                self.vy[c].0[k] = ((self.vy[c].0[k] as f64) * s) as f32;
+                self.vz[c].0[k] = ((self.vz[c].0[k] as f64) * s) as f32;
+            }
+        }
     }
 
     /// `remove_com_velocity` subtracts the velocity of the center of mass from all atoms (as GROMACS
@@ -3539,6 +3600,37 @@ impl ClusterSystemF32 {
         }
     }
 
+    /// The end of a step: for rigid molecules, the last velocity change and SETTLE. Then the thermostat.
+    fn end_step(&mut self, open: f32, has_settle: bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if has_settle {
+            self.kick(open);
+            self.apply_settle_velocities();
+        }
+        self.thermostat_step(if has_settle { 0.0 } else { open });
+    }
+
+    /// The end of the last step gives `StepMetrics`. `pe` and `vir_raw` are the energy and the virial of the pairs.
+    fn end_last_step(&mut self, open: f32, has_settle: bool, pe: f64, vir_raw: f64) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if has_settle {
+            self.end_step(open, true);
+            let ke = self.kinetic_energy();
+            return self.build_metrics(ke, pe, vir_raw + self.constraint_virial());
+        }
+        let ke = self.kick_kinetic_energy(open);
+        let ke = if self.thermostat_step(0.0) { self.kinetic_energy() } else { ke };
+        self.build_metrics(ke, pe, vir_raw)
+    }
+
     /// This method operates the stages `s_first..=n_sub` on one thread and gives `StepMetrics` after
     /// stage `n_sub`.
     fn run_substeps_serial(&mut self, plan: StepPlan, s_first: usize, n_sub: usize) -> StepMetrics
@@ -3554,7 +3646,7 @@ impl ClusterSystemF32 {
                 self.kick_then_drift_rigid(plan.pre_kick(s, false), plan.drift);
                 self.check_displacement()
             } else {
-                self.kick_drift(plan.pre_kick(s, true), plan.drift)
+                self.kick_drift(plan.pre_kick(s, !self.full_step), plan.drift)
             };
 
             if s < n_sub {
@@ -3562,9 +3654,8 @@ impl ClusterSystemF32 {
                     self.rebuild_outer();
                 }
                 self.eval_forces_no_energy(action);
-                if has_settle && plan.ends_step(s) {
-                    self.kick(plan.open);
-                    self.apply_settle_velocities();
+                if plan.ends_step(s) {
+                    self.end_step(plan.open, has_settle);
                 }
             } else {
                 if action == 2 {
@@ -3574,14 +3665,7 @@ impl ClusterSystemF32 {
                     self.prune_inner_list(false);
                 }
                 let (pe, vir_raw) = self.compute_forces_with_energy();
-                if has_settle {
-                    self.kick(plan.open);
-                    self.apply_settle_velocities();
-                    let ke = self.kinetic_energy();
-                    return self.build_metrics(ke, pe, vir_raw + self.constraint_virial());
-                }
-                let ke = self.kick_kinetic_energy(plan.open);
-                return self.build_metrics(ke, pe, vir_raw);
+                return self.end_last_step(plan.open, has_settle, pe, vir_raw);
             }
         }
         self.metrics()
@@ -5145,7 +5229,7 @@ impl ClusterSystemF32 {
                         *final_metrics.write().unwrap() = Some(m);
                         step_action.store(99, Ordering::Release);
                     } else {
-                        let action = sim.kick_drift(plan.pre_kick(sub, true), plan.drift);
+                        let action = sim.kick_drift(plan.pre_kick(sub, !sim.full_step), plan.drift);
                         if action == 2 {
                             let (ncx, ncy, d_col, multi_z) = sim.rebuild_clusters_only();
                             reb_ncx.store(ncx, Ordering::Relaxed);
@@ -5549,6 +5633,8 @@ impl ClusterSystemF32 {
                     if has_settle && plan.ends_step(sub) {
                         sim.kick(plan.open);
                         next_settle_v.store(0, Ordering::Relaxed);
+                    } else if plan.ends_step(sub) {
+                        sim.thermostat_step(plan.open);
                     }
                 }
 
@@ -5579,6 +5665,7 @@ impl ClusterSystemF32 {
                                 sim.vx[c].0[l] = v[0]; sim.vy[c].0[l] = v[1]; sim.vz[c].0[l] = v[2];
                             }
                         }
+                        sim.thermostat_step(0.0);
                     }
                 }
             }
@@ -5708,6 +5795,10 @@ pub struct ClusterSystemF64 {
     inner_tiles: u64,
     /// Each thread does the same chunks of work in each simulation (see `next_chunk`).
     deterministic: bool,
+    /// The thermostat of `run_nve` and `run_nve_parallel`.
+    bath: Option<Csvr>,
+    /// `true` if the thermostat scaled the velocities after the last step. Then the velocities are at a full step.
+    full_step: bool,
 }
 
 impl ClusterSystemF64 {
@@ -5871,6 +5962,8 @@ impl ClusterSystemF64 {
             ],
             outer_rebuilds: 0, inner_prunes: 0, outer_tiles: 0, inner_tiles: 0,
             deterministic: false,
+            bath: None,
+            full_step: false,
         };
         sim.rebuild_outer_from_tmp();
         sim.eval_forces_no_energy(2);
@@ -5914,6 +6007,76 @@ impl ClusterSystemF64 {
             }
         }
         Vec3::new(px, py, pz)
+    }
+
+    /// This method changes the velocities for the time `kick_dt`.
+    fn kick(&mut self, kick_dt: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let kdt_v = V4::splat(kick_dt);
+        for c in 0..self.n_clusters {
+            let h = kdt_v.mul(V4::from_array(self.inv_m[c].0));
+            self.vx[c] = F64x4(V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0)).to_array());
+            self.vy[c] = F64x4(V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0)).to_array());
+            self.vz[c] = F64x4(V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0)).to_array());
+        }
+    }
+
+    /// Starts the thermostat `bath`. The engine then scales the velocities in `run_nve` and `run_nve_parallel`.
+    pub fn set_thermostat(&mut self, bath: Csvr)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.bath = Some(bath);
+    }
+
+    /// The energy that the heat bath gave to the system (see `Csvr::q_bath`).
+    pub fn bath_energy(&self) -> Option<f64> {
+        self.bath.map(|b| b.q_bath())
+    }
+
+    /// The thermostat at the end of a step. `open` is the time of the last velocity change if the step did not do it.
+    /// The result is `true` if the velocities are different.
+    fn thermostat_step(&mut self, open: f64) -> bool
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.full_step = false;
+        let Some(mut bath) = self.bath else { return false };
+        if let Some(draw) = bath.tick() {
+            if open > 0.0 {
+                self.kick(open);
+            }
+            let ke = self.kinetic_energy();
+            self.scale_velocities(draw.factor(ke));
+            bath.add_heat(ke, self.kinetic_energy());
+            self.full_step = true;
+        }
+        self.bath = Some(bath);
+        self.full_step
+    }
+
+    /// `scale_velocities` multiplies all velocities by `s`. The constraints of rigid molecules stay correct.
+    pub fn scale_velocities(&mut self, s: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        for c in 0..self.n_clusters {
+            for k in 0..4 {
+                self.vx[c].0[k] = self.vx[c].0[k] * s;
+                self.vy[c].0[k] = self.vy[c].0[k] * s;
+                self.vz[c].0[k] = self.vz[c].0[k] * s;
+            }
+        }
     }
 
     /// `remove_com_velocity` subtracts the velocity of the center of mass from all atoms (as GROMACS
@@ -7567,6 +7730,7 @@ impl ClusterSystemF64 {
                         self.vz[c] = F64x4(V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0)).to_array());
                     }
                     self.apply_settle_velocities();
+                    self.thermostat_step(0.0);
                 } else {
                     if action == 2 {
                         self.rebuild_outer();
@@ -7590,6 +7754,7 @@ impl ClusterSystemF64 {
                         self.vz[c] = F64x4(V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0)).to_array());
                     }
                     self.apply_settle_velocities();
+                    self.thermostat_step(0.0);
                     let ke = self.kinetic_energy();
                     return self.build_metrics(ke, pe, vir_raw + self.constraint_virial());
                 }
@@ -7598,7 +7763,7 @@ impl ClusterSystemF64 {
         }
 
         'steps: for step in 1..=steps {
-            let kick_dt = if step == 1 { hdt } else { dt };
+            let kick_dt = if step == 1 || self.full_step { hdt } else { dt };
             let action = self.kick_drift(kick_dt, dt);
 
             if step < steps {
@@ -7606,6 +7771,7 @@ impl ClusterSystemF64 {
                     self.rebuild_outer();
                 }
                 self.eval_forces_no_energy(action);
+                self.thermostat_step(hdt);
             } else {
                 if action == 2 {
                     self.rebuild_outer();
@@ -7638,7 +7804,7 @@ impl ClusterSystemF64 {
                         }
                     }
                 }
-                let ke = 0.5 * ke2;
+                let ke = if self.thermostat_step(0.0) { self.kinetic_energy() } else { 0.5 * ke2 };
                 return self.build_metrics(ke, pe, vir);
             }
         }
@@ -8112,7 +8278,7 @@ impl ClusterSystemF64 {
                         sim.apply_settle_positions(dt);
                         sim.check_displacement()
                     } else {
-                        let kick_dt = if step == 1 { hdt } else { dt };
+                        let kick_dt = if step == 1 || sim.full_step { hdt } else { dt };
                         sim.kick_drift(kick_dt, dt)
                     };
 
@@ -8140,6 +8306,7 @@ impl ClusterSystemF64 {
                                 sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
                             }
                             sim.apply_settle_velocities();
+                            sim.thermostat_step(0.0);
                             let ke = sim.kinetic_energy();
                             *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw + sim.constraint_virial()));
                         } else {
@@ -8157,7 +8324,8 @@ impl ClusterSystemF64 {
                                     }
                                 }
                             }
-                            *final_metrics.write().unwrap() = Some(sim.build_metrics(0.5 * ke2, pe, vir_raw));
+                            let ke = if sim.thermostat_step(0.0) { sim.kinetic_energy() } else { 0.5 * ke2 };
+                            *final_metrics.write().unwrap() = Some(sim.build_metrics(ke, pe, vir_raw));
                         }
                         step_action.store(99, Ordering::Release);
                     } else {
@@ -8738,6 +8906,8 @@ impl ClusterSystemF64 {
                             sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
                         }
                         next_settle_v.store(0, Ordering::Relaxed);
+                    } else {
+                        sim.thermostat_step(hdt);
                     }
                 }
 
@@ -8768,6 +8938,7 @@ impl ClusterSystemF64 {
                                 sim.vx[c].0[l] = v[0]; sim.vy[c].0[l] = v[1]; sim.vz[c].0[l] = v[2];
                             }
                         }
+                        sim.thermostat_step(0.0);
                     }
                 }
             }
@@ -8940,6 +9111,52 @@ mod tests {
                     check(c64.positions_by_original_id(), c64.forces_by_original_id(), m64.potential_energy, 1.0e-9);
                     check(c32.positions_by_original_id(), c32.forces_by_original_id(), m32.potential_energy, 5.0e-5);
                 }
+            }
+        }
+    }
+
+    /// With the thermostat, all engines give the energy and the heat of the scalar engine. The result is the same for each
+    /// number of threads, and with stops between the steps.
+    #[test]
+    #[partial]
+    fn all_engines_are_equal_with_the_thermostat() {
+        use crate::topology::WaterModel;
+        for kind in 0..3 {
+            let make = || match kind {
+                0 => System::fcc_lattice(5, 0.7, 2.0, 0.002, 5).ok().unwrap(),
+                1 => System::water_box(WaterModel::Spce, 6, 0.99, 300.0, 0.001, 0.8, 7).ok().unwrap(),
+                _ => System::water_box(WaterModel::Tip4p2005, 6, 0.99, 300.0, 0.001, 0.8, 7).ok().unwrap(),
+            };
+            let mut scalar = make();
+            let bath = Csvr::for_system(&scalar, 2.0 * scalar.instantaneous_temperature(), 0.05, 4, 100, 9);
+            let mut b = bath;
+            let mut e_ref = 0.0_f64;
+            for _ in 0..13 {
+                e_ref = scalar.step_velocity_verlet().total_energy;
+                if let Some(draw) = b.tick() {
+                    let ke = scalar.kinetic_energy();
+                    scalar.scale_velocities(draw.factor(ke));
+                    b.add_heat(ke, scalar.kinetic_energy());
+                }
+            }
+            assert!(b.q_bath().abs() > 0.01 * scalar.kinetic_energy(), "kind {kind}: heat {}", b.q_bath());
+            let start = make();
+            for (threads, parts) in [(1usize, [13usize, 0]), (3, [13, 0]), (1, [8, 5]), (3, [5, 8])] {
+                let mut c64 = ClusterSystemF64::from_system(&start, 0.2, 0.06);
+                let mut c32 = ClusterSystemF32::from_system(&start, 0.2, 0.06);
+                c64.set_thermostat(bath);
+                c32.set_thermostat(bath);
+                let (mut e64, mut e32) = (0.0_f64, 0.0_f64);
+                for n in parts {
+                    if n > 0 {
+                        e64 = c64.run_nve_parallel(n, threads).total_energy;
+                        e32 = c32.run_nve_parallel(n, threads).total_energy;
+                    }
+                }
+                let ke = scalar.kinetic_energy();
+                let (q64, q32) = (c64.bath_energy().unwrap(), c32.bath_energy().unwrap());
+                let e = [(e64 - e_ref).abs() / ke, (q64 - b.q_bath()).abs() / ke, (e32 - e_ref).abs() / ke, (q32 - b.q_bath()).abs() / ke];
+                assert!(e[0] < 1.0e-8 && e[1] < 1.0e-8 && e[2] < 5.0e-5 && e[3] < 5.0e-5, "kind {kind}, {threads} threads, {parts:?}: {e:?}");
             }
         }
     }

@@ -1024,6 +1024,20 @@ impl System {
         w
     }
 
+    /// `scale_velocities` multiplies all velocities by `s`.
+    #[total]
+    pub fn scale_velocities(&mut self, s: f64)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+        ensures keep_pos { self.new.positions ≡ self.old.positions }
+    {
+        let n = self.velocities.len();
+        let mut i = 0;
+        'scale_loop: while i < n {
+            self.velocities[i] = self.velocities[i] * s;
+            i += 1;
+        }
+    }
+
     /// `apply_berendsen_thermostat` applies one step of the Berendsen thermostat with time
     /// constant `tau`.
     #[total]
@@ -1045,13 +1059,7 @@ impl System {
         } else {
             ratio
         };
-        let lambda = clamped_ratio.sqrt();
-
-        let mut i = 0;
-        'thermo_loop: while i < n {
-            self.velocities[i] = self.velocities[i] * lambda;
-            i += 1;
-        }
+        self.scale_velocities(clamped_ratio.sqrt());
     }
 }
 

@@ -7,7 +7,7 @@ use core::f64::consts::TAU;
 
 /// `Rng` holds a deterministic SplitMix64 state of 64 bits. All methods use `wrapping`
 /// integer arithmetic to stay total.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Rng {
     state: u64,
 }
@@ -42,5 +42,23 @@ impl Rng {
         let u1 = self.next_unit_open_zero();
         let u2 = self.next_unit_open_zero();
         (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+    }
+
+    /// `next_gamma` gives a sample of the distribution `Gamma(a, 1)` for `a > 0` (`Marsaglia and Tsang 2000`).
+    pub fn next_gamma(&mut self, a: f64) -> f64 {
+        let (shape, boost) = if a < 1.0 { (a + 1.0, self.next_unit_open_zero().powf(1.0 / a)) } else { (a, 1.0) };
+        let d = shape - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let x = self.next_normal();
+            let t = 1.0 + c * x;
+            let u = self.next_unit_open_zero();
+            if t > 0.0 {
+                let v = t * t * t;
+                if u.ln() < 0.5 * x * x + d - d * v + d * v.ln() {
+                    return d * v * boost;
+                }
+            }
+        }
     }
 }

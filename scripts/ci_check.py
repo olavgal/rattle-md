@@ -201,14 +201,14 @@ def check_antt_static() -> list[str]:
     # 4. Make sure `&mut self` loop invariants keep all 5 ghost length fields.
     ghost_vecs = ["velocities", "forces", "charges", "atom_energy", "atom_virial"]
     mut_blocks = re.findall(
-        r"abbrev pub (system-impl-System-(?:zero_momentum|rescale_temperature|compute_forces_\w+|step_velocity_verlet|apply_berendsen_thermostat))[\s\S]*?^}",
+        r"abbrev pub (system-impl-System-(?:zero_momentum|rescale_temperature|compute_forces_\w+|step_velocity_verlet|scale_velocities))[\s\S]*?^}",
         inv_src,
         re.MULTILINE,
     )
     if len(mut_blocks) < 6:
         errors.append(f"Expected >= 6 &mut self System invariant blocks in Invariants.antt, found {len(mut_blocks)}")
     for block_match in re.finditer(
-        r"abbrev pub (system-impl-System-(?:zero_momentum|rescale_temperature|compute_forces_\w+|step_velocity_verlet|apply_berendsen_thermostat))[\s\S]*?^}",
+        r"abbrev pub (system-impl-System-(?:zero_momentum|rescale_temperature|compute_forces_\w+|step_velocity_verlet|scale_velocities))[\s\S]*?^}",
         inv_src,
         re.MULTILINE,
     ):

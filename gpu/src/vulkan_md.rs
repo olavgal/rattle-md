@@ -12,7 +12,8 @@
 
 use crate::vulkan_sys::*;
 use md::{
-    LjSpline, PmeParams, SettleParams, StepMetrics, System, Vec3, rigid_water_constraint_virial,
+    Csvr, CsvrDraw, LjSpline, PmeParams, SettleParams, StepMetrics, System, Vec3,
+    rigid_water_constraint_virial,
 };
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -46,7 +47,7 @@ fn lanes_log2(n_items: usize) -> u32 {
 }
 
 /// The number of buffers and of the values in `list_state` (see `list_state.comp`).
-const N_BUFS: usize = 19;
+const N_BUFS: usize = 20;
 const LIST_PASSES: usize = 6;
 const LIST_STATE_LEN: usize = 40;
 
@@ -278,6 +279,16 @@ struct PcPmeGather {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct PcCsvr {
+    n_atoms: u32,
+    mode: u32,
+    root_c: f32,
+    g: f32,
+    h: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct PcVvStep {
     n_atoms: u32,
     mode: u32,
@@ -364,6 +375,7 @@ pub struct VulkanMdSystem {
     p_pme_gather: ComputePipe,
     p_vv_step: ComputePipe,
     p_settle: ComputePipe,
+    p_csvr: ComputePipe,
 
     // Simulation parameters
     n_atoms: usize,
@@ -389,6 +401,8 @@ pub struct VulkanMdSystem {
     list_next: Cell<usize>,
     batch_steps: usize,
     step_counter: usize,
+    // The thermostat. The GPU keeps the energy from the heat bath.
+    bath: Option<Csvr>,
     // Lanes for each item in `nlist_build` and `water_nb` (`1 << lanes_log2`).
     lanes_log2: u32,
     // Lanes for each item in the passes that make the lists.
@@ -1032,6 +1046,7 @@ impl VulkanMdSystem {
                 LIST_STATE_LEN * 4, // 16: `list_state` and the number of groups for the list passes.
                 n_items_pad * 16,   // 17: `list_ref`: the list center and the buffer of each item.
                 1024,               // 18: `lj_table`: 8 x 8 atom types.
+                (n_atoms.div_ceil(128) + 2) * 8, // 19: `csvr`: the heat, the multiplier and the sums of the groups.
             ];
             let use_staging = is_discrete || std::env::var("RATTLE_GPU_FORCE_STAGING").is_ok();
             let mut bufs = Vec::with_capacity(N_BUFS);
@@ -1343,6 +1358,7 @@ impl VulkanMdSystem {
             let p_pme_gather = load_pipe("pme_gather", std::mem::size_of::<PcPmeGather>() as u32)?;
             let p_vv_step = load_pipe("vv_step", std::mem::size_of::<PcVvStep>() as u32)?;
             let p_settle = load_pipe("settle", std::mem::size_of::<PcSettle>() as u32)?;
+            let p_csvr = load_pipe("csvr", std::mem::size_of::<PcCsvr>() as u32)?;
 
             let cp_ci = VkCommandPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1414,6 +1430,7 @@ impl VulkanMdSystem {
                 p_pme_gather,
                 p_vv_step,
                 p_settle,
+                p_csvr,
                 n_atoms,
                 n_pad,
                 n_mol,
@@ -1431,6 +1448,7 @@ impl VulkanMdSystem {
                 list_next: Cell::new(LIST_PASSES),
                 batch_steps: batch_steps.max(1),
                 step_counter: 0,
+                bath: None,
                 lanes_log2: lanes_log2(n_items),
                 lanes_list: lanes_log2(8 * n_items),
                 box_len,
@@ -2614,6 +2632,38 @@ impl VulkanMdSystem {
             .collect()
     }
 
+    /// Starts the thermostat `bath`. `run_nve` then scales the velocities.
+    pub fn set_thermostat(&mut self, bath: Csvr) -> Result<(), String> {
+        self.bath = Some(bath);
+        self.upload_buf(19, &[[0.0_f32; 2]; 2])
+    }
+
+    /// The energy that the heat bath gave to the system (see `Csvr::q_bath`).
+    pub fn bath_energy(&self) -> f64 {
+        let q = self
+            .download_buf::<[f32; 2]>(19, 0, 1)
+            .expect("download csvr");
+        q[0][0] as f64 + q[0][1] as f64
+    }
+
+    /// The three passes of the thermostat. The velocities must be at a full step.
+    unsafe fn thermostat_passes(&self, d: CsvrDraw, wg_atoms: u32) {
+        for (mode, groups) in [(0, wg_atoms), (1, 1), (2, wg_atoms)] {
+            let pc = PcCsvr {
+                n_atoms: self.n_atoms as u32,
+                mode,
+                root_c: d.root_c as f32,
+                g: d.g as f32,
+                h: d.h as f32,
+            };
+            unsafe {
+                self.dispatch(&self.p_csvr, &pc, groups);
+                self.mark("thermostat");
+                self.barrier_compute();
+            }
+        }
+    }
+
     /// Operates the Velocity-Verlet NVE loop for `steps` steps on the GPU, with `batch_steps` steps in each Vulkan submission.
     pub fn run_nve(&mut self, steps: usize) -> Result<StepMetrics, String> {
         if steps == 0 {
@@ -2629,6 +2679,8 @@ impl VulkanMdSystem {
         let mut in_flight: [Option<usize>; 2] = [None, None];
         let mut slot = 0usize;
         let mut done = 0usize;
+        // `true` if the velocities are at a full step. After the thermostat, a step starts as the first step.
+        let mut full_step = true;
         while done < steps {
             let batch = (steps - done).min(self.batch_steps);
             if let Some(n) = in_flight[slot].take() {
@@ -2641,8 +2693,10 @@ impl VulkanMdSystem {
                 self.profile_begin(slot);
                 for b in 0..batch {
                     let s_global = done + b + 1;
-                    let is_first = s_global == 1;
+                    let is_first = full_step;
                     let is_last = s_global == steps;
+                    let draw = self.bath.as_mut().and_then(|b| b.tick());
+                    full_step = is_last || draw.is_some();
                     self.step_counter += 1;
                     let check = (self.step_counter % self.nstlist == 0).then_some(false);
 
@@ -2667,7 +2721,7 @@ impl VulkanMdSystem {
                             self.list_passes_until(LIST_PASSES, false);
                         }
 
-                        if is_last {
+                        if full_step {
                             self.dispatch(
                                 &self.p_settle,
                                 &self.settle_pc(1, is_last, dt_f32),
@@ -2697,7 +2751,7 @@ impl VulkanMdSystem {
                             self.list_passes_until(LIST_PASSES, false);
                         }
 
-                        if is_last {
+                        if full_step {
                             self.dispatch(
                                 &self.p_vv_step,
                                 &PcVvStep {
@@ -2712,6 +2766,9 @@ impl VulkanMdSystem {
                             self.mark("final half kick");
                             self.barrier_compute();
                         }
+                    }
+                    if let Some(d) = draw {
+                        self.thermostat_passes(d, wg_atoms);
                     }
                 }
                 self.profile_end();
@@ -2762,6 +2819,7 @@ impl Drop for VulkanMdSystem {
                 &self.p_pme_gather,
                 &self.p_vv_step,
                 &self.p_settle,
+                &self.p_csvr,
             ] {
                 vkDestroyPipeline(self.device, p.pipeline, ptr::null());
                 vkDestroyPipelineLayout(self.device, p.layout, ptr::null());

@@ -31,7 +31,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
   - Flexible models use harmonic bonds and angles ($\Delta t = 0.5\text{ fs}$): `spcfw`, `spce-flex`, and `tip3p-flex`.
   - Rigid 4-site models have a virtual site `M` without mass: `tip4p2005`, `tip4pice`, and `opc`. All engines simulate these models. Each molecule has 4 rows in a state file (`O`, `H1`, `H2`, `M`).
 - **Salt Water** (`--water tip4p2005 --nacl N`): `N` pairs of sodium and chloride ions with the `Madrid-2019` parameters and TIP4P/2005 water. A table gives the Lennard-Jones parameters of each pair of atom types. In a state file, the ions come after the water molecules (all `Na`, then all `Cl`).
-- **Boundary Conditions and Integration**: The periodic box has a different length along each axis if necessary. The simulator uses the minimum-image convention. The integrator is the symplectic **Velocity-Verlet** method (NVE), with optional Berendsen NVT equilibration. With `--box Lx,Ly,Lz`, the atoms go into the center of a larger box, for example for a liquid slab. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
+- **Boundary Conditions and Integration**: The periodic box has a different length along each axis if necessary. The simulator uses the minimum-image convention. The integrator is the symplectic **Velocity-Verlet** method (NVE), with optional Berendsen NVT equilibration. The thermostat `--thermostat csvr` (`Bussi, Donadio and Parrinello 2007`) gives the canonical distribution, and the energy minus the heat stays constant. With `--box Lx,Ly,Lz`, the atoms go into the center of a larger box, for example for a liquid slab. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
 
 ## Simulation Backends
 
@@ -129,6 +129,9 @@ md_sim --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --thr
 
 # The same number of atoms with the Lennard-Jones/spline potential
 md_sim --potential lj-spline --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --threads 4
+
+# The canonical ensemble at T = 2.0. The two last columns are the heat and the constant energy
+md_sim --potential lj-spline --cells 10 --density 0.7 --temp 2.0 --dt 0.0025 --thermostat csvr --tau-t 0.5 --threads 4
 
 # A liquid slab of 4,000 atoms with vacuum along Z (a value of 0 keeps the side of the liquid)
 md_sim --potential lj-spline --cells 10 --density 0.7 --temp 0.8 --box 0,0,54 --engine cluster-f32 --threads 4
