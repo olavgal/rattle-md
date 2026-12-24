@@ -6,9 +6,10 @@
 
 #![dialect(Rust)]
 
-use core::f64::consts::PI;
+use core::f64::consts::{PI, SQRT_2};
 
 use crate::params::SimParams;
+use crate::pme::erfc_f64;
 use crate::potential::lj_pair;
 use crate::system::System;
 use crate::vec3::{Vec3, ZERO};
@@ -729,16 +730,39 @@ fn film(count: &[f64], width: f64, vol: f64) -> (f64, f64, f64) {
     (h, liquid, vapor)
 }
 
-/// The fit of `rho(r) = a + b (1 - tanh(2 (r - R_0) / d)) / 2` to a density in spherical shells: `(R_0, d)`.
+/// The distance between 10 % and 90 % of the density change, divided by `sigma_eff`.
+const W_10_90: f64 = 2.5631031310892007;
+
+/// The shape of a surface in `profile_fit`, from 1 to 0 at `x = 0` with the width `d`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    /// `(1 - tanh(2 x / d)) / 2`
+    Tanh,
+    /// `(1 - erf(x / (sqrt(2) d))) / 2`. This is the mean of sharp surfaces with the variance `d^2` of their positions.
+    Erf,
+}
+
+impl Shape {
+    fn value(self, x: f64, d: f64) -> f64 {
+        match self {
+            Shape::Tanh => 0.5 * (1.0 - (2.0 * x / d).tanh()),
+            Shape::Erf => {
+                let half = 0.5 * erfc_f64((x / (SQRT_2 * d)).abs());
+                if x < 0.0 { 1.0 - half } else { half }
+            }
+        }
+    }
+}
+
+/// The fit of `rho = a + b shape(x - x_0, d)` to the number of atoms `n` in bins `(x, volume, n)`. The result is `(x_0, d)`.
 ///
-/// The weight of each shell is its volume. For each `R_0` and `d`, the best `a` and `b` have a simple equation. Thus only
-/// `R_0` and `d` have steps, which become smaller.
-fn tanh_fit(count: &[f64], dr: f64, start: f64) -> (f64, f64) {
+/// The weight of each bin is its volume. For each `x_0` and `d`, the best `a` and `b` have a simple equation. Thus only
+/// `x_0` and `d` have steps, which become smaller.
+fn profile_fit(bins: &[(f64, f64, f64)], shape: Shape, start: f64, width: f64) -> (f64, f64) {
     let error = |r0: f64, d: f64| {
         let (mut w, mut g, mut y, mut gg, mut gy, mut yy) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-        for (k, c) in count.iter().enumerate() {
-            let v = shell_volume(k, dr);
-            let t = 0.5 * (1.0 - (2.0 * ((k as f64 + 0.5) * dr - r0) / d).tanh());
+        for &(x, v, c) in bins {
+            let t = shape.value(x - r0, d);
             w += v;
             g += v * t;
             y += c;
@@ -754,13 +778,13 @@ fn tanh_fit(count: &[f64], dr: f64, start: f64) -> (f64, f64) {
         let a = (y - b * g) / w;
         yy - a * y - b * gy
     };
-    let r_max = count.len() as f64 * dr;
-    let (mut r0, mut d, mut step) = (start, 2.0_f64, 0.5_f64);
+    let r_max = bins.iter().map(|b| b.0).fold(0.0_f64, f64::max);
+    let (mut r0, mut d, mut step) = (start, width, 0.5_f64);
     let mut best = error(r0, d);
     for _ in 0..400 {
         let mut better = false;
         for (x, y) in [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)] {
-            let (r1, d1) = ((r0 + x).clamp(dr, r_max), (d + y).clamp(0.2 * dr, r_max));
+            let (r1, d1) = ((r0 + x).clamp(0.0, r_max), (d + y).clamp(0.02, r_max.max(0.02)));
             let e = error(r1, d1);
             if e < best {
                 (r0, d, best, better) = (r1, d1, e, true);
@@ -850,7 +874,7 @@ impl Analysis {
             tensor: Blocks::new(6),
             slab: Blocks::new(5 * n_slab),
             waves: Blocks::new(n_waves),
-            shells: Blocks::new(5 * n_shell + 4),
+            shells: Blocks::new(6 * n_shell + 4),
             order: Blocks::new(5),
             trace: Vec::new(),
             stopped: false,
@@ -906,6 +930,7 @@ impl Analysis {
                 // The distance between the center and the center of the largest cavity examines the center of a bubble.
                 let off = cavity.map_or(0.0, |(_, c)| (c - center).min_image(l).norm());
                 row.extend_from_slice(&[center.x, center.y, center.z, off]);
+                row.extend(self.moments(pos, center));
                 self.shells.add(&row);
             }
         }
@@ -920,6 +945,26 @@ impl Analysis {
             self.stopped = !(lambda > lo && lambda < hi);
         }
         self.stopped
+    }
+
+    /// For each shell, the square of the sum of the positions of all atoms up to this shell, relative to the center. The result
+    /// is the mean of the 3 directions.
+    fn moments(&self, pos: &[Vec3], center: Vec3) -> Vec<f64> {
+        let mut sum = vec![ZERO; self.n_shell];
+        for p in pos {
+            let d = (*p - center).min_image(self.params.box_len);
+            let k = (d.norm() / self.cfg.dr) as usize;
+            if k < self.n_shell {
+                sum[k] = sum[k] + d;
+            }
+        }
+        let mut total = ZERO;
+        sum.iter()
+            .map(|s| {
+                total = total + *s;
+                total.dot(total) / 3.0
+            })
+            .collect()
     }
 
     /// The heights of the two surfaces in each column, and their spectrum. The height is that of the `Gibbs` surface. A sharp
@@ -1048,9 +1093,15 @@ impl Analysis {
             let dp = p_n(0, (0.5 * r_e / dr).ceil() as usize) - p_n((0.5 * (r_e + r_max) / dr) as usize, n);
             let (r_b, g_b) = ((2.0 * i_2 / dp).cbrt(), (0.25 * i_2 * dp * dp).cbrt());
             let p_out = p_n((0.5 * (r_e + r_max) / dr) as usize, n);
-            let count: Vec<f64> = (0..n).map(|k| m[5 * k]).collect();
-            let (r_0, width) = tanh_fit(&count, dr, r_e);
-            vec![r_e, i_m1, i_2, r_s, g_s, r_e - r_s, inner, outer, dp, r_b, g_b, r_e - r_b, r_0, width, dp + p_out, p_out]
+            let bins: Vec<(f64, f64, f64)> = (0..n).map(|k| ((k as f64 + 0.5) * dr, shell_volume(k, dr), m[5 * k])).collect();
+            let (r_0, width) = profile_fit(&bins, Shape::Tanh, r_e, 2.0);
+            let (r_erf, sigma) = profile_fit(&bins, Shape::Erf, r_e, 1.0);
+            // Move the center by `s`. Then the sum of the positions of the atoms in a sphere changes by
+            // `s (rho_in - rho_out) V_e`. The sum also has noise from the density. Thus the result is a maximum.
+            let k_far = ((r_e + 3.0 * sigma) / dr).ceil().min(n as f64).max(1.0) as usize - 1;
+            let weight = (inner - outer) * 4.0 / 3.0 * PI * r_e * r_e * r_e;
+            let jitter = m[5 * n + 4 + k_far] / (weight * weight);
+            vec![r_e, i_m1, i_2, r_s, g_s, r_e - r_s, inner, outer, dp, r_b, g_b, r_e - r_b, r_0, width, dp + p_out, p_out, r_erf, sigma, W_10_90 * sigma, jitter]
         })
     }
 
@@ -1135,7 +1186,17 @@ impl Analysis {
             let g = self.slab.derived(|m| {
                 vec![0.5 * m.chunks_exact(5).map(|b| (b[2] + b[4]) - 0.5 * (b[1] + b[3])).sum::<f64>() / vol * width]
             });
-            out.push(format!("  \"slab\": {{\n    \"gamma\": {},\n{}\n  }}", pair(&g[0]), table(&rows, ["z", "density", "temperature", "pN", "pT"])));
+            // The two surfaces have the same distance from the center.
+            let fit = self.slab.derived(|m| {
+                let bins: Vec<(f64, f64, f64)> = m.chunks_exact(5).enumerate().map(|(k, b)| (((k as f64 + 0.5) * width - 0.5 * l.z).abs(), vol, b[0])).collect();
+                let count: Vec<f64> = m.chunks_exact(5).map(|b| b[0]).collect();
+                let (h, liquid, vapor) = film(&count, width, vol);
+                let (h_erf, sigma) = profile_fit(&bins, Shape::Erf, h, 1.0);
+                vec![h, liquid, vapor, h_erf, sigma, W_10_90 * sigma]
+            });
+            let names = ["h_e", "rho_liquid", "rho_vapor", "h_0_erf", "sigma_eff", "w_10_90"];
+            let body: Vec<String> = names.iter().zip(&fit).map(|(n, v)| format!("    \"{n}\": {},\n", pair(v))).collect();
+            out.push(format!("  \"slab\": {{\n    \"gamma\": {},\n{}{}\n  }}", pair(&g[0]), body.concat(), table(&rows, ["z", "density", "temperature", "pN", "pT"])));
         }
         if let (Some([nx, ny]), true) = (self.cfg.cw_grid, self.waves.n_samples() > 0) {
             let f = self.waves.derived(|m| m[nx * ny..].to_vec());
@@ -1151,7 +1212,7 @@ impl Analysis {
         }
         if self.n_shell > 0 && self.shells.n_samples() > 0 {
             let s = self.sphere_result();
-            let names = ["R_e", "I_m1", "I_2", "R_s", "gamma_s", "tolman", "rho_inner", "rho_outer", "delta_p", "R_s_dp", "gamma_s_dp", "tolman_dp", "R_0", "width", "p_inner", "p_outer"];
+            let names = ["R_e", "I_m1", "I_2", "R_s", "gamma_s", "tolman", "rho_inner", "rho_outer", "delta_p", "R_s_dp", "gamma_s_dp", "tolman_dp", "R_0", "width", "p_inner", "p_outer", "R_0_erf", "sigma_eff", "w_10_90", "center_variance"];
             let body: Vec<String> = names.iter().zip(&s).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
             let off = self.shells.mean()[5 * self.n_shell + 3];
             out.push(format!(
@@ -1536,16 +1597,22 @@ mod tests {
     /// The fit finds the radius and the width of a known density.
     #[test]
     #[partial]
-    fn tanh_fit_is_correct() {
-        for (r0, d) in [(5.8, 2.5), (12.3, 3.1), (7.0, 1.0)] {
-            for (a, b) in [(0.03, 0.7), (0.7, -0.68)] {
-                let count: Vec<f64> = (0..80)
-                    .map(|k| shell_volume(k, 0.25) * (a + 0.5 * b * (1.0 - (2.0 * ((k as f64 + 0.5) * 0.25 - r0) / d).tanh())))
-                    .collect();
-                let (r, w) = tanh_fit(&count, 0.25, r0 + 0.4);
-                assert!((r - r0).abs() < 1.0e-4 && (w - d).abs() < 1.0e-3, "{r0} {d}: {r} {w}");
+    fn profile_fit_is_correct() {
+        for shape in [Shape::Tanh, Shape::Erf] {
+            for (r0, d) in [(5.8, 2.5), (12.3, 3.1), (7.0, 1.0)] {
+                for (a, b) in [(0.03, 0.7), (0.7, -0.68)] {
+                    let bins: Vec<(f64, f64, f64)> = (0..80)
+                        .map(|k| ((k as f64 + 0.5) * 0.25, shell_volume(k, 0.25)))
+                        .map(|(x, v)| (x, v, v * (a + b * shape.value(x - r0, d))))
+                        .collect();
+                    let (r, w) = profile_fit(&bins, shape, r0 + 0.4, 1.6);
+                    assert!((r - r0).abs() < 1.0e-4 && (w - d).abs() < 1.0e-3, "{shape:?} {r0} {d}: {r} {w}");
+                }
             }
         }
+        // The density changes from 10 % to 90 % in the distance `w_10_90`.
+        let x = 0.5 * W_10_90;
+        assert!((Shape::Erf.value(x, 1.0) - 0.1).abs() < 1.0e-12 && (Shape::Erf.value(-x, 1.0) - 0.9).abs() < 1.0e-12);
     }
 
     /// The spectrum of one wave is zero, but not for the modes of that wave.
