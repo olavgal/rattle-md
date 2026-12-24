@@ -210,6 +210,104 @@ pub struct Topology {
     pub n_dof: usize,
     /// Name of the molecular model (for example, `"spce"`, `"tip3p"`, or `"spcfw"`).
     pub model_name: &'static str,
+    ghost types_in: { specs.Below atom_type_of (length atom_types) },
+    ghost bonds_in: { specs.BondsIn bonds (length atom_type_of) },
+    ghost angles_in: { specs.AnglesIn angles (length atom_type_of) },
+    ghost settles_in: { specs.SettlesIn settles (length atom_type_of) (length settle_params) },
+    ghost vsites_in: { specs.VsitesIn vsites (length atom_type_of) },
+    ghost rows_in: { specs.Rows excl_offsets excl_neighbors (length atom_type_of) },
+    ghost c6_len: { length c6_tab ≡ length atom_types * length atom_types },
+    ghost c12_len: { length c12_tab ≡ length atom_types * length atom_types },
+    ghost e6_len: { length e6_tab ≡ length atom_types * length atom_types },
+    ghost e12_len: { length e12_tab ≡ length atom_types * length atom_types },
+    ghost vshift_len: { length vshift_tab ≡ length atom_types * length atom_types },
+}
+
+/// `check_below` and the subsequent functions examine each index of a new topology one time. If an index is not correct, the
+/// simulation stops. Thus the `ghost` fields of `Topology` are correct for all topologies.
+fn check_below(list: &[usize], limit: usize)
+    ensures { specs.Below list.now limit }
+{
+    let mut k = 0;
+    'items: while k < list.len() {
+        assert!(list[k] < limit, "an atom index is too large");
+        k += 1;
+    }
+}
+
+fn check_types(list: &[u8], limit: usize)
+    ensures { specs.Below list.now limit }
+{
+    let mut k = 0;
+    'items: while k < list.len() {
+        assert!((list[k] as usize) < limit, "an atom type is too large");
+        k += 1;
+    }
+}
+
+fn check_bonds(list: &[Bond], n: usize)
+    ensures { specs.BondsIn list.now n }
+{
+    let mut k = 0;
+    'items: while k < list.len() {
+        let b = list[k];
+        assert!(b.i < n && b.j < n, "an atom index of a bond is too large");
+        k += 1;
+    }
+}
+
+fn check_angles(list: &[Angle], n: usize)
+    ensures { specs.AnglesIn list.now n }
+{
+    let mut k = 0;
+    'items: while k < list.len() {
+        let a = list[k];
+        assert!(a.i < n && a.j < n && a.k < n, "an atom index of an angle is too large");
+        k += 1;
+    }
+}
+
+fn check_settles(list: &[SettleTriplet], n: usize, n_params: usize)
+    ensures { specs.SettlesIn list.now n n_params }
+{
+    let mut k = 0;
+    'items: while k < list.len() {
+        let t = list[k];
+        assert!(t.o < n && t.h1 < n && t.h2 < n && t.param_idx < n_params, "an index of a rigid molecule is too large");
+        k += 1;
+    }
+}
+
+fn check_vsites(list: &[VirtualSite], n: usize)
+    ensures { specs.VsitesIn list.now n }
+{
+    let mut k = 0;
+    'items: while k < list.len() {
+        let v = list[k];
+        assert!(v.m < n && v.o < n && v.h1 < n && v.h2 < n, "an atom index of a virtual site is too large");
+        k += 1;
+    }
+}
+
+fn check_rows(offsets: &[usize], neighbors: &[usize], n: usize)
+    ensures { specs.Rows offsets.now neighbors.now n }
+{
+    assert!(offsets.len() == n + 1, "the exclusion list is not correct");
+    let mut i = 0;
+    'rows: while i < n {
+        assert!(offsets[i] <= offsets[i + 1] && offsets[i + 1] <= neighbors.len(), "the exclusion list is not correct");
+        i += 1;
+    }
+    check_below(neighbors, n);
+}
+
+/// Gives the index of the pair of atom types (`ti`, `tj`) in a table with `nt * nt` values.
+#[inline]
+fn pair_index(ti: usize, tj: usize, nt: usize) -> usize
+    ensures { result < nt * nt }
+{
+    assert!(ti < nt && tj < nt, "an atom type is too large");
+    ti * nt + tj
 }
 
 impl Topology {
@@ -307,6 +405,14 @@ impl Topology {
             1
         };
 
+        let table = nt * nt;
+        assert!(c6_tab.len() == table && c12_tab.len() == table && e6_tab.len() == table, "a pair table is not correct");
+        assert!(e12_tab.len() == table && vshift_tab.len() == table, "a pair table is not correct");
+        check_types(&atom_type_of, nt);
+        check_bonds(&bonds, n);
+        check_angles(&angles, n);
+        check_settles(&settles, n, settle_params.len());
+        check_rows(&excl_offsets, &excl_neighbors, n);
         Topology {
             atom_types,
             atom_type_of,
@@ -340,13 +446,29 @@ impl Topology {
         let s6 = sigma.powi(6);
         let s12 = s6 * s6;
         let inv_rc6 = 1.0 / cutoff.powi(6);
-        for idx in [ti * nt + tj, tj * nt + ti] {
-            self.c6_tab[idx] = 24.0 * epsilon * s6;
-            self.c12_tab[idx] = 48.0 * epsilon * s12;
-            self.e6_tab[idx] = 4.0 * epsilon * s6;
-            self.e12_tab[idx] = 4.0 * epsilon * s12;
-            self.vshift_tab[idx] = inv_rc6 * (self.e12_tab[idx] * inv_rc6 - self.e6_tab[idx]);
-        }
+        let (e6, e12) = (4.0 * epsilon * s6, 4.0 * epsilon * s12);
+        let vshift = inv_rc6 * (e12 * inv_rc6 - e6);
+        let (a, b) = (pair_index(ti, tj, nt), pair_index(tj, ti, nt));
+        self.set_pair_entry(a, 24.0 * epsilon * s6, 48.0 * epsilon * s12, e6, e12, vshift);
+        self.set_pair_entry(b, 24.0 * epsilon * s6, 48.0 * epsilon * s12, e6, e12, vshift);
+    }
+
+    #[total]
+    fn set_pair_entry(&mut self, idx: usize, c6: f64, c12: f64, e6: f64, e12: f64, vshift: f64)
+        requires { idx < length self.old.atom_types * length self.old.atom_types }
+        ensures { length self.new.atom_types ≡ length self.old.atom_types }
+    {
+        self.c6_tab[idx] = c6;
+        self.c12_tab[idx] = c12;
+        self.e6_tab[idx] = e6;
+        self.e12_tab[idx] = e12;
+        self.vshift_tab[idx] = vshift;
+    }
+
+    /// Sets the virtual sites of 4-site water. The method examines each atom index.
+    pub fn set_vsites(&mut self, vsites: Vec<VirtualSite>) {
+        check_vsites(&vsites, self.atom_type_of.len());
+        self.vsites = vsites;
     }
 
     #[inline]
@@ -372,10 +494,19 @@ impl Topology {
         if i.abs_diff(j) > self.max_excl_span {
             return false;
         }
-        let s = self.excl_offsets[i];
+        assert!(i < self.atom_type_of.len(), "the atom index is too large");
+        self.is_in_exclusion_row(i, j)
+    }
+
+    /// Tells if `j` is in the exclusion row of atom `i`. The proof shows that this method has no panic, because the row is always in `excl_neighbors`.
+    #[inline]
+    #[total]
+    fn is_in_exclusion_row(&self, i: usize, j: usize) -> bool
+        requires { i < length self.now.atom_type_of }
+    {
         let e = self.excl_offsets[i + 1];
-        let mut k = s;
-        while k < e {
+        let mut k = self.excl_offsets[i];
+        'row: while k < e {
             if self.excl_neighbors[k] == j {
                 return true;
             }
@@ -388,7 +519,7 @@ impl Topology {
 /// Evaluates the Lennard-Jones `12-6` force and offset energy for atom types `ti` and `tj`.
 #[inline]
 pub fn lj_pair_typed(dr: Vec3, ti: usize, tj: usize, topo: &Topology, cutoff_sq: f64) -> PairEval {
-    let idx = ti * topo.atom_types.len() + tj;
+    let idx = pair_index(ti, tj, topo.atom_types.len());
     let c6 = topo.c6_tab[idx];
     let c12 = topo.c12_tab[idx];
     if c6 == 0.0 && c12 == 0.0 {
@@ -1036,7 +1167,7 @@ impl WaterModel {
             BAR_PER_KJ_MOL_NM3,
             if n_pairs > 0 { "tip4p2005 + Madrid-2019 NaCl" } else { s.name },
         );
-        topo.vsites = vsites;
+        topo.set_vsites(vsites);
         if n_pairs > 0 {
             topo.set_lj_pair(na, cl, 0.300512, 1.438894, cutoff);
             topo.set_lj_pair(na, 0, 0.260838, 0.793388, cutoff);

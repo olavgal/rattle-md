@@ -2,9 +2,11 @@
 
 pub mod Box
 pub mod Columns
+pub mod Indices
 pub mod Operators
 pub mod Slots
 
 pub from Rattle.md.specs.Box use AllInBox, AllInHalfBox, InBox, InHalf, Positive
 pub from Rattle.md.specs.Columns use AllImages, IsImage
+pub from Rattle.md.specs.Indices use AnglesIn, Below, BondsIn, Rows, SettlesIn, VsitesIn
 pub from Rattle.md.specs.Slots use Gathered, OneSlot, Placed, Same, Wider, in_4, in_8, in_list

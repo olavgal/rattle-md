@@ -6,6 +6,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use length, ◌≡◌
 from Rattle.md.specs.Columns use AllImages
+from Rattle.md.specs.Indices use AnglesUpTo, BelowUpTo, BondsUpTo, RowsUpTo, SettlesUpTo, VsitesUpTo
 from Rattle.md.specs.Slots use
     AtomsUpTo, Gathered, Placed, Same, SlotsUpTo, Wider, in_4, in_8, in_list
 use Rattle.md.crate.given
@@ -337,4 +338,46 @@ neighbor-images_near = record {
       (now.k ≤ now.count)
       × (length now.out.old ≡ now.k)
       × AllImages now.first now.args.n now.out.old now.k;
+}
+
+abbrev pub topology-check_below {𝓁} : given.topology-check_below-given {𝓁, _}
+topology-check_below = record {
+  items = λ now. (now.k ≤ length now.list.now) × BelowUpTo now.list.now now.limit now.k;
+}
+
+abbrev pub topology-check_types {𝓁} : given.topology-check_types-given {𝓁, _}
+topology-check_types = record {
+  items = λ now. (now.k ≤ length now.list.now) × BelowUpTo now.list.now now.limit now.k;
+}
+
+abbrev pub topology-check_bonds {𝓁} : given.topology-check_bonds-given {𝓁, _}
+topology-check_bonds = record {
+  items = λ now. (now.k ≤ length now.list.now) × BondsUpTo now.list.now now.n now.k;
+}
+
+abbrev pub topology-check_angles {𝓁} : given.topology-check_angles-given {𝓁, _}
+topology-check_angles = record {
+  items = λ now. (now.k ≤ length now.list.now) × AnglesUpTo now.list.now now.n now.k;
+}
+
+abbrev pub topology-check_settles {𝓁} : given.topology-check_settles-given {𝓁, _}
+topology-check_settles = record {
+  items = λ now. (now.k ≤ length now.list.now) × SettlesUpTo now.list.now now.n now.n_params now.k;
+}
+
+abbrev pub topology-check_vsites {𝓁} : given.topology-check_vsites-given {𝓁, _}
+topology-check_vsites = record {
+  items = λ now. (now.k ≤ length now.list.now) × VsitesUpTo now.list.now now.n now.k;
+}
+
+abbrev pub topology-check_rows {𝓁} : given.topology-check_rows-given {𝓁, _}
+topology-check_rows = record {
+  rows = λ now. (now.i ≤ now.n) × RowsUpTo now.offsets.now (length now.neighbors.now) now.i;
+}
+
+abbrev pub topology-impl-Topology-is_in_exclusion_row {𝓁} :
+    given.topology-impl-Topology-is_in_exclusion_row-given {𝓁, _}
+topology-impl-Topology-is_in_exclusion_row = record {
+  row = λ now. now.e ≤ length now.args.self.now.excl_neighbors;
+  row-measure = λ now. now.e - now.k;
 }

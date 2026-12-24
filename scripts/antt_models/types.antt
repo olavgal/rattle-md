@@ -4,7 +4,9 @@
 -- make this module. The `antt` check in `scripts/ci_check.py` uses this file as a replacement.
 -- The `vec3-Vec3` type agrees with `pub struct Vec3` in `md/src/vec3.rt`.
 -- The `pme-F32x8` and `pme-F64x4` types agree with the types in `md/src/pme.rt`.
+-- The `topology-` types agree with the types in `md/src/topology.rt`.
 
+from Prim.Native.Nat use ℕ
 from RattleIeee.Float use Float
 from std.List use List
 
@@ -18,3 +20,29 @@ pub record pme-F32x8 : Type 0 where
 
 pub record pme-F64x4 : Type 0 where
   pub field-0 : List Float
+
+pub record topology-Bond : Type 0 where
+  pub i : ℕ
+  pub j : ℕ
+  pub r0 : Float
+  pub kb : Float
+
+pub record topology-Angle : Type 0 where
+  pub i : ℕ
+  pub j : ℕ
+  pub k : ℕ
+  pub theta0 : Float
+  pub ktheta : Float
+
+pub record topology-SettleTriplet : Type 0 where
+  pub o : ℕ
+  pub h1 : ℕ
+  pub h2 : ℕ
+  pub param_idx : ℕ
+
+pub record topology-VirtualSite : Type 0 where
+  pub m : ℕ
+  pub o : ℕ
+  pub h1 : ℕ
+  pub h2 : ℕ
+  pub a : Float

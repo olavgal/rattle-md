@@ -17,7 +17,9 @@
 -- When you make a change to a loop with an invariant in `md/src`, make the same change to this model.
 
 from Prim.Native.Nat use ℕ
-from Rattle.md.types use pme-F32x8 as F32x8, pme-F64x4 as F64x4, vec3-Vec3 as Vec3
+from Rattle.md.types use
+    pme-F32x8 as F32x8, pme-F64x4 as F64x4, topology-Angle, topology-Bond, topology-SettleTriplet, topology-VirtualSite,
+    vec3-Vec3 as Vec3
 from RattleIeee.Float use Float
 from RattleOwnership.References use MutValue, RefValue
 from std.List use List
@@ -510,3 +512,84 @@ pub record neighbor-images_near-images : Type 0 where
 
 pub record neighbor-images_near-given {𝓁 κ} : Type (κ + 1) where
   pub images : neighbor-images_near-images → Type κ
+
+-- `check_below(list: &[..], limit: usize)`
+pub record topology-check_below-items : Type 0 where
+  pub list : RefValue (List ℕ)
+  pub limit : ℕ
+  pub k : ℕ
+
+pub record topology-check_below-given {𝓁 κ} : Type (κ + 1) where
+  pub items : topology-check_below-items → Type κ
+
+-- `check_types(list: &[..], limit: usize)`
+pub record topology-check_types-items : Type 0 where
+  pub list : RefValue (List ℕ)
+  pub limit : ℕ
+  pub k : ℕ
+
+pub record topology-check_types-given {𝓁 κ} : Type (κ + 1) where
+  pub items : topology-check_types-items → Type κ
+
+-- `check_bonds(list: &[..], n: usize)`
+pub record topology-check_bonds-items : Type 0 where
+  pub list : RefValue (List topology-Bond)
+  pub n : ℕ
+  pub k : ℕ
+
+pub record topology-check_bonds-given {𝓁 κ} : Type (κ + 1) where
+  pub items : topology-check_bonds-items → Type κ
+
+-- `check_angles(list: &[..], n: usize)`
+pub record topology-check_angles-items : Type 0 where
+  pub list : RefValue (List topology-Angle)
+  pub n : ℕ
+  pub k : ℕ
+
+pub record topology-check_angles-given {𝓁 κ} : Type (κ + 1) where
+  pub items : topology-check_angles-items → Type κ
+
+-- `check_settles(list: &[..], n: usize, n_params: usize)`
+pub record topology-check_settles-items : Type 0 where
+  pub list : RefValue (List topology-SettleTriplet)
+  pub n : ℕ
+  pub n_params : ℕ
+  pub k : ℕ
+
+pub record topology-check_settles-given {𝓁 κ} : Type (κ + 1) where
+  pub items : topology-check_settles-items → Type κ
+
+-- `check_vsites(list: &[..], n: usize)`
+pub record topology-check_vsites-items : Type 0 where
+  pub list : RefValue (List topology-VirtualSite)
+  pub n : ℕ
+  pub k : ℕ
+
+pub record topology-check_vsites-given {𝓁 κ} : Type (κ + 1) where
+  pub items : topology-check_vsites-items → Type κ
+
+-- `check_rows(offsets: &[usize], neighbors: &[usize], n: usize)`
+pub record topology-check_rows-rows : Type 0 where
+  pub offsets : RefValue (List ℕ)
+  pub neighbors : RefValue (List ℕ)
+  pub n : ℕ
+  pub i : ℕ
+
+pub record topology-check_rows-given {𝓁 κ} : Type (κ + 1) where
+  pub rows : topology-check_rows-rows → Type κ
+
+-- `Topology::is_in_exclusion_row(&self, i: usize, j: usize)`. The model has only the fields of `Topology` in the invariant.
+pub record topology-Topology : Type 0 where
+  pub excl_neighbors : List ℕ
+
+pub record topology-is_in_exclusion_row-args : Type 0 where
+  pub self : RefValue topology-Topology
+
+pub record topology-is_in_exclusion_row-row : Type 0 where
+  pub args : topology-is_in_exclusion_row-args
+  pub e : ℕ
+  pub k : ℕ
+
+pub record topology-impl-Topology-is_in_exclusion_row-given {𝓁 κ} : Type (κ + 1) where
+  pub row : topology-is_in_exclusion_row-row → Type κ
+  pub row-measure : topology-is_in_exclusion_row-row → ℕ

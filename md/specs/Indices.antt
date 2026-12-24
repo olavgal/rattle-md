@@ -1,0 +1,77 @@
+-- These specifications give the limits of each index in a `Topology`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary64
+from Rattle.md.types use
+    topology-Angle as Angle, topology-Bond as Bond, topology-SettleTriplet as SettleTriplet,
+    topology-VirtualSite as VirtualSite
+from native.List use get_or, length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub zero : Float
+zero = of_bits binary64 0
+
+-- The first `count` values are below `limit`.
+abbrev pub BelowUpTo : (list : List ℕ) (limit count : ℕ) → Type 0
+BelowUpTo list limit count = (k : ℕ) → k < count → get_or list k 0 < limit
+
+abbrev pub Below : (list : List ℕ) (limit : ℕ) → Type 0
+Below list limit = BelowUpTo list limit (length list)
+
+abbrev pub no_bond : Bond
+no_bond = record { i = 0; j = 0; r0 = zero; kb = zero }
+
+-- Each atom index in the first `count` items is below `n`.
+abbrev pub BondsUpTo : (list : List Bond) (n count : ℕ) → Type 0
+BondsUpTo list n count = (k : ℕ) → k < count
+    → ((get_or list k no_bond).i < n) × ((get_or list k no_bond).j < n)
+
+abbrev pub BondsIn : (list : List Bond) (n : ℕ) → Type 0
+BondsIn list n = BondsUpTo list n (length list)
+
+abbrev pub no_angle : Angle
+no_angle = record { i = 0; j = 0; k = 0; theta0 = zero; ktheta = zero }
+
+-- Each atom index in the first `count` items is below `n`.
+abbrev pub AnglesUpTo : (list : List Angle) (n count : ℕ) → Type 0
+AnglesUpTo list n count = (k : ℕ) → k < count
+    → ((get_or list k no_angle).i < n) × ((get_or list k no_angle).j < n)
+      × ((get_or list k no_angle).k < n)
+
+abbrev pub AnglesIn : (list : List Angle) (n : ℕ) → Type 0
+AnglesIn list n = AnglesUpTo list n (length list)
+
+abbrev pub no_settle : SettleTriplet
+no_settle = record { o = 0; h1 = 0; h2 = 0; param_idx = 0 }
+
+-- Each atom index in the first `count` items is below `n`.
+abbrev pub SettlesUpTo : (list : List SettleTriplet) (n params count : ℕ) → Type 0
+SettlesUpTo list n params count = (k : ℕ) → k < count
+    → ((get_or list k no_settle).o < n) × ((get_or list k no_settle).h1 < n)
+      × ((get_or list k no_settle).h2 < n) × ((get_or list k no_settle).param_idx < params)
+
+abbrev pub SettlesIn : (list : List SettleTriplet) (n params : ℕ) → Type 0
+SettlesIn list n params = SettlesUpTo list n params (length list)
+
+abbrev pub no_vsite : VirtualSite
+no_vsite = record { m = 0; o = 0; h1 = 0; h2 = 0; a = zero }
+
+-- Each atom index in the first `count` items is below `n`.
+abbrev pub VsitesUpTo : (list : List VirtualSite) (n count : ℕ) → Type 0
+VsitesUpTo list n count = (k : ℕ) → k < count
+    → ((get_or list k no_vsite).m < n) × ((get_or list k no_vsite).o < n)
+      × ((get_or list k no_vsite).h1 < n) × ((get_or list k no_vsite).h2 < n)
+
+abbrev pub VsitesIn : (list : List VirtualSite) (n : ℕ) → Type 0
+VsitesIn list n = VsitesUpTo list n (length list)
+
+-- The row of atom `i` starts at `offsets[i]` and stops before `offsets[i + 1]`. Each row is in a list with `total` values.
+abbrev pub RowsUpTo : (offsets : List ℕ) (total count : ℕ) → Type 0
+RowsUpTo offsets total count = (i : ℕ) → i < count
+    → (get_or offsets i 0 ≤ get_or offsets (i + 1) 0) × (get_or offsets (i + 1) 0 ≤ total)
+
+abbrev pub Rows : (offsets neighbors : List ℕ) (n : ℕ) → Type 0
+Rows offsets neighbors n =
+    (length offsets ≡ n + 1) × RowsUpTo offsets (length neighbors) n × Below neighbors n
