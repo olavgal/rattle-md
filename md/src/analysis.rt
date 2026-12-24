@@ -63,6 +63,8 @@ pub struct AnalysisConfig {
     pub cw_lmax: usize,
     pub cw_xi: f64,
     pub cw_rho_iso: Option<f64>,
+    /// The number of samples between two samples of these waves.
+    pub cw_every: usize,
     /// `--center box`: the center of the profiles is the center of the box, and the atoms have no effect on it.
     pub center: Center,
     pub sphere: Option<Sphere>,
@@ -95,6 +97,7 @@ impl AnalysisConfig {
             cw_lmax: 12,
             cw_xi: 1.0,
             cw_rho_iso: None,
+            cw_every: 1,
             center: Center::Atoms,
             sphere: None,
             dr: 0.1,
@@ -155,6 +158,7 @@ impl AnalysisConfig {
                 }
             }
             "--cw-lmax" => self.cw_lmax = val.parse().map_err(|_| bad())?,
+            "--cw-every" => self.cw_every = val.parse().map_err(|_| bad())?,
             "--cw-xi" => self.cw_xi = val.parse().map_err(|_| bad())?,
             "--cw-rho-iso" => self.cw_rho_iso = Some(val.parse().map_err(|_| bad())?),
             "--cw-window" => self.cw_window = val.parse().map_err(|_| bad())?,
@@ -216,6 +220,9 @@ impl AnalysisConfig {
         }
         if self.cw_lmax < 2 || self.cw_lmax > 40 {
             return Err("--cw-lmax must be 2 to 40".to_string());
+        }
+        if self.cw_every == 0 {
+            return Err("--cw-every must be above zero".to_string());
         }
         if self.cw_rho_iso.is_some_and(|x| !(x.is_finite() && x > 0.0)) {
             return Err("--cw-rho-iso must be above zero".to_string());
@@ -1173,8 +1180,10 @@ impl Analysis {
             if self.n_slab > 0 {
                 self.slab.add(s.slab.as_flattened());
                 if self.cfg.cw_slab {
-                    let row = self.surface_sample(&s, pos, shift_z);
-                    self.surface.add(&row);
+                    if self.slab.n_samples() % self.cfg.cw_every == 0 {
+                        let row = self.surface_sample(&s, pos, shift_z);
+                        self.surface.add(&row);
+                    }
                 } else if self.cfg.cw_grid.is_some() {
                     let row = self.waves_sample(&s, pos, shift_z);
                     self.waves.add(&row);
@@ -1187,7 +1196,7 @@ impl Analysis {
                 row.extend_from_slice(&[center.x, center.y, center.z, off]);
                 row.extend(self.moments(pos, center));
                 self.shells.add(&row);
-                if self.cfg.cw_sphere {
+                if self.cfg.cw_sphere && self.shells.n_samples() % self.cfg.cw_every == 0 {
                     let row = self.ball_sample(&s, pos, center);
                     self.ball.add(&row);
                 }
@@ -1412,6 +1421,24 @@ impl Analysis {
         })
     }
 
+    /// The momentum balance at the edge between two shells: `p_N` minus `2 / r^2` times the integral of `r p_T`. The errors are
+    /// from the blocks of this difference. Thus they include the correlation of `p_N` and `p_T`.
+    pub fn balance_result(&self) -> Vec<(f64, f64)> {
+        let (n, dr) = (self.n_shell, self.cfg.dr);
+        self.shells.derived(|m| {
+            let p = |k: usize, d: usize| (m[5 * k + d] + m[5 * k + d + 2]) / shell_volume(k, dr);
+            let mut sum = 0.0_f64;
+            (0..n - 1)
+                .map(|k| {
+                    // Column 1 and column 3 are the sums of two directions.
+                    sum += 0.5 * (2 * k + 1) as f64 * p(k, 1);
+                    let edge = (k + 1) as f64;
+                    0.5 * (p(k, 2) + p(k + 1, 2)) - sum / (edge * edge)
+                })
+                .collect()
+        })
+    }
+
     /// The spectrum of the waves on the surfaces: `q`, `|h(q)|^2` and `T / (A q^2 |h(q)|^2)`, with the number of modes.
     /// With `--cw-slab`, there is one row for each value of `|q|`. If not, a row has all `q` in a shell.
     pub fn waves_result(&self) -> Vec<(f64, (f64, f64), (f64, f64), usize)> {
@@ -1555,12 +1582,19 @@ impl Analysis {
             let names = ["R_e", "I_m1", "I_2", "R_s", "gamma_s", "tolman", "rho_inner", "rho_outer", "delta_p", "R_s_dp", "gamma_s_dp", "tolman_dp", "R_0", "width", "p_inner", "p_outer", "R_0_erf", "sigma_eff", "w_10_90", "center_variance"];
             let body: Vec<String> = names.iter().zip(&s).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
             let off = self.shells.mean()[5 * self.n_shell + 3];
+            let b = self.balance_result();
+            let list = |v: Vec<f64>| v.into_iter().map(num).collect::<Vec<String>>().join(", ");
+            let balance = format!(
+                ",\n    \"balance\": [{}],\n    \"balance_se\": [{}]",
+                list(b.iter().map(|x| x.0).collect()),
+                list(b.iter().map(|x| x.1).collect())
+            );
             out.push(format!(
                 "  \"sphere\": {{\n    \"kind\": \"{}\",\n{},\n    \"cavity_distance\": {},\n{}\n  }}",
                 if self.cfg.sphere == Some(Sphere::Bubble) { "bubble" } else { "droplet" },
                 body.join(",\n"),
                 if self.cfg.order == Some(OrderParam::Cavity) { num(off) } else { "null".to_string() },
-                table(&self.sphere_profile(), ["r", "density", "temperature", "pN", "pT"]),
+                table(&self.sphere_profile(), ["r", "density", "temperature", "pN", "pT"]) + &balance,
             ));
         }
         if self.ball.n_samples() > 0 {
