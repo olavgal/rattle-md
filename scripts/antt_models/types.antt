@@ -3,10 +3,18 @@
 -- The Rattle compiler makes the `Rattle.md.types` module from `md/src`. The `antt` binary cannot
 -- make this module. The `antt` check in `scripts/ci_check.py` uses this file as a replacement.
 -- The `vec3-Vec3` type agrees with `pub struct Vec3` in `md/src/vec3.rt`.
+-- The `pme-F32x8` and `pme-F64x4` types agree with the types in `md/src/pme.rt`.
 
 from RattleIeee.Float use Float
+from std.List use List
 
 pub record vec3-Vec3 : Type 0 where
   pub x : Float
   pub y : Float
   pub z : Float
+
+pub record pme-F32x8 : Type 0 where
+  pub field-0 : List Float
+
+pub record pme-F64x4 : Type 0 where
+  pub field-0 : List Float

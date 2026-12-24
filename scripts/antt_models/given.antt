@@ -17,7 +17,7 @@
 -- When you make a change to a loop with an invariant in `md/src`, make the same change to this model.
 
 from Prim.Native.Nat use ℕ
-from Rattle.md.types use vec3-Vec3 as Vec3
+from Rattle.md.types use pme-F32x8 as F32x8, pme-F64x4 as F64x4, vec3-Vec3 as Vec3
 from RattleIeee.Float use Float
 from RattleOwnership.References use MutValue, RefValue
 from std.List use List
@@ -433,39 +433,32 @@ pub record system-impl-System-apply_berendsen_thermostat-given {𝓁 κ} : Type 
   pub thermo_loop : apply_berendsen_thermostat-thermo_loop → Type κ
   pub thermo_loop-measure : apply_berendsen_thermostat-thermo_loop-measure → ℕ
 
--- The `ClusterSystem` type is a model of `ClusterSystemF32` and `ClusterSystemF64`. It gives only the number of atoms.
+-- The `ClusterSystem` type is a model of `ClusterSystemF32` and `ClusterSystemF64`. It gives only the values that
+-- the loop invariants read.
 pub record ClusterSystem : Type 0 where
   pub n : ℕ
+  pub n_clusters : ℕ
+  pub n_jclusters : ℕ
+  pub orig_id : List ℕ
+  pub atom_slot : List ℕ
 
--- All loops of the `*_by_original_id(&self) -> Vec<Vec3>` functions have these values.
-pub record by_original_id-loop : Type 0 where
-  pub self : RefValue ClusterSystem
+-- `gather_4`, `gather_8` and `gather_list` have the same loop, with a different type for the values of the slots.
+pub record cluster-gather-atoms (A : Type 0) : Type 0 where
+  pub slots : RefValue (List ℕ)
+  pub x : RefValue (List A)
+  pub y : RefValue (List A)
+  pub z : RefValue (List A)
   pub out : List Vec3
+  pub a : ℕ
 
-pub record cluster-impl-ClusterSystemF32-forces_by_original_id-given {𝓁 κ} : Type (κ + 1) where
-  pub by_cluster : by_original_id-loop → Type κ
-  pub by_lane : by_original_id-loop → Type κ
+pub record cluster-gather_4-given {𝓁 κ} : Type (κ + 1) where
+  pub atoms : cluster-gather-atoms F64x4 → Type κ
 
-pub record cluster-impl-ClusterSystemF32-positions_by_original_id-given {𝓁 κ} : Type (κ + 1) where
-  pub by_master : by_original_id-loop → Type κ
-  pub by_cluster : by_original_id-loop → Type κ
-  pub by_lane : by_original_id-loop → Type κ
+pub record cluster-gather_8-given {𝓁 κ} : Type (κ + 1) where
+  pub atoms : cluster-gather-atoms F32x8 → Type κ
 
-pub record cluster-impl-ClusterSystemF32-velocities_by_original_id-given {𝓁 κ} : Type (κ + 1) where
-  pub by_cluster : by_original_id-loop → Type κ
-  pub by_lane : by_original_id-loop → Type κ
-
-pub record cluster-impl-ClusterSystemF64-forces_by_original_id-given {𝓁 κ} : Type (κ + 1) where
-  pub by_cluster : by_original_id-loop → Type κ
-  pub by_lane : by_original_id-loop → Type κ
-
-pub record cluster-impl-ClusterSystemF64-positions_by_original_id-given {𝓁 κ} : Type (κ + 1) where
-  pub by_cluster : by_original_id-loop → Type κ
-  pub by_lane : by_original_id-loop → Type κ
-
-pub record cluster-impl-ClusterSystemF64-velocities_by_original_id-given {𝓁 κ} : Type (κ + 1) where
-  pub by_cluster : by_original_id-loop → Type κ
-  pub by_lane : by_original_id-loop → Type κ
+pub record cluster-gather_list-given {𝓁 κ} : Type (κ + 1) where
+  pub atoms : cluster-gather-atoms Float → Type κ
 
 -- The step loops of `run_substeps_serial(&mut self, ..)` and `run_nve(&mut self, ..)` have these values.
 pub record cluster-step-args : Type 0 where
@@ -486,3 +479,18 @@ pub record cluster-impl-ClusterSystemF64-run_nve-given {𝓁 κ} : Type (κ + 1)
   pub rigid_last_kick : cluster-step-loop → Type κ
   pub last_kick : cluster-step-loop → Type κ
   pub last_kick_lane : cluster-step-loop → Type κ
+
+-- `check_slots(orig_id: &[usize], atom_slot: &[usize])`
+pub record cluster-check_slots-atoms : Type 0 where
+  pub orig_id : RefValue (List ℕ)
+  pub atom_slot : RefValue (List ℕ)
+  pub a : ℕ
+
+pub record cluster-check_slots-slots : Type 0 where
+  pub orig_id : RefValue (List ℕ)
+  pub atom_slot : RefValue (List ℕ)
+  pub s : ℕ
+
+pub record cluster-check_slots-given {𝓁 κ} : Type (κ + 1) where
+  pub atoms : cluster-check_slots-atoms → Type κ
+  pub slots : cluster-check_slots-slots → Type κ

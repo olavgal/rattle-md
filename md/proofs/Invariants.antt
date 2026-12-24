@@ -3,8 +3,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.md.specs.Slots use
+    AtomsUpTo, Gathered, Placed, Same, SlotsUpTo, Wider, in_4, in_8, in_list
 use Rattle.md.crate.given
 
 abbrev pub system-alternating_charges {𝓁} : given.system-alternating_charges-given {𝓁, _}
@@ -269,63 +271,61 @@ system-impl-System-apply_berendsen_thermostat = record {
   thermo_loop-measure = λ now. now.n - now.i;
 }
 
-abbrev pub cluster-impl-ClusterSystemF32-forces_by_original_id {𝓁} :
-    given.cluster-impl-ClusterSystemF32-forces_by_original_id-given {𝓁, _}
-cluster-impl-ClusterSystemF32-forces_by_original_id = record {
-  by_cluster = λ now. length now.out ≡ now.self.now.n;
-  by_lane = λ now. length now.out ≡ now.self.now.n;
-}
-
-abbrev pub cluster-impl-ClusterSystemF32-positions_by_original_id {𝓁} :
-    given.cluster-impl-ClusterSystemF32-positions_by_original_id-given {𝓁, _}
-cluster-impl-ClusterSystemF32-positions_by_original_id = record {
-  by_master = λ now. length now.out ≡ now.self.now.n;
-  by_cluster = λ now. length now.out ≡ now.self.now.n;
-  by_lane = λ now. length now.out ≡ now.self.now.n;
-}
-
-abbrev pub cluster-impl-ClusterSystemF32-velocities_by_original_id {𝓁} :
-    given.cluster-impl-ClusterSystemF32-velocities_by_original_id-given {𝓁, _}
-cluster-impl-ClusterSystemF32-velocities_by_original_id = record {
-  by_cluster = λ now. length now.out ≡ now.self.now.n;
-  by_lane = λ now. length now.out ≡ now.self.now.n;
-}
-
-abbrev pub cluster-impl-ClusterSystemF64-forces_by_original_id {𝓁} :
-    given.cluster-impl-ClusterSystemF64-forces_by_original_id-given {𝓁, _}
-cluster-impl-ClusterSystemF64-forces_by_original_id = record {
-  by_cluster = λ now. length now.out ≡ now.self.now.n;
-  by_lane = λ now. length now.out ≡ now.self.now.n;
-}
-
-abbrev pub cluster-impl-ClusterSystemF64-positions_by_original_id {𝓁} :
-    given.cluster-impl-ClusterSystemF64-positions_by_original_id-given {𝓁, _}
-cluster-impl-ClusterSystemF64-positions_by_original_id = record {
-  by_cluster = λ now. length now.out ≡ now.self.now.n;
-  by_lane = λ now. length now.out ≡ now.self.now.n;
-}
-
-abbrev pub cluster-impl-ClusterSystemF64-velocities_by_original_id {𝓁} :
-    given.cluster-impl-ClusterSystemF64-velocities_by_original_id-given {𝓁, _}
-cluster-impl-ClusterSystemF64-velocities_by_original_id = record {
-  by_cluster = λ now. length now.out ≡ now.self.now.n;
-  by_lane = λ now. length now.out ≡ now.self.now.n;
-}
-
 abbrev pub cluster-impl-ClusterSystemF32-run_substeps_serial {𝓁} :
     given.cluster-impl-ClusterSystemF32-run_substeps_serial-given {𝓁, _}
 cluster-impl-ClusterSystemF32-run_substeps_serial = record {
-  substeps = λ now. now.self.old.n ≡ now.args.self.old.n;
+  substeps = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 8 now.args.self.old.n now.args.self.old.n_jclusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 8 now.self.old.n now.self.old.n_jclusters now.self.old.orig_id now.self.old.atom_slot);
 }
 
 abbrev pub cluster-impl-ClusterSystemF64-run_nve {𝓁} :
     given.cluster-impl-ClusterSystemF64-run_nve-given {𝓁, _}
 cluster-impl-ClusterSystemF64-run_nve = record {
-  rigid_steps = λ now. now.self.old.n ≡ now.args.self.old.n;
-  steps = λ now. now.self.old.n ≡ now.args.self.old.n;
-  rigid_kick_drift = λ now. now.self.old.n ≡ now.args.self.old.n;
-  rigid_kick = λ now. now.self.old.n ≡ now.args.self.old.n;
-  rigid_last_kick = λ now. now.self.old.n ≡ now.args.self.old.n;
-  last_kick = λ now. now.self.old.n ≡ now.args.self.old.n;
-  last_kick_lane = λ now. now.self.old.n ≡ now.args.self.old.n;
+  rigid_steps = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+  steps = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+  rigid_kick_drift = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+  rigid_kick = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+  rigid_last_kick = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+  last_kick = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+  last_kick_lane = λ now. (now.self.old.n ≡ now.args.self.old.n)
+      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
+}
+
+abbrev pub cluster-check_slots {𝓁} : given.cluster-check_slots-given {𝓁, _}
+cluster-check_slots = record {
+  atoms = λ now. (now.a ≤ length now.atom_slot.now) × AtomsUpTo now.orig_id.now now.atom_slot.now now.a;
+  slots = λ now.
+      (now.s ≤ length now.orig_id.now)
+      × AtomsUpTo now.orig_id.now now.atom_slot.now (length now.atom_slot.now)
+      × SlotsUpTo now.orig_id.now now.atom_slot.now now.s;
+}
+
+abbrev pub cluster-gather_4 {𝓁} : given.cluster-gather_4-given {𝓁, _}
+cluster-gather_4 = record {
+  atoms = λ now.
+      (now.a ≤ length now.slots.now)
+      × (length now.out ≡ now.a)
+      × Gathered Same in_4 now.slots.now now.x.now now.y.now now.z.now now.out now.a;
+}
+
+abbrev pub cluster-gather_8 {𝓁} : given.cluster-gather_8-given {𝓁, _}
+cluster-gather_8 = record {
+  atoms = λ now.
+      (now.a ≤ length now.slots.now)
+      × (length now.out ≡ now.a)
+      × Gathered Wider in_8 now.slots.now now.x.now now.y.now now.z.now now.out now.a;
+}
+
+abbrev pub cluster-gather_list {𝓁} : given.cluster-gather_list-given {𝓁, _}
+cluster-gather_list = record {
+  atoms = λ now.
+      (now.a ≤ length now.slots.now)
+      × (length now.out ≡ now.a)
+      × Gathered Same in_list now.slots.now now.x.now now.y.now now.z.now now.out now.a;
 }

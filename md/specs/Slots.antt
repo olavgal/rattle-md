@@ -1,0 +1,63 @@
+-- These specifications apply when each atom is in one and only one slot of the clusters of an engine.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌
+from Rattle.core.specs.Numbers.F64.Operators use IsRounded
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary64
+from native.List use get_or, length
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+pub from Rattle.md.types use pme-F32x8 as F32x8, pme-F64x4 as F64x4, vec3-Vec3 as Vec3
+
+-- The value `usize::MAX` shows an empty slot.
+abbrev pub empty : ℕ
+empty = 18446744073709551615
+
+-- The first `count` atoms are in the slots that `slots` gives.
+abbrev pub AtomsUpTo : (ids slots : List ℕ) (count : ℕ) → Type 0
+AtomsUpTo ids slots count =
+    (a : ℕ) → a < count → (get_or slots a 0 < length ids) × (get_or ids (get_or slots a 0) empty ≡ a)
+
+-- Each of the first `count` slots is empty, or `slots` gives this slot for its atom.
+abbrev pub SlotsUpTo : (ids slots : List ℕ) (count : ℕ) → Type 0
+SlotsUpTo ids slots count =
+    (s : ℕ) → s < count
+    → (get_or ids s empty ≡ empty)
+      ⊎ ((get_or ids s empty < length slots) × (get_or slots (get_or ids s empty) 0 ≡ s))
+
+abbrev pub OneSlot : (ids slots : List ℕ) → Type 0
+OneSlot ids slots = AtomsUpTo ids slots (length slots) × SlotsUpTo ids slots (length ids)
+
+-- An engine has `clusters` clusters with `width` slots, and each of its `n` atoms is in one and only one of these slots.
+abbrev pub Placed : (width n clusters : ℕ) (ids slots : List ℕ) → Type 0
+Placed width n clusters ids slots =
+    (length slots ≡ n) × (length ids ≡ clusters * width) × OneSlot ids slots
+
+abbrev pub zero : Float
+zero = of_bits binary64 0
+
+-- The value of a slot in clusters of 4 and of 8 atoms, and in a list with one value for each slot.
+abbrev pub in_4 : List F64x4 → (slot : ℕ) → Float
+in_4 v slot = get_or (get_or v (slot / 4) (record { field-0 = [] })).field-0 (slot % 4) zero
+
+abbrev pub in_8 : List F32x8 → (slot : ℕ) → Float
+in_8 v slot = get_or (get_or v (slot / 8) (record { field-0 = [] })).field-0 (slot % 8) zero
+
+abbrev pub in_list : List Float → (slot : ℕ) → Float
+in_list v slot = get_or v slot zero
+
+-- The result is the value in `f64`. Use `Same` and `Wider` for values from `f64` and `f32`.
+abbrev pub Same : (value result : Float) → Type 0
+Same value result = result ≡ value
+
+abbrev pub Wider : (value result : Float) → Type 0
+Wider = IsRounded binary64
+
+-- Each of the first `count` atoms has the values of its slot.
+abbrev pub Gathered : {A : Type 0} → (Is : (value result : Float) → Type 0) → (at : List A → ℕ → Float)
+    → (slots : List ℕ) (x y z : List A) (out : List Vec3) (count : ℕ) → Type 0
+Gathered Is at slots x y z out count = (a : ℕ) → a < count
+    → Is (at x (get_or slots a 0)) (get_or out a (record { x = zero; y = zero; z = zero })).x
+      × Is (at y (get_or slots a 0)) (get_or out a (record { x = zero; y = zero; z = zero })).y
+      × Is (at z (get_or slots a 0)) (get_or out a (record { x = zero; y = zero; z = zero })).z
