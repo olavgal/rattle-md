@@ -1,0 +1,20 @@
+-- Loop invariants apply to the `main` loops of `md_sim`.
+--
+-- The cluster engine and the scalar system have the same number of atoms at each step. The other two loops need no
+-- invariant. The proof makes no claim about the data in the output file.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.std.specs.System.Fs.Clauses use no_claim
+use Rattle.md_sim.crate.given
+
+abbrev pub main {𝓁} : given.main-given {𝓁, _}
+main = record {
+  File-ghosts = record { allows = no_claim };
+  equil = λ _. Unit {0};
+  prod = λ _. Unit {0};
+  steps_f32 = λ now. now.cl.n ≡ length now.system.positions;
+  steps_f64 = λ now. now.cl.n ≡ length now.system.positions;
+}

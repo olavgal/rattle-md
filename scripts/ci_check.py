@@ -1115,9 +1115,9 @@ def do_proof() -> None:
     cache = os.environ.get("PROOF_CACHE", os.path.expanduser("~/.cache/rattle-md-bazel"))
     jobs = str(max(1, min(4, len(os.sched_getaffinity(0)))))
     startup = [bazel, f"--output_base={cache}", "--host_jvm_args=-Xmx1g"]
-    # These flags keep the code tree clean: `bazel` makes no lock file and no links in it.
+    # `bazel` makes no links in the code tree. `MODULE.bazel.lock` keeps the versions, thus the check does not download data again.
     flags = [
-        "--lockfile_mode=off", "--symlink_prefix=/", "--color=no", "--curses=no", "--show_progress_rate_limit=60",
+        "--lockfile_mode=update", "--symlink_prefix=/", "--color=no", "--curses=no", "--show_progress_rate_limit=60",
         "--verbose_failures=false", f"--jobs={jobs}", f"--local_resources=cpu={jobs}", "--local_resources=memory=12000",
     ]
     try:

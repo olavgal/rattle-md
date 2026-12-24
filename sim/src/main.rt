@@ -724,7 +724,7 @@ fn main() {
 
     // Phase 1 operates optional Berendsen NVT equilibration (not active when `--equil` is `0`).
     let mut step = 1;
-    while step <= cfg.equil_steps {
+    'equil: while step <= cfg.equil_steps {
         let m = system.step_velocity_verlet();
         let t_half = system.half_step_temperature(system.positions(), system.velocities(), system.forces());
         system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
@@ -770,7 +770,7 @@ fn main() {
             // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
-            while done < cfg.prod_steps {
+            'steps_f32: while done < cfg.prod_steps {
                 let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
                 let m_last = cl.run_nve_parallel(next - done, cfg.threads);
                 done = next;
@@ -818,12 +818,7 @@ fn main() {
             }
             if let Some(ref path) = cfg.dump_final {
                 // The scalar system gets the state of the cluster engine. It calculates the forces and writes the state.
-                let (r, v) = (cl.positions_by_original_id(), cl.velocities_by_original_id());
-                if r.len() != system.len() || v.len() != system.len() {
-                    eprintln!("the cluster engine gave an incorrect number of atoms");
-                    std::process::exit(1);
-                }
-                system.set_positions_and_velocities(r, v);
+                system.set_positions_and_velocities(cl.positions_by_original_id(), cl.velocities_by_original_id());
                 if let Err(err) = dump_state_file(path, &mut system) {
                     eprintln!("failed to dump final state: {err}");
                     std::process::exit(1);
@@ -847,7 +842,7 @@ fn main() {
             // The engine gives the metrics at the end of each chunk. The summary gives the means of these samples.
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
-            while done < cfg.prod_steps {
+            'steps_f64: while done < cfg.prod_steps {
                 let next = next_stop(done, cfg.prod_steps, cfg.print_every, cfg.comm_every);
                 let m_last = cl.run_nve_parallel(next - done, cfg.threads);
                 done = next;
@@ -894,12 +889,7 @@ fn main() {
             }
             if let Some(ref path) = cfg.dump_final {
                 // The scalar system gets the state of the cluster engine. It calculates the forces and writes the state.
-                let (r, v) = (cl.positions_by_original_id(), cl.velocities_by_original_id());
-                if r.len() != system.len() || v.len() != system.len() {
-                    eprintln!("the cluster engine gave an incorrect number of atoms");
-                    std::process::exit(1);
-                }
-                system.set_positions_and_velocities(r, v);
+                system.set_positions_and_velocities(cl.positions_by_original_id(), cl.velocities_by_original_id());
                 if let Err(err) = dump_state_file(path, &mut system) {
                     eprintln!("failed to dump final state: {err}");
                     std::process::exit(1);
@@ -941,7 +931,7 @@ fn main() {
     let mut sum_t_half = 0.0;
 
     let mut prod = 1;
-    while prod <= cfg.prod_steps {
+    'prod: while prod <= cfg.prod_steps {
         let m = system.step_velocity_verlet();
         if cfg.comm_every > 0 && prod % cfg.comm_every == 0 {
             system.zero_momentum();

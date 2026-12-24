@@ -363,7 +363,9 @@ pub struct ClusterSystemF32 {
 }
 
 impl ClusterSystemF32 {
-    pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF32 {
+    pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF32
+        ensures { result.n ≡ length sys.now.positions }
+    {
         let mut params = *sys.params();
         // The engine puts the `f32` positions back into the box with the `f32` value of the box length.
         // All parts of the engine (pair forces, SETTLE, PME) must use this same value. If SETTLE uses the
@@ -595,7 +597,9 @@ impl ClusterSystemF32 {
     /// The velocities and forces stay in `f32`. The `f64` start positions come from `sys`.
     /// The box length of the `f64` positions (wrap and SETTLE) is `params.box_len`, the `f32` value of the
     /// kernels. The kernels move the images by this value; thus all parts use the same box.
-    pub fn with_mixed_precision(mut self, sys: &System) -> ClusterSystemF32 {
+    pub fn with_mixed_precision(mut self, sys: &System) -> ClusterSystemF32
+        ensures { result.n ≡ self.n }
+    {
         let l = self.params.box_len;
         self.m_by_id = vec![0.0; 3 * self.n];
         for (i, p) in sys.positions().iter().enumerate() {
@@ -612,7 +616,9 @@ impl ClusterSystemF32 {
 
     /// With `true`, each thread of `run_nve_parallel` does the same chunks of work in each simulation. Then two
     /// simulations with the same number of threads give the same bits.
-    pub fn set_deterministic(&mut self, det: bool) {
+    pub fn set_deterministic(&mut self, det: bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         self.deterministic = det;
     }
 
@@ -623,7 +629,9 @@ impl ClusterSystemF32 {
 
     /// Mixed precision: this method puts the `f64` positions of `m_by_id` into the slots of the clusters, and
     /// sets the `f32` copies. An empty slot gets its `f32` position.
-    fn fill_master_from_ids(&mut self) {
+    fn fill_master_from_ids(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let ns = self.n_jclusters * 8;
         self.mx.resize(ns, 0.0);
         self.my.resize(ns, 0.0);
@@ -656,7 +664,9 @@ impl ClusterSystemF32 {
     /// Mixed precision: this method changes the `f64` positions with the velocities for the time `dt`.
     /// The `f32` positions get the rounded values. Empty slots have zero velocity. The result is the largest
     /// squared displacement from the positions of the last pruned pair list (`f32`).
-    fn drift_master(&mut self, dt: f64) -> f32 {
+    fn drift_master(&mut self, dt: f64) -> f32
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut max_d2 = V8::zero();
         for jc in 0..self.n_jclusters {
             let b = jc * 8;
@@ -686,7 +696,9 @@ impl ClusterSystemF32 {
 
     /// Mixed precision: this method writes the output of `settle_positions_range_into` into the `f64` positions,
     /// the `f32` copies and the velocities.
-    fn apply_master_settle_out(&mut self, out: &[(usize, [f64; 6])]) {
+    fn apply_master_settle_out(&mut self, out: &[(usize, [f64; 6])])
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         for &(sl, v) in out {
             self.mx[sl] = v[0];
             self.my[sl] = v[1];
@@ -702,7 +714,9 @@ impl ClusterSystemF32 {
     }
 
     /// Mixed precision: SETTLE of the positions on one thread.
-    fn apply_settle_positions_mixed(&mut self, dt: f64) {
+    fn apply_settle_positions_mixed(&mut self, dt: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let n_set = match self.topology.as_ref() {
             Some(t) => t.settles.len(),
             None => 0,
@@ -725,7 +739,9 @@ impl ClusterSystemF32 {
     }
 
     /// This method sets the integrator of `run_nve` and `run_nve_parallel`. The default is velocity Verlet.
-    pub fn set_integrator(&mut self, integrator: Integrator) {
+    pub fn set_integrator(&mut self, integrator: Integrator)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         self.integrator = integrator;
     }
 
@@ -765,7 +781,9 @@ impl ClusterSystemF32 {
     /// `remove_com_velocity` subtracts the velocity of the center of mass from all atoms (as GROMACS
     /// `comm-mode = Linear`). The engine calculates the sums in `f64`. The function gives the removed
     /// velocity. The constraints of rigid molecules stay correct, because all atoms get the same velocity change.
-    pub fn remove_com_velocity(&mut self) -> Vec3 {
+    pub fn remove_com_velocity(&mut self) -> Vec3
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut mass = 0.0_f64;
         for jc in 0..self.n_jclusters {
             for k in 0..8 {
@@ -856,7 +874,9 @@ impl ClusterSystemF32 {
 
     /// This method unpacks atoms into `tmp_*`, sorts columns, and makes 8-wide clusters, AABBs,
     /// and `self_mask`. It gives `(ncx, ncy, d_col, multi_z_shift)` for parallel column-pair AABB checks.
-    fn rebuild_clusters_only(&mut self) -> (usize, usize, isize, bool) {
+    fn rebuild_clusters_only(&mut self) -> (usize, usize, isize, bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let l = self.params.box_len as f32;
         let inv_l = 1.0_f32 / l;
         self.tmp_px.clear(); self.tmp_py.clear(); self.tmp_pz.clear();
@@ -933,17 +953,23 @@ impl ClusterSystemF32 {
         r
     }
 
-    fn rebuild_outer(&mut self) {
+    fn rebuild_outer(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_only();
         self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
     }
 
-    fn rebuild_outer_from_tmp(&mut self) {
+    fn rebuild_outer_from_tmp(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_from_tmp();
         self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
     }
 
-    fn rebuild_clusters_from_tmp(&mut self) -> (usize, usize, isize, bool) {
+    fn rebuild_clusters_from_tmp(&mut self) -> (usize, usize, isize, bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let l = self.params.box_len as f32;
         let n = self.tmp_px.len();
 
@@ -1232,7 +1258,9 @@ impl ClusterSystemF32 {
         (ncx, ncy, d_col, multi_z_shift)
     }
 
-    fn rebuild_outer_pairs_serial(&mut self, ncx: usize, ncy: usize, d_col: isize, multi_z_shift: bool) {
+    fn rebuild_outer_pairs_serial(&mut self, ncx: usize, ncy: usize, d_col: isize, multi_z_shift: bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let l = self.params.box_len as f32;
         let r_outer = (self.params.cutoff + self.skin_outer) as f32;
         let r_outer_sq = r_outer * r_outer;
@@ -1602,7 +1630,9 @@ impl ClusterSystemF32 {
     }
 
     /// The kernel evaluates all 28 atom pairs in each 8-atom cluster in 4 SIMD passes with zero lane sums.
-    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self) {
+    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
@@ -1717,7 +1747,9 @@ impl ClusterSystemF32 {
     }
 
     /// Does a fused prune-and-force pass across `outer_slabs` without exclusions.
-    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool) {
+    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
@@ -1919,7 +1951,9 @@ impl ClusterSystemF32 {
     /// The kernel evaluates the SIMD force kernel for `4x8` clusters on pruned `inner_slabs` without exclusions.
     /// When `WATER_LJ = true`, oxygen atoms pack into lanes `0..n_lj` of each `i`-cluster.
     /// Branchless inner loops then do not calculate Lennard-Jones forces on hydrogen atoms.
-    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self) {
+    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
@@ -2119,7 +2153,9 @@ impl ClusterSystemF32 {
     }
 
     /// Evaluates the small list of tiles between clusters that contain one or more exclusion pairs.
-    fn kernel_excl_tiles_no_energy(&mut self) {
+    fn kernel_excl_tiles_no_energy(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.excl_tiles.is_empty() {
             return;
         }
@@ -2202,7 +2238,9 @@ impl ClusterSystemF32 {
 
     /// Evaluates harmonic bonds, harmonic angles, and PME exclusion corrections directly on
     /// cluster arrays through `atom_slot` in `f64` for bond precision.
-    fn eval_bonded_and_exclusions(&mut self) -> (f64, f64) {
+    fn eval_bonded_and_exclusions(&mut self) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut pe = 0.0_f64;
         let mut vir = 0.0_f64;
         let box_len = self.params.box_len;
@@ -2286,7 +2324,9 @@ impl ClusterSystemF32 {
 
     /// Evaluates bonded forces and PME exclusion forces without energy or virial.
     /// This method evaluates PME exclusions 8 pairs at a time in `V8` with `ewald_fcorr_v8` (no `erfc` or `exp`).
-    fn eval_bonded_and_exclusions_no_energy(&mut self) {
+    fn eval_bonded_and_exclusions_no_energy(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
         let l_f32 = box_len as f32;
         let inv_l_f32 = (1.0 / box_len) as f32;
@@ -2391,7 +2431,9 @@ impl ClusterSystemF32 {
         }
     }
 
-    fn eval_forces_no_energy(&mut self, action: u8) {
+    fn eval_forces_no_energy(&mut self, action: u8)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.has_coulomb && self.water_lj {
             self.kernel_self_no_energy::<true, true>();
             if action == 2 {
@@ -2440,7 +2482,9 @@ impl ClusterSystemF32 {
     }
 
     /// Evaluates forces, potential energy, and virial on output steps.
-    pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
+    pub fn compute_forces_with_energy(&mut self) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         for jc in 0..self.n_jclusters {
             self.fx[jc] = F32x8([0.0; 8]);
             self.fy[jc] = F32x8([0.0; 8]);
@@ -2630,7 +2674,9 @@ impl ClusterSystemF32 {
     }
 
     /// Calculates the `f32` positions of all virtual sites (4-site water) after SETTLE.
-    fn place_virtual_sites(&mut self) {
+    fn place_virtual_sites(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
         let Some(topo) = self.topology.as_ref() else { return };
         for v in &topo.vsites {
@@ -2651,7 +2697,9 @@ impl ClusterSystemF32 {
     }
 
     /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
-    fn spread_virtual_sites(&mut self) {
+    fn spread_virtual_sites(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let Some(topo) = self.topology.as_ref() else { return };
         for v in &topo.vsites {
             let sm = self.atom_slot[v.m];
@@ -2708,7 +2756,9 @@ impl ClusterSystemF32 {
         w
     }
 
-    pub fn metrics(&mut self) -> StepMetrics {
+    pub fn metrics(&mut self) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let (pe, vir_pairs) = self.compute_forces_with_energy();
         let vir = vir_pairs + self.constraint_virial();
         let ke = self.kinetic_energy();
@@ -2772,7 +2822,9 @@ impl ClusterSystemF32 {
         }
     }
 
-    fn apply_settle_positions(&mut self, dt: f64) {
+    fn apply_settle_positions(&mut self, dt: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
         let inv_dt = 1.0 / dt;
 
@@ -3012,7 +3064,9 @@ impl ClusterSystemF32 {
         self.place_virtual_sites();
     }
 
-    fn apply_settle_velocities(&mut self) {
+    fn apply_settle_velocities(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
 
         let l_v = V4::splat(box_len);
@@ -3155,7 +3209,9 @@ impl ClusterSystemF32 {
         }
     }
 
-    fn kick_drift(&mut self, kick_dt: f32, drift_dt: f32) -> u8 {
+    fn kick_drift(&mut self, kick_dt: f32, drift_dt: f32) -> u8
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.mixed {
             self.kick(kick_dt);
             let d = self.drift_f64();
@@ -3202,7 +3258,9 @@ impl ClusterSystemF32 {
     }
 
     /// This method keeps a copy of the positions before the position change. SETTLE uses this copy.
-    fn save_old_positions(&mut self) {
+    fn save_old_positions(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.mixed {
             self.old_mx.clear(); self.old_mx.extend_from_slice(&self.mx);
             self.old_my.clear(); self.old_my.extend_from_slice(&self.my);
@@ -3214,7 +3272,9 @@ impl ClusterSystemF32 {
     }
 
     /// This method changes the velocities with the forces for the time `kick_dt`.
-    fn kick(&mut self, kick_dt: f32) {
+    fn kick(&mut self, kick_dt: f32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let kdt_v = V8::splat(kick_dt);
         for jc in 0..self.n_jclusters {
             let h = kdt_v.mul(V8::from_array(self.inv_m[jc].0));
@@ -3226,7 +3286,9 @@ impl ClusterSystemF32 {
 
     /// This method changes the velocities for the time `kick_dt`, then the positions for the time `drift_dt`.
     /// It does not examine the displacements, because SETTLE changes the positions after this method.
-    fn kick_then_drift(&mut self, kick_dt: f32, drift_dt: f32) {
+    fn kick_then_drift(&mut self, kick_dt: f32, drift_dt: f32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.mixed {
             self.kick(kick_dt);
             let d = self.drift_f64();
@@ -3250,7 +3312,9 @@ impl ClusterSystemF32 {
     }
 
     /// This method changes the velocities for the time `kick_dt` and gives the kinetic energy (sum in `f64`).
-    fn kick_kinetic_energy(&mut self, kick_dt: f32) -> f64 {
+    fn kick_kinetic_energy(&mut self, kick_dt: f32) -> f64
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut ke2 = 0.0_f64;
         for jc in 0..self.n_jclusters {
             for k in 0..8 {
@@ -3277,7 +3341,9 @@ impl ClusterSystemF32 {
     /// and gives `StepMetrics` at the last step. For systems with no constraints, the method does one velocity
     /// change between two steps. For rigid water, SETTLE changes the positions after each position change, and
     /// changes the velocities at the end of each step.
-    pub fn run_nve(&mut self, steps: usize) -> StepMetrics {
+    pub fn run_nve(&mut self, steps: usize) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if steps == 0 {
             return self.metrics();
         }
@@ -3290,13 +3356,15 @@ impl ClusterSystemF32 {
 
     /// This method operates the stages `s_first..=n_sub` on one thread and gives `StepMetrics` after
     /// stage `n_sub`.
-    fn run_substeps_serial(&mut self, plan: StepPlan, s_first: usize, n_sub: usize) -> StepMetrics {
+    fn run_substeps_serial(&mut self, plan: StepPlan, s_first: usize, n_sub: usize) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let has_settle = match self.topology.as_ref() {
             Some(t) => t.has_settle(),
             None => false,
         };
         let drift_f64 = plan.drift as f64;
-        for s in s_first..=n_sub {
+        'substeps: for s in s_first..=n_sub {
             let action = if has_settle {
                 self.save_old_positions();
                 self.kick_then_drift(plan.pre_kick(s, false), plan.drift);
@@ -4724,10 +4792,13 @@ impl ClusterSystemF32 {
     /// The engine uses a static thread pool and dynamic work queues for hybrid CPU cores.
     /// The engine also does outer list assembly, SETTLE, force sums, and PME FFT in 3D across parallel slabs without `unsafe` code.
     /// Thread 0 does the last step (with the energies) without the other threads.
-    pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
+    pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if steps == 0 || n_threads <= 1 {
             return self.run_nve(steps);
         }
+        let n_atoms = self.n;
         let nt = n_threads.min(64);
         // The position change uses the `f32` time step. SETTLE must use the same value.
         // A different value gives an energy drift.
@@ -5328,6 +5399,8 @@ impl ClusterSystemF32 {
             run_worker(0);
         });
 
+        // The threads use the engine through a lock. The proof does not see the values in a lock, thus the code examines `n`.
+        assert!(self.n == n_atoms, "the number of atoms is different after the parallel steps");
         let res = *final_metrics.read().unwrap();
         match res {
             Some(m) => m,
@@ -5446,11 +5519,15 @@ pub struct ClusterSystemF64 {
 impl ClusterSystemF64 {
     /// With `true`, each thread of `run_nve_parallel` does the same chunks of work in each simulation. Then two
     /// simulations with the same number of threads give the same bits.
-    pub fn set_deterministic(&mut self, det: bool) {
+    pub fn set_deterministic(&mut self, det: bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         self.deterministic = det;
     }
 
-    pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF64 {
+    pub fn from_system(sys: &System, req_skin_outer: f64, req_skin_inner: f64) -> ClusterSystemF64
+        ensures { result.n ≡ length sys.now.positions }
+    {
         let params = *sys.params();
         let n = sys.len();
         let (skin_outer, skin_inner) =
@@ -5638,7 +5715,9 @@ impl ClusterSystemF64 {
     /// `remove_com_velocity` subtracts the velocity of the center of mass from all atoms (as GROMACS
     /// `comm-mode = Linear`). The function gives the removed velocity. The constraints of rigid
     /// molecules stay correct, because all atoms get the same velocity change.
-    pub fn remove_com_velocity(&mut self) -> Vec3 {
+    pub fn remove_com_velocity(&mut self) -> Vec3
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut mass = 0.0_f64;
         for c in 0..self.n_clusters {
             for k in 0..4 {
@@ -5708,7 +5787,9 @@ impl ClusterSystemF64 {
     }
 
     /// Copies the atoms (not the empty lanes), with positions in the box, into `tmp_*`.
-    fn gather_tmp(&mut self) {
+    fn gather_tmp(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let l = self.params.box_len;
         let inv_l = 1.0 / l;
         self.tmp_px.clear(); self.tmp_py.clear(); self.tmp_pz.clear();
@@ -5739,12 +5820,16 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn rebuild_outer(&mut self) {
+    fn rebuild_outer(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         self.gather_tmp();
         self.rebuild_outer_from_tmp();
     }
 
-    fn rebuild_outer_from_tmp(&mut self) {
+    fn rebuild_outer_from_tmp(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_from_tmp();
         let mut buckets = std::mem::take(&mut self.buckets);
         let mut outer_slabs = std::mem::take(&mut self.outer_slabs);
@@ -5763,7 +5848,9 @@ impl ClusterSystemF64 {
 
     /// Puts the atoms from `tmp_*` into columns and clusters, and clears the outer list and the exclusion tiles.
     /// The result is `(ncx, ncy, d_col, multi_z_shift)` for `rebuild_outer_cols_range_into`.
-    fn rebuild_clusters_from_tmp(&mut self) -> (usize, usize, isize, bool) {
+    fn rebuild_clusters_from_tmp(&mut self) -> (usize, usize, isize, bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let l = self.params.box_len;
         let n = self.tmp_px.len();
 
@@ -6195,7 +6282,9 @@ impl ClusterSystemF64 {
         self.lj_table && t != self.lj_type_id && self.lj_pair(t, t).1 > 0.0
     }
 
-    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self) {
+    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let pme_opt = self.pme_params;
         let has_topo = self.topology.is_some();
         for c in 0..self.n_clusters {
@@ -6247,7 +6336,9 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool) {
+    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
@@ -6421,7 +6512,9 @@ impl ClusterSystemF64 {
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
-    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self) {
+    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let rc2_v = V4::splat(self.rc2);
         let c6_v = V4::splat(self.c6);
         let c12_v = V4::splat(self.c12);
@@ -6540,7 +6633,9 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn kernel_excl_tiles_no_energy(&mut self) {
+    fn kernel_excl_tiles_no_energy(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.excl_tiles.is_empty() {
             return;
         }
@@ -6619,7 +6714,9 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn eval_bonded_and_exclusions(&mut self) -> (f64, f64) {
+    fn eval_bonded_and_exclusions(&mut self) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut pe = 0.0_f64;
         let mut vir = 0.0_f64;
         let box_len = self.params.box_len;
@@ -6701,7 +6798,9 @@ impl ClusterSystemF64 {
         (pe, vir)
     }
 
-    fn eval_forces_no_energy(&mut self, action: u8) {
+    fn eval_forces_no_energy(&mut self, action: u8)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if self.has_coulomb && self.water_lj {
             self.kernel_self_no_energy::<true, true>();
             if action == 2 {
@@ -6749,7 +6848,9 @@ impl ClusterSystemF64 {
         self.spread_virtual_sites();
     }
 
-    pub fn compute_forces_with_energy(&mut self) -> (f64, f64) {
+    pub fn compute_forces_with_energy(&mut self) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let mut pe = 0.0_f64;
         let mut vir = 0.0_f64;
         let pme_opt = self.pme_params;
@@ -6914,7 +7015,9 @@ impl ClusterSystemF64 {
     }
 
     /// Calculates the positions of all virtual sites (4-site water) after SETTLE.
-    fn place_virtual_sites(&mut self) {
+    fn place_virtual_sites(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
         let Some(topo) = self.topology.as_ref() else { return };
         for v in &topo.vsites {
@@ -6933,7 +7036,9 @@ impl ClusterSystemF64 {
     }
 
     /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
-    fn spread_virtual_sites(&mut self) {
+    fn spread_virtual_sites(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let Some(topo) = self.topology.as_ref() else { return };
         for v in &topo.vsites {
             let sm = self.atom_slot[v.m];
@@ -7005,7 +7110,9 @@ impl ClusterSystemF64 {
         w
     }
 
-    pub fn metrics(&mut self) -> StepMetrics {
+    pub fn metrics(&mut self) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let (pe, vir_pairs) = self.compute_forces_with_energy();
         let vir = vir_pairs + self.constraint_virial();
         let ke = self.kinetic_energy();
@@ -7053,7 +7160,9 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn apply_settle_positions(&mut self, dt: f64) {
+    fn apply_settle_positions(&mut self, dt: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
         let inv_dt = 1.0 / dt;
         if let Some(topo) = self.topology.as_ref() {
@@ -7093,7 +7202,9 @@ impl ClusterSystemF64 {
         self.place_virtual_sites();
     }
 
-    fn apply_settle_velocities(&mut self) {
+    fn apply_settle_velocities(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let box_len = self.params.box_len;
         if let Some(topo) = self.topology.as_ref() {
             for t in &topo.settles {
@@ -7120,7 +7231,9 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn kick_drift(&mut self, kick_dt: f64, drift_dt: f64) -> u8 {
+    fn kick_drift(&mut self, kick_dt: f64, drift_dt: f64) -> u8
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         let kdt_v = V4::splat(kick_dt);
         let ddt_v = V4::splat(drift_dt);
         let inner_half = 0.5 * self.skin_inner;
@@ -7156,7 +7269,9 @@ impl ClusterSystemF64 {
         self.check_displacement()
     }
 
-    pub fn run_nve(&mut self, steps: usize) -> StepMetrics {
+    pub fn run_nve(&mut self, steps: usize) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if steps == 0 {
             return self.metrics();
         }
@@ -7170,12 +7285,12 @@ impl ClusterSystemF64 {
         if has_settle {
             let hdt_v = V4::splat(hdt);
             let dt_v = V4::splat(dt);
-            for step in 1..=steps {
+            'rigid_steps: for step in 1..=steps {
                 self.old_x.clear(); self.old_x.extend_from_slice(&self.x);
                 self.old_y.clear(); self.old_y.extend_from_slice(&self.y);
                 self.old_z.clear(); self.old_z.extend_from_slice(&self.z);
 
-                for c in 0..self.n_clusters {
+                'rigid_kick_drift: for c in 0..self.n_clusters {
                     let h = hdt_v.mul(V4::from_array(self.inv_m[c].0));
                     let vx = V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0));
                     let vy = V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0));
@@ -7196,7 +7311,7 @@ impl ClusterSystemF64 {
                         self.rebuild_outer();
                     }
                     self.eval_forces_no_energy(action);
-                    for c in 0..self.n_clusters {
+                    'rigid_kick: for c in 0..self.n_clusters {
                         let h = hdt_v.mul(V4::from_array(self.inv_m[c].0));
                         self.vx[c] = F64x4(V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0)).to_array());
                         self.vy[c] = F64x4(V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0)).to_array());
@@ -7211,7 +7326,7 @@ impl ClusterSystemF64 {
                         self.kernel_fused_prune_and_force::<false, false>(false);
                     }
                     let (pe, vir_raw) = self.compute_forces_with_energy();
-                    for c in 0..self.n_clusters {
+                    'rigid_last_kick: for c in 0..self.n_clusters {
                         let h = hdt_v.mul(V4::from_array(self.inv_m[c].0));
                         self.vx[c] = F64x4(V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0)).to_array());
                         self.vy[c] = F64x4(V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0)).to_array());
@@ -7225,7 +7340,7 @@ impl ClusterSystemF64 {
             return self.metrics();
         }
 
-        for step in 1..=steps {
+        'steps: for step in 1..=steps {
             let kick_dt = if step == 1 { hdt } else { dt };
             let action = self.kick_drift(kick_dt, dt);
 
@@ -7243,8 +7358,8 @@ impl ClusterSystemF64 {
                 }
                 let (pe, vir) = self.compute_forces_with_energy();
                 let mut ke2 = 0.0_f64;
-                for c in 0..self.n_clusters {
-                    for k in 0..4 {
+                'last_kick: for c in 0..self.n_clusters {
+                    'last_kick_lane: for k in 0..4 {
                         let h = hdt * self.inv_m[c].0[k];
                         let vx = self.vx[c].0[k] + self.fx[c].0[k] * h;
                         let vy = self.vy[c].0[k] + self.fy[c].0[k] * h;
@@ -7555,10 +7670,13 @@ impl ClusterSystemF64 {
 
     /// The parallel double-precision engine operates `steps` NVE steps with the Velocity-Verlet integrator across `n_threads` CPU cores.
     /// It uses dynamic work queues across cluster slabs with zero `unsafe` code.
-    pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics {
+    pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+    {
         if steps == 0 || n_threads <= 1 {
             return self.run_nve(steps);
         }
+        let n_atoms = self.n;
         let nt = n_threads.min(64);
         let dt = self.params.dt;
         let hdt = 0.5 * dt;
@@ -8365,6 +8483,8 @@ impl ClusterSystemF64 {
             run_worker(0);
         });
 
+        // The threads use the engine through a lock. The proof does not see the values in a lock, thus the code examines `n`.
+        assert!(self.n == n_atoms, "the number of atoms is different after the parallel steps");
         let res = *final_metrics.read().unwrap();
         match res {
             Some(m) => m,

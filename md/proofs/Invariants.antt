@@ -1,4 +1,4 @@
--- Loop invariants and termination functions apply to the loops of `md::system` and of three functions in `md::cluster`.
+-- Loop invariants and termination functions apply to the loops of `md::system` and to some loops of `md::cluster`.
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
@@ -310,4 +310,22 @@ abbrev pub cluster-impl-ClusterSystemF64-velocities_by_original_id {𝓁} :
 cluster-impl-ClusterSystemF64-velocities_by_original_id = record {
   by_cluster = λ now. length now.out ≡ now.self.now.n;
   by_lane = λ now. length now.out ≡ now.self.now.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF32-run_substeps_serial {𝓁} :
+    given.cluster-impl-ClusterSystemF32-run_substeps_serial-given {𝓁, _}
+cluster-impl-ClusterSystemF32-run_substeps_serial = record {
+  substeps = λ now. now.self.old.n ≡ now.args.self.old.n;
+}
+
+abbrev pub cluster-impl-ClusterSystemF64-run_nve {𝓁} :
+    given.cluster-impl-ClusterSystemF64-run_nve-given {𝓁, _}
+cluster-impl-ClusterSystemF64-run_nve = record {
+  rigid_steps = λ now. now.self.old.n ≡ now.args.self.old.n;
+  steps = λ now. now.self.old.n ≡ now.args.self.old.n;
+  rigid_kick_drift = λ now. now.self.old.n ≡ now.args.self.old.n;
+  rigid_kick = λ now. now.self.old.n ≡ now.args.self.old.n;
+  rigid_last_kick = λ now. now.self.old.n ≡ now.args.self.old.n;
+  last_kick = λ now. now.self.old.n ≡ now.args.self.old.n;
+  last_kick_lane = λ now. now.self.old.n ≡ now.args.self.old.n;
 }
