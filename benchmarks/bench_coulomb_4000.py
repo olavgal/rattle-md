@@ -326,7 +326,7 @@ def main():
         mas = (meta["N"] * sps) / 1e6
         vs = t_gmx / ms
         print(f"{name:<34} {ms:10.2f} {sps:10.1f} {mas:11.2f} {vs:10.2f}x {de:10.2e}")
-    print("\n* Compiled with rustc -O3 -C target-cpu=native + AVX2 simd_ops shim (rattle compiler not bootstrapped locally).")
+    print("\n* Compiled with rustc -O3 -C target-cpu=native + AVX2 simd_ops shim (contracts removed; there is no proof of this program).")
 
 
 if __name__ == "__main__":

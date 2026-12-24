@@ -1,6 +1,21 @@
 # Rattle Simulator for 3D Molecular Dynamics
 
-The simulator for 3D molecular dynamics uses [Rattle](https://github.com/anthropics/rattle) with AnTT specifications and proofs. The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
+The simulator for 3D molecular dynamics uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle Is Not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
+
+## Rattle Is Not Rust
+
+The CPU code of this project is [Rattle](https://github.com/anthropics/rattle) code, not `Rust` code. The syntax of the `.rt` files is almost the same as `Rust` syntax, because the files use `#![dialect(Rust)]`. But the files also contain contracts (`requires` and `ensures`), `ghost` fields, and marks such as `#[total]`. `rustc` cannot compile them. The specifications (`md/specs/`) and proofs (`md/proofs/`, `sim/proofs/`) are `AnTT` files. Rattle uses `AnTT` for all proofs.
+
+Two procedures compile the same source files:
+
+| | With the Rattle compiler | With `rustc` |
+|---|---|---|
+| Procedure | The Rattle compiler proves the contracts and makes the binary. | A script removes the contracts and marks. Then `rustc` compiles the remaining Rust code. |
+| SIMD | `md/src/simd_ops.rt` with `core::simd` | The benchmark scripts replace `simd_ops.rt` with an AVX2 and FMA shim for stable `rustc`. The stress tests in `benchmarks/master/` compile `simd_ops.rt`. |
+| Speed | 8 to 17 % slower | All benchmarks on this page use this binary. |
+| Proof | The proof applies to this binary. | **There is no proof of this binary.** The tests compare it with other engines. |
+
+Thus the fast binary does not have a proof. Its source code has a proof, but the proof does not include `rustc`, the script, and the shim.
 
 ## Physics and Force Fields
 
@@ -32,7 +47,7 @@ Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd
 
 The benchmark suite measured all times on an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
 
-> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. The results are equal. All benchmark results here are from `rustc`. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
+> **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. With the same `simd_ops.rt`, the results are equal. All benchmark results here are from `rustc`, thus there is no proof of these binaries. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
 
 ### 1. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
@@ -150,21 +165,47 @@ python3 scripts/run_ci_local.py
 .tools/md-env/bin/python benchmarks/bench_gpu.py
 ```
 
-## Rattle Proof Structure
+## Contracts and Proofs
 
-> [!NOTE]
-> The Rattle compiler (toolchain version `3237c14`) proves the `md` crate, its tests, and `md_sim`. There are no added axioms. The proof shows that the code has no memory errors and that the contracts are correct. The primary contracts give these properties: all atom arrays keep one length, and some operations keep the same positions or velocities. The `#[total]` functions always stop and do not cause a panic. The proof does not show that the physics is correct. The tests and the benchmarks examine the physics. In `cluster.rt`, the contracts apply to the atoms and their slots in the clusters. Each atom of the `System` is in one and only one slot at all times between two steps. The functions that give the positions, velocities and forces in the sequence of the start state give each atom the values of its slot. After each new sort, the code examines the slots and stops if an atom is not in one and only one slot. The proof uses this check. It does not show that the sort is correct. The `neighbor.rt`, `simd_ops.rt`, `pme.rt`, and `topology.rt` modules do not have `ensures` clauses. For these modules and the other functions in `cluster.rt`, the proof applies only to memory errors and the `#[total]` functions. The proof does not apply to the result of `rustc` or to the Vulkan code in `gpu/`.
-
-To do the proofs, put the Rattle toolchain at the path in `MODULE.bazel`, with its compiler in `build/rattle`. The first time, the command also proves the standard library. This uses approximately 720 s on 4 CPU cores.
+The Rattle compiler (toolchain version `3237c14`) proves the `md` library, its tests, and `md_sim`. This project adds no axioms.
 
 ```bash
-bazel build //md //sim:md_sim
+python3 scripts/ci_check.py --check proof   # prove md, its tests and md_sim (bazel and the Rattle compiler)
+python3 scripts/ci_check.py --check antt    # examine the types of the .antt files (only the antt tool; this is not a proof)
+python3 scripts/ci_check.py --check trust   # examine the rustc path: the SIMD shim and the script that removes contracts
 ```
 
-The CI script does the same proofs (`python3 scripts/ci_check.py --check proof`) when `bazel` and the compiler are available. If not, it examines the `.antt` files only with the `antt` tool and a model of the modules that the compiler makes (`scripts/antt_models/`).
+For the proofs, put the Rattle toolchain at the path in `MODULE.bazel`, with its compiler in `build/rattle`. The first proof also includes the standard library and uses approximately 720 s on 4 CPU cores. If a tool is not available, the script writes `SKIPPED` and does not do the check.
 
-- The `md/src/lib.rt` module applies `#![targets("x86_64-linux")]` and `#![total(derives)]` across the core physics library.
-- The `md/src/vec3.rt` module adds operator contracts (`md/specs/Operators.antt`) for `IEEE-754 binary64` arithmetic on `Vec3`.
-- The `md/src/system.rt` module adds `ghost` struct invariants and `ensures` clauses for particle counts and FCC lattice dimensions.
-- The `md/proofs/Invariants.antt` file gives loop invariants and termination functions. The `md/proofs/Lib.antt` and `sim/proofs/Lib.antt` files give the proof tactic.
+All modules in `md/src/` and `sim/src/main.rt` have a proof that they have no memory errors. A `#[total]` function also always stops and has no panic. Some modules have contracts for more properties:
+
+| Property | Files | Limits of the proof |
+|---|---|---|
+| All atom arrays keep one length. Some operations do not change the positions or velocities. | `system.rt`, `cluster.rt` | |
+| Each atom is in one and only one slot of the clusters between two steps. The engines give each atom the values of its slot. | `cluster.rt`, `md/specs/Slots.antt` | After each sort, the code examines the slots and stops if they are not correct. The proof uses this check. It does not show that the sort is correct. |
+| `wrap_box` and the wrap functions of the engines give positions in `[0, L)`. `min_image` gives components in `[-L/2, L/2]`. | `vec3.rt`, `md/specs/Box.antt` | A `NaN` stays a `NaN`. The proof does not show that the result is the nearest image. It does not apply to the wrap and minimum-image code in the SIMD kernels. |
+| The search for near columns and cells finds each periodic image in its range one time, also in small boxes. | `neighbor.rt`, `cluster.rt`, `md/specs/Columns.antt` | The proof applies to the numbers of the columns and boxes. It does not apply to the distance tests in floating point, the images along `z`, or the range. Tests compare the pairs with all pairs. |
+| The atom indices of bonds, angles, water molecules and `M` sites, the rows of the exclusion list, and the pair table for salt water stay in their arrays. | `topology.rt`, `md/specs/Indices.antt` | The code examines a new topology one time and stops if an index is not correct. The kernels in `cluster.rt` have an `f32` or `f64` copy of the pair table. For this copy, the proof shows only that there are no memory errors. |
+| `Vec3` operators do the correct `IEEE-754` operations. | `vec3.rt`, `md/specs/Operators.antt` | |
+
+The `pme.rt`, `simd_ops.rt`, `params.rt`, `potential.rt`, and `rng.rt` modules have no contracts for their results.
+
+### Limits of Rattle and AnTT
+
+- **Physics and precision**: There is no proof of the forces, the energy, the PME error, or SETTLE. The tests and benchmarks compare these results with GROMACS, OpenMM, and LAMMPS. A proof of these results in floating point is possible with AnTT, but it is too much work for this project.
+- **The GPU**: You cannot use Rattle for this part. The `gpu/src/` files are `Rust` code with `unsafe` Vulkan functions, and the `gpu/shaders/` files are `GLSL`. Rattle cannot compile code for a GPU. In Rattle, the contract of each C function is an axiom without a proof. Thus no proof can apply to a shader or to the Vulkan software. The `--validate` option compares the forces and three steps with `cluster-f64`. The `--check-list` option compares the pair list with all pairs.
+- **AVX2 and FMA instructions**: Rattle does not have `core::arch`. Thus the AVX2 and FMA shim is `Rust` code with `unsafe` code, and it has no proof.
+- **Files and speed**: The proof does not apply to the data in files (`allows = no_claim`), the time, or the quantity of memory.
+- **Other systems**: The proof is only for Linux on `x86-64` CPUs.
+- **Scripts**: The benchmark and CI scripts are Python code without proofs.
+
+### Trust Boundary
+
+The proofs do not include these parts. An error in one of these parts can give incorrect results, although all proofs are correct:
+
+1. **The `rustc` procedure**: `rustc`, the script that removes the contracts, and the AVX2 and FMA shim. The `trust` check compares the tokens of each source file before and after the script. It also compares each shim operation with scalar code. Most operations give the same bits. These operations are different. The `rcp` and `rsqrt` operations have a difference of at most 3 and 4 ULP, because they use an estimate from the CPU. The sums add the lanes in a different sequence. For `min` and `max`, a `NaN` or two zeros with different signs can give the other input value.
+2. **The Vulkan code** in `gpu/`: only numerical tests examine it.
+3. **The tools**: the AnTT proof checker, the first stage of the Rattle compiler, and its models of the CPU and Linux. The `README` of Rattle tells you: `Research preview. Not maintained`. The Rattle [list of known problems](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) tells you that the first stage of the compiler can compile some code incorrectly.
+4. **The contracts**: a proof shows only the properties in the contract. Read the files in `md/specs/`.
+
 - A subsequent frontend with a local `LLM` will parse prose input and make reproducible simulation options.

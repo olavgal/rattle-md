@@ -531,7 +531,7 @@ def main():
     for line in (out_c32 + "\n" + out_c64).splitlines():
         if line.startswith("# Cluster"):
             print(" ", line)
-    print("\n* Compiled with rustc -O3 -C target-cpu=native + AVX2 simd_ops shim (rattle compiler not bootstrapped locally).")
+    print("\n* Compiled with rustc -O3 -C target-cpu=native + AVX2 simd_ops shim (contracts removed; there is no proof of this program).")
 
 
 if __name__ == "__main__":
