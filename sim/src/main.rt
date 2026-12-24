@@ -168,7 +168,7 @@ fn usage() {
     eprintln!("  --analyze-slab    Density, T, pN and pT along Z, and the surface tension of a slab; --dz DZ: bin width (0.1)");
     eprintln!("  --cw-grid NX,NY   Spectrum of the surface waves of the slab on a lateral grid; --cw-window W (default: 3)");
     eprintln!("  --analyze-sphere droplet|bubble  Density, T, pN and pT in spherical shells; --dr DR: shell width (0.1)");
-    eprintln!("  --center atoms|box  Center of the profiles: from the atoms, or the center of the box (default: atoms)");
+    eprintln!("  --center atoms|box|all|cluster|cavity  Center of the profiles (default: atoms = largest cluster of a droplet, largest cavity of a bubble)");
     eprintln!("  --order-param stillinger|cavity  Largest cluster (--r-bond RB 1.5, --n-min K 5) or volume of the largest");
     eprintln!("                    cavity (--grid-spacing H 0.5, --r-void RV 1.5)");
     eprintln!("  --stop-lambda LO:HI  Stop when the order parameter is not between LO and HI");
