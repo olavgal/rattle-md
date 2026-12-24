@@ -2,7 +2,7 @@
 """The script operates the full GitHub CI suite locally before you push the code.
 
 The runner does three stages in sequence:
-1. The script operates standard checks (`style`, `antt`, `typecheck`, `consistency`, `test`, `energy`) with `python3 -S`.
+1. The script operates standard checks (`style`, `antt`, `typecheck`, `consistency`, `trust`, `test`, `energy`, `proof`) with `python3 -S`.
 2. The script operates ASD-STE100 validation on all prose with `ste_check.py`.
 3. The script operates energy drift and speed checks against GROMACS with `ci_gromacs_gate.py`.
 """

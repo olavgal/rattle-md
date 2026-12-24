@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """The `rattle-md` CI script does static checks, compiles all binaries, and validates physics.
 
-The script does seven checks:
+The script does eight checks:
 
 1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
 2. `antt`: Examine `md/specs` and `md/proofs` with the `antt` binary. The script does not do this check when the `antt` binary or the Rattle toolchain source is not available.
 3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all 14 SPIR-V shaders.
 4. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
-5. `test`: Operate all unit tests in the `md` crate.
-6. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
-7. `proof`: Prove `md`, its tests and `md_sim` with the Rattle compiler and `bazel`. The script does not do this check when `bazel` or the compiler is not available.
+5. `trust`: Make sure that `strip_rattle` only removes annotations. Compare each operation of the AVX2 and FMA shim with scalar code (`scripts/simd_parity.rs`).
+6. `test`: Operate all unit tests in the `md` crate.
+7. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
+8. `proof`: Prove `md`, its tests and `md_sim` with the Rattle compiler and `bazel`. The script does not do this check when `bazel` or the compiler is not available.
 """
 
 import argparse
@@ -24,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH_DIR = os.path.join(ROOT, "benchmarks")
@@ -1100,6 +1102,178 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
         sys.exit(1)
 
 
+TOKEN = re.compile(
+    r"""\s+|//[^\n]*|(?P<block>/\*)|(?P<token>b?r(?P<hash>\#*)".*?"(?P=hash)|b?"(?:\\.|[^"\\])*"
+    |b?'(?:\\[^\n]+?|[^\\'\n])'|'\w+|\w+|.)""",
+    re.S | re.X,
+)
+CLOSE = {"{": "}", "[": "]", "(": ")"}
+
+
+def rust_tokens(src: str) -> list[str]:
+    """Give the tokens of Rust or Rattle code without comments and spaces. A string is one token."""
+    out: list[str] = []
+    pos = 0
+    while pos < len(src):
+        m = TOKEN.match(src, pos)
+        pos = m.end()
+        if m.group("block"):
+            depth = 1
+            while depth:
+                n = re.compile(r"/\*|\*/").search(src, pos)
+                depth += 1 if n.group() == "/*" else -1
+                pos = n.end()
+        elif m.group("token"):
+            out.append(m.group("token"))
+    return out
+
+
+def annotation_end(t: list[str], i: int) -> int | None:
+    """If a Rattle annotation starts at token `i`, give the index after it. If not, give `None`."""
+
+    def group(j: int) -> int:
+        """Give the index after the group of brackets that starts at `j`."""
+        stack = [CLOSE[t[j]]]
+        while stack:
+            j += 1
+            if t[j] in CLOSE:
+                stack.append(CLOSE[t[j]])
+            elif t[j] == stack[-1]:
+                stack.pop()
+            elif t[j] in "}])":
+                raise ValueError(f"brackets do not agree near `{' '.join(t[max(0, j - 8) : j + 1])}`")
+        return j + 1
+
+    if t[i] == "#":
+        j = i + 2 if t[i + 1] == "!" else i + 1
+        if t[j] == "[" and t[j + 1] in ("targets", "total", "dialect", "partial"):
+            end = group(j)
+            inner = t[j + 2 : end - 1]
+            return end if not inner or (inner[0] == "(" and group(j + 2) == end - 1) else None
+        return None
+    if t[i] in ("ensures", "requires"):
+        j = i + 1 if t[i + 1] == "{" else i + 2
+        return group(j) if t[j] == "{" else None
+    if t[i] == "ghost":
+        if t[i + 1] == "{" or (t[i + 1 : i + 3] == ["gives", "="] and t[i + 3] == "{"):
+            end = group(i + 1 if t[i + 1] == "{" else i + 3)
+            return end + 1 if t[end] == ";" else None
+        if t[i + 2 : i + 4] == [":", "{"]:
+            end = group(i + 3)
+            return end + 1 if t[end] == "," else end
+    return None
+
+
+def check_removed_tokens(source: str, stripped: str) -> tuple[str | None, int]:
+    """Make sure that `stripped` is `source` without its annotations, and that all other tokens are the same.
+
+    This function does not use `strip_rattle`. The result is an error or `None`, and the number of annotations.
+    """
+    a, b = rust_tokens(source) + [""] * 4, rust_tokens(stripped) + [""] * 4
+    i = j = count = 0
+    while a[i]:
+        end = annotation_end(a, i)
+        if end is not None:
+            i, count = end, count + 1
+        elif a[i] == b[j]:
+            i, j = i + 1, j + 1
+        else:
+            return f"`{' '.join(a[max(0, i - 6) : i + 6])}` became `{' '.join(b[max(0, j - 6) : j + 6])}`", count
+    return (None if not b[j] else f"unexpected code at the end: `{' '.join(b[j : j + 8])}`"), count
+
+
+def strip_functions() -> dict[str, Callable[[str], str]]:
+    """Give each copy of `strip_rattle`. The function reads the copies from the source files and does not operate the scripts."""
+    out: dict[str, Callable[[str], str]] = {"scripts/ci_check.py": strip_rattle}
+    for rel in ("benchmarks/compare_engines.py", "benchmarks/bench_supercritical_4000.py"):
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+            nodes = [n for n in ast.walk(ast.parse(f.read())) if isinstance(n, ast.FunctionDef) and n.name == "strip_rattle"]
+        if len(nodes) != 1:
+            raise RuntimeError(f"{rel}: the script must have one `strip_rattle`, but it has {len(nodes)}")
+        space: dict = {"re": re}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), rel, "exec"), space)
+        out[rel] = space["strip_rattle"]
+    return out
+
+
+def check_strip() -> list[str]:
+    """Make sure that each `strip_rattle` removes all annotations and does not change the code."""
+    errors: list[str] = []
+    paths = sorted(glob.glob(os.path.join(ROOT, "md", "src", "*.rt"))) + [os.path.join(ROOT, "sim", "src", "main.rt")]
+    total = 0
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            source = f.read()
+        for script, strip in strip_functions().items():
+            try:
+                error, count = check_removed_tokens(source, strip(source))
+            except ValueError as e:
+                error, count = str(e), 0
+            if error:
+                errors.append(f"{os.path.relpath(path, ROOT)}, `strip_rattle` of {script}: {error}")
+        total += count
+    if total == 0:
+        errors.append("the check found no annotations in md/src and sim/src")
+
+    # Make sure that the check finds errors: each line of incorrect code must give an error.
+    source = "#[total]\nfn f(x: f64) -> f64\n    ensures { a ≡ b }\n{\n    if x < 1.0 { x * 2.0 } else { -x }\n}\n"
+    good = strip_rattle(source)
+    faults = [("< 1.0", "<= 1.0"), ("x * 2.0", "x + 2.0"), ("-x", "x"), ("2.0", "2.5"), ("else { -x }", ""), ("fn f", "#[total] fn f")]
+    if check_removed_tokens(source, good)[0]:
+        errors.append("the check gives an error for correct code")
+    errors += [f"the check does not find the fault `{a}` -> `{b}`" for a, b in faults if not check_removed_tokens(source, good.replace(a, b, 1))[0]]
+    print(f"  strip_rattle: {len(paths)} files, {total} annotations, 3 copies of the function")
+    return errors
+
+
+def do_trust(build_dir: str) -> None:
+    """Do the checks of the `rustc` path, which the proofs do not include: `strip_rattle` and the AVX2 and FMA shim."""
+    print("\n=== [TRUST] strip_rattle and SIMD shim parity ===", flush=True)
+    errors = check_strip()
+
+    test = os.path.join(ROOT, "scripts", "simd_parity.rs")
+    with open(test, encoding="utf-8") as f:
+        test_src = f.read()
+    shim = load_avx2_simd_shim()
+    with open(os.path.join(ROOT, "md", "src", "simd_ops.rt"), encoding="utf-8") as f:
+        portable = strip_rattle(f.read())
+    methods = parse_simd_api(shim)[1]
+    names = {f"{t}::{name}" for t, fns in methods.items() for name in fns}
+    # `parse_simd_api` does not find the methods with a `const` parameter.
+    names |= {f"V8::{name}" for name in re.findall(r"pub fn (\w+)<const", shim)}
+    called = set(re.findall(r"\b([VMF][48]::\w+)(?=\(|::<)", test_src))
+    errors += [f"scripts/simd_parity.rs does not call `{name}`" for name in sorted(names - called)]
+    print(f"  scripts/simd_parity.rs calls {len(names & called)} of the {len(names)} public methods")
+    if errors:
+        print("\nTRUST FAILURES:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        sys.exit(1)
+
+    def parity(name: str, ops: str, toolchain: list[str], cfg: list[str]) -> None:
+        folder = os.path.join(build_dir, "parity_" + name)
+        os.makedirs(folder)
+        shutil.copy(test, folder)
+        with open(os.path.join(folder, "simd_ops.rs"), "w", encoding="utf-8") as f:
+            f.write(ops)
+        binary = os.path.join(folder, "simd_parity")
+        flags = ["--edition=2024", "-C", "opt-level=3", *rustc_target_flags(), *cfg]
+        run(["rustc", *toolchain, *flags, os.path.join(folder, "simd_parity.rs"), "-o", binary])
+        run([binary])
+
+    if cpu_has_avx2():
+        parity("shim", shim, [], [])
+        print("  AVX2 and FMA shim against the scalar reference: OK")
+    else:
+        print("  WARNING: This CPU has no AVX2 and FMA; the script omits the shim parity test")
+    nightly = find_nightly_toolchain()
+    if nightly:
+        parity("portable", portable, [nightly], ["--cfg", "portable"])
+        print("  Portable md/src/simd_ops.rt against the scalar reference: OK")
+    else:
+        print("  WARNING: No nightly rustc installed; the script omits the parity test of simd_ops.rt")
+
+
 def do_proof() -> None:
     """Prove the `md` crate, its tests and `md_sim`. The proofs stay in a cache, thus only the first check is slow."""
     print("\n=== [PROOF] Proofs of md, its tests and md_sim with the Rattle compiler ===", flush=True)
@@ -1134,7 +1308,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="CI checks for rattle-md")
     parser.add_argument(
         "--check",
-        choices=["style", "antt", "typecheck", "consistency", "test", "energy", "proof", "all"],
+        choices=["style", "antt", "typecheck", "consistency", "trust", "test", "energy", "proof", "all"],
         default="all",
     )
     args = parser.parse_args()
@@ -1150,6 +1324,8 @@ def main() -> None:
             _, md_sim = do_typecheck(build_dir)
         if args.check in ("consistency", "all"):
             do_consistency(build_dir, md_sim=md_sim)
+        if args.check in ("trust", "all"):
+            do_trust(build_dir)
         if args.check in ("test", "all"):
             do_unit_tests(build_dir)
         if args.check in ("energy", "all"):

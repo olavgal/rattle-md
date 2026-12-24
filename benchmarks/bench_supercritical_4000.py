@@ -83,9 +83,9 @@ impl V8 {
         out
     }
     #[inline(always)]
-    pub fn from_slice(s: &[f32]) -> V8 { unsafe { V8(_mm256_loadu_ps(s.as_ptr())) } }
+    pub fn from_slice(s: &[f32]) -> V8 { assert!(s.len() >= 8); unsafe { V8(_mm256_loadu_ps(s.as_ptr())) } }
     #[inline(always)]
-    pub fn store_slice(self, dst: &mut [f32]) { unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), self.0); } }
+    pub fn store_slice(self, dst: &mut [f32]) { assert!(dst.len() >= 8); unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), self.0); } }
     #[inline(always)]
     pub fn add(self, o: V8) -> V8 { unsafe { V8(_mm256_add_ps(self.0, o.0)) } }
     #[inline(always)]
@@ -281,9 +281,9 @@ impl V4 {
         out
     }
     #[inline(always)]
-    pub fn from_slice(s: &[f64]) -> V4 { unsafe { V4(_mm256_loadu_pd(s.as_ptr())) } }
+    pub fn from_slice(s: &[f64]) -> V4 { assert!(s.len() >= 4); unsafe { V4(_mm256_loadu_pd(s.as_ptr())) } }
     #[inline(always)]
-    pub fn store_slice(self, dst: &mut [f64]) { unsafe { _mm256_storeu_pd(dst.as_mut_ptr(), self.0); } }
+    pub fn store_slice(self, dst: &mut [f64]) { assert!(dst.len() >= 4); unsafe { _mm256_storeu_pd(dst.as_mut_ptr(), self.0); } }
     #[inline(always)]
     pub fn add(self, o: V4) -> V4 { unsafe { V4(_mm256_add_pd(self.0, o.0)) } }
     #[inline(always)]
