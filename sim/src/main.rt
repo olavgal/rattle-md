@@ -167,6 +167,11 @@ fn usage() {
     eprintln!("  --pressure-tensor Pxx, Pyy and Pzz in each log row and in the samples (contour of Irving and Kirkwood)");
     eprintln!("  --analyze-slab    Density, T, pN and pT along Z, and the surface tension of a slab; --dz DZ: bin width (0.1)");
     eprintln!("  --cw-grid NX,NY   Spectrum of the surface waves of the slab on a lateral grid; --cw-window W (default: 3)");
+    eprintln!("  --cw-slab         Waves on the surfaces of the slab where the smooth density is constant (Willard and Chandler");
+    eprintln!("                    2010): |h(q)|^2 and the tension for each q, on the points of --cw-grid (default: 1 apart)");
+    eprintln!("  --cw-sphere       The same for --analyze-sphere, with spherical harmonics up to --cw-lmax L (default: 12)");
+    eprintln!("  --cw-xi XI        Width of the smooth density (default: 1); --cw-rho-iso RHO: density of the surface");
+    eprintln!("                    (default: the mean of the liquid and the vapor)");
     eprintln!("  --analyze-sphere droplet|bubble  Density, T, pN and pT in spherical shells; --dr DR: shell width (0.1)");
     eprintln!("  --center atoms|box|all|cluster|cavity  Center of the profiles (default: atoms = largest cluster of a droplet, largest cavity of a bubble)");
     eprintln!("  --order-param stillinger|cavity  Largest cluster (--r-bond RB 1.5, --n-min K 5) or volume of the largest");

@@ -57,6 +57,12 @@ pub struct AnalysisConfig {
     pub dz: f64,
     pub cw_grid: Option<[usize; 2]>,
     pub cw_window: f64,
+    /// `--cw-slab` and `--cw-sphere`: the waves on the surface where the smooth density is `cw_rho_iso`.
+    pub cw_slab: bool,
+    pub cw_sphere: bool,
+    pub cw_lmax: usize,
+    pub cw_xi: f64,
+    pub cw_rho_iso: Option<f64>,
     /// `--center box`: the center of the profiles is the center of the box, and the atoms have no effect on it.
     pub center: Center,
     pub sphere: Option<Sphere>,
@@ -84,6 +90,11 @@ impl AnalysisConfig {
             dz: 0.1,
             cw_grid: None,
             cw_window: 3.0,
+            cw_slab: false,
+            cw_sphere: false,
+            cw_lmax: 12,
+            cw_xi: 1.0,
+            cw_rho_iso: None,
             center: Center::Atoms,
             sphere: None,
             dr: 0.1,
@@ -116,6 +127,8 @@ impl AnalysisConfig {
         match flag {
             "--pressure-tensor" => self.tensor = true,
             "--analyze-slab" => self.slab = true,
+            "--cw-slab" => (self.slab, self.cw_slab) = (true, true),
+            "--cw-sphere" => self.cw_sphere = true,
             _ => return false,
         }
         true
@@ -141,6 +154,9 @@ impl AnalysisConfig {
                     _ => return Err(bad()),
                 }
             }
+            "--cw-lmax" => self.cw_lmax = val.parse().map_err(|_| bad())?,
+            "--cw-xi" => self.cw_xi = val.parse().map_err(|_| bad())?,
+            "--cw-rho-iso" => self.cw_rho_iso = Some(val.parse().map_err(|_| bad())?),
             "--cw-window" => self.cw_window = val.parse().map_err(|_| bad())?,
             "--analyze-sphere" => {
                 self.sphere = Some(match val {
@@ -193,12 +209,21 @@ impl AnalysisConfig {
             return Err("--analyze-slab, --analyze-sphere, --order-param and --analysis-out need --sample-every".to_string());
         }
         if self.cw_grid.is_some() && !self.slab {
-            return Err("--cw-grid needs --analyze-slab".to_string());
+            return Err("--cw-grid needs --analyze-slab or --cw-slab".to_string());
+        }
+        if self.cw_sphere && self.sphere.is_none() {
+            return Err("--cw-sphere needs --analyze-sphere".to_string());
+        }
+        if self.cw_lmax < 2 || self.cw_lmax > 40 {
+            return Err("--cw-lmax must be 2 to 40".to_string());
+        }
+        if self.cw_rho_iso.is_some_and(|x| !(x.is_finite() && x > 0.0)) {
+            return Err("--cw-rho-iso must be above zero".to_string());
         }
         if (self.stop_lambda.is_some() || self.lambda_trace.is_some()) && self.order.is_none() {
             return Err("--stop-lambda and --lambda-trace need --order-param".to_string());
         }
-        let lengths = [self.dz, self.dr, self.r_bond, self.grid_spacing, self.r_void, self.cw_window];
+        let lengths = [self.dz, self.dr, self.r_bond, self.grid_spacing, self.r_void, self.cw_window, self.cw_xi];
         if lengths.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
             return Err("the lengths of the analysis must be above zero".to_string());
         }
@@ -730,6 +755,220 @@ fn film(count: &[f64], width: f64, vol: f64) -> (f64, f64, f64) {
     (h, liquid, vapor)
 }
 
+/// The smooth density of `Willard and Chandler 2010`: each atom is a `Gauss` function with the width `xi`, up to `3 xi`.
+struct SmoothDensity {
+    cells: Cells,
+    xi: f64,
+}
+
+impl SmoothDensity {
+    fn new(pos: &[Vec3], box_len: Vec3, xi: f64) -> SmoothDensity {
+        SmoothDensity { cells: Cells::new(pos, box_len, 1.5 * xi), xi }
+    }
+
+    /// The density at the point `p`. It uses only the cells near `p`.
+    fn at(&self, p: Vec3) -> f64 {
+        let (l, n) = (self.cells.box_len, self.cells.n);
+        let q = p.wrap_box(l);
+        let r_max = 3.0 * self.xi;
+        let near = |x: f64, l: f64, n: usize| -> (usize, usize) {
+            let w = l / n as f64;
+            let (lo, hi) = (((x - r_max) / w).floor() as isize, ((x + r_max) / w).floor() as isize);
+            if hi - lo + 1 >= n as isize { (0, n) } else { (lo.rem_euclid(n as isize) as usize, (hi - lo + 1) as usize) }
+        };
+        let ((x0, nx), (y0, ny), (z0, nz)) = (near(q.x, l.x, n[0]), near(q.y, l.y, n[1]), near(q.z, l.z, n[2]));
+        let (r2_max, c) = (r_max * r_max, -0.5 / (self.xi * self.xi));
+        let mut sum = 0.0_f64;
+        for ix in 0..nx {
+            for iy in 0..ny {
+                for iz in 0..nz {
+                    let k = ((x0 + ix) % n[0] * n[1] + (y0 + iy) % n[1]) * n[2] + (z0 + iz) % n[2];
+                    for r in &self.cells.r[self.cells.start[k]..self.cells.start[k + 1]] {
+                        let r2 = (*r - q).min_image(l).norm_sq();
+                        if r2 < r2_max {
+                            sum += (c * r2).exp();
+                        }
+                    }
+                }
+            }
+        }
+        sum / (2.0 * PI * self.xi * self.xi).powf(1.5)
+    }
+}
+
+/// The first point after `start` where `f` changes from positive to negative. If `f` is not positive at `start`, the first
+/// point is nearer to zero. The steps have the length `step`, and the last interval becomes less than `1e-6`.
+fn first_zero<F: Fn(f64) -> f64>(f: F, start: f64, end: f64, step: f64) -> Option<f64> {
+    let mut a = start.max(0.0);
+    let mut fa = f(a);
+    while !(fa > 0.0) {
+        if a <= 0.0 {
+            return None;
+        }
+        a = (a - step).max(0.0);
+        fa = f(a);
+    }
+    let (mut b, mut fb) = (a, fa);
+    while fb > 0.0 {
+        if b >= end {
+            return None;
+        }
+        (a, fa) = (b, fb);
+        b = (b + step).min(end);
+        fb = f(b);
+    }
+    // A straight line gives the new position. If one end stays, its value becomes half (`Illinois`).
+    let mut side = 0;
+    let mut x = b;
+    for _ in 0..60 {
+        let new = (a * fb - b * fa) / (fb - fa);
+        let small = (new - x).abs() < 1.0e-6 || b - a < 1.0e-6;
+        x = new;
+        if small {
+            break;
+        }
+        let fx = f(x);
+        if fx > 0.0 {
+            (a, fa) = (x, fx);
+            if side == 1 {
+                fb *= 0.5;
+            }
+            side = 1;
+        } else {
+            (b, fb) = (x, fx);
+            if side == 2 {
+                fa *= 0.5;
+            }
+            side = 2;
+        }
+    }
+    Some(x)
+}
+
+/// The points and the weights of `Gauss and Legendre` for an integral from -1 to 1.
+fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|k| {
+            let mut x = (PI * (k as f64 + 0.75) / (n as f64 + 0.5)).cos();
+            let mut slope = 1.0_f64;
+            for _ in 0..100 {
+                let (mut p0, mut p1) = (1.0_f64, x);
+                for j in 2..=n {
+                    let j = j as f64;
+                    (p0, p1) = (p1, ((2.0 * j - 1.0) * x * p1 - (j - 1.0) * p0) / j);
+                }
+                slope = n as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let dx = p1 / slope;
+                x -= dx;
+                if dx.abs() < 1.0e-15 {
+                    break;
+                }
+            }
+            (x, 2.0 / ((1.0 - x * x) * slope * slope))
+        })
+        .collect()
+}
+
+/// The spherical harmonics `Y_lm` on a grid of directions. The integral of `Y_lm^2` is 1.
+struct Harmonics {
+    l_max: usize,
+    direction: Vec<Vec3>,
+    /// For each direction, `Y_lm` with the index `l^2 + l + m`, multiplied by the weight of the direction.
+    basis: Vec<f64>,
+}
+
+impl Harmonics {
+    fn new(l_max: usize) -> Harmonics {
+        let n_theta = (2 * l_max).max(24);
+        let n_phi = 2 * n_theta;
+        let mut direction = Vec::with_capacity(n_theta * n_phi);
+        let mut basis = Vec::with_capacity(n_theta * n_phi * (l_max + 1) * (l_max + 1));
+        for (x, w) in gauss_legendre(n_theta) {
+            for k in 0..n_phi {
+                let phi = 2.0 * PI * k as f64 / n_phi as f64;
+                let s = (1.0 - x * x).sqrt();
+                direction.push(Vec3 { x: s * phi.cos(), y: s * phi.sin(), z: x });
+                let weight = w * 2.0 * PI / n_phi as f64;
+                basis.extend(real_harmonics(l_max, x, phi).iter().map(|y| y * weight));
+            }
+        }
+        Harmonics { l_max, direction, basis }
+    }
+
+    /// The parts `a_lm` of a function with the values `f` in all directions.
+    fn project(&self, f: &[f64]) -> Vec<f64> {
+        let n = (self.l_max + 1) * (self.l_max + 1);
+        let mut a = vec![0.0_f64; n];
+        for (v, row) in f.iter().zip(self.basis.chunks_exact(n)) {
+            for (s, y) in a.iter_mut().zip(row) {
+                *s += v * y;
+            }
+        }
+        a
+    }
+}
+
+/// The harmonics up to `l_max` for one direction. `x` is `cos(theta)`. The index of each function is `l^2 + l + m`.
+fn real_harmonics(l_max: usize, x: f64, phi: f64) -> Vec<f64> {
+    let s = (1.0 - x * x).max(0.0).sqrt();
+    let mut out = vec![0.0_f64; (l_max + 1) * (l_max + 1)];
+    let mut first = (0.25 / PI).sqrt();
+    for m in 0..=l_max {
+        if m > 0 {
+            first *= s * ((2 * m + 1) as f64 / (2 * m) as f64).sqrt();
+        }
+        let (sn, cs) = (m as f64 * phi).sin_cos();
+        let (mut p0, mut p1) = (0.0_f64, first);
+        for l in m..=l_max {
+            if l > m {
+                let (a, b) = ((l * l - m * m) as f64, ((l - 1) * (l - 1) - m * m) as f64);
+                let next = ((4 * l * l - 1) as f64 / a).sqrt() * (x * p1 - (b / (4.0 * ((l - 1) * (l - 1)) as f64 - 1.0)).max(0.0).sqrt() * p0);
+                (p0, p1) = (p1, next);
+            }
+            if m == 0 {
+                out[l * l + l] = p1;
+            } else {
+                out[l * l + l + m] = SQRT_2 * p1 * cs;
+                out[l * l + l - m] = SQRT_2 * p1 * sn;
+            }
+        }
+    }
+    out
+}
+
+/// The mean of `a_lm^2` for each `l`.
+fn mode_power(a: &[f64]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut l = 0;
+    while (l + 1) * (l + 1) <= a.len() {
+        out.push(a[l * l..(l + 1) * (l + 1)].iter().map(|x| x * x).sum::<f64>() / (2 * l + 1) as f64);
+        l += 1;
+    }
+    out
+}
+
+/// `R_e` and the densities in the center and far from the center, from the number of atoms in each shell.
+fn equimolar(count: &[f64], dr: f64) -> (f64, f64, f64) {
+    let n = count.len();
+    let range = |lo: usize, hi: usize| {
+        let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
+        let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + count[k], v + shell_volume(k, dr)));
+        c / v
+    };
+    let (atoms, r_max) = (count.iter().sum::<f64>(), n as f64 * dr);
+    // The density in the center uses the shells up to half the radius. The density far from the center uses the outer half of
+    // the other shells.
+    let mut r_e = 0.5 * r_max;
+    let (mut inner, mut outer) = (range(0, 1), range(n - 1, n));
+    for _ in 0..20 {
+        inner = range(0, (0.5 * r_e / dr).ceil() as usize);
+        outer = range((0.5 * (r_e + r_max) / dr) as usize, n);
+        let r3 = (atoms - outer * 4.0 / 3.0 * PI * r_max * r_max * r_max) / ((inner - outer) * 4.0 / 3.0 * PI);
+        r_e = r3.cbrt().clamp(dr, r_max - dr);
+    }
+    (r_e, inner, outer)
+}
+
 /// The distance between 10 % and 90 % of the density change, divided by `sigma_eff`.
 const W_10_90: f64 = 2.5631031310892007;
 
@@ -840,6 +1079,9 @@ pub struct Analysis {
     tensor: Blocks,
     slab: Blocks,
     waves: Blocks,
+    surface: Blocks,
+    harmonics: Option<Harmonics>,
+    ball: Blocks,
     shells: Blocks,
     order: Blocks,
     // The rows of `--lambda-trace`.
@@ -863,9 +1105,19 @@ impl Analysis {
         if cfg.sphere.is_some() && n_shell < 2 {
             return Err("--dr is too large for the box".to_string());
         }
+        let mut cfg = cfg.clone();
+        if cfg.cw_slab && cfg.cw_grid.is_none() {
+            cfg.cw_grid = Some([l.x, l.y].map(|x| (x.round() as usize).clamp(4, 256)));
+        }
+        if (cfg.cw_slab || cfg.cw_sphere) && 6.0 * cfg.cw_xi > l.smallest() {
+            return Err("--cw-xi is too large for the box".to_string());
+        }
         let n_waves = cfg.cw_grid.map_or(0, |g| g[0] * g[1] + 3);
         Ok(Analysis {
-            cfg: cfg.clone(),
+            harmonics: if cfg.cw_sphere { Some(Harmonics::new(cfg.cw_lmax)) } else { None },
+            ball: Blocks::new(cfg.cw_lmax + 4),
+            surface: Blocks::new(n_waves),
+            cfg,
             params,
             n_atoms: sys.len(),
             threads,
@@ -920,7 +1172,10 @@ impl Analysis {
             self.tensor.add(&[kin[0], kin[1], kin[2], s.virial[0], s.virial[1], s.virial[2]]);
             if self.n_slab > 0 {
                 self.slab.add(s.slab.as_flattened());
-                if self.cfg.cw_grid.is_some() {
+                if self.cfg.cw_slab {
+                    let row = self.surface_sample(&s, pos, shift_z);
+                    self.surface.add(&row);
+                } else if self.cfg.cw_grid.is_some() {
                     let row = self.waves_sample(&s, pos, shift_z);
                     self.waves.add(&row);
                 }
@@ -932,6 +1187,10 @@ impl Analysis {
                 row.extend_from_slice(&[center.x, center.y, center.z, off]);
                 row.extend(self.moments(pos, center));
                 self.shells.add(&row);
+                if self.cfg.cw_sphere {
+                    let row = self.ball_sample(&s, pos, center);
+                    self.ball.add(&row);
+                }
             }
         }
         let Some(kind) = self.cfg.order else { return false };
@@ -965,6 +1224,68 @@ impl Analysis {
                 total.dot(total) / 3.0
             })
             .collect()
+    }
+
+    /// The spectrum of the two surfaces of the slab where the smooth density is `cw_rho_iso`. After it are this density and
+    /// the number of points without a surface. The usual density is the mean of the two phases in all samples.
+    fn surface_sample(&self, s: &Sums, pos: &[Vec3], shift_z: f64) -> Vec<f64> {
+        let l = self.params.box_len;
+        let [nx, ny] = self.cfg.cw_grid.unwrap_or([1, 1]);
+        let width = l.z / self.n_slab as f64;
+        let vol = l.x * l.y * width;
+        let all: Vec<f64> = self.slab.mean().chunks_exact(5).map(|b| b[0]).collect();
+        let (_, liquid, vapor) = film(&all, width, vol);
+        let iso = self.cfg.cw_rho_iso.unwrap_or(0.5 * (liquid + vapor));
+        let now: Vec<f64> = s.slab.iter().map(|b| b[0]).collect();
+        let h = film(&now, width, vol).0;
+        let smooth = SmoothDensity::new(pos, l, self.cfg.cw_xi);
+        let mut out = vec![0.0_f64; nx * ny + 3];
+        let mut missing = 0.0_f64;
+        for side in [1.0, -1.0] {
+            let mut height = Vec::with_capacity(nx * ny);
+            for i in 0..nx * ny {
+                let (x, y) = ((i / ny) as f64 / nx as f64 * l.x, (i % ny) as f64 / ny as f64 * l.y);
+                let f = |t: f64| smooth.at(Vec3 { x, y, z: 0.5 * l.z + side * t - shift_z }) - iso;
+                let found = first_zero(f, h - 4.0, 0.5 * l.z, 0.5 * self.cfg.cw_xi);
+                missing += if found.is_none() { 1.0 } else { 0.0 };
+                height.push(found.unwrap_or(h));
+            }
+            for (o, v) in out.iter_mut().zip(power_2d(&height, nx, ny)) {
+                *o += 0.5 * v;
+            }
+        }
+        out[nx * ny] = iso;
+        out[nx * ny + 1] = missing;
+        out
+    }
+
+    /// The spectrum `S_l` of the surface of a droplet or a bubble, from `l = 1`. Before it are `a_00`, `a_00^2`, the density
+    /// of the surface and the number of directions without a surface.
+    fn ball_sample(&self, s: &Sums, pos: &[Vec3], center: Vec3) -> Vec<f64> {
+        let Some(harmonics) = &self.harmonics else { return Vec::new() };
+        let l = self.params.box_len;
+        let dr = self.cfg.dr;
+        let all: Vec<f64> = self.shells.mean().chunks_exact(5).take(self.n_shell).map(|b| b[0]).collect();
+        let (_, inner, outer) = equimolar(&all, dr);
+        let iso = self.cfg.cw_rho_iso.unwrap_or(0.5 * (inner + outer));
+        let now: Vec<f64> = s.shells.iter().map(|b| b[0]).collect();
+        let r_e = equimolar(&now, dr).0;
+        let sign = if self.cfg.sphere == Some(Sphere::Bubble) { -1.0 } else { 1.0 };
+        let smooth = SmoothDensity::new(pos, l, self.cfg.cw_xi);
+        let mut missing = 0.0_f64;
+        let radius: Vec<f64> = harmonics
+            .direction
+            .iter()
+            .map(|d| {
+                let found = first_zero(|t| sign * (smooth.at(center + *d * t) - iso), r_e - 4.0, 0.5 * l.smallest(), 0.5 * self.cfg.cw_xi);
+                missing += if found.is_none() { 1.0 } else { 0.0 };
+                found.unwrap_or(r_e)
+            })
+            .collect();
+        let a = harmonics.project(&radius);
+        let mut out = vec![a[0], a[0] * a[0], iso, missing];
+        out.extend(mode_power(&a).iter().skip(1));
+        out
     }
 
     /// The heights of the two surfaces in each column, and their spectrum. The height is that of the `Gibbs` surface. A sharp
@@ -1057,23 +1378,9 @@ impl Analysis {
     pub fn sphere_result(&self) -> Vec<(f64, f64)> {
         let (n, dr) = (self.n_shell, self.cfg.dr);
         self.shells.derived(|m| {
-            let rho = |k: usize| m[5 * k] / shell_volume(k, dr);
-            let range = |lo: usize, hi: usize| {
-                let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
-                let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + m[5 * k], v + shell_volume(k, dr)));
-                c / v
-            };
-            let (atoms, r_max) = ((0..n).map(|k| m[5 * k]).sum::<f64>(), n as f64 * dr);
-            // The density in the center uses the shells up to half the radius. The density far from the center uses the outer
-            // half of the other shells.
-            let mut r_e = 0.5 * r_max;
-            let (mut inner, mut outer) = (rho(0), rho(n - 1));
-            for _ in 0..20 {
-                inner = range(0, (0.5 * r_e / dr).ceil() as usize);
-                outer = range((0.5 * (r_e + r_max) / dr) as usize, n);
-                let r3 = (atoms - outer * 4.0 / 3.0 * PI * r_max * r_max * r_max) / ((inner - outer) * 4.0 / 3.0 * PI);
-                r_e = r3.cbrt().clamp(dr, r_max - dr);
-            }
+            let count: Vec<f64> = (0..n).map(|k| m[5 * k]).collect();
+            let r_max = n as f64 * dr;
+            let (r_e, inner, outer) = equimolar(&count, dr);
             let (mut i_m1, mut i_2) = (0.0_f64, 0.0_f64);
             for k in 0..n {
                 let b = &m[5 * k..5 * k + 5];
@@ -1097,7 +1404,7 @@ impl Analysis {
             let (r_0, width) = profile_fit(&bins, Shape::Tanh, r_e, 2.0);
             let (r_erf, sigma) = profile_fit(&bins, Shape::Erf, r_e, 1.0);
             // Move the center by `s`. Then the sum of the positions of the atoms in a sphere changes by
-            // `s (rho_in - rho_out) V_e`. The sum also has noise from the density. Thus the result is a maximum.
+            // `s (rho_in - rho_out) V_e`. The sum also has noise from the density. Thus the correct value can be smaller.
             let k_far = ((r_e + 3.0 * sigma) / dr).ceil().min(n as f64).max(1.0) as usize - 1;
             let weight = (inner - outer) * 4.0 / 3.0 * PI * r_e * r_e * r_e;
             let jitter = m[5 * n + 4 + k_far] / (weight * weight);
@@ -1106,10 +1413,12 @@ impl Analysis {
     }
 
     /// The spectrum of the waves on the surfaces: `q`, `|h(q)|^2` and `T / (A q^2 |h(q)|^2)`, with the number of modes.
+    /// With `--cw-slab`, there is one row for each value of `|q|`. If not, a row has all `q` in a shell.
     pub fn waves_result(&self) -> Vec<(f64, (f64, f64), (f64, f64), usize)> {
         let Some([nx, ny]) = self.cfg.cw_grid else { return Vec::new() };
         let l = self.params.box_len;
-        let unit = 2.0 * PI / l.x.max(l.y);
+        let unit = 2.0 * PI / l.x.max(l.y) * if self.cfg.cw_slab { 1.0e-6 } else { 1.0 };
+        let blocks = if self.cfg.cw_slab { &self.surface } else { &self.waves };
         // The shell of modes for each `|q|`, up to the shortest wave that the grid can show.
         let mut bin: Vec<(usize, Vec<usize>, f64)> = Vec::new();
         let signed = |m: usize, n: usize| if 2 * m > n { m as f64 - n as f64 } else { m as f64 };
@@ -1131,15 +1440,12 @@ impl Analysis {
             }
         }
         bin.sort_by_key(|e| e.0);
-        let temp = {
-            let t = self.tensor.mean();
-            (t[0] + t[1] + t[2]) / (3.0 * self.n_atoms as f64)
-        };
+        let temp = self.temperature();
         let q2_of = |g: usize| {
             let (a, b) = (signed(g / ny, nx) / l.x, signed(g % ny, ny) / l.y);
             4.0 * PI * PI * (a * a + b * b)
         };
-        let v = self.waves.derived(|m| {
+        let v = blocks.derived(|m| {
             bin.iter()
                 .flat_map(|(_, modes, _)| {
                     let c = 1.0 / modes.len() as f64;
@@ -1150,6 +1456,28 @@ impl Analysis {
                 .collect()
         });
         bin.iter().zip(v.chunks_exact(2)).map(|(b, c)| (b.2 / b.1.len() as f64, c[0], c[1], b.1.len())).collect()
+    }
+
+    /// The mean temperature, from the sum of `m v^2`.
+    fn temperature(&self) -> f64 {
+        let t = self.tensor.mean();
+        (t[0] + t[1] + t[2]) / (3.0 * self.n_atoms as f64)
+    }
+
+    /// The waves on a droplet or a bubble: the mean radius, `sigma_cw^2`, the density of the surface and the number of missing
+    /// directions. After them are `S_l` and `T / ((l - 1) (l + 2) S_l)` from `l = 0`.
+    pub fn harmonics_result(&self) -> Vec<(f64, f64)> {
+        let (l_max, temp) = (self.cfg.cw_lmax, self.temperature());
+        self.ball.derived(|m| {
+            let mut power = vec![m[1] - m[0] * m[0]];
+            power.extend_from_slice(&m[4..4 + l_max]);
+            let total = power.iter().enumerate().skip(2).map(|(l, s)| (2 * l + 1) as f64 * s).sum::<f64>() / (4.0 * PI);
+            let mut out = vec![m[0] / (4.0 * PI).sqrt(), total, m[2], m[3]];
+            for (l, s) in power.iter().enumerate() {
+                out.extend([*s, temp / ((l as f64 - 1.0) * (l + 2) as f64 * s)]);
+            }
+            out
+        })
     }
 
     /// All results as `JSON`. `seconds` is the time of the analysis.
@@ -1198,6 +1526,18 @@ impl Analysis {
             let body: Vec<String> = names.iter().zip(&fit).map(|(n, v)| format!("    \"{n}\": {},\n", pair(v))).collect();
             out.push(format!("  \"slab\": {{\n    \"gamma\": {},\n{}{}\n  }}", pair(&g[0]), body.concat(), table(&rows, ["z", "density", "temperature", "pN", "pT"])));
         }
+        if let (Some([nx, ny]), true) = (self.cfg.cw_grid, self.surface.n_samples() > 0) {
+            let f = self.surface.derived(|m| vec![(1..nx * ny).map(|k| m[k]).sum::<f64>(), m[nx * ny], m[nx * ny + 1]]);
+            let rows: Vec<String> = self
+                .waves_result()
+                .iter()
+                .map(|(q, h, g, n)| format!("      {{\"q\": {}, \"h2\": {}, \"gamma\": {}, \"modes\": {n}}}", num(*q), pair(h), pair(g)))
+                .collect();
+            out.push(format!(
+                "  \"surface_waves\": {{\n    \"sigma_cw2\": {},\n    \"rho_iso\": {},\n    \"missing\": {},\n    \"spectrum\": [\n{}\n    ]\n  }}",
+                pair(&f[0]), pair(&f[1]), pair(&f[2]), rows.join(",\n"),
+            ));
+        }
         if let (Some([nx, ny]), true) = (self.cfg.cw_grid, self.waves.n_samples() > 0) {
             let f = self.waves.derived(|m| m[nx * ny..].to_vec());
             let rows: Vec<String> = self
@@ -1221,6 +1561,22 @@ impl Analysis {
                 body.join(",\n"),
                 if self.cfg.order == Some(OrderParam::Cavity) { num(off) } else { "null".to_string() },
                 table(&self.sphere_profile(), ["r", "density", "temperature", "pN", "pT"]),
+            ));
+        }
+        if self.ball.n_samples() > 0 {
+            let (h, r_e) = (self.harmonics_result(), self.sphere_result()[0].0);
+            let rows: Vec<String> = h[4..]
+                .chunks_exact(2)
+                .enumerate()
+                .map(|(l, c)| {
+                    let q = ((l * (l + 1)) as f64).sqrt() / r_e;
+                    let gamma = if l < 2 { "null".to_string() } else { pair(&c[1]) };
+                    format!("      {{\"l\": {l}, \"q\": {}, \"S\": {}, \"gamma\": {gamma}}}", num(q), pair(&c[0]))
+                })
+                .collect();
+            out.push(format!(
+                "  \"surface_harmonics\": {{\n    \"R_mean\": {},\n    \"sigma_cw2\": {},\n    \"rho_iso\": {},\n    \"missing\": {},\n    \"spectrum\": [\n{}\n    ]\n  }}",
+                pair(&h[0]), pair(&h[1]), pair(&h[2]), pair(&h[3]), rows.join(",\n"),
             ));
         }
         if self.order.n_samples() > 0 {
@@ -1592,6 +1948,58 @@ mod tests {
         let (v2, c2) = largest_cavity(&pos, l, 0.5, 1.5);
         assert!(v0 > 100.0 && v0 == v1 && (c0 - c1).dot(c0 - c1) < 1.0e-20 && (c0 - c).dot(c0 - c) < 1.0e-6, "{v0} {v1}");
         assert!(v2 < v0 && (c2 - c).dot(c2 - c) > 1.0e-3, "{v2}");
+    }
+
+    /// The spectrum of surfaces with one known wave.
+    #[test]
+    #[partial]
+    fn wave_spectra_are_exact() {
+        // `h = c cos(q_0 x)` gives `c^2 / 4` for the modes `q_0` and `-q_0`.
+        let (nx, ny, c) = (36, 30, 0.7);
+        let h: Vec<f64> = (0..nx * ny).map(|i| 8.0 + c * (2.0 * PI * 3.0 * (i / ny) as f64 / nx as f64).cos()).collect();
+        let p = power_2d(&h, nx, ny);
+        for (k, v) in p.iter().enumerate().skip(1) {
+            let exact = if k == 3 * ny || k == (nx - 3) * ny { 0.25 * c * c } else { 0.0 };
+            assert!((v - exact).abs() < 1.0e-14, "{k}: {v}");
+        }
+        // `R = R_0 + c Y_lm` has `S_l = c^2 / (2 l + 1)`.
+        let grid = Harmonics::new(12);
+        assert!(grid.direction.len() == 24 * 48);
+        for (l, m) in [(1usize, 0usize), (2, 4), (5, 1), (7, 14), (12, 0), (12, 13), (12, 24)] {
+            let f: Vec<f64> = grid.direction.iter().map(|d| 9.0 + c * real_harmonics(12, d.z, d.y.atan2(d.x))[l * l + m]).collect();
+            let a = grid.project(&f);
+            assert!((a[0] - 9.0 * (4.0 * PI).sqrt()).abs() < 1.0e-12 && (a[l * l + m] - c).abs() < 1.0e-13, "{l} {m}");
+            for (k, s) in mode_power(&a).iter().enumerate().skip(1) {
+                let exact = if k == l { c * c / (2 * l + 1) as f64 } else { 0.0 };
+                assert!((s - exact).abs() < 1.0e-13, "{l} {m} {k}: {s}");
+            }
+        }
+    }
+
+    /// The surface of a lattice with a wave on it, from the smooth density.
+    #[test]
+    #[partial]
+    fn smooth_density_finds_the_surface() {
+        let l = Vec3::new(20.0, 20.0, 30.0);
+        let wave = |x: f64| 8.0 + 0.8 * (2.0 * PI * x / 20.0).cos();
+        // The lattice is 0.5, thus the density in the slab is 8.
+        let pos: Vec<Vec3> = (0..40 * 40 * 60)
+            .map(|i| Vec3::new((i / 2400) as f64 * 0.5, (i / 60 % 40) as f64 * 0.5, (i % 60) as f64 * 0.5 + 0.25))
+            .filter(|p| (p.z - 15.0).abs() < 20.0)
+            .collect();
+        let smooth = SmoothDensity::new(&pos, l, 1.0);
+        // The part of a `Gauss` function in the sphere with the radius `3 xi`.
+        assert!((smooth.at(Vec3::new(3.1, 19.9, 0.2)) / 8.0 - 0.970709).abs() < 1.0e-3, "{}", smooth.at(Vec3::new(3.1, 19.9, 0.2)));
+        let pos: Vec<Vec3> = pos.into_iter().filter(|p| (p.z - 15.0).abs() < wave(p.x)).collect();
+        let smooth = SmoothDensity::new(&pos, l, 1.0);
+        for x in [0.0, 5.0, 10.0, 13.0] {
+            let h = first_zero(|t| smooth.at(Vec3::new(x, 7.3, 15.0 + t)) - 4.0, 4.0, 15.0, 0.5).unwrap_or(0.0);
+            // The smooth density makes the wave smaller by `exp(-q^2 xi^2 / 2)`.
+            let exact = 8.0 + (wave(x) - 8.0) * (-0.5 * (2.0 * PI / 20.0_f64).powi(2)).exp();
+            assert!((h - exact).abs() < 0.3, "{x}: {h} {exact}");
+        }
+        assert!(first_zero(|t| 1.0 + t, 1.0, 5.0, 0.5).is_none() && first_zero(|_| -1.0, 1.0, 5.0, 0.5).is_none());
+        assert!((first_zero(|t| 2.0 - t * t, 3.0, 9.0, 0.5).unwrap_or(0.0) - SQRT_2).abs() < 1.0e-9);
     }
 
     /// The fit finds the radius and the width of a known density.
