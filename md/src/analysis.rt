@@ -39,6 +39,19 @@ pub enum Center {
     Cavity,
 }
 
+/// The velocity of the center for `--center-velocity`. The profiles move with the center. Thus the kinetic pressure at a
+/// position is `m v_a (v_a - V_a)`, with the velocity `V` of the center. Without `V`, the pressure in a droplet with the mass
+/// `M` is `rho T m / M` too high, and `p_N` does not agree with `p_T`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CenterVelocity {
+    /// The mean velocity of the atoms in the cluster. For the other centers, `V` is zero.
+    Auto,
+    /// `V` is zero.
+    Zero,
+    /// `V` is from two more centers, a small time before and after the sample. It is for tests of a cavity.
+    Difference,
+}
+
 /// The type of `lambda` for `--order-param`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum OrderParam {
@@ -67,6 +80,7 @@ pub struct AnalysisConfig {
     pub cw_every: usize,
     /// `--center box`: the center of the profiles is the center of the box, and the atoms have no effect on it.
     pub center: Center,
+    pub center_velocity: CenterVelocity,
     pub sphere: Option<Sphere>,
     pub dr: f64,
     pub order: Option<OrderParam>,
@@ -99,6 +113,7 @@ impl AnalysisConfig {
             cw_rho_iso: None,
             cw_every: 1,
             center: Center::Atoms,
+            center_velocity: CenterVelocity::Auto,
             sphere: None,
             dr: 0.1,
             order: None,
@@ -154,6 +169,14 @@ impl AnalysisConfig {
                     "all" => Center::All,
                     "cluster" => Center::Cluster,
                     "cavity" => Center::Cavity,
+                    _ => return Err(bad()),
+                }
+            }
+            "--center-velocity" => {
+                self.center_velocity = match val {
+                    "auto" => CenterVelocity::Auto,
+                    "zero" => CenterVelocity::Zero,
+                    "difference" => CenterVelocity::Difference,
                     _ => return Err(bad()),
                 }
             }
@@ -535,6 +558,8 @@ struct Frame {
     center: Vec3,
     n_shell: usize,
     dr: f64,
+    // The velocity of `center`.
+    velocity: Vec3,
 }
 
 /// The pair sums of the cells `first..last`.
@@ -635,10 +660,11 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threa
             let dist = a.norm();
             let k = (dist / fr.dr) as usize;
             if k < fr.n_shell {
-                let v_r = if dist > 0.0 { a.dot(v) / dist } else { v.x };
-                let m_r = params.mass * v_r * v_r;
+                let n = if dist > 0.0 { a / dist } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } };
+                let u = v - fr.velocity;
+                let m_r = params.mass * n.dot(v) * n.dot(u);
                 total.shells[k][0] += 1.0;
-                total.shells[k][1] += mv[0] + mv[1] + mv[2] - m_r;
+                total.shells[k][1] += params.mass * v.dot(u) - m_r;
                 total.shells[k][2] += m_r;
             }
         }
@@ -1142,14 +1168,14 @@ impl Analysis {
 
     /// The diagonal of the pressure tensor: `(sum m v_a^2 + sum r_a F_a) / V`.
     pub fn pressure_tensor(&self, pos: &[Vec3], vel: &[Vec3]) -> [f64; 3] {
-        let (s, kin) = self.sums(pos, vel, 0, 0, ZERO, 0.0);
+        let (s, kin) = self.sums(pos, vel, 0, 0, ZERO, ZERO, 0.0);
         let w = 1.0 / self.params.volume();
         [0, 1, 2].map(|d| (kin[d] + s.virial[d]) * w)
     }
 
-    fn sums(&self, pos: &[Vec3], vel: &[Vec3], n_slab: usize, n_shell: usize, center: Vec3, shift_z: f64) -> (Sums, [f64; 3]) {
+    fn sums(&self, pos: &[Vec3], vel: &[Vec3], n_slab: usize, n_shell: usize, center: Vec3, velocity: Vec3, shift_z: f64) -> (Sums, [f64; 3]) {
         let cells = Cells::new(pos, self.params.box_len, self.params.cutoff);
-        let fr = Frame { shift_z, n_slab, center, n_shell, dr: self.cfg.dr };
+        let fr = Frame { shift_z, n_slab, center, n_shell, dr: self.cfg.dr, velocity };
         all_sums(&cells, vel, &self.params, &fr, self.threads)
     }
 
@@ -1173,9 +1199,27 @@ impl Analysis {
             _ if cfg.sphere.is_some() => circular_mean(pos.iter().copied(), l),
             _ => ZERO,
         };
+        let velocity = match (cfg.center_velocity, cfg.sphere_center()) {
+            (CenterVelocity::Auto, Center::Cluster) if !cluster.is_empty() => {
+                cluster.iter().fold(ZERO, |s, &i| s + vel[i]) * (1.0 / cluster.len() as f64)
+            }
+            (CenterVelocity::Difference, c) if c == Center::Cluster || c == Center::Cavity => {
+                let at = |dt: f64| {
+                    let r: Vec<Vec3> = pos.iter().zip(vel).map(|(p, v)| *p + *v * dt).collect();
+                    if c == Center::Cavity {
+                        largest_cavity(&liquid_atoms(&r, l, cfg.r_bond, cfg.n_min), l, cfg.grid_spacing, cfg.r_void).1
+                    } else {
+                        circular_mean(largest_cluster(&r, l, cfg.r_bond, cfg.n_min).iter().map(|&i| r[i]), l)
+                    }
+                };
+                let dt = 0.02 / vel.iter().map(|v| v.norm_sq()).sum::<f64>().max(1.0e-300).sqrt() * (3.0 * pos.len() as f64).sqrt();
+                (at(dt) - at(-dt)).min_image(l) * (0.5 / dt)
+            }
+            _ => ZERO,
+        };
         let shift_z = if self.n_slab > 0 && cfg.center != Center::Box { 0.5 * l.z - circular_mean(pos.iter().copied(), l).z } else { 0.0 };
         if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 {
-            let (s, kin) = self.sums(pos, vel, self.n_slab, self.n_shell, center, shift_z);
+            let (s, kin) = self.sums(pos, vel, self.n_slab, self.n_shell, center, velocity, shift_z);
             self.tensor.add(&[kin[0], kin[1], kin[2], s.virial[0], s.virial[1], s.virial[2]]);
             if self.n_slab > 0 {
                 self.slab.add(s.slab.as_flattened());
@@ -1590,8 +1634,13 @@ impl Analysis {
                 list(b.iter().map(|x| x.1).collect())
             );
             out.push(format!(
-                "  \"sphere\": {{\n    \"kind\": \"{}\",\n{},\n    \"cavity_distance\": {},\n{}\n  }}",
+                "  \"sphere\": {{\n    \"kind\": \"{}\",\n    \"center_velocity\": \"{}\",\n{},\n    \"cavity_distance\": {},\n{}\n  }}",
                 if self.cfg.sphere == Some(Sphere::Bubble) { "bubble" } else { "droplet" },
+                match (self.cfg.center_velocity, self.cfg.sphere_center()) {
+                    (CenterVelocity::Auto, Center::Cluster) => "cluster",
+                    (CenterVelocity::Difference, Center::Cluster | Center::Cavity) => "difference",
+                    _ => "zero",
+                },
                 body.join(",\n"),
                 if self.cfg.order == Some(OrderParam::Cavity) { num(off) } else { "null".to_string() },
                 table(&self.sphere_profile(), ["r", "density", "temperature", "pN", "pT"]) + &balance,
@@ -1789,7 +1838,7 @@ mod tests {
         let sys = liquid(Vec3::new(1.0, 1.07, 3.0));
         let l = sys.params().box_len;
         let a = Analysis::new(&config(false, None), &sys, 1).ok().unwrap();
-        let (s, _) = a.sums(sys.positions(), sys.velocities(), 0, 0, ZERO, 0.0);
+        let (s, _) = a.sums(sys.positions(), sys.velocities(), 0, 0, ZERO, ZERO, 0.0);
         let energy = |e: Vec3| {
             let g = Vec3::new(e.x.exp(), e.y.exp(), e.z.exp());
             let params = SimParams::lj_spline(0.004, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), 1.0, 1.0, 1.0).ok().unwrap();
@@ -1982,6 +2031,22 @@ mod tests {
         let (v2, c2) = largest_cavity(&pos, l, 0.5, 1.5);
         assert!(v0 > 100.0 && v0 == v1 && (c0 - c1).dot(c0 - c1) < 1.0e-20 && (c0 - c).dot(c0 - c) < 1.0e-6, "{v0} {v1}");
         assert!(v2 < v0 && (c2 - c).dot(c2 - c) > 1.0e-3, "{v2}");
+    }
+
+    /// If all atoms move with the center, there is no kinetic pressure in the shells. The total kinetic part stays the same.
+    #[test]
+    #[partial]
+    fn center_velocity_removes_the_movement_of_a_droplet() {
+        let sys = liquid(Vec3::new(1.0, 1.0, 1.0));
+        let a = Analysis::new(&config(false, Some(Sphere::Droplet)), &sys, 1).ok().unwrap();
+        let u = Vec3::new(0.3, -0.2, 0.5);
+        let vel = vec![u; sys.len()];
+        let c = sys.params().box_len * 0.5;
+        let (moving, kin) = a.sums(sys.positions(), &vel, 0, a.n_shell, c, u, 0.0);
+        let (still, _) = a.sums(sys.positions(), &vel, 0, a.n_shell, c, ZERO, 0.0);
+        let sum = |s: &Sums| s.shells.iter().map(|b| b[1].abs() + b[2].abs()).sum::<f64>();
+        assert!(sum(&moving) < 1.0e-12 && sum(&still) > 1.0);
+        assert!((kin[0] - 0.09 * sys.len() as f64).abs() < 1.0e-9);
     }
 
     /// The spectrum of surfaces with one known wave.
