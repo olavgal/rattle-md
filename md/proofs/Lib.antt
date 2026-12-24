@@ -6,6 +6,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Columns
 pub mod Floats
 
 from Rattle.core.specs.Lemmas.Auto use with_elements

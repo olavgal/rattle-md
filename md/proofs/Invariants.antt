@@ -5,6 +5,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.md.specs.Columns use AllImages
 from Rattle.md.specs.Slots use
     AtomsUpTo, Gathered, Placed, Same, SlotsUpTo, Wider, in_4, in_8, in_list
 use Rattle.md.crate.given
@@ -328,4 +329,12 @@ cluster-gather_list = record {
       (now.a ≤ length now.slots.now)
       × (length now.out ≡ now.a)
       × Gathered Same in_list now.slots.now now.x.now now.y.now now.z.now now.out now.a;
+}
+
+abbrev pub neighbor-images_near {𝓁} : given.neighbor-images_near-given {𝓁, _}
+neighbor-images_near = record {
+  images = λ now.
+      (now.k ≤ now.count)
+      × (length now.out.old ≡ now.k)
+      × AllImages now.first now.args.n now.out.old now.k;
 }

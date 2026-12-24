@@ -1,0 +1,15 @@
+-- These specifications apply to the columns and cells of the pair lists, and to their images in adjacent periodic boxes.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from native.List use get_or
+from std.List use List
+from std.Path use ◌≡◌
+
+-- A row of `n` columns continues in each direction with images of the same columns. The value `place` is a position in this row.
+-- At `place` there is an image of the column `image.0`, in the box with the number `image.1`.
+abbrev pub IsImage : (place n : ℕ) (image : ℕ × ℕ) → Type 0
+IsImage place n image = (image.0 < n) × (image.0 + image.1 * n ≡ place)
+
+-- `out` gives the images at `count` adjacent positions, in sequence.
+abbrev pub AllImages : (first n : ℕ) (out : List (ℕ × ℕ)) (count : ℕ) → Type 0
+AllImages first n out count = (k : ℕ) → k < count → IsImage (first + k) n (get_or out k (0, 0))

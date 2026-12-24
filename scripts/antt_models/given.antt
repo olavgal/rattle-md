@@ -494,3 +494,19 @@ pub record cluster-check_slots-slots : Type 0 where
 pub record cluster-check_slots-given {𝓁 κ} : Type (κ + 1) where
   pub atoms : cluster-check_slots-atoms → Type κ
   pub slots : cluster-check_slots-slots → Type κ
+
+-- `images_near(c: usize, n: usize, reach: usize, out: &mut Vec<(usize, usize)>)`
+pub record neighbor-images_near-args : Type 0 where
+  pub c : ℕ
+  pub n : ℕ
+  pub reach : ℕ
+
+pub record neighbor-images_near-images : Type 0 where
+  pub args : neighbor-images_near-args
+  pub count : ℕ
+  pub first : ℕ
+  pub out : MutValue (List (ℕ × ℕ))
+  pub k : ℕ
+
+pub record neighbor-images_near-given {𝓁 κ} : Type (κ + 1) where
+  pub images : neighbor-images_near-images → Type κ

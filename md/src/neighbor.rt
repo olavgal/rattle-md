@@ -290,6 +290,40 @@ impl NeighborList {
     }
 }
 
+/// `image_of` finds the cell at `place` in a periodic row of `n` cells, and the number of its box. The numbers of the boxes are 0, 1 and 2.
+#[inline]
+#[total]
+pub fn image_of(place: usize, n: usize) -> (usize, usize)
+    requires { 0 < n }
+    requires { place < 3 * n }
+    ensures { specs.IsImage place n result }
+{
+    if place < n {
+        (place, 0)
+    } else if place - n < n {
+        (place - n, 1)
+    } else {
+        (place - n - n, 2)
+    }
+}
+
+/// `images_near` puts in `out` all columns from `c - reach` to `c + reach` in a periodic row of `n` columns. Each item is a column and the
+/// number of its box. The number 1 is the box of `c`. A column can have more than one image, but each image is in the result one time.
+pub fn images_near(c: usize, n: usize, reach: usize, out: &mut Vec<(usize, usize)>)
+    ensures count { length out.new ≡ 2 * reach + 1 }
+    ensures all { specs.AllImages (c + n - reach) n out.new (2 * reach + 1) }
+{
+    assert!(c < n && reach < n && n <= 1024, "the column grid is not correct");
+    let count = 2 * reach + 1;
+    let first = c + n - reach;
+    out.clear();
+    let mut k = 0;
+    'images: while k < count {
+        out.push(image_of(first + k, n));
+        k += 1;
+    }
+}
+
 /// `gather_neighbors` writes the neighbors of atom `i` into `slots` up to `slots.len()` and gives
 /// the full neighbor count. The function reads only shared data for parallel threads.
 fn gather_neighbors(
@@ -308,15 +342,15 @@ fn gather_neighbors(
         // With 3 or more cells for each side, the 27 adjacent cells around atom `i` are different
         // and find each neighbor one time.
         let c = grid.atom_cell[i];
-        let cx = c / (cells * cells);
+        let cx = c / (cells * cells) % cells;
         let cy = (c / cells) % cells;
         let cz = c % cells;
         for dx in 0..3 {
-            let nx = (cx + cells + dx - 1) % cells;
+            let nx = image_of(cx + cells + dx - 1, cells).0;
             for dy in 0..3 {
-                let ny = (cy + cells + dy - 1) % cells;
+                let ny = image_of(cy + cells + dy - 1, cells).0;
                 for dz in 0..3 {
-                    let nz = (cz + cells + dz - 1) % cells;
+                    let nz = image_of(cz + cells + dz - 1, cells).0;
                     let nc = (nx * cells + ny) * cells + nz;
                     for k in grid.cell_start[nc]..grid.cell_start[nc + 1] {
                         let j = grid.cell_atoms[k];

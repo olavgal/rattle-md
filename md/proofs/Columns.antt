@@ -1,0 +1,28 @@
+-- These lemmas show that `images_near` (`md/src/neighbor.rt`) gives all images of all columns near a column.
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.md.specs.Columns use AllImages
+from native.List use get_or
+from std.List use List
+from std.Path use ◌≡◌
+
+below : (n a b c d : ℕ) → c < n → a + b * n ≡ c + (b + suc d) * n → n ≤ a
+below n a b c d small same = grind_qf
+
+-- At each position there is one image only.
+pub one-image : (n c b c' b' : ℕ) → c < n → c' < n → c + b * n ≡ c' + b' * n → (c ≡ c') × (b ≡ b')
+one-image n c zero c' zero small small' same = grind_qf
+one-image n c zero c' (suc b') small small' same = grind_qf
+one-image n c (suc b) c' zero small small' same = grind_qf
+one-image n c (suc b) c' (suc b') small small' same =
+  let rest = one-image n c b c' b' small small' grind_qf in grind_qf
+
+-- If an image is at one of the positions, then `out` gives this image.
+pub all-images : (first n count : ℕ) (out : List (ℕ × ℕ)) → AllImages first n out count
+    → (column box : ℕ) → column < n → first ≤ column + box * n → column + box * n < first + count
+    → get_or out (column + box * n - first) (0, 0) ≡ (column, box)
+all-images first n count out all column box inside low high =
+  let k = column + box * n - first in
+  let entry = all k grind_qf in
+  let same = one-image n (get_or out k (0, 0)).0 (get_or out k (0, 0)).1 column box entry.0 inside grind_qf in
+  grind_qf

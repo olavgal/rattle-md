@@ -25,6 +25,7 @@ use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_virial,
     settle_positions_one, settle_velocities_one, spread_virtual_site_force, Topology,
 };
+use crate::neighbor::images_near;
 use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
@@ -1341,53 +1342,34 @@ impl ClusterSystemF32 {
         let neg_half_l_v = V8::splat(-half_l);
         let half_v = V8::splat(0.5);
 
+        let reach = d_col as usize;
+        let mut near_x = Vec::new();
+        let mut near_y = Vec::new();
+        let mut nbr_cols: Vec<(usize, f32, f32, isize, isize)> = Vec::new();
         for cx in 0..ncx {
             for cy in 0..ncy {
                 let col_i = cx * ncy + cy;
                 let jc_i_start = self.col_jc_start[col_i];
                 let jc_i_end = self.col_jc_start[col_i + 1];
 
-                let mut nbr_cols: [(usize, f32, f32, isize, isize); 121] = [(0, 0.0, 0.0, 0, 0); 121];
-                let mut n_nbr = 0;
-                let mut dx_c = -d_col;
-                while dx_c <= d_col {
-                    let adx = if dx_c < 0 { -dx_c } else { dx_c };
+                images_near(cx, ncx, reach, &mut near_x);
+                images_near(cy, ncy, reach, &mut near_y);
+                nbr_cols.clear();
+                for kx in 0..near_x.len() {
+                    let (nx_u, box_x) = near_x[kx];
+                    let adx = kx.abs_diff(reach);
                     let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f32) * col_w;
-                    if min_dx >= r_outer {
-                        dx_c += 1;
-                        continue;
-                    }
-                    let mut nx = (cx as isize) + dx_c;
-                    let mut sx_i: isize = 0;
-                    if nx < 0 { nx += ncx as isize; sx_i = 1; }
-                    else if nx >= ncx as isize { nx -= ncx as isize; sx_i = -1; }
-                    let nx_u = nx as usize;
-                    if nx_u < cx {
-                        dx_c += 1;
-                        continue;
-                    }
-                    let mut dy_c = -d_col;
-                    while dy_c <= d_col {
-                        let ady = if dy_c < 0 { -dy_c } else { dy_c };
+                    // Pairs of columns are in the list one time. The column with the smaller number has the pair.
+                    if min_dx >= r_outer || nx_u < cx { continue; }
+                    let sx_i = 1 - box_x as isize;
+                    for ky in 0..near_y.len() {
+                        let (ny_u, box_y) = near_y[ky];
+                        let ady = ky.abs_diff(reach);
                         let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f32) * col_w;
-                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq {
-                            dy_c += 1;
-                            continue;
-                        }
-                        let mut ny = (cy as isize) + dy_c;
-                        let mut sy_i: isize = 0;
-                        if ny < 0 { ny += ncy as isize; sy_i = 1; }
-                        else if ny >= ncy as isize { ny -= ncy as isize; sy_i = -1; }
-                        let ny_u = ny as usize;
-                        if nx_u == cx && ny_u < cy {
-                            dy_c += 1;
-                            continue;
-                        }
-                        nbr_cols[n_nbr] = (nx_u * ncy + ny_u, (sx_i as f32) * l, (sy_i as f32) * l, sx_i, sy_i);
-                        n_nbr += 1;
-                        dy_c += 1;
+                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq || (nx_u == cx && ny_u < cy) { continue; }
+                        let sy_i = 1 - box_y as isize;
+                        nbr_cols.push((nx_u * ncy + ny_u, (sx_i as f32) * l, (sy_i as f32) * l, sx_i, sy_i));
                     }
-                    dx_c += 1;
                 }
 
                 for jc_i in jc_i_start..jc_i_end {
@@ -1414,7 +1396,7 @@ impl ClusterSystemF32 {
                     let mut mask0: u32 = 0;
                     let mut mask1: u32 = 0;
 
-                    for nb in 0..n_nbr {
+                    for nb in 0..nbr_cols.len() {
                         let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
                         // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
                         let j_start = if col_j == col_i { if multi_z_shift { jc_i } else { jc_i + 1 } } else { self.col_jc_start[col_j] };
@@ -4231,6 +4213,10 @@ impl ClusterSystemF32 {
         let neg_half_l_v = V8::splat(-half_l);
         let half_v = V8::splat(0.5);
 
+        let reach = d_col as usize;
+        let mut near_x = Vec::new();
+        let mut near_y = Vec::new();
+        let mut nbr_cols: Vec<(usize, f32, f32, isize, isize)> = Vec::new();
         for col_i in col_start..col_end {
             let cx = col_i / ncy;
             let cy = col_i % ncy;
@@ -4238,47 +4224,24 @@ impl ClusterSystemF32 {
             let jc_i_end = self.col_jc_start[col_i + 1];
             if jc_i_start >= jc_i_end { continue; }
 
-            let mut nbr_cols: [(usize, f32, f32, isize, isize); 121] = [(0, 0.0, 0.0, 0, 0); 121];
-            let mut n_nbr = 0;
-            let mut dx_c = -d_col;
-            while dx_c <= d_col {
-                let adx = if dx_c < 0 { -dx_c } else { dx_c };
+            images_near(cx, ncx, reach, &mut near_x);
+            images_near(cy, ncy, reach, &mut near_y);
+            nbr_cols.clear();
+            for kx in 0..near_x.len() {
+                let (nx_u, box_x) = near_x[kx];
+                let adx = kx.abs_diff(reach);
                 let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f32) * col_w;
-                if min_dx >= r_outer {
-                    dx_c += 1;
-                    continue;
-                }
-                let mut nx = (cx as isize) + dx_c;
-                let mut sx_i: isize = 0;
-                if nx < 0 { nx += ncx as isize; sx_i = 1; }
-                else if nx >= ncx as isize { nx -= ncx as isize; sx_i = -1; }
-                let nx_u = nx as usize;
-                if nx_u < cx {
-                    dx_c += 1;
-                    continue;
-                }
-                let mut dy_c = -d_col;
-                while dy_c <= d_col {
-                    let ady = if dy_c < 0 { -dy_c } else { dy_c };
+                // Pairs of columns are in the list one time. The column with the smaller number has the pair.
+                if min_dx >= r_outer || nx_u < cx { continue; }
+                let sx_i = 1 - box_x as isize;
+                for ky in 0..near_y.len() {
+                    let (ny_u, box_y) = near_y[ky];
+                    let ady = ky.abs_diff(reach);
                     let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f32) * col_w;
-                    if min_dx * min_dx + min_dy * min_dy >= r_outer_sq {
-                        dy_c += 1;
-                        continue;
-                    }
-                    let mut ny = (cy as isize) + dy_c;
-                    let mut sy_i: isize = 0;
-                    if ny < 0 { ny += ncy as isize; sy_i = 1; }
-                    else if ny >= ncy as isize { ny -= ncy as isize; sy_i = -1; }
-                    let ny_u = ny as usize;
-                    if nx_u == cx && ny_u < cy {
-                        dy_c += 1;
-                        continue;
-                    }
-                    nbr_cols[n_nbr] = (nx_u * ncy + ny_u, (sx_i as f32) * l, (sy_i as f32) * l, sx_i, sy_i);
-                    n_nbr += 1;
-                    dy_c += 1;
+                    if min_dx * min_dx + min_dy * min_dy >= r_outer_sq || (nx_u == cx && ny_u < cy) { continue; }
+                    let sy_i = 1 - box_y as isize;
+                    nbr_cols.push((nx_u * ncy + ny_u, (sx_i as f32) * l, (sy_i as f32) * l, sx_i, sy_i));
                 }
-                dx_c += 1;
             }
 
             for jc_i in jc_i_start..jc_i_end {
@@ -4302,7 +4265,7 @@ impl ClusterSystemF32 {
                 let mut mask0: u32 = 0;
                 let mut mask1: u32 = 0;
 
-                for nb in 0..n_nbr {
+                for nb in 0..nbr_cols.len() {
                     let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
                     // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
                     let j_start = if col_j == col_i { if multi_z_shift { jc_i } else { jc_i + 1 } } else { self.col_jc_start[col_j] };
@@ -6187,6 +6150,10 @@ impl ClusterSystemF64 {
         let neg_half_l_v = V4::splat(-half_l);
         let half_v = V4::splat(0.5);
 
+        let reach = d_col as usize;
+        let mut near_x = Vec::new();
+        let mut near_y = Vec::new();
+        let mut nbr_cols: Vec<(usize, f64, f64, isize, isize)> = Vec::new();
         for col_i in cs..ce {
             {
                 let cx = col_i / ncy;
@@ -6194,35 +6161,24 @@ impl ClusterSystemF64 {
                 let ci_start = self.col_c_start[col_i];
                 let ci_end = self.col_c_start[col_i + 1];
 
-                let mut nbr_cols: [(usize, f64, f64, isize, isize); 121] = [(0, 0.0, 0.0, 0, 0); 121];
-                let mut n_nbr = 0;
-                let mut dx_c = -d_col;
-                while dx_c <= d_col {
-                    let adx = if dx_c < 0 { -dx_c } else { dx_c };
+                images_near(cx, ncx, reach, &mut near_x);
+                images_near(cy, ncy, reach, &mut near_y);
+                nbr_cols.clear();
+                for kx in 0..near_x.len() {
+                    let (nx_u, box_x) = near_x[kx];
+                    let adx = kx.abs_diff(reach);
                     let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f64) * col_w;
-                    if min_dx >= r_outer { dx_c += 1; continue; }
-                    let mut nx = (cx as isize) + dx_c;
-                    let mut sx_i: isize = 0;
-                    if nx < 0 { nx += ncx as isize; sx_i = 1; }
-                    else if nx >= ncx as isize { nx -= ncx as isize; sx_i = -1; }
-                    let nx_u = nx as usize;
-                    if nx_u < cx { dx_c += 1; continue; }
-                    let mut dy_c = -d_col;
-                    while dy_c <= d_col {
-                        let ady = if dy_c < 0 { -dy_c } else { dy_c };
+                    // Pairs of columns are in the list one time. The column with the smaller number has the pair.
+                    if min_dx >= r_outer || nx_u < cx { continue; }
+                    let sx_i = 1 - box_x as isize;
+                    for ky in 0..near_y.len() {
+                        let (ny_u, box_y) = near_y[ky];
+                        let ady = ky.abs_diff(reach);
                         let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f64) * col_w;
-                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq { dy_c += 1; continue; }
-                        let mut ny = (cy as isize) + dy_c;
-                        let mut sy_i: isize = 0;
-                        if ny < 0 { ny += ncy as isize; sy_i = 1; }
-                        else if ny >= ncy as isize { ny -= ncy as isize; sy_i = -1; }
-                        let ny_u = ny as usize;
-                        if nx_u == cx && ny_u < cy { dy_c += 1; continue; }
-                        nbr_cols[n_nbr] = (nx_u * ncy + ny_u, (sx_i as f64) * l, (sy_i as f64) * l, sx_i, sy_i);
-                        n_nbr += 1;
-                        dy_c += 1;
+                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq || (nx_u == cx && ny_u < cy) { continue; }
+                        let sy_i = 1 - box_y as isize;
+                        nbr_cols.push((nx_u * ncy + ny_u, (sx_i as f64) * l, (sy_i as f64) * l, sx_i, sy_i));
                     }
-                    dx_c += 1;
                 }
 
                 for ci in ci_start..ci_end {
@@ -6234,7 +6190,7 @@ impl ClusterSystemF64 {
                     let imaxz_v = V4::splat(imaxz);
 
                     let mut mask_b: u32 = 0;
-                    for nb in 0..n_nbr {
+                    for nb in 0..nbr_cols.len() {
                         let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
                         // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
                         let j_start = if col_j == col_i { if multi_z_shift { ci } else { ci + 1 } } else { self.col_c_start[col_j] };
@@ -8710,6 +8666,20 @@ mod tests {
         let rel_drift = (m_end.total_energy - m0.total_energy).abs() / m0.total_energy.abs();
         assert!(rel_drift < 1.0e-3, "rel_drift = {rel_drift}");
         assert!(c32.total_momentum().norm() < 1.0e-3);
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_f64_matches_all_pairs_with_a_long_cutoff() {
+        // The cutoff is 6 columns. Thus more than 121 columns are near each column, which was the limit before.
+        let start = System::fcc_lattice(11, 1.0, 2.0, 0.001, 19).ok().unwrap();
+        let params = SimParams::new(0.001, start.params().box_len, 8.6, 1.0, 1.0, 1.0).ok().unwrap();
+        let mut ref_sys = System::from_state_without_forces(start.positions().to_vec(), start.velocities().to_vec(), params);
+        ref_sys.set_neighbor_list(None);
+        let (pe_ref, vir_ref) = ref_sys.compute_forces();
+        let m = ClusterSystemF64::from_system(&ref_sys, 0.1, 0.05).metrics();
+        assert!((m.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs());
+        assert!((m.virial - vir_ref).abs() < 1.0e-9 * vir_ref.abs());
     }
 
     #[test]

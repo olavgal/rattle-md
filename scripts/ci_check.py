@@ -177,20 +177,22 @@ def check_antt_static() -> list[str]:
         for ch, lineno in stack:
             errors.append(f"{path}:{lineno}: unclosed `{ch}`")
 
-    # 3. Compare loop names in `Invariants.antt` with loop names in `md/src/system.rt` and `md/src/cluster.rt`.
-    # Most loops in `cluster.rt` have no invariant. Thus the script examines only that its names in the file are correct.
+    # 3. Compare loop names in `Invariants.antt` with loop names in `md/src`. Each loop with a name in `system.rt` must have an invariant.
+    # Most loops in the other modules have no invariant. Thus the script examines only that its names in the file are correct.
     with open(os.path.join(ROOT, "md", "src", "system.rt"), encoding="utf-8") as f:
         sys_src = f.read()
-    with open(os.path.join(ROOT, "md", "src", "cluster.rt"), encoding="utf-8") as f:
-        cluster_src = f.read()
+    all_src = ""
+    for path in sorted(glob.glob(os.path.join(ROOT, "md", "src", "*.rt"))):
+        with open(path, encoding="utf-8") as f:
+            all_src += f.read()
     with open(os.path.join(ROOT, "md", "proofs", "Invariants.antt"), encoding="utf-8") as f:
         inv_src = f.read()
 
     sys_labels = set(re.findall(r"'([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?:while|for|loop)\b", sys_src))
-    cluster_labels = set(re.findall(r"'([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?:while|for|loop)\b", cluster_src))
+    all_labels = set(re.findall(r"'([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(?:while|for|loop)\b", all_src))
     inv_fields = set(re.findall(r"^\s{2}([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*λ\s+now\.", inv_src, re.MULTILINE))
     missing_in_inv = sys_labels - inv_fields
-    stale_in_inv = inv_fields - sys_labels - cluster_labels
+    stale_in_inv = inv_fields - all_labels
     if missing_in_inv:
         errors.append(f"Invariants.antt missing loop invariants for system.rt labels: {sorted(missing_in_inv)}")
     if stale_in_inv:
