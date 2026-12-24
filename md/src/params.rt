@@ -34,6 +34,33 @@ impl ParamsError {
     }
 }
 
+/// `LjSpline` holds the values of the Lennard-Jones/spline potential (`Hafskjold et al. 2019`). For `r < r_s`,
+/// the potential is the usual Lennard-Jones potential with no `energy_shift`. For `r_s <= r < r_c`, it is
+/// `a * (r - r_c)^2 + b * (r - r_c)^3`. The two parts have the same energy and force at `r_s`.
+/// The energy and the force are zero at `r_c`.
+#[derive(Clone, Copy)]
+pub struct LjSpline {
+    pub r_s_sq: f64,
+    pub r_c: f64,
+    pub a: f64,
+    pub b: f64,
+}
+
+impl LjSpline {
+    /// `r_s = (26 / 7)^(1/6) * sigma` is the point with the maximum Lennard-Jones force.
+    #[total]
+    pub fn new(sigma: f64, epsilon: f64) -> LjSpline {
+        let r_s_sq = (26.0_f64 / 7.0).cbrt() * sigma * sigma;
+        let r_s = r_s_sq.sqrt();
+        LjSpline {
+            r_s_sq,
+            r_c: 67.0 / 48.0 * r_s,
+            a: -24192.0 / 3211.0 * epsilon / r_s_sq,
+            b: -387072.0 / 61009.0 * epsilon / (r_s_sq * r_s),
+        }
+    }
+}
+
 /// `SimParams` holds physical and numerical parameters for Lennard-Jones 12-6 molecular dynamics.
 ///
 /// `SimParams::new` calculates `cutoff_sq`, `sigma_sq`, and `energy_shift = V_LJ(cutoff)`.
@@ -50,6 +77,8 @@ pub struct SimParams {
     pub epsilon: f64,
     pub mass: f64,
     pub energy_shift: f64,
+    /// The Lennard-Jones/spline potential, or `None` for the Lennard-Jones potential with `energy_shift`.
+    pub spline: Option<LjSpline>,
 }
 
 impl SimParams {
@@ -101,7 +130,19 @@ impl SimParams {
             epsilon,
             mass,
             energy_shift,
+            spline: None,
         })
+    }
+
+    /// `SimParams::lj_spline` makes `SimParams` for the Lennard-Jones/spline potential. The potential
+    /// sets the cutoff `r_c = 1.737 * sigma`, and `energy_shift` is zero.
+    #[total]
+    pub fn lj_spline(dt: f64, box_len: f64, sigma: f64, epsilon: f64, mass: f64) -> Result<SimParams, ParamsError> {
+        let spline = LjSpline::new(sigma, epsilon);
+        let mut params = SimParams::new(dt, box_len, spline.r_c, sigma, epsilon, mass)?;
+        params.energy_shift = 0.0;
+        params.spline = Some(spline);
+        Ok(params)
     }
 
     /// `SimParams::lj_reduced` makes `SimParams` in dimensionless Lennard-Jones units (`sigma = 1`,

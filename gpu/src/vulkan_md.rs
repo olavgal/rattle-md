@@ -11,7 +11,9 @@
 //!     systems.
 
 use crate::vulkan_sys::*;
-use md::{PmeParams, SettleParams, StepMetrics, System, Vec3, rigid_water_constraint_virial};
+use md::{
+    LjSpline, PmeParams, SettleParams, StepMetrics, System, Vec3, rigid_water_constraint_virial,
+};
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::ffi::{CStr, CString, c_void};
@@ -227,7 +229,10 @@ struct PcNbForces {
     alpha: f32,
     alpha2_div16: f32,
     alpha3: f32,
-    pad0: u32,
+    spline_rs2: f32,
+    spline_rc: f32,
+    spline_a: f32,
+    spline_b: f32,
 }
 
 #[repr(C)]
@@ -435,6 +440,7 @@ pub struct VulkanMdSystem {
     e6: f32,
     e12: f32,
     vshift: f32,
+    spline: Option<LjSpline>,
     q_o: f32,
     q_h: f32,
 
@@ -589,7 +595,11 @@ impl VulkanMdSystem {
             let s12 = s6 * s6;
             let rc6 = cutoff.powi(6);
             let inv_rc6 = 1.0 / rc6;
-            let vs = 4.0 * params.epsilon * (s12 * inv_rc6 * inv_rc6 - s6 * inv_rc6);
+            let vs = if params.spline.is_some() {
+                0.0
+            } else {
+                4.0 * params.epsilon * (s12 * inv_rc6 * inv_rc6 - s6 * inv_rc6)
+            };
             (
                 (24.0 * params.epsilon * s6) as f32,
                 (48.0 * params.epsilon * s12) as f32,
@@ -601,6 +611,12 @@ impl VulkanMdSystem {
 
         let pme_opt = sys.pme_params().copied();
         let has_coul = pme_opt.is_some();
+        if params.spline.is_some() && (has_coul || is_water) {
+            return Err(
+                "the Lennard-Jones/spline potential is not possible with charges or molecules"
+                    .to_string(),
+            );
+        }
         let (pme_k, fft_n_stages, fft_f0, fft_f1, e_self_bg) = if let Some(pme) = pme_opt {
             let k = pme.grid_n;
             let facs = factorize_fft(k)?;
@@ -1176,7 +1192,7 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
-            // The values of `constant_id` 0 to 4 in the shaders. Vulkan ignores a value that a shader does not use.
+            // The values of `constant_id` 0 to 5 in the shaders. Vulkan ignores a value that a shader does not use.
             let m_on_line = if use_water_mol {
                 vsite_a / center_w as f32
             } else {
@@ -1189,16 +1205,17 @@ impl VulkanMdSystem {
                 m_on_line.to_bits(),
                 n_water,
                 n_ions as u32,
+                params.spline.is_some() as u32,
             ];
-            let spec_map = [0u32, 1, 2, 3, 4].map(|c| VkSpecializationMapEntry {
+            let spec_map = [0u32, 1, 2, 3, 4, 5].map(|c| VkSpecializationMapEntry {
                 constantID: c,
                 offset: 4 * c,
                 size: 4,
             });
             let spec_info = VkSpecializationInfo {
-                mapEntryCount: 5,
+                mapEntryCount: 6,
                 pMapEntries: spec_map.as_ptr(),
-                dataSize: 20,
+                dataSize: 24,
                 pData: spec_data.as_ptr() as *const c_void,
             };
             let load_pipe = |name: &str, pc_size: u32| -> Result<ComputePipe, String> {
@@ -1404,6 +1421,7 @@ impl VulkanMdSystem {
                 e6,
                 e12,
                 vshift,
+                spline: params.spline,
                 q_o,
                 q_h,
                 has_coul,
@@ -2085,7 +2103,10 @@ impl VulkanMdSystem {
                         alpha,
                         alpha2_div16: a2_16,
                         alpha3: a3,
-                        pad0: 0,
+                        spline_rs2: self.spline.map_or(0.0, |s| s.r_s_sq as f32),
+                        spline_rc: self.spline.map_or(0.0, |s| s.r_c as f32),
+                        spline_a: self.spline.map_or(0.0, |s| s.a as f32),
+                        spline_b: self.spline.map_or(0.0, |s| s.b as f32),
                     },
                     wg_nb,
                 );

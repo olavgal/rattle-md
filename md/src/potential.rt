@@ -2,7 +2,8 @@
 
 #![dialect(Rust)]
 
-use crate::params::SimParams;
+use crate::params::{LjSpline, SimParams};
+use crate::simd_ops::{M4, M8, V4, V8};
 use crate::vec3::{Vec3, ZERO};
 
 /// `MIN_R2` sets the minimum square distance for a pair. This limit prevents `1.0 / 0.0` or
@@ -43,6 +44,13 @@ pub fn lj_pair(dr: Vec3, params: &SimParams) -> PairEval {
         return ZERO_PAIR;
     }
 
+    if let Some(sp) = params.spline
+        && r2_raw >= sp.r_s_sq
+    {
+        let (virial, energy) = spline_tail(r2_raw, &sp);
+        return PairEval { force: dr * (virial / r2_raw), energy, virial };
+    }
+
     let r2 = if r2_raw < MIN_R2 { MIN_R2 } else { r2_raw };
     let inv_r2 = 1.0 / r2;
     let s2 = params.sigma_sq * inv_r2;
@@ -57,5 +65,108 @@ pub fn lj_pair(dr: Vec3, params: &SimParams) -> PairEval {
         force: dr * force_scalar,
         energy,
         virial,
+    }
+}
+
+/// `spline_tail` gives the virial `-r * u'(r)` and the energy `u(r)` of the Lennard-Jones/spline potential
+/// for `r_s <= r < r_c`.
+#[inline]
+#[total]
+pub fn spline_tail(r2: f64, sp: &LjSpline) -> (f64, f64) {
+    let r = r2.sqrt();
+    let d = r - sp.r_c;
+    (-r * d * (2.0 * sp.a + 3.0 * sp.b * d), d * d * (sp.a + sp.b * d))
+}
+
+/// `SplineV8` holds the values of `LjSpline` for the `f32` kernels: `r_s^2`, `r_c`, `2 a` and `3 b`.
+#[derive(Clone, Copy)]
+pub struct SplineV8 {
+    r_s_sq: V8,
+    r_c: V8,
+    a2: V8,
+    b3: V8,
+}
+
+impl SplineV8 {
+    /// The values are zero if there is no spline. Then the kernels do not use them.
+    pub fn new(spline: Option<LjSpline>) -> SplineV8 {
+        let sp = spline.unwrap_or(LjSpline { r_s_sq: 0.0, r_c: 0.0, a: 0.0, b: 0.0 });
+        SplineV8 {
+            r_s_sq: V8::splat(sp.r_s_sq as f32),
+            r_c: V8::splat(sp.r_c as f32),
+            a2: V8::splat((2.0 * sp.a) as f32),
+            b3: V8::splat((3.0 * sp.b) as f32),
+        }
+    }
+
+    /// `fs` gives the force divided by `r`: `fs_lj` for `r < r_s`, and the spline force for larger distances.
+    /// `mask` is `r < r_c`.
+    #[inline(always)]
+    pub fn fs(&self, r2: V8, mask: M8, fs_lj: V8) -> V8 {
+        let inv_r = r2.rsqrt();
+        let d = self.r_c.sub(r2.mul(inv_r));
+        let fs = d.mul(self.b3.fnmadd(d, self.a2)).mul(inv_r);
+        r2.lt(self.r_s_sq).select(fs_lj, mask.mask_zero(fs))
+    }
+}
+
+/// `SplineV4` is `SplineV8` for the `f64` kernels.
+#[derive(Clone, Copy)]
+pub struct SplineV4 {
+    r_s_sq: V4,
+    r_c: V4,
+    a2: V4,
+    b3: V4,
+}
+
+impl SplineV4 {
+    /// The values are zero if there is no spline. Then the kernels do not use them.
+    pub fn new(spline: Option<LjSpline>) -> SplineV4 {
+        let sp = spline.unwrap_or(LjSpline { r_s_sq: 0.0, r_c: 0.0, a: 0.0, b: 0.0 });
+        SplineV4 {
+            r_s_sq: V4::splat(sp.r_s_sq),
+            r_c: V4::splat(sp.r_c),
+            a2: V4::splat(2.0 * sp.a),
+            b3: V4::splat(3.0 * sp.b),
+        }
+    }
+
+    /// See `SplineV8::fs`. For `r < r_s`, the value `outer` is zero. For larger distances, it has all bits of the spline force.
+    #[inline(always)]
+    pub fn fs(&self, r2: V4, mask: M4, fs_lj: V4) -> V4 {
+        let inner = r2.lt(self.r_s_sq);
+        let r = r2.sqrt();
+        let d = self.r_c.sub(r);
+        let fs = d.mul(self.b3.fnmadd(d, self.a2)).div(r);
+        let outer = mask.mask_zero(fs).sub(inner.mask_zero(fs));
+        inner.mask_zero(fs_lj).add(outer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spline_is_smooth_and_the_force_is_the_derivative() {
+        let p = SimParams::lj_spline(0.005, 10.0, 1.1, 0.7, 1.0).ok().unwrap();
+        let sp = p.spline.unwrap();
+        assert!((sp.r_c - 1.7370518549459817 * 1.1).abs() < 1.0e-14);
+        let eval = |r: f64| lj_pair(Vec3::new(r, 0.0, 0.0), &p);
+        let r_s = sp.r_s_sq.sqrt();
+        // The two parts agree at `r_s`: energy `-133/169 epsilon`, equal forces.
+        let (lo, hi) = (eval(r_s * (1.0 - 1.0e-15)), eval(r_s * (1.0 + 1.0e-15)));
+        assert!((lo.energy + 133.0 / 169.0 * 0.7).abs() < 1.0e-13 && (lo.energy - hi.energy).abs() < 1.0e-13);
+        assert!((lo.force.x - hi.force.x).abs() < 1.0e-13);
+        assert!(eval(sp.r_c * (1.0 - 1.0e-12)).force.x.abs() < 1.0e-10 && eval(sp.r_c).energy == 0.0);
+        let h = 1.0e-5;
+        let mut r = 0.95;
+        while r < sp.r_c + 0.1 {
+            let slope = (eval(r + h).energy - eval(r - h).energy) / (2.0 * h);
+            let e = eval(r);
+            assert!((e.force.x + slope).abs() < 1.0e-7 * (1.0 + slope.abs()), "r = {r}");
+            assert!((e.virial - r * e.force.x).abs() < 1.0e-12 * (1.0 + e.virial.abs()));
+            r += 0.0137;
+        }
     }
 }

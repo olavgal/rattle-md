@@ -23,6 +23,7 @@ struct Config {
     dt_set: bool,
     cutoff: f64,
     cutoff_set: bool,
+    lj_spline: bool,
     equil_steps: usize,
     prod_steps: usize,
     tau: f64,
@@ -66,6 +67,7 @@ impl Config {
             dt_set: false,
             cutoff: 2.5,
             cutoff_set: false,
+            lj_spline: false,
             equil_steps: 50,
             prod_steps: 1000,
             tau: 0.5,
@@ -207,6 +209,13 @@ fn parse_args() -> Result<Config, String> {
                 cfg.dt = val.parse().map_err(|_| "bad --dt")?;
                 cfg.dt_set = true;
             }
+            "--potential" => {
+                cfg.lj_spline = match val {
+                    "lj-cut" => false,
+                    "lj-spline" => true,
+                    other => return Err(format!("unknown --potential: {other}")),
+                };
+            }
             "--cutoff" => {
                 cfg.cutoff = val.parse().map_err(|_| "bad --cutoff")?;
                 cfg.cutoff_set = true;
@@ -241,6 +250,11 @@ fn parse_args() -> Result<Config, String> {
             other => return Err(format!("unknown option: {other}")),
         }
         i += 2;
+    }
+    if cfg.lj_spline && (cfg.water.is_some() || cfg.charge != 0.0 || cfg.cutoff_set) {
+        return Err(
+            "--potential lj-spline is not possible with --water, --charge or --cutoff".to_string(),
+        );
     }
     if cfg.ion_pairs > 0 && !matches!(cfg.water, Some(WaterModel::Tip4p2005)) {
         return Err("--nacl needs --water tip4p2005".to_string());
@@ -286,6 +300,19 @@ fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t
         press = m.pressure,
         p = p_norm,
     );
+}
+
+/// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.
+/// It gives `None` when the system has the correct parameters.
+fn pair_params(cfg: &Config, p: &SimParams) -> Result<Option<SimParams>, String> {
+    let params = if cfg.lj_spline {
+        SimParams::lj_spline(p.dt, p.box_len, p.sigma, p.epsilon, p.mass)
+    } else if cfg.water.is_none() && cfg.cutoff_set {
+        SimParams::new(p.dt, p.box_len, cfg.cutoff, p.sigma, p.epsilon, p.mass)
+    } else {
+        return Ok(None);
+    };
+    params.map(Some).map_err(|e| e.describe().to_string())
 }
 
 fn main() {
@@ -337,6 +364,25 @@ fn main() {
             }
         },
     };
+
+    let has_charges = loaded_charges.iter().any(|&q| q != 0.0);
+    match pair_params(&cfg, system.params()) {
+        Ok(Some(params)) => {
+            if params.spline.is_some() && has_charges {
+                eprintln!("error: --potential lj-spline is not possible with charges");
+                std::process::exit(1);
+            }
+            system.set_pair_params(params);
+            if scalar_forces {
+                let _ = system.compute_forces();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("invalid pair potential: {err}");
+            std::process::exit(1);
+        }
+    }
 
     if let Some(model) = cfg.water {
         let p = *system.params();

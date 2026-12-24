@@ -28,7 +28,7 @@ pub use cluster::{
     TWO_STAGE_MIN_ERROR_LAMBDA,
 };
 pub use neighbor::{NeighborList, DEFAULT_SKIN};
-pub use params::{ParamsError, SimParams};
+pub use params::{LjSpline, ParamsError, SimParams};
 pub use pme::{PmeGridF32, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL};
 pub use potential::PairEval;
 pub use system::{alternating_charges, forces_for_atoms, forces_for_atoms_charged, StepMetrics, System};

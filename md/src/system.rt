@@ -309,6 +309,21 @@ impl System {
         };
     }
 
+    /// `set_pair_params` replaces the pair potential, the cutoff and the box. `compute_forces` then makes a new
+    /// neighbor list. The forces stay the same until then.
+    #[total]
+    pub fn set_pair_params(&mut self, params: SimParams)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+        ensures keep_pos { self.new.positions ≡ self.old.positions }
+        ensures keep_vel { self.new.velocities ≡ self.old.velocities }
+    {
+        self.params = params;
+        self.nlist = match self.nlist.as_ref() {
+            Some(list) => Some(NeighborList::new(list.requested_skin())),
+            None => None,
+        };
+    }
+
     /// `from_state` makes a `System` from `positions`, `velocities`, and validated `params` with
     /// skin `DEFAULT_SKIN`. The function evaluates initial forces for Velocity-Verlet integration.
     pub fn from_state(

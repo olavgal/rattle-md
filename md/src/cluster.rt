@@ -15,6 +15,7 @@
 #![dialect(Rust)]
 
 use crate::params::SimParams;
+use crate::potential::{SplineV4, SplineV8, spline_tail};
 use crate::pme::{
     ewald_fcorr_v4, ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
     PmeParams, PmeWorkerScratchF32, PmeWorkerScratchF64,
@@ -517,6 +518,7 @@ impl ClusterSystemF32 {
             None => (false, 0, (24.0 * params.epsilon * sig6) as f32, (48.0 * params.epsilon * sig12) as f32),
         };
         let has_coulomb = pme_params.is_some();
+        assert!(params.spline.is_none() || !(has_coulomb || topology.is_some()), "the spline potential has no charges or molecules");
         let (coul_ke, alpha2_div16, alpha3, pme_grid) = match pme_params {
             Some(pme) => (
                 pme.coulomb_const as f32,
@@ -1673,7 +1675,7 @@ impl ClusterSystemF32 {
     }
 
     /// The kernel evaluates all 28 atom pairs in each 8-atom cluster in 4 SIMD passes with zero lane sums.
-    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -1682,6 +1684,7 @@ impl ClusterSystemF32 {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
+        let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
         let ke_v = V8::splat(self.coul_ke);
@@ -1735,7 +1738,8 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero(r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                     };
                     let dfx = dx.mul(fs);
                     let dfy = dy.mul(fs);
@@ -1779,7 +1783,8 @@ impl ClusterSystemF32 {
                 } else {
                     let inv_r2 = mask.mask_zero(r2.rcp());
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                    if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                 };
                 fx = dx.fmadd(fs, fx);
                 fy = dy.fmadd(fs, fy);
@@ -1793,7 +1798,7 @@ impl ClusterSystemF32 {
     }
 
     /// Does a fused prune-and-force pass across `outer_slabs` without exclusions.
-    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool)
+    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self, compact_outer: bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -1817,6 +1822,7 @@ impl ClusterSystemF32 {
         let r_out2_v = V8::splat(r_outer * r_outer);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
+        let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
         let a2_16_v = V8::splat(self.alpha2_div16);
@@ -1877,7 +1883,8 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul($c12j.fmsub(inv_r6, $c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul($c12j.fmsub(inv_r6, $c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     };
                     $fxi = $dx.fmadd(fs, $fxi);
                     $fyi = $dy.fmadd(fs, $fyi);
@@ -2000,7 +2007,7 @@ impl ClusterSystemF32 {
     /// The kernel evaluates the SIMD force kernel for `4x8` clusters on pruned `inner_slabs` without exclusions.
     /// When `WATER_LJ = true`, oxygen atoms pack into lanes `0..n_lj` of each `i`-cluster.
     /// Branchless inner loops then do not calculate Lennard-Jones forces on hydrogen atoms.
-    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -2009,6 +2016,7 @@ impl ClusterSystemF32 {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
+        let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
         let a2_16_v = V8::splat(self.alpha2_div16);
@@ -2070,7 +2078,8 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero(r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                        if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                     };
                     $fxi = dx.fmadd(fs, $fxi);
                     $fyi = dy.fmadd(fs, $fyi);
@@ -2091,7 +2100,8 @@ impl ClusterSystemF32 {
                     let fs = if !$q {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     } else if !WATER_LJ || $do_lj {
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
@@ -2499,13 +2509,13 @@ impl ClusterSystemF32 {
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
         if self.has_coulomb && self.water_lj {
-            self.kernel_self_no_energy::<true, true>();
+            self.kernel_self_no_energy::<true, true, false>();
             if action == 2 {
-                self.kernel_fused_prune_and_force::<true, true>(true);
+                self.kernel_fused_prune_and_force::<true, true, false>(true);
             } else if action == 1 {
-                self.kernel_fused_prune_and_force::<true, true>(false);
+                self.kernel_fused_prune_and_force::<true, true, false>(false);
             } else {
-                self.kernel_inter_no_energy::<true, true>();
+                self.kernel_inter_no_energy::<true, true, false>();
             }
             self.kernel_excl_tiles_no_energy();
             self.eval_bonded_and_exclusions_no_energy();
@@ -2515,13 +2525,13 @@ impl ClusterSystemF32 {
                 );
             }
         } else if self.has_coulomb {
-            self.kernel_self_no_energy::<true, false>();
+            self.kernel_self_no_energy::<true, false, false>();
             if action == 2 {
-                self.kernel_fused_prune_and_force::<true, false>(true);
+                self.kernel_fused_prune_and_force::<true, false, false>(true);
             } else if action == 1 {
-                self.kernel_fused_prune_and_force::<true, false>(false);
+                self.kernel_fused_prune_and_force::<true, false, false>(false);
             } else {
-                self.kernel_inter_no_energy::<true, false>();
+                self.kernel_inter_no_energy::<true, false, false>();
             }
             self.kernel_excl_tiles_no_energy();
             self.eval_bonded_and_exclusions_no_energy();
@@ -2531,13 +2541,29 @@ impl ClusterSystemF32 {
                 );
             }
         } else {
-            self.kernel_self_no_energy::<false, false>();
-            if action == 2 {
-                self.kernel_fused_prune_and_force::<false, false>(true);
-            } else if action == 1 {
-                self.kernel_fused_prune_and_force::<false, false>(false);
+            if self.params.spline.is_some() {
+                self.kernel_self_no_energy::<false, false, true>();
             } else {
-                self.kernel_inter_no_energy::<false, false>();
+                self.kernel_self_no_energy::<false, false, false>();
+            }
+            if action == 2 {
+                if self.params.spline.is_some() {
+                    self.kernel_fused_prune_and_force::<false, false, true>(true);
+                } else {
+                    self.kernel_fused_prune_and_force::<false, false, false>(true);
+                }
+            } else if action == 1 {
+                if self.params.spline.is_some() {
+                    self.kernel_fused_prune_and_force::<false, false, true>(false);
+                } else {
+                    self.kernel_fused_prune_and_force::<false, false, false>(false);
+                }
+            } else {
+                if self.params.spline.is_some() {
+                    self.kernel_inter_no_energy::<false, false, true>();
+                } else {
+                    self.kernel_inter_no_energy::<false, false, false>();
+                }
             }
             self.kernel_excl_tiles_no_energy();
             self.eval_bonded_and_exclusions_no_energy();
@@ -2592,11 +2618,17 @@ impl ClusterSystemF32 {
                         } else {
                             let inv_r2 = 1.0 / r2;
                             let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                            let w = inv_r6 * (c12 * inv_r6 - c6);
+                            let (w, e) = match self.params.spline.as_ref().filter(|sp| r2 as f64 >= sp.r_s_sq) {
+                                Some(sp) => {
+                                    let (w, e) = spline_tail(r2 as f64, sp);
+                                    (w as f32, e as f32)
+                                }
+                                None => (inv_r6 * (c12 * inv_r6 - c6), inv_r6 * (e12 * inv_r6 - e6) - vshift),
+                            };
                             let fs = w * inv_r2;
                             self.fx[jc].0[a] += dx * fs; self.fy[jc].0[a] += dy * fs; self.fz[jc].0[a] += dz * fs;
                             self.fx[jc].0[b] -= dx * fs; self.fy[jc].0[b] -= dy * fs; self.fz[jc].0[b] -= dz * fs;
-                            pe += (inv_r6 * (e12 * inv_r6 - e6) - vshift) as f64;
+                            pe += e as f64;
                             vir += w as f64;
                         }
                         if let Some(pme) = pme_opt.as_ref() {
@@ -2643,7 +2675,13 @@ impl ClusterSystemF32 {
                             } else {
                                 let inv_r2 = 1.0 / r2;
                                 let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                                let w = inv_r6 * (c12 * inv_r6 - c6);
+                                let (w, e) = match self.params.spline.as_ref().filter(|sp| r2 as f64 >= sp.r_s_sq) {
+                                    Some(sp) => {
+                                        let (w, e) = spline_tail(r2 as f64, sp);
+                                        (w as f32, e as f32)
+                                    }
+                                    None => (inv_r6 * (c12 * inv_r6 - c6), inv_r6 * (e12 * inv_r6 - e6) - vshift),
+                                };
                                 let fs = w * inv_r2;
                                 self.fx[jc_i].0[off + a] += dx * fs;
                                 self.fy[jc_i].0[off + a] += dy * fs;
@@ -2651,7 +2689,7 @@ impl ClusterSystemF32 {
                                 self.fx[jc].0[k] -= dx * fs;
                                 self.fy[jc].0[k] -= dy * fs;
                                 self.fz[jc].0[k] -= dz * fs;
-                                pe += (inv_r6 * (e12 * inv_r6 - e6) - vshift) as f64;
+                                pe += e as f64;
                                 vir += w as f64;
                             }
                             if let Some(pme) = pme_opt.as_ref() {
@@ -3500,9 +3538,17 @@ impl ClusterSystemF32 {
             } else {
                 if action == 2 {
                     self.rebuild_outer();
-                    self.kernel_fused_prune_and_force::<false, false>(true);
+                    if self.params.spline.is_some() {
+                        self.kernel_fused_prune_and_force::<false, false, true>(true);
+                    } else {
+                        self.kernel_fused_prune_and_force::<false, false, false>(true);
+                    }
                 } else if action == 1 {
-                    self.kernel_fused_prune_and_force::<false, false>(false);
+                    if self.params.spline.is_some() {
+                        self.kernel_fused_prune_and_force::<false, false, true>(false);
+                    } else {
+                        self.kernel_fused_prune_and_force::<false, false, false>(false);
+                    }
                 }
                 let (pe, vir_raw) = self.compute_forces_with_energy();
                 if has_settle {
@@ -3522,7 +3568,7 @@ impl ClusterSystemF32 {
     // Parallel simulation across multiple CPU cores (`std::thread::scope` and `SpinBarrier`, zero `unsafe`)
     // -------------------------------------------------------------------------
 
-    fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool>(
+    fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         jc_start: usize,
         jc_end: usize,
@@ -3533,6 +3579,7 @@ impl ClusterSystemF32 {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
+        let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
         let ke_v = V8::splat(self.coul_ke);
@@ -3586,7 +3633,8 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero(r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                     };
                     let dfx = dx.mul(fs);
                     let dfy = dy.mul(fs);
@@ -3629,7 +3677,8 @@ impl ClusterSystemF32 {
                 } else {
                     let inv_r2 = mask.mask_zero(r2.rcp());
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                    if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                 };
                 fx = dx.fmadd(fs, fx);
                 fy = dy.fmadd(fs, fy);
@@ -3641,7 +3690,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    fn kernel_inter_range_into<const COUL: bool, const WATER_LJ: bool>(
+    fn kernel_inter_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         s_start: usize,
         s_end: usize,
@@ -3652,6 +3701,7 @@ impl ClusterSystemF32 {
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
+        let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
         let a2_16_v = V8::splat(self.alpha2_div16);
@@ -3698,7 +3748,8 @@ impl ClusterSystemF32 {
                     let fs = if !$q {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     } else if !WATER_LJ || $do_lj {
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
@@ -3727,7 +3778,8 @@ impl ClusterSystemF32 {
                     let mask = r2.lt(rc2_v);
                     let inv_r2 = mask.mask_zero(r2.rcp());
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    let fs = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                    let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
+                    let fs = if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj };
                     $fxi = dx.fmadd(fs, $fxi);
                     $fyi = dy.fmadd(fs, $fyi);
                     $fzi = dz.fmadd(fs, $fzi);
@@ -3819,7 +3871,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    fn kernel_prune_range_into<const COUL: bool, const WATER_LJ: bool>(
+    fn kernel_prune_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         s_start: usize,
         s_end: usize,
@@ -3833,6 +3885,7 @@ impl ClusterSystemF32 {
         let r_out2_v = V8::splat(r_outer * r_outer);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
+        let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
         let a2_16_v = V8::splat(self.alpha2_div16);
@@ -3894,7 +3947,8 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     };
                     $fxi = $dx.fmadd(fs, $fxi);
                     $fyi = $dy.fmadd(fs, $fyi);
@@ -5150,11 +5204,15 @@ impl ClusterSystemF32 {
                             if s >= nc { break; }
                             let e = (s + 16).min(nc);
                             if has_coul && water_lj {
-                                sim.kernel_self_range_into::<true, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             } else if has_coul {
-                                sim.kernel_self_range_into::<true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                sim.kernel_self_range_into::<true, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             } else {
-                                sim.kernel_self_range_into::<false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                if sim.params.spline.is_some() {
+                                    sim.kernel_self_range_into::<false, false, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                } else {
+                                    sim.kernel_self_range_into::<false, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                }
                             }
                         }
 
@@ -5167,11 +5225,15 @@ impl ClusterSystemF32 {
                                 if s >= n_slabs { break; }
                                 let e = (s + 8).min(n_slabs);
                                 if has_coul && water_lj {
-                                    sim.kernel_inter_range_into::<true, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    sim.kernel_inter_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else if has_coul {
-                                    sim.kernel_inter_range_into::<true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    sim.kernel_inter_range_into::<true, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else {
-                                    sim.kernel_inter_range_into::<false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    if sim.params.spline.is_some() {
+                                        sim.kernel_inter_range_into::<false, false, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    } else {
+                                        sim.kernel_inter_range_into::<false, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    }
                                 }
                             }
                         } else {
@@ -5189,11 +5251,15 @@ impl ClusterSystemF32 {
                                 if s >= n_slabs { break; }
                                 let e = (s + 8).min(n_slabs);
                                 if has_coul && water_lj {
-                                    sim.kernel_prune_range_into::<true, true>(s, e, compact, w);
+                                    sim.kernel_prune_range_into::<true, true, false>(s, e, compact, w);
                                 } else if has_coul {
-                                    sim.kernel_prune_range_into::<true, false>(s, e, compact, w);
+                                    sim.kernel_prune_range_into::<true, false, false>(s, e, compact, w);
                                 } else {
-                                    sim.kernel_prune_range_into::<false, false>(s, e, compact, w);
+                                    if sim.params.spline.is_some() {
+                                        sim.kernel_prune_range_into::<false, false, true>(s, e, compact, w);
+                                    } else {
+                                        sim.kernel_prune_range_into::<false, false, false>(s, e, compact, w);
+                                    }
                                 }
                             }
                         }
@@ -5685,6 +5751,7 @@ impl ClusterSystemF64 {
             None => (false, 0, 24.0 * params.epsilon * sig6, 48.0 * params.epsilon * sig12),
         };
         let has_coulomb = pme_params.is_some();
+        assert!(params.spline.is_none() || !(has_coulomb || topology.is_some()), "the spline potential has no charges or molecules");
         let (coul_ke, alpha2_div16, alpha3, pme_grid) = match pme_params {
             Some(pme) => (
                 pme.coulomb_const,
@@ -6359,7 +6426,7 @@ impl ClusterSystemF64 {
         self.lj_table && t != self.lj_type_id && self.lj_pair(t, t).1 > 0.0
     }
 
-    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+    fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -6395,7 +6462,9 @@ impl ClusterSystemF64 {
                         } else {
                             (0.0, 0.0)
                         };
-                        if c12 != 0.0 {
+                        if let Some(sp) = self.params.spline.as_ref().filter(|sp| SPLINE && r2 >= sp.r_s_sq) {
+                            fs = spline_tail(r2, sp).0 * inv_r2;
+                        } else if c12 != 0.0 {
                             let inv_r6 = inv_r2 * inv_r2 * inv_r2;
                             fs = inv_r6 * (c12 * inv_r6 - c6) * inv_r2;
                         }
@@ -6416,7 +6485,7 @@ impl ClusterSystemF64 {
         }
     }
 
-    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool>(&mut self, compact_outer: bool)
+    fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self, compact_outer: bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -6440,6 +6509,7 @@ impl ClusterSystemF64 {
         let r_out2_v = V4::splat(r_outer * r_outer);
         let c6_v = V4::splat(self.c6);
         let c12_v = V4::splat(self.c12);
+        let spline = SplineV4::new(self.params.spline);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
         let a2_16_v = V4::splat(self.alpha2_div16);
@@ -6498,7 +6568,8 @@ impl ClusterSystemF64 {
                     } else {
                         let inv_r2 = mask.mask_zero(one_v.div($r2));
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     };
                     $fxi = $dx.fmadd(fs, $fxi);
                     $fyi = $dy.fmadd(fs, $fyi);
@@ -6595,7 +6666,7 @@ impl ClusterSystemF64 {
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
-    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool>(&mut self)
+    fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -6604,6 +6675,7 @@ impl ClusterSystemF64 {
         let rc2_v = V4::splat(self.rc2);
         let c6_v = V4::splat(self.c6);
         let c12_v = V4::splat(self.c12);
+        let spline = SplineV4::new(self.params.spline);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
         let a2_16_v = V4::splat(self.alpha2_div16);
@@ -6664,7 +6736,8 @@ impl ClusterSystemF64 {
                     } else {
                         let inv_r2 = mask.mask_zero(one_v.div(r2));
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                     };
                     $fxi = dx.fmadd(fs, $fxi);
                     $fyi = dy.fmadd(fs, $fyi);
@@ -6897,13 +6970,13 @@ impl ClusterSystemF64 {
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
         if self.has_coulomb && self.water_lj {
-            self.kernel_self_no_energy::<true, true>();
+            self.kernel_self_no_energy::<true, true, false>();
             if action == 2 {
-                self.kernel_fused_prune_and_force::<true, true>(true);
+                self.kernel_fused_prune_and_force::<true, true, false>(true);
             } else if action == 1 {
-                self.kernel_fused_prune_and_force::<true, true>(false);
+                self.kernel_fused_prune_and_force::<true, true, false>(false);
             } else {
-                self.kernel_inter_no_energy::<true, true>();
+                self.kernel_inter_no_energy::<true, true, false>();
             }
             self.kernel_excl_tiles_no_energy();
             let _ = self.eval_bonded_and_exclusions();
@@ -6913,13 +6986,13 @@ impl ClusterSystemF64 {
                 );
             }
         } else if self.has_coulomb {
-            self.kernel_self_no_energy::<true, false>();
+            self.kernel_self_no_energy::<true, false, false>();
             if action == 2 {
-                self.kernel_fused_prune_and_force::<true, false>(true);
+                self.kernel_fused_prune_and_force::<true, false, false>(true);
             } else if action == 1 {
-                self.kernel_fused_prune_and_force::<true, false>(false);
+                self.kernel_fused_prune_and_force::<true, false, false>(false);
             } else {
-                self.kernel_inter_no_energy::<true, false>();
+                self.kernel_inter_no_energy::<true, false, false>();
             }
             self.kernel_excl_tiles_no_energy();
             let _ = self.eval_bonded_and_exclusions();
@@ -6929,13 +7002,29 @@ impl ClusterSystemF64 {
                 );
             }
         } else {
-            self.kernel_self_no_energy::<false, false>();
-            if action == 2 {
-                self.kernel_fused_prune_and_force::<false, false>(true);
-            } else if action == 1 {
-                self.kernel_fused_prune_and_force::<false, false>(false);
+            if self.params.spline.is_some() {
+                self.kernel_self_no_energy::<false, false, true>();
             } else {
-                self.kernel_inter_no_energy::<false, false>();
+                self.kernel_self_no_energy::<false, false, false>();
+            }
+            if action == 2 {
+                if self.params.spline.is_some() {
+                    self.kernel_fused_prune_and_force::<false, false, true>(true);
+                } else {
+                    self.kernel_fused_prune_and_force::<false, false, false>(true);
+                }
+            } else if action == 1 {
+                if self.params.spline.is_some() {
+                    self.kernel_fused_prune_and_force::<false, false, true>(false);
+                } else {
+                    self.kernel_fused_prune_and_force::<false, false, false>(false);
+                }
+            } else {
+                if self.params.spline.is_some() {
+                    self.kernel_inter_no_energy::<false, false, true>();
+                } else {
+                    self.kernel_inter_no_energy::<false, false, false>();
+                }
             }
             self.kernel_excl_tiles_no_energy();
             let _ = self.eval_bonded_and_exclusions();
@@ -6983,11 +7072,14 @@ impl ClusterSystemF64 {
                         } else {
                             let inv_r2 = 1.0 / r2;
                             let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                            let w = inv_r6 * (self.c12 * inv_r6 - self.c6);
+                            let (w, e) = match self.params.spline.as_ref().filter(|sp| r2 >= sp.r_s_sq) {
+                                Some(sp) => spline_tail(r2, sp),
+                                None => (inv_r6 * (self.c12 * inv_r6 - self.c6), inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift),
+                            };
                             let fs = w * inv_r2;
                             self.fx[c].0[a] += dx * fs; self.fy[c].0[a] += dy * fs; self.fz[c].0[a] += dz * fs;
                             self.fx[c].0[b] -= dx * fs; self.fy[c].0[b] -= dy * fs; self.fz[c].0[b] -= dz * fs;
-                            pe += inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift;
+                            pe += e;
                             vir += w;
                         }
                         if let Some(pme) = pme_opt.as_ref() {
@@ -7031,11 +7123,14 @@ impl ClusterSystemF64 {
                             } else {
                                 let inv_r2 = 1.0 / r2;
                                 let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                                let w = inv_r6 * (self.c12 * inv_r6 - self.c6);
+                                let (w, e) = match self.params.spline.as_ref().filter(|sp| r2 >= sp.r_s_sq) {
+                                    Some(sp) => spline_tail(r2, sp),
+                                    None => (inv_r6 * (self.c12 * inv_r6 - self.c6), inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift),
+                                };
                                 let fs = w * inv_r2;
                                 self.fx[ci].0[a] += dx * fs; self.fy[ci].0[a] += dy * fs; self.fz[ci].0[a] += dz * fs;
                                 self.fx[cj].0[b] -= dx * fs; self.fy[cj].0[b] -= dy * fs; self.fz[cj].0[b] -= dz * fs;
-                                pe += inv_r6 * (self.e12 * inv_r6 - self.e6) - self.vshift;
+                                pe += e;
                                 vir += w;
                             }
                             if let Some(pme) = pme_opt.as_ref() {
@@ -7438,9 +7533,17 @@ impl ClusterSystemF64 {
                 } else {
                     if action == 2 {
                         self.rebuild_outer();
-                        self.kernel_fused_prune_and_force::<false, false>(true);
+                        if self.params.spline.is_some() {
+                            self.kernel_fused_prune_and_force::<false, false, true>(true);
+                        } else {
+                            self.kernel_fused_prune_and_force::<false, false, false>(true);
+                        }
                     } else if action == 1 {
-                        self.kernel_fused_prune_and_force::<false, false>(false);
+                        if self.params.spline.is_some() {
+                            self.kernel_fused_prune_and_force::<false, false, true>(false);
+                        } else {
+                            self.kernel_fused_prune_and_force::<false, false, false>(false);
+                        }
                     }
                     let (pe, vir_raw) = self.compute_forces_with_energy();
                     'rigid_last_kick: for c in 0..self.n_clusters {
@@ -7469,9 +7572,17 @@ impl ClusterSystemF64 {
             } else {
                 if action == 2 {
                     self.rebuild_outer();
-                    self.kernel_fused_prune_and_force::<false, false>(true);
+                    if self.params.spline.is_some() {
+                        self.kernel_fused_prune_and_force::<false, false, true>(true);
+                    } else {
+                        self.kernel_fused_prune_and_force::<false, false, false>(true);
+                    }
                 } else if action == 1 {
-                    self.kernel_fused_prune_and_force::<false, false>(false);
+                    if self.params.spline.is_some() {
+                        self.kernel_fused_prune_and_force::<false, false, true>(false);
+                    } else {
+                        self.kernel_fused_prune_and_force::<false, false, false>(false);
+                    }
                 }
                 let (pe, vir) = self.compute_forces_with_energy();
                 let mut ke2 = 0.0_f64;
@@ -7502,7 +7613,7 @@ impl ClusterSystemF64 {
     // ---------------------------------------------------------------------------------------------
 
     /// Adds the forces of the pairs in each cluster `s..e` (as `kernel_self_no_energy`) into `fx`, `fy`, `fz`.
-    fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool>(
+    fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         s: usize,
         e: usize,
@@ -7540,7 +7651,9 @@ impl ClusterSystemF64 {
                         } else {
                             (0.0, 0.0)
                         };
-                        if c12 != 0.0 {
+                        if let Some(sp) = self.params.spline.as_ref().filter(|sp| SPLINE && r2 >= sp.r_s_sq) {
+                            fs = spline_tail(r2, sp).0 * inv_r2;
+                        } else if c12 != 0.0 {
                             let inv_r6 = inv_r2 * inv_r2 * inv_r2;
                             fs = inv_r6 * (c12 * inv_r6 - c6) * inv_r2;
                         }
@@ -7960,9 +8073,17 @@ impl ClusterSystemF64 {
                     if step == steps {
                         if action == 2 {
                             sim.rebuild_outer();
-                            sim.kernel_fused_prune_and_force::<false, false>(true);
+                            if sim.params.spline.is_some() {
+                                sim.kernel_fused_prune_and_force::<false, false, true>(true);
+                            } else {
+                                sim.kernel_fused_prune_and_force::<false, false, false>(true);
+                            }
                         } else if action == 1 {
-                            sim.kernel_fused_prune_and_force::<false, false>(false);
+                            if sim.params.spline.is_some() {
+                                sim.kernel_fused_prune_and_force::<false, false, true>(false);
+                            } else {
+                                sim.kernel_fused_prune_and_force::<false, false, false>(false);
+                            }
                         }
                         let (pe, vir_raw) = sim.compute_forces_with_energy();
                         if has_settle {
@@ -8081,6 +8202,8 @@ impl ClusterSystemF64 {
                     let rc2_v = V4::splat(sim.rc2);
                     let c6_v = V4::splat(sim.c6);
                     let c12_v = V4::splat(sim.c12);
+                    let spline = SplineV4::new(sim.params.spline);
+                    let has_spline = sim.params.spline.is_some();
                     let one_v = V4::splat(1.0);
                     let zero_v = V4::zero();
                     let a2_16_v = V4::splat(sim.alpha2_div16);
@@ -8142,7 +8265,8 @@ impl ClusterSystemF64 {
                                         } else {
                                             let inv_r2 = mask.mask_zero(one_v.div(r2));
                                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                                            let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                                            if has_spline { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                                         };
                                         $fxi = dx.fmadd(fs, $fxi); $fyi = dy.fmadd(fs, $fyi); $fzi = dz.fmadd(fs, $fzi);
                                         $fxj = dx.fnmadd(fs, $fxj); $fyj = dy.fnmadd(fs, $fyj); $fzj = dz.fnmadd(fs, $fzj);
@@ -8248,7 +8372,8 @@ impl ClusterSystemF64 {
                                         } else {
                                             let inv_r2 = mask.mask_zero(one_v.div($r2));
                                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                                            let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                                            if has_spline { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                                         };
                                         $fxi = $dx.fmadd(fs, $fxi); $fyi = $dy.fmadd(fs, $fyi); $fzi = $dz.fmadd(fs, $fzi);
                                         $fxj = $dx.fnmadd(fs, $fxj); $fyj = $dy.fnmadd(fs, $fyj); $fzj = $dz.fnmadd(fs, $fzj);
@@ -8336,11 +8461,15 @@ impl ClusterSystemF64 {
                         if s >= nc { break; }
                         let e = (s + 16).min(nc);
                         if has_coul && water_lj {
-                            sim.kernel_self_range_into::<true, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else if has_coul {
-                            sim.kernel_self_range_into::<true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            sim.kernel_self_range_into::<true, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else {
-                            sim.kernel_self_range_into::<false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            if sim.params.spline.is_some() {
+                                sim.kernel_self_range_into::<false, false, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            } else {
+                                sim.kernel_self_range_into::<false, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            }
                         }
                     }
                     let n_et = sim.excl_tiles.len();
@@ -8666,6 +8795,53 @@ mod tests {
         let rel_drift = (m_end.total_energy - m0.total_energy).abs() / m0.total_energy.abs();
         assert!(rel_drift < 1.0e-3, "rel_drift = {rel_drift}");
         assert!(c32.total_momentum().norm() < 1.0e-3);
+    }
+
+    /// All engines give the forces of `lj_pair` for the Lennard-Jones/spline potential. The test uses 1 and 3 threads,
+    /// and steps with and without a prune pass. The last step uses the scalar energy kernels. Thus the test also
+    /// compares the positions with those of the all-pairs engine: the SIMD kernels calculate the other forces.
+    #[test]
+    #[partial]
+    fn spline_potential_is_equal_in_all_engines() {
+        let start = System::fcc_lattice(7, 0.7, 2.0, 0.002, 5).ok().unwrap();
+        let params = SimParams::lj_spline(0.002, start.params().box_len, 1.0, 1.0, 1.0).ok().unwrap();
+        let from = |pos: &[Vec3]| {
+            assert!(start.velocities().len() == pos.len());
+            let mut all = System::from_state_without_forces(pos.to_vec(), start.velocities().to_vec(), params);
+            all.set_neighbor_list(None);
+            let e = all.compute_forces();
+            (all, e)
+        };
+        let check = |pos: &[Vec3], frc: &[Vec3], m: StepMetrics, tol: f64| {
+            let (all, (pe, vir)) = from(pos);
+            let err: f64 = frc.iter().zip(all.forces()).map(|(a, b)| (*a - *b).norm_sq()).sum();
+            let sum: f64 = all.forces().iter().map(|f| f.norm_sq()).sum();
+            assert!((err / sum).sqrt() < tol, "force error {}", (err / sum).sqrt());
+            assert!((m.potential_energy - pe).abs() < tol * pe.abs());
+            assert!((m.virial - vir).abs() < 10.0 * tol * vir.abs());
+        };
+        let far = |a: &[Vec3], b: &[Vec3]| {
+            a.iter().zip(b).map(|(p, q)| (*p - *q).min_image(params.box_len).norm()).fold(0.0, f64::max)
+        };
+        for steps in [2, 9, 60] {
+            let (mut path, _) = from(start.positions());
+            for _ in 0..steps {
+                let _ = path.step_velocity_verlet();
+            }
+            for threads in [1, 3] {
+                let sys = System::from_state_without_forces(start.positions().to_vec(), start.velocities().to_vec(), params);
+                let mut c64 = ClusterSystemF64::from_system(&sys, 0.6, 0.1);
+                let m = if threads == 1 { c64.run_nve(steps) } else { c64.run_nve_parallel(steps, threads) };
+                check(&c64.positions_by_original_id(), &c64.forces_by_original_id(), m, 1.0e-12);
+                let d64 = far(&c64.positions_by_original_id(), path.positions());
+                assert!(d64 < 1.0e-11, "{steps} steps, {threads} threads: {d64}");
+                let mut c32 = ClusterSystemF32::from_system(&sys, 0.6, 0.1);
+                let m = if threads == 1 { c32.run_nve(steps) } else { c32.run_nve_parallel(steps, threads) };
+                check(&c32.positions_by_original_id(), &c32.forces_by_original_id(), m, 2.0e-5);
+                let d32 = far(&c32.positions_by_original_id(), path.positions());
+                assert!(d32 < 5.0e-5, "{steps} steps, {threads} threads: {d32}");
+            }
+        }
     }
 
     #[test]

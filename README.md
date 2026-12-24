@@ -20,6 +20,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
 ## Physics and Force Fields
 
 - **Lennard-Jones 12-6**: The truncated LJ potential is zero at the cutoff and uses Lorentz-Berthelot pair tables for each atom type. The simulator uses dimensionless LJ units or physical GROMACS and OpenMM units (`nm, ps, u, kJ/mol, e, K, bar`).
+- **Lennard-Jones/spline** (`--potential lj-spline`): The potential of `Hafskjold et al. 2019` is the LJ potential for $r < r_s = (26/7)^{1/6}\sigma$ and a cubic spline for $r_s \le r < r_c = \frac{67}{48}r_s$. The potential and the force are zero at $r_c \approx 1.737\sigma$, thus the energy has no constant part. All engines and `md_gpu` have this potential, for atoms without charges. The forces agree with LAMMPS `lj/cubic` ([`scripts/ci_lammps_gate.py`](scripts/ci_lammps_gate.py)).
 - **Electrostatics (PME)**: An order-4 Cardinal B-spline spreads and gathers charges on padded grids with 8-wide SIMD. The 3D R2C and C2R FFT (`md/src/pme.rt`) uses L1-fused mixed-radix stages (`8, 4, 2, 3, 5`). Branchless rational minimax approximations (`P5/Q5` in `f32`, `P8/Q8` in `f64`) calculate Ewald real-space forces and energy.
 - **Bonds and Constraints** ([`md/src/topology.rt`](md/src/topology.rt)): Topology modules calculate harmonic forces, rigid constraints, and intramolecular exclusions.
   - Harmonic bonds have potential $V_b(r) = \frac{1}{2}k_b(r - r_0)^2$, and harmonic angles have potential $V_\theta(\theta) = \frac{1}{2}k_\theta(\theta - \theta_0)^2$.
@@ -125,6 +126,9 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 ```sh
 # 4,000-atom supercritical LJ on 4 CPU threads
 md_sim --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --threads 4
+
+# The same number of atoms with the Lennard-Jones/spline potential
+md_sim --potential lj-spline --cells 10 --density 0.7 --temp 2.0 --dt 0.005 --engine cluster-f32 --threads 4
 
 # 1,000 rigid SPC/E water molecules (3,000 atoms) on all CPU cores
 md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0

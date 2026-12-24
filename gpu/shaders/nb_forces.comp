@@ -27,8 +27,14 @@ layout(push_constant) uniform PC {
     float alpha;
     float alpha2_div16;
     float alpha3;
-    uint pad0;
+    float spline_rs2; // The spline part of the Lennard-Jones/spline potential starts at this square distance.
+    float spline_rc;
+    float spline_a;
+    float spline_b;
 } pc;
+
+// `1`: Lennard-Jones/spline potential. The value is constant, thus the Lennard-Jones potential has no more operations.
+layout(constant_id = 5) const uint LJ_SPLINE = 0u;
 
 shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe`.
 shared float s_vir[4][32];
@@ -82,10 +88,17 @@ void main() {
                     float inv_r2 = 1.0 / r2;
                     float inv_r6 = inv_r2 * inv_r2 * inv_r2;
                     float w = inv_r6 * fma(pc.c12, inv_r6, -pc.c6);
+                    float e = calc_e ? fma(inv_r6, fma(pc.e12, inv_r6, -pc.e6), -pc.vshift) : 0.0;
+                    if (LJ_SPLINE == 1u && r2 >= pc.spline_rs2) {
+                        float r = sqrt(r2);
+                        float d = r - pc.spline_rc;
+                        w = -r * d * fma(3.0 * pc.spline_b, d, 2.0 * pc.spline_a);
+                        e = d * d * fma(pc.spline_b, d, pc.spline_a);
+                    }
                     float fs = w * inv_r2;
                     fi += dr * fs;
                     if (calc_e) {
-                        pe += fma(inv_r6, fma(pc.e12, inv_r6, -pc.e6), -pc.vshift);
+                        pe += e;
                         vir += w;
                     }
                 }
