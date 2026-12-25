@@ -220,6 +220,23 @@ fn column_count(length: f64, target_w: f64) -> usize {
     n.clamp(3, 32)
 }
 
+/// `packing_density` gives the density that sets the width of the columns. A droplet or a slab has much empty space.
+/// Then columns with a width from the mean density of the box are too wide for the atoms.
+/// `counts` has the number of atoms in each cell of a grid. `cell` is the volume of one cell.
+/// The result is the density around a typical atom, `sum n (n - 1) / (sum n * cell)`.
+/// When this density is less than 1.3 times the mean density `rho`, the result is `rho`.
+fn packing_density(counts: &[usize], cell: f64, rho: f64) -> f64 {
+    let mut atoms = 0.0;
+    let mut pairs = 0.0;
+    for &c in counts {
+        let c = c as f64;
+        atoms += c;
+        pairs += c * (c - 1.0);
+    }
+    let local = pairs / (atoms * cell);
+    if local > 1.3 * rho { local } else { rho }
+}
+
 /// `column_reach` gives the number of columns that `r_outer` can go across, but always less than the number of columns.
 fn column_reach(r_outer: f64, col_w: f64, n: usize) -> usize {
     let reach = (r_outer / col_w).ceil() as usize;
@@ -1113,8 +1130,20 @@ impl ClusterSystemF32 {
         let (lx, ly, l) = (self.params.box_len.x as f32, self.params.box_len.y as f32, self.params.box_len.z as f32);
         let n = self.tmp_px.len();
 
-        let rho = (n as f64) / self.params.volume();
-        // With two types of clusters, wider columns give clusters with a better shape.
+        // This grid has `g` cells along each side, with a mean of approximately 32 atoms or more in each cell.
+        // The counts use the memory of `col_fill`, which gets its usual values below.
+        let g = ((n as f64 / 32.0).cbrt() as usize).clamp(1, 8);
+        self.col_fill.clear();
+        self.col_fill.resize(g * g * g, 0);
+        let (gx, gy, gz) = (g as f32 / lx, g as f32 / ly, g as f32 / l);
+        for i in 0..n {
+            let cx = ((self.tmp_px[i] * gx) as usize).min(g - 1);
+            let cy = ((self.tmp_py[i] * gy) as usize).min(g - 1);
+            let cz = ((self.tmp_pz[i] * gz) as usize).min(g - 1);
+            self.col_fill[(cx * g + cy) * g + cz] += 1;
+        }
+        let volume = self.params.volume();
+        let rho = packing_density(&self.col_fill, volume / (g * g * g) as f64, (n as f64) / volume);
         let target_w = (8.0 / rho).cbrt() * if self.split_kinds { SPLIT_COLUMN_SCALE } else { 1.0 };
         let ncx = column_count(self.params.box_len.x, target_w);
         let ncy = column_count(self.params.box_len.y, target_w);
@@ -6204,7 +6233,20 @@ impl ClusterSystemF64 {
         let (lx, ly, l) = (self.params.box_len.x, self.params.box_len.y, self.params.box_len.z);
         let n = self.tmp_px.len();
 
-        let rho = (n as f64) / self.params.volume();
+        // This grid has `g` cells along each side, with a mean of approximately 32 atoms or more in each cell.
+        // The counts use the memory of `col_fill`, which gets its usual values below.
+        let g = ((n as f64 / 32.0).cbrt() as usize).clamp(1, 8);
+        self.col_fill.clear();
+        self.col_fill.resize(g * g * g, 0);
+        let (gx, gy, gz) = (g as f64 / lx, g as f64 / ly, g as f64 / l);
+        for i in 0..n {
+            let cx = ((self.tmp_px[i] * gx) as usize).min(g - 1);
+            let cy = ((self.tmp_py[i] * gy) as usize).min(g - 1);
+            let cz = ((self.tmp_pz[i] * gz) as usize).min(g - 1);
+            self.col_fill[(cx * g + cy) * g + cz] += 1;
+        }
+        let volume = self.params.volume();
+        let rho = packing_density(&self.col_fill, volume / (g * g * g) as f64, (n as f64) / volume);
         let target_w = (4.0 / rho).cbrt() * if self.split_kinds { SPLIT_COLUMN_SCALE_F64 } else { 1.0 };
         let ncx = column_count(self.params.box_len.x, target_w);
         let ncy = column_count(self.params.box_len.y, target_w);

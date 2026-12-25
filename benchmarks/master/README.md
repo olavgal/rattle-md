@@ -108,6 +108,26 @@ The row `--precision mixed`: a later run (22 December 2026, commit `5669120`). `
 
 </div>
 
+#### Droplets and slabs on the CPU
+
+The threads share the clusters, not the volume of the box. Each cluster has 8 atoms (`f32`) or 4 atoms (`f64`), and a thread that is ready takes the next clusters. Thus empty space gets almost no thread time, and the threads work where the liquid is.
+
+- **Scaling**: From 1 to 4 threads, a droplet of 16,726 atoms becomes 2.4 times faster, and the uniform liquid 2.6 times.
+- **Problem**: The width of the columns came from the mean density of the box. With much vapor, the columns were too wide for the liquid. The list then had more pairs of clusters than necessary.
+- **Change**: A coarse grid gives the density that a typical atom has around it. If this density is more than 1.3 times the mean density, it sets the width. A uniform system keeps the same pair list.
+
+Time for each step in microseconds, LJ/spline, T\* = 0.7 (uniform liquid: 0.75), Core Ultra 7 258V, best of 2 to 4:
+
+| System | Atoms | `f32`, 1 thread | `f32`, 4 threads | `f64`, 4 threads |
+|---|---:|---:|---:|---:|
+| Droplet | 16,726 | 711 → **637** (−10 %) | 286 → **261** (−9 %) | 490 → **467** (−5 %) |
+| Droplet | 61,169 | 2846 → **2477** (−13 %) | 1194 → **1078** (−10 %) | 2117 → **2043** (−3 %) |
+| Slab | 4,000 | 191 → **182** (−5 %) | 78 → **76** (−3 %) | 118 → **112** (−5 %) |
+| Bubble | 25,413 | 1236 → 1238 | 488 → 484 | 823 → 817 |
+| Uniform liquid | 16,384 | 819 → 826 | 311 → 318 | 513 → 515 |
+
+The changes for the bubble and the uniform liquid are noise. For SPC/E slabs of 3,000 and 24,000 atoms, the change is also less than 3 %. In `f64`, all energies after 100 steps are the same as before in all printed digits.
+
 ### Core i5-12600K and RTX 3060 Ti
 
 <div align="center">

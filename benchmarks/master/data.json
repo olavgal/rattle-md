@@ -21901,5 +21901,83 @@
     17.87
    ]
   }
+ },
+ "cpu_inhomogeneous": {
+  "note": "Time per step in microseconds, [before, after] the width of the columns from the local density. LJ/spline, Core Ultra 7 258V, best of 2 to 4.",
+  "droplet_16726": {
+   "atoms": 16726,
+   "cluster-f32_1_thread": [
+    711,
+    637
+   ],
+   "cluster-f32_4_threads": [
+    286,
+    261
+   ],
+   "cluster-f64_4_threads": [
+    490,
+    467
+   ]
+  },
+  "droplet_61169": {
+   "atoms": 61169,
+   "cluster-f32_1_thread": [
+    2846,
+    2477
+   ],
+   "cluster-f32_4_threads": [
+    1194,
+    1078
+   ],
+   "cluster-f64_4_threads": [
+    2117,
+    2043
+   ]
+  },
+  "slab_4000": {
+   "atoms": 4000,
+   "cluster-f32_1_thread": [
+    191,
+    182
+   ],
+   "cluster-f32_4_threads": [
+    78,
+    76
+   ],
+   "cluster-f64_4_threads": [
+    118,
+    112
+   ]
+  },
+  "bubble": {
+   "atoms": 25413,
+   "cluster-f32_1_thread": [
+    1236,
+    1238
+   ],
+   "cluster-f32_4_threads": [
+    488,
+    484
+   ],
+   "cluster-f64_4_threads": [
+    823,
+    817
+   ]
+  },
+  "uniform_16384": {
+   "atoms": 16384,
+   "cluster-f32_1_thread": [
+    819,
+    826
+   ],
+   "cluster-f32_4_threads": [
+    311,
+    318
+   ],
+   "cluster-f64_4_threads": [
+    513,
+    515
+   ]
+  }
  }
 }
