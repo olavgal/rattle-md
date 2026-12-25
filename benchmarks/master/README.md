@@ -1436,7 +1436,7 @@ The analysis is one pass in `f64` on the host for all engines. It operates only 
 
 </div>
 
-Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 10976 atoms for the bubble and the cavity):
+Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 10976 atoms for the bubble and the cavity). The times of the bubble and the cavity are from before the change of the center of a bubble, and they are now longer:
 
 <div align="center">
 
