@@ -670,7 +670,7 @@ if "gpu_profile" in D:
     GPR = D["gpu_profile"]
     GCOL = [C["rattle f32"], C["rattle f64"], C["rattle GPU"], C["GROMACS"], C["LAMMPS"], C["OpenMM"], VIOLET, "#a3a3a3"]
     for mach, M in GPR["machines"].items():
-        # The newest pair of versions: 113abbf (in `r2`) and this commit (in `r3`) when they are there.
+        # The newest pair of versions: 113abbf (in `r2`) and ffc7705 (in `r3`) when they are there.
         split, names = (({"h": M["r2"]["split"]["h"], "q": M["r3"]["split"]["q"]}, {"h": "before", "q": "after"}) if "r3" in M
                         else (M["split"], {"before": "before", "after": "after"}))
         vers = [v for v in names if v in split]

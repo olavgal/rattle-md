@@ -34,7 +34,7 @@ Drift runs: all engines start from the same state files. Pair lists are exact (n
 
 | Engine | Version and build | Precision | Hardware |
 |---|---|---|---|
-| rattle-md | cluster-f32, cluster-f64, Vulkan GPU | `f32` (cluster-f32, GPU), `f64` (cluster-f64) | all |
+| rattle-md | cluster-f32, cluster-f64, Vulkan GPU | `f32` (cluster-f32, GPU), `f32` forces with `f64` positions (cluster-f32 `--precision mixed`), `f64` (cluster-f64) | all |
 | GROMACS | 2026.3 | mixed | 258V, 12600K, 275HX, 285 |
 | GROMACS | 2026.3, conda-forge `nompi_dblprec` (`gmx_d`) | double | 258V, 12600K, 275HX, 285 |
 | LAMMPS | 2025 | double | 258V, 12600K, 275HX, 285 |
@@ -56,7 +56,7 @@ Engine settings:
 
 ## Speed
 
-Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/speed_bench.py) on each computer, the same start states, steps and settings. Time of the MD loop only (no set-up), best of 3. CPU engines: 1 and 4 threads, one thread on each P-core (ESPResSo: MPI ranks). The figures show the 4-thread time. GPU engines: one host thread. Bars longer than the axis have a cut and the time in the bar. rattle CPU rows: velocity Verlet, code of `9a4ce23` or later; `cluster-f64`: the step on all threads (see [cluster-f64 on all threads](#cluster-f64-on-all-threads)). rattle Vulkan rows: the GPU code of `897bb84`.
+Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/speed_bench.py) on each computer, the same start states, steps and settings. Time of the MD loop only (no set-up), best of 3. CPU engines: 1 and 4 threads, one thread on each P-core (ESPResSo: MPI ranks). The figures show the 4-thread time. GPU engines: one host thread. Bars longer than the axis have a cut and the time in the bar. rattle CPU rows: velocity Verlet, code of `9a4ce23` or later; `cluster-f64`: the step on all threads (see [cluster-f64 on all threads](#cluster-f64-on-all-threads)). rattle Vulkan rows: the GPU code of `897bb84` (RTX 5070: see [GPU engines on NVIDIA GPUs](#gpu-engines-on-nvidia-gpus-gromacs-openmm-and-lammps)). The times of `cluster-f32` for the same system are slightly different in different tables, because the tables are from different commits and runs, and the clock speed and the temperature of the CPU change between runs.
 
 ### Core Ultra 7 258V and Arc 140V
 
@@ -311,7 +311,7 @@ Parts of the SPC/E step, P-core, 1 thread (timer builds; f32 from the table abov
 
 </div>
 
-- The pair list is not the cause: the 4×4 list of `cluster-f64` has less pair slots than the 4×8 list of `cluster-f32`.
+- The pair list is not the cause: the 4×4 list of `cluster-f64` has fewer pair slots than the 4×8 list of `cluster-f32`.
 - Pair kernels: 2.2 times slower. With AVX2, a `V4` (`f64`) has half the lanes of a `V8` (`f32`). Thus the f64 kernel is 2 times slower or more.
 - PME: 4.9 times slower. `cluster-f64` uses `PmeGridF64`, the scalar solver of the scalar engines. `cluster-f32` uses `PmeGridF32`: 8-wide FFTs, a spread and gather for clusters, and X-slabs on all threads.
 - Before the change in the next section, thread 0 did PME, the bonds, the exclusion tiles and the SETTLE of the velocities. The other threads waited. Core Ultra 7 258V, SPC/E, 4 threads against 1 thread: `cluster-f64` 1.56 times faster, `cluster-f32` 2.85 times faster.
@@ -345,7 +345,7 @@ Changes in `run_nve_parallel` of `cluster-f64`:
 Same results:
 
 - 1 thread: bit-identical to `c7e4a4a` (LJ, SPC/E and SPC/Fw, 200 steps).
-- 2, 3 and 4 threads: the same energies as 1 thread in the output (200 steps). After 200 steps, the difference of the positions is 1e-7 nm, as with `c7e4a4a` on 4 threads. The threads add the forces in a different sequence.
+- 2, 3 and 4 threads: the same energies as 1 thread in the output (200 steps). After 200 steps, the difference of the positions is 1e-7 nm, as with `c7e4a4a` on 4 threads. The threads add the forces in a different order.
 
 4 threads, time for each step in µs, best of 3 (protocol of [`tools/speed_bench.py`](tools/speed_bench.py)):
 
@@ -399,7 +399,7 @@ Core Ultra 9 285, time for each step in µs, best of 3 ([`tools/f64fft_bench.py`
 
 - The 4-lane FFT makes the step 11 % to 20 % faster.
 - SPC/Fw: `cluster-f64` is faster than GROMACS double at 3 000 and 24 000 atoms, and at most 5 % slower at 81 000 atoms.
-- SPC/E with 24 000 atoms and more: GROMACS double is faster, by up to 1.29 times (81 000 atoms, 4 threads). At 81 000 atoms and 4 threads, `cluster-f64` needs 4 804 µs more for SPC/E than for SPC/Fw, but GROMACS double needs the same time for the two models. The grids are the same, thus this difference is not in the FFT. A test with 300 steps gives the cause: SPC/E at 0.5 fs takes away 63 % of the difference. A step of 2 fs needs more pair-list work than a step of 0.5 fs (25 against 7 new outer lists, 74 against 20 new inner lists). The other 37 % comes from the model, for example SETTLE in `f64`. GROMACS double makes a new list each 10 steps for the two models.
+- SPC/E with 24 000 atoms and more: GROMACS double is faster, by up to 1.29 times (81 000 atoms, 4 threads). At 81 000 atoms and 4 threads, `cluster-f64` needs 4 804 µs more for SPC/E than for SPC/Fw, but GROMACS double needs the same time for the two models. The grids are the same, thus this difference is not in the FFT. A test with 300 steps gives the cause: SPC/E at 0.5 fs takes away 63 % of the difference. A step of 2 fs needs more pair-list work than a step of 0.5 fs (25 against 7 new outer lists, 74 against 20 new inner lists). The other 37 % comes from the model, for example SETTLE in `f64`. GROMACS double makes a new list every 10 steps for the two models.
 
 ### Core Ultra 9 285 and RTX 5070
 
@@ -531,7 +531,7 @@ Tool: [`tools/gpu_bench.py`](tools/gpu_bench.py). All engines use the same start
 
 **Figure 12.** Time per MD step of the GPU engines against the number of atoms, log scales: (a, b) RTX 5090 Laptop GPU; (c, d) RTX 5070; (e, f) RTX 3060 Ti. (a, c, e) LJ; (b, d, f) SPC/E. Solid and dashed lines of one colour: two versions of one program. GROMACS rows with nstlist 10: see the tables.
 
-rattle Vulkan rows: RTX 5070, this commit (see [GPU step profile](#gpu-step-profile-rtx-5070)); RTX 5090 Laptop GPU and RTX 3060 Ti, commit `5669120`. All other rows: the same programs on each GPU.
+rattle Vulkan rows: RTX 5070, LJ and SPC/Fw at `ffc7705` and SPC/E at `1b1db81` (Figure 12 shows `ffc7705` for the three systems); RTX 5090 Laptop GPU and RTX 3060 Ti at `5669120`. All other rows: the same programs on each GPU.
 
 Time per step (µs), RTX 5090 Laptop GPU (host: Core Ultra 9 275HX):
 
@@ -588,7 +588,7 @@ Time per step (µs), RTX 3060 Ti:
 </div>
 
 - LJ: rattle Vulkan is the fastest engine on the three GPUs, but on the RTX 5070 at 4000 atoms GROMACS md with the update on the GPU has the same time. In the other cases, rattle is 1.7 to 3.0 times faster than GROMACS md. At 108 000 atoms it is 1.4 to 2.5 times faster than OpenMM single.
-- The LJ rows of rattle on the RTX 5090 Laptop GPU and the RTX 3060 Ti are from `5669120`. That code makes a new pair list each 10 steps, and the list is not always complete (see [Exact pair list from the displacements](#exact-pair-list-from-the-displacements)). The LJ row on the RTX 5070 has the exact list, which needs more time.
+- The LJ rows of rattle on the RTX 5090 Laptop GPU and the RTX 3060 Ti are from `5669120`. That code makes a new pair list every 10 steps, and the list is not always complete (see [Exact pair list from the displacements](#exact-pair-list-from-the-displacements)). The LJ row on the RTX 5070 has the exact list, which needs more time.
 - SPC/E, 3000 atoms: GROMACS md with the update on the GPU is the fastest engine: 49 µs (RTX 5090 Laptop), 40 µs (RTX 5070) and 56 µs (RTX 3060 Ti). rattle Vulkan: 73, 50 and 96 µs.
 - SPC/E, 81 000 atoms: OpenMM single is the fastest engine: 381 µs (RTX 5090 Laptop), 442 µs (RTX 5070) and 1066 µs (RTX 3060 Ti). GROMACS md: 957, 588 and 1167 µs. rattle Vulkan: 628, 549 and 1535 µs. The SPC/E times of rattle on the RTX 5070 are with the [constraints in `f32`](#constraints-of-rigid-water-in-f32). The figures and the other two GPUs show the code before this change.
 - GROMACS md-vv is 1.6 to 6.2 times slower than GROMACS md with the update on the GPU. With md-vv, the CPU does the update and the constraints in each step.
@@ -689,7 +689,7 @@ rattle and GROMACS md one after the other, 5 times, median (µs):
 
 ### GPU step profile, RTX 5070
 
-Tool: `md_gpu --profile` and `--profile-split` ([`gpu/src/main.rs`](../../gpu/src/main.rs)). A Vulkan timestamp goes after each pass of the step. With `--profile-split`, a barrier also goes between two passes that can operate at the same time, thus each pass has a time. These barriers add about 4 µs each. The values are means of 1000 steps after the start state. The pair-list parts are the time of each rebuild (each 10 steps), divided by 10. "Host, gaps": the wall time minus the sum of the GPU parts. Systems: as in the GPU comparison above (cut-off 0.9 nm, PME grids 32³, 64³ and 96³). Files: [`gpu_profile/285/`](gpu_profile/285/), [`tools/gpu_profile_import.py`](tools/gpu_profile_import.py).
+Tool: `md_gpu --profile` and `--profile-split` ([`gpu/src/main.rs`](../../gpu/src/main.rs)). A Vulkan timestamp goes after each pass of the step. With `--profile-split`, a barrier also goes between two passes that can run concurrently, thus each pass has a time. These barriers add about 4 µs each. The values are means of 1000 steps after the start state. The pair-list parts are the time of each rebuild (every 10 steps), divided by 10. "Host, gaps": the wall time minus the sum of the GPU parts. Systems: as in the GPU comparison above (cut-off 0.9 nm, PME grids 32³, 64³ and 96³). Files: [`gpu_profile/285/`](gpu_profile/285/), [`tools/gpu_profile_import.py`](tools/gpu_profile_import.py).
 
 The profile has no cost when it is off. The binary of `5669120` and the binary with the profile code, without `--profile`, best of 3: LJ 4 000 atoms 17.95 and 17.88 µs per step; SPC/E 3 000 atoms 80.39 and 80.37 µs per step.
 
@@ -699,7 +699,7 @@ The profile has no cost when it is off. The binary of `5669120` and the binary w
 
 </div>
 
-**Figure 13.** Time of each part of one MD step of rattle Vulkan, RTX 5070, with `--profile-split`: `113abbf` ("before") and this commit ("after"). (a) 3 000 atoms; (b) 24 000 atoms; (c) 81 000 atoms. The number at the end of each bar is the wall time per step.
+**Figure 13.** Time of each part of one MD step of rattle Vulkan, RTX 5070, with `--profile-split`: `113abbf` ("before") and `ffc7705` ("after"). (a) 3 000 atoms; (b) 24 000 atoms; (c) 81 000 atoms. The number at the end of each bar is the wall time per step.
 
 Time of each part (µs per step):
 
@@ -709,22 +709,22 @@ Time of each part (µs per step):
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | SPC/E | 3 000 | `5669120` | 18.4 | 3.3 | 11.9 | 22.5 | 4.5 | 4.1 | 28.5 | 1.4 | 94.7 |
 | SPC/E | 3 000 | `113abbf` | 16.4 | 3.3 | 11.8 | 22.5 | 4.5 | 4.1 | 28.5 | 1.3 | 92.5 |
-| SPC/E | 3 000 | this commit | 16.4 | 3.4 | 12.3 | 20.5 | 4.1 | 4.1 | 18.4 | 1.4 | 80.5 |
+| SPC/E | 3 000 | `ffc7705` | 16.4 | 3.4 | 12.3 | 20.5 | 4.1 | 4.1 | 18.4 | 1.4 | 80.5 |
 | SPC/Fw | 3 000 | `5669120` | 18.0 | 3.3 | 10.4 | 22.5 | 4.4 | 4.1 | 2.3 | 1.2 | 66.2 |
 | SPC/Fw | 3 000 | `113abbf` | 18.2 | 3.3 | 10.4 | 22.4 | 4.4 | 4.1 | 2.3 | 1.2 | 66.3 |
-| SPC/Fw | 3 000 | this commit | 16.4 | 1.9 | 12.3 | 20.2 | 4.2 | 4.5 | 2.1 | 1.0 | 62.7 |
+| SPC/Fw | 3 000 | `ffc7705` | 16.4 | 1.9 | 12.3 | 20.2 | 4.2 | 4.5 | 2.1 | 1.0 | 62.7 |
 | SPC/E | 24 000 | `5669120` | 92.0 | 21.0 | 34.2 | 47.5 | 13.1 | 4.1 | 49.3 | 4.9 | 266 |
 | SPC/E | 24 000 | `113abbf` | 84.1 | 14.4 | 34.2 | 47.6 | 12.9 | 4.1 | 49.3 | 2.5 | 249 |
-| SPC/E | 24 000 | this commit | 78.3 | 25.8 | 34.8 | 41.2 | 12.5 | 4.1 | 30.7 | 2.6 | 230 |
+| SPC/E | 24 000 | `ffc7705` | 78.3 | 25.8 | 34.8 | 41.2 | 12.5 | 4.1 | 30.7 | 2.6 | 230 |
 | SPC/Fw | 24 000 | `5669120` | 90.9 | 21.2 | 34.1 | 45.0 | 12.3 | 4.1 | 3.1 | 2.3 | 213 |
 | SPC/Fw | 24 000 | `113abbf` | 91.6 | 21.1 | 34.1 | 45.2 | 12.3 | 4.1 | 4.1 | 2.3 | 215 |
-| SPC/Fw | 24 000 | this commit | 79.9 | 12.8 | 34.8 | 40.9 | 12.3 | 5.1 | 3.9 | 2.3 | 192 |
+| SPC/Fw | 24 000 | `ffc7705` | 79.9 | 12.8 | 34.8 | 40.9 | 12.3 | 5.1 | 3.9 | 2.3 | 192 |
 | SPC/E | 81 000 | `5669120` | 292 | 56.0 | 104 | 113 | 40.9 | 8.2 | 112 | 5.4 | 732 |
 | SPC/E | 81 000 | `113abbf` | 264 | 52.2 | 104 | 112 | 40.8 | 8.2 | 112 | 5.0 | 697 |
-| SPC/E | 81 000 | this commit | 242 | 54.0 | 106 | 107 | 39.1 | 6.2 | 73.7 | 5.1 | 633 |
+| SPC/E | 81 000 | `ffc7705` | 242 | 54.0 | 106 | 107 | 39.1 | 6.2 | 73.7 | 5.1 | 633 |
 | SPC/Fw | 81 000 | `5669120` | 290 | 55.7 | 103 | 107 | 38.9 | 6.3 | 5.1 | 4.8 | 611 |
 | SPC/Fw | 81 000 | `113abbf` | 290 | 55.9 | 103 | 107 | 38.9 | 6.3 | 6.1 | 5.0 | 613 |
-| SPC/Fw | 81 000 | this commit | 247 | 26.2 | 104 | 106 | 38.9 | 7.2 | 4.6 | 5.3 | 538 |
+| SPC/Fw | 81 000 | `ffc7705` | 247 | 26.2 | 104 | 106 | 38.9 | 7.2 | 4.6 | 5.3 | 538 |
 
 </div>
 
@@ -740,7 +740,7 @@ Changes that we tested. GPU sum of the profile, `--profile` (not split), µs per
 |---|---|---|---|---|---|
 | v0 | 81.8 | 711 | 54.9 | 596 | start: `5669120` |
 | v1: `f32` SETTLE, one pass for the half-step velocity integration, the drift and SETTLE | 61.0 | 615 | 54.8 | 596 | drift test fails (see below) |
-| v2: v1 + spread sequence: one site of adjacent molecules in each warp | 61.0 | 623 | 54.8 | 605 | slower: not used |
+| v2: v1 + spread order: one site of adjacent molecules in each warp | 61.0 | 623 | 54.8 | 605 | slower: not used |
 | v3: v2 + water pair list: cut-off + 2 d_OH + 0.005 nm (was cut-off + 0.25 nm) | 58.9 | 590 | 54.8 | 605 | the shorter pair-list distance: used, with the `f64` SETTLE of v0 |
 | v4: v3 + pair forces in 4 parts, each part at the same time as one FFT pass | 86.2 | 617 | 80.5 | 632 | slower: not used |
 
@@ -763,7 +763,7 @@ Pair forces in parts (v4): the time per step without the profile, best of 3 (µs
 
 - v1 makes SPC/E 13 % to 25 % faster, but the energy is not conserved. SPC/E, 10 ns, 2 fs, RTX 5070: slope +4.37e-5 ± 1.8e-5 kJ/mol/ps per atom (v3), against -1.19e-7 ± 8.7e-8 (v0). Tests of 200 ps on the Arc 140V show the cause: the `f32` values of the masses in the center of mass of SETTLE. Small changes to this formula give slopes from −6e-5 to +4e-5 kJ/mol/ps per atom. Only SETTLE in `f64` gives no drift. Thus SETTLE stayed in `f64`. A later version uses [different formulas in `f32`](#constraints-of-rigid-water-in-f32) and has no drift.
 - v2: the spread is 8 µs slower at 81 000 atoms.
-- v3: for rigid water, a site pair in the cut-off has an oxygen-oxygen distance less than cut-off + 2 d_OH. Thus the list does not need cut-off + 0.25 nm, and the kernel calculates less molecule pairs.
+- v3: for rigid water, a site pair in the cut-off has an oxygen-oxygen distance less than cut-off + 2 d_OH. Thus the list does not need cut-off + 0.25 nm, and the kernel calculates fewer molecule pairs.
 - v4: each barrier also synchronizes the parts of the pair forces. Thus more parts are slower.
 
 `113abbf` (v0 with the pair list of v3): the time per step without the profile, best of 3 (µs):
@@ -861,11 +861,11 @@ Drift: NVE at 2 fs on the RTX 5070, 1 run for each row. The unit is 1e-7 kJ/mol/
 
 #### Exact pair list from the displacements
 
-Before, the GPU made a new pair list each 10 steps. With this commit, the GPU measures the displacement of each molecule (LJ: each atom) at each step. It makes a new list before an item moves more than half of the skin. Thus the list always contains all pairs in the cut-off. The host does not wait for the GPU. RTX 5070, time per step without the profile, best of 3 (µs):
+Before, the GPU made a new pair list every 10 steps. Since `ffc7705`, the GPU measures the displacement of each molecule (LJ: each atom) at each step. It makes a new list before an item moves more than half of the skin. Thus the list always contains all pairs in the cut-off. The host does not wait for the GPU. RTX 5070, time per step without the profile, best of 3 (µs):
 
 <div align="center">
 
-| System | Atoms | Before | This commit | Ratio | Steps for each list | Pair list, before → this commit | Pair forces, before → this commit | Site pairs in the cut-off | OpenMM single |
+| System | Atoms | Before | `ffc7705` | Ratio | Steps for each list | Pair list, before → `ffc7705` | Pair forces, before → `ffc7705` | Site pairs in the cut-off | OpenMM single |
 |---|---|---|---|---|---|---|---|---|---|
 | SPC/E | 3 000 | 67.0 | 66.6 | 0.994 | 14.9 | 3.4 → 3.4 | 16.4 → 16.4 | 53.8 → 57.9 % | 74.1 |
 | SPC/E | 24 000 | 209 | 204 | 0.976 | 8.3 | 14.5 → 25.8 | 84.2 → 78.3 | 53.8 → 57.9 % | 166 |
@@ -882,9 +882,9 @@ Before, the GPU made a new pair list each 10 steps. With this commit, the GPU me
 "Before" is the last column of the table above. The times of the pair list and the pair forces come from `--profile-split`. "Site pairs in the cut-off": the part of the calculated site pairs that is in the cut-off.
 
 - Test of the list: `md_gpu --check-list` compares the list with all pairs of the system. Result for LJ, SPC/E and SPC/Fw at the three sizes (40 to 200 steps, with boundary crossings): 0 missed pairs, 0 double pairs.
-- LJ: the list of the code before was not exact. With 108 000 atoms, it missed 1 pair in 40 steps. The LJ atoms at T = 2 are fast, thus an exact list is necessary each 5 to 8 steps. This makes the step slower. The code before, with a new list each 5 steps, needs 159 µs at 108 000 atoms, the same as this commit.
-- The passes that make the list operate at the same time as the PME passes and SETTLE. Thus a list check adds almost no time for water. LJ has no PME passes. There, the check and the new list come before the pair forces of the same step.
-- The list center of a molecule is halfway between the oxygen atom and the midpoint of the hydrogen atoms. The distance from the center to the atoms is then 0.087 nm (oxygen atom as the center: 0.1 nm). Thus the list is shorter. The part of the site pairs in the cut-off depends on this distance, not on the sequence of the molecules.
+- LJ: the list of the code before was not exact. With 108 000 atoms, it missed 1 pair in 40 steps. The LJ atoms at T = 2 are fast, thus an exact list is necessary every 5 to 8 steps. This makes the step slower. The code before, with a new list every 5 steps, needs 159 µs at 108 000 atoms, the same as `ffc7705`.
+- The passes that make the list run concurrently with the PME passes and SETTLE. Thus a list check adds almost no time for water. LJ has no PME passes. There, the check and the new list come before the pair forces of the same step.
+- The list center of a molecule is halfway between the oxygen atom and the midpoint of the hydrogen atoms. The distance from the center to the atoms is then 0.087 nm (oxygen atom as the center: 0.1 nm). Thus the list is shorter. The part of the site pairs in the cut-off depends on this distance, not on the order of the molecules.
 - The GPU counts the steps in which an item moved too far, and the lists that are too small. If a count is not 0, the run stops with an error.
 - Forces at step 0: relative RMS error 1.16e-5 (LJ), 3.51e-6 (SPC/E) and 5.03e-6 (SPC/Fw), the same as before.
 - Drift: SPC/E, 10 ns, 2 fs: +8.1e-10 ± 1.4e-7 kJ/mol/ps per atom. SPC/Fw, 2 ns, 0.5 fs: +1.1e-6 ± 1.3e-6.
@@ -896,7 +896,7 @@ Changes that we tested and did not use (81 000 atoms, LJ 108 000 atoms; µs per 
 - Cells along a Morton curve: 702, 582 and 355, against 692, 573 and 347 with cells by row in the same test. With cells by row, the build reads each row of cells as one block.
 - A buffer for each item that depends on its speed: 627, 539 and 155. The items change their speed too fast, thus the number of new lists increases.
 - An early test of the O–O distance was already in the water kernel. It now uses the list center.
-- RTX 3060 Ti and RTX 5090 Laptop GPU: not measured with this commit.
+- RTX 3060 Ti and RTX 5090 Laptop GPU: not measured with `ffc7705`.
 
 ## Energy drift
 
@@ -1021,7 +1021,7 @@ Slope of the total energy of the box (kJ/mol per ns):
 
 `md_sim --engine cluster-f32 --precision mixed`:
 
-- The engine keeps the positions in `f64`, in the slot sequence of the clusters. The drift and SETTLE of the positions use these `f64` values and the `f64` time step.
+- The engine keeps the positions in `f64`, in the slot order of the clusters. The drift and SETTLE of the positions use these `f64` values and the `f64` time step.
 - The force kernels and PME use `f32` copies of the positions. The velocities and the forces stay `f32`.
 - The wrap and SETTLE of the `f64` positions use $L_{32}$, the box length of the kernels. The image shifts of the kernels are $L_{32}$.
 - Output (`--dump-final`, `positions_by_original_id`): the `f64` positions.
@@ -1086,11 +1086,11 @@ No shader change in this task.
 
 <div align="center">
 
-| GPU | Vulkan `shaderFloat64` | `f64` in `settle.comp` (current code) | Memory bandwidth (GB/s) | Extra time per step at 81 000 atoms (estimate) |
+| GPU | Vulkan `shaderFloat64` | `f64` in `settle.comp` (since `1b1db81`) | Memory bandwidth (GB/s) | Extra time per step at 81 000 atoms (estimate) |
 |---|---|---|---|---|
-| Arc 140V | yes (Mesa 26.3.2) | yes | about 136 (shared LPDDR5X) | about 60 µs |
-| RTX 3060 Ti | yes | yes | 448 | about 17 µs |
-| RTX 5090 Laptop | yes | yes | 896 | about 9 µs |
+| Arc 140V | yes (Mesa 26.3.2) | no | about 136 (shared LPDDR5X) | about 60 µs |
+| RTX 3060 Ti | yes | no | 448 | about 17 µs |
+| RTX 5090 Laptop | yes | no | 896 | about 9 µs |
 
 </div>
 
@@ -1487,7 +1487,7 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 - The difference is 0.9 standard errors. The mean of `p_N(z)` is equal to `P_zz`, and the integral of `p_T(z)` agrees with `P_xx` and `P_yy` (less than 1e-9).
 - For larger `q`, the waves give a lower tension (0.22 at q = 0.78). Thus use only the smallest `q`.
 
-**Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in the opposite sequence.
+**Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in reverse order.
 
 ## Correctness
 
@@ -1782,7 +1782,7 @@ Time per step in µs, best of 3, MD loop only. In each cell: reference → stres
 
 </div>
 
-- The usual GROMACS CPU rows have a fixed buffer (LJ: 0.3 σ) and a new list each 10 steps. "Default buffer": the list radius comes from `verlet-buffer-tolerance = 0.005`. At T\* = 4 this buffer is only 0.095 σ.
+- The usual GROMACS CPU rows have a fixed buffer (LJ: 0.3 σ) and a new list every 10 steps. "Default buffer": the list radius comes from `verlet-buffer-tolerance = 0.005`. At T\* = 4 this buffer is only 0.095 σ.
 - The GROMACS lists permit a small number of missed pairs. The rattle lists are exact. Thus the two programs do not do the same work, and the difference increases with the temperature.
 - The spread of the three runs is 5 % or less in most CPU rows. It is up to 17 % for rattle with 1 thread and 32 000 atoms, and up to 9 % for GROMACS with 4 threads and 4000 atoms.
 
@@ -1800,7 +1800,7 @@ Steps between two new lists. For the CPU: outer list / prune of the inner list, 
 
 </div>
 
-- Hot LJ, 32 000 atoms: the GPU examines the list each 3 steps, and each check makes a new list. This is the primary cause of the longer step.
+- Hot LJ, 32 000 atoms: the GPU examines the list every 3 steps, and each check makes a new list. This is the primary cause of the longer step.
 - The default GPU buffers are best at T\* = 2, but not at T\* = 4. The best list settings for hot LJ (10 000 steps, best of 3, 0 list errors):
 
 <div align="center">
@@ -1812,7 +1812,7 @@ Steps between two new lists. For the CPU: outer list / prune of the inner list, 
 
 </div>
 
-- With a buffer of 0.3 σ and a check each 4 steps, hot atoms move too far. `md_gpu` then stops with an error, as specified.
+- With a buffer of 0.3 σ and a check every 4 steps, hot atoms move too far. `md_gpu` then stops with an error, as specified.
 - Cold water: an outer buffer of 0.31 nm gives the same interval as 0.35 nm at 299 K (18.4 and 18.3 steps). This is 11 % less, the same as the ratio of the thermal speeds.
 - On the GPU, 0.10 nm at 238 K gives 15.7 steps, and 0.112 nm at 299 K gives 14.9 steps.
 - A smaller buffer gives almost no speed: 1 % on the GPU. On the CPU, a larger outer buffer (0.45 nm, inner 0.08 nm) is 3 % faster at the two temperatures. The default values stay the same.
@@ -1971,9 +1971,9 @@ Peak MB, Core Ultra 7 258V, 1 thread:
 ### Bitwise reproducible runs (defect 7)
 
 - Cause: in `run_nve_parallel` the threads take chunks of work from shared counters. Thus each thread does different chunks in each run.
-- Each thread adds its forces and PME charges into a separate buffer. A different set of chunks gives a different sum sequence, thus a different rounding.
-- Parts with this effect, both cluster engines: the tiles in one cluster, the pair tiles, the exclusion tiles and the PME spread. `cluster-f32` also: the outer pair list, because the lists of the threads are joined in thread sequence.
-- Parts without this effect: SETTLE and the FFT lines (each atom or grid line is written one time), and the reductions (thread buffers in thread sequence).
+- Each thread adds its forces and PME charges into a separate buffer. A different set of chunks gives a different summation order, thus a different rounding.
+- Parts with this effect, both cluster engines: the tiles in one cluster, the pair tiles, the exclusion tiles and the PME spread. `cluster-f32` also: the outer pair list, because the lists of the threads are joined in thread order.
+- Parts without this effect: SETTLE and the FFT lines (each atom or grid line is written one time), and the reductions (thread buffers in thread order).
 - Patch: `--deterministic yes` (`set_deterministic`). Thread t does the chunks t, t + n, t + 2n, … (n threads) in each run. The chunk size is not changed.
 - Runs with the same number of threads then give the same bits. Runs with a different number of threads do not.
 
@@ -2013,11 +2013,11 @@ Cost of `--deterministic yes`: time per step, best of 5 runs; the two settings r
 
 - With P-cores and E-cores, the fixed chunks give the slow cores the same work as the fast cores. The fast threads then wait at each barrier. Shared counters give more chunks to the fast threads.
 - With P-cores only, the cost is 2 % or less on the 12600K and the 285, but up to 5.4 % on the 258V. Thus the default stays `--deterministic no`.
-- A schedule with the same bits and shared counters needs one buffer for each chunk, summed in chunk sequence. This is not tested.
+- A schedule with the same bits and shared counters needs one buffer for each chunk, summed in chunk order. This is not tested.
 
 ### Total momentum
 
-Without removal, the total momentum $\lvert P_\mathrm{cm} \rvert$ of the water systems increases from 3e-6 to 50–190 u nm/ps in 1–2 ns. This also occurs in `f64`. The kinetic energy of the center of mass is 0.07–0.97 kJ/mol at the end. `--comm-every N` (`md_sim` and `md_gpu`) removes the velocity of the center of mass after each N steps, as GROMACS `comm-mode = Linear`. The default is N = 100, the same as the GROMACS defaults `comm-mode = Linear` and `nstcomm = 100`. All rattle simulations of this benchmark use N = 0 (`--comm-every 0`), the same as `comm-mode = None` in the GROMACS simulations.
+Without removal, the total momentum $\lvert P_\mathrm{cm} \rvert$ of the water systems increases from 3e-6 to 50–190 u nm/ps in 1–2 ns. This also occurs in `f64`. The kinetic energy of the center of mass is 0.07–0.97 kJ/mol at the end. `--comm-every N` (`md_sim` and `md_gpu`) removes the velocity of the center of mass after every N steps, as GROMACS `comm-mode = Linear`. The default is N = 100, the same as the GROMACS defaults `comm-mode = Linear` and `nstcomm = 100`. All rattle simulations of this benchmark use N = 0 (`--comm-every 0`), the same as `comm-mode = None` in the GROMACS simulations.
 
 Table: N = 0 (no removal) against N = 100 (removal), the same start states, Core Ultra 9 275HX and RTX 5090 Laptop GPU. Units of $\lvert P_\mathrm{cm} \rvert$: u nm/ps. Drift: slope of the total energy of the box, 1 standard error from D.
 
