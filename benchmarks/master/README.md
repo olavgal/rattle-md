@@ -1509,6 +1509,43 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 
 **Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in reverse order.
 
+### Diagonal pressure tensor and slab surface tension (IKE)
+
+`--pressure-tensor` gives `P_xx`, `P_yy` and `P_zz` of water in `bar` on the log rows and on the sample steps, for all engines. The calculation is one pass in `f64` on the host from the positions and velocities of the engine. The force loops and the shaders have no change. The virial has three parts:
+
+- **Pairs, bonds, angles and exclusions**: the straight contour of `Irving and Kirkwood`.
+- **Reciprocal space**: the derivative of the PME energy along each axis, with the same `G(k)` as the energy.
+- **Rigid molecules**: `-sum [m_a (v_a - V)² + (r_a - R) f_a]` for each axis.
+
+The Hamiltonian is that of the simulation: LJ with a potential shift at 0.9 nm, and PME. There is no correction for the tail.
+
+<div align="center">
+
+| Test | Result | Limit |
+|---|---:|---:|
+| Mean of the three axes against the scalar pressure, relative to the kinetic term (SPC/E, TIP4P/2005, SPC/Fw) | < 1e-13 | 1e-13 |
+| Virial of each axis against `-dU / d ln L`, SPC/E | 6.3e-9 | 5e-6 |
+| Virial of each axis against `-dU / d ln L`, TIP4P/2005 | 2.1e-6 | 5e-6 |
+
+</div>
+
+One configuration of a slab with 1000 SPC/E molecules (3.107 × 3.107 × 9.322 nm, PME 32 × 32 × 96, order 4, α = 3.4705 nm⁻¹), in `bar`:
+
+<div align="center">
+
+| Engine | P_xx | P_yy | P_zz | Mean | Scalar pressure in the log |
+|---|---:|---:|---:|---:|---:|
+| cluster-f64 | −472.346 | −216.344 | −152.544 | −280.411 | −280.411 |
+| cluster-f32 | −472.346 | −216.344 | −152.544 | −280.411 | −280.412 |
+| cluster-f64, with the term `D` | −445.1 | −250.6 | −145.6 | −280.4 | – |
+| GROMACS double, `md-vv`, time step to zero | −442.5 | −252.1 | −146.4 | −280.3 | – |
+
+</div>
+
+- **The axes of one configuration do not agree with GROMACS, but their time means do.** The virial of the rigid molecules does not include `D = d/dt sum m_a s_a (ds_a/dt)`, where `s_a` is the position of an atom from the center of mass. `D` is zero for the sum of the three axes, and its time mean is zero for each axis. In this configuration it is +27, −34 and +7 bar. The third row of the table includes it, from the accurate constraint forces.
+- GROMACS calculates the constraint virial from the movement in one step. The values in the table are from steps of 1 and 0.5 fs, with an error proportional to the square of the step.
+- **Not measured**: `md_gpu`, and the surface tension of slabs in long simulations against GROMACS.
+
 ## Correctness
 
 <div align="center">

@@ -445,6 +445,8 @@ pub struct VulkanMdSystem {
     /// With `fft_plane`, `pme_fft_plane.comp` does the FFT passes 1, 2 and 3 in one pass (grids with `K <= 64`).
     fft_plane: bool,
     e_self_bg: f64,
+    // The energy that makes the total charge zero. The value is zero if the sum of the charges is zero.
+    e_bg: f64,
 
     // Water bonded / SETTLE parameters
     r0: f32,
@@ -602,7 +604,7 @@ impl VulkanMdSystem {
                     .to_string(),
             );
         }
-        let (pme_k, fft, e_self_bg) = if let Some(pme) = pme_opt {
+        let (pme_k, fft, e_self_bg, e_bg) = if let Some(pme) = pme_opt {
             let k = pme.grid_n;
             let mut fft = [(0, 0, 0); 3];
             for a in 0..3 {
@@ -620,9 +622,9 @@ impl VulkanMdSystem {
             let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
             let e_bg =
                 -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
-            (k, fft, e_self + e_bg)
+            (k, fft, e_self + e_bg, e_bg)
         } else {
-            ([4; 3], [(1, 4, 0); 3], 0.0)
+            ([4; 3], [(1, 4, 0); 3], 0.0, 0.0)
         };
 
         let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
@@ -1480,6 +1482,7 @@ impl VulkanMdSystem {
                 fft,
                 fft_plane,
                 e_self_bg,
+                e_bg,
                 r0,
                 kb_bond,
                 theta0,
@@ -2444,7 +2447,8 @@ impl VulkanMdSystem {
 
         let mut ke2 = 0.0_f64;
         let mut pe = self.e_self_bg;
-        let mut vir = 0.0_f64;
+        // `e_bg` changes as `1 / V`. Thus its virial is three times this energy.
+        let mut vir = 3.0 * self.e_bg;
         for i in 0..self.n_atoms {
             let vx = vel_im[i][0] as f64;
             let vy = vel_im[i][1] as f64;

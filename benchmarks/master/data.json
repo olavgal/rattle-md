@@ -21979,5 +21979,74 @@
     515
    ]
   }
+ },
+ "water_pressure_tensor": {
+  "note": "Diagonal pressure tensor of water, bar. SPC/E slab, 1000 molecules, rc 0.9 nm, potential shift, PME 32x32x96 order 4, alpha 3.4705 / nm, no tail correction. One configuration.",
+  "finite_difference_rel": {
+   "spce": [
+    2.59e-09,
+    6.33e-09,
+    3.7e-09
+   ],
+   "tip4p2005": [
+    1.17e-08,
+    2.09e-06,
+    3.84e-10
+   ]
+  },
+  "trace_limit_rel_kinetic": 1e-13,
+  "step0": {
+   "cluster-f64": [
+    -472.346122,
+    -216.343607,
+    -152.544125
+   ],
+   "cluster-f32": [
+    -472.34615,
+    -216.343593,
+    -152.544128
+   ],
+   "cluster-f32 mixed": [
+    -472.346103,
+    -216.343593,
+    -152.544099
+   ],
+   "nlist": [
+    -472.346122,
+    -216.343607,
+    -152.544125
+   ]
+  },
+  "step0_scalar": {
+   "cluster-f64": -280.41128,
+   "cluster-f32": -280.41173
+  },
+  "constraint_time_derivative_term": [
+   27.28526,
+   -34.24592,
+   6.96066
+  ],
+  "gromacs_double_md_vv": {
+   "0.002": [
+    -446.99325,
+    -278.87914,
+    -164.79432
+   ],
+   "0.001": [
+    -441.90715,
+    -260.34174,
+    -151.12625
+   ],
+   "0.0005": [
+    -442.35504,
+    -254.13177,
+    -147.584
+   ],
+   "0.0001": [
+    -441.17381,
+    -243.9196,
+    -153.01658
+   ]
+  }
  }
 }

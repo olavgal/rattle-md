@@ -837,6 +837,26 @@ pub fn rigid_water_constraint_virial(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3
     -(ke2 + w_f)
 }
 
+/// `rigid_water_constraint_virial` along each axis: `-sum_a (m_a (v_a - V)^2 + (r_a - R) f_a)` for the components of `x`, `y`, `z`.
+/// The time mean of each axis is correct. At one time, a change of `sum_a m_a s_a ds_a/dt` with time is missing, with `s_a = r_a - R`.
+/// This quantity is zero in the sum of the three components.
+#[inline]
+#[total]
+pub fn rigid_water_constraint_tensor(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3], f: [Vec3; 3], box_len: Vec3) -> [f64; 3] {
+    let inv_m = 1.0 / (p.m_o + 2.0 * p.m_h);
+    let d1 = (r[1] - r[0]).min_image(box_len);
+    let d2 = (r[2] - r[0]).min_image(box_len);
+    let com = (d1 + d2) * (p.m_h * inv_m);
+    let v_com = (v[0] * p.m_o + (v[1] + v[2]) * p.m_h) * inv_m;
+    let (u0, u1, u2) = (v[0] - v_com, v[1] - v_com, v[2] - v_com);
+    let (s1, s2) = (d1 - com, d2 - com);
+    [
+        com.x * f[0].x - s1.x * f[1].x - s2.x * f[2].x - p.m_o * u0.x * u0.x - p.m_h * (u1.x * u1.x + u2.x * u2.x),
+        com.y * f[0].y - s1.y * f[1].y - s2.y * f[2].y - p.m_o * u0.y * u0.y - p.m_h * (u1.y * u1.y + u2.y * u2.y),
+        com.z * f[0].z - s1.z * f[1].z - s2.z * f[2].z - p.m_o * u0.z * u0.z - p.m_h * (u1.z * u1.z + u2.z * u2.z),
+    ]
+}
+
 // =================================================================================================
 // Standard 3-site and 4-site water models with rigid SETTLE and flexible harmonic parameters
 // =================================================================================================

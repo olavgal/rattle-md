@@ -1585,9 +1585,10 @@ impl PmeGridF64 {
     }
 
     /// Calculates the 3D `R2C` FFT, k-space product, and `C2R` inverse FFT on `self.real_grid`
-    /// after charge spread and halo sum. This function gives `(e_recip + e_self + e_bg, w_recip + e_bg)`.
-    /// The FFTs operate on 4 lines at a time in `V4` lanes.
-    fn solve_grid(&mut self) -> (f64, f64) {
+    /// after charge spread and halo sum. This function gives `(e_recip + e_self + e_bg, w_recip + 3 e_bg)`,
+    /// because `e_bg` changes as `1 / V`. The FFTs operate on 4 lines at a time in `V4` lanes.
+    /// `tensor` gets the virial along each axis (see `reciprocal_tensor`).
+    fn solve_grid(&mut self, tensor: Option<&mut [f64; 3]>) -> (f64, f64) {
         let (kx, ky, kz) = (self.kx, self.ky, self.kz);
         let m = kz / 2;
         let kh = self.kh;
@@ -1654,6 +1655,10 @@ impl PmeGridF64 {
             for iz0 in (0..kh).step_by(4) {
                 Self::lines_v4(&self.plan_x, kx, &mut fre, &mut fim, iy * kh, plane, iz0, (kh - iz0).min(4), -1.0, &mut v);
             }
+        }
+
+        if let Some(w) = tensor {
+            *w = self.reciprocal_tensor(&fre, &fim);
         }
 
         // Step 5: Multiply by the k-space kernel and accumulate reciprocal energy and virial.
@@ -1725,7 +1730,43 @@ impl PmeGridF64 {
         self.freq_re = fre;
         self.freq_im = fim;
         self.lines = v;
-        (e_recip + self.e_self + self.e_bg, w_recip + self.e_bg)
+        (e_recip + self.e_self + self.e_bg, w_recip + 3.0 * self.e_bg)
+    }
+
+    /// The virial `-dE / d ln L_a` of the reciprocal energy along each axis `a`, from the charges in k-space:
+    /// `sum_k G(k) |S(k)|^2 (1 - 2 k_a^2 / k^2 - k_a^2 / (2 alpha^2)) + e_bg`. The sum of the three values is the scalar virial.
+    fn reciprocal_tensor(&self, fre: &[f64], fim: &[f64]) -> [f64; 3] {
+        let l = self.box_len;
+        let square = |i: usize, n: usize, len: f64| {
+            let m = if i <= n / 2 { i as f64 } else { n as f64 - i as f64 };
+            let k = 2.0 * PI * m / len;
+            k * k
+        };
+        let inv_2a2 = 1.0 / (2.0 * self.pme.alpha * self.pme.alpha);
+        let mut w = [self.e_bg; 3];
+        for ix in 0..self.kx {
+            let x2 = square(ix, self.kx, l.x);
+            for iy in 0..self.ky {
+                let y2 = square(iy, self.ky, l.y);
+                let row = (ix * self.ky + iy) * self.kh;
+                for iz in 0..self.kh {
+                    let z2 = square(iz, self.kz, l.z);
+                    let k2 = x2 + y2 + z2;
+                    if k2 == 0.0 {
+                        continue;
+                    }
+                    let (re, im) = (fre[row + iz], fim[row + iz]);
+                    // The grid has only one half of the wave vectors along `Z`.
+                    let mult = if iz == 0 || iz == self.kz / 2 { 0.5 } else { 1.0 };
+                    let term = mult * self.g_table[row + iz] * (re * re + im * im);
+                    let c = 2.0 / k2 + inv_2a2;
+                    w[0] += term * (1.0 - x2 * c);
+                    w[1] += term * (1.0 - y2 * c);
+                    w[2] += term * (1.0 - z2 * c);
+                }
+            }
+        }
+        w
     }
 
     /// This method calculates k-space PME forces (added into `forces`), energy, and virial for `Vec3` arrays.
@@ -1734,6 +1775,23 @@ impl PmeGridF64 {
         positions: &[Vec3],
         charges: &[f64],
         forces: &mut [Vec3],
+    ) -> (f64, f64) {
+        self.compute_vec3_with(positions, charges, forces, None)
+    }
+
+    /// `compute_vec3`, and the virial along each axis.
+    pub fn compute_vec3_tensor(&mut self, positions: &[Vec3], charges: &[f64], forces: &mut [Vec3]) -> [f64; 3] {
+        let mut w = [0.0; 3];
+        let _ = self.compute_vec3_with(positions, charges, forces, Some(&mut w));
+        w
+    }
+
+    fn compute_vec3_with(
+        &mut self,
+        positions: &[Vec3],
+        charges: &[f64],
+        forces: &mut [Vec3],
+        tensor: Option<&mut [f64; 3]>,
     ) -> (f64, f64) {
         let n = positions.len();
         let (kx, ky, kz) = (self.kx, self.ky, self.kz);
@@ -1800,7 +1858,7 @@ impl PmeGridF64 {
             }
         }
 
-        let (energy, virial) = self.solve_grid();
+        let (energy, virial) = self.solve_grid(tensor);
 
         // Gather forces from halo-padded potential grid
         for i in 0..n {
@@ -1916,7 +1974,7 @@ impl PmeGridF64 {
             }
         }
 
-        let (energy, virial) = self.solve_grid();
+        let (energy, virial) = self.solve_grid(None);
 
         let mut cursor = 0usize;
         for c in 0..nc {
@@ -2837,7 +2895,7 @@ impl PmeGridF32 {
         }
 
         if compute_energy {
-            (e_recip + self.e_self + self.e_bg, w_recip + self.e_bg)
+            (e_recip + self.e_self + self.e_bg, w_recip + 3.0 * self.e_bg)
         } else {
             (0.0, 0.0)
         }

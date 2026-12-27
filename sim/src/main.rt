@@ -163,8 +163,8 @@ fn usage() {
     eprintln!("  --tau-t TAU       Time constant of csvr (default: 0.5 / 0.1 ps)");
     eprintln!("  --tcouple-every N Steps between two scalings of the velocities by csvr (default: 10, as GROMACS nsttcouple)");
     eprintln!("  --reverse-velocities  Multiply all velocities of the start state by -1");
-    eprintln!("  --sample-every M  Steps between two samples of the analysis (LJ atoms; default: 0 = no analysis)");
-    eprintln!("  --pressure-tensor Pxx, Pyy and Pzz in each log row and in the samples (contour of Irving and Kirkwood)");
+    eprintln!("  --sample-every M  Steps between two samples of the analysis (default: 0 = no analysis; water: only --pressure-tensor)");
+    eprintln!("  --pressure-tensor Pxx, Pyy and Pzz in each log row and in the samples (contour of Irving and Kirkwood; bar for water)");
     eprintln!("  --analyze-slab    Density, T, pN and pT along Z, and the surface tension of a slab; --dz DZ: bin width (0.1)");
     eprintln!("  --cw-grid NX,NY   Spectrum of the surface waves of the slab on a lateral grid; --cw-window W (default: 3)");
     eprintln!("  --cw-slab         Waves on the surfaces of the slab where the smooth density is constant (Willard and Chandler");

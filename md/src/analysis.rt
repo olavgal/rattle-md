@@ -9,9 +9,13 @@
 use core::f64::consts::{PI, SQRT_2};
 
 use crate::params::SimParams;
-use crate::pme::erfc_f64;
+use crate::pme::{erfc_f64, ewald_real_pair, PmeGridF64, PmeParams};
 use crate::potential::lj_pair;
 use crate::system::System;
+use crate::topology::{
+    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_tensor, spread_virtual_site_force,
+    Topology,
+};
 use crate::vec3::{Vec3, ZERO};
 
 /// The largest number of blocks for the standard errors. If there are more samples, two blocks become one block.
@@ -672,6 +676,136 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threa
     (total, kin)
 }
 
+/// The pressure tensor of molecules with charges. All forces and the virial are in `f64`, from the positions of an engine. The
+/// force loops of the engines do not calculate the tensor, thus the other steps have the same speed.
+struct Molecules {
+    topo: Topology,
+    charges: Vec<f64>,
+    pme: Option<PmeParams>,
+    grid: Option<PmeGridF64>,
+}
+
+/// The pair loop of one thread. The result has the sums of `r_a F_a` and the forces.
+fn molecule_pairs(cells: &Cells, params: &SimParams, m: &Molecules, first: usize, step: usize, last: usize) -> ([f64; 3], Vec<Vec3>) {
+    let mut w = [0.0_f64; 3];
+    let mut f = vec![ZERO; cells.id.len()];
+    let mut c = first;
+    while c < last {
+        cells.pairs(c, c + 1, |a, b, d| {
+            let (i, j) = (cells.id[a], cells.id[b]);
+            if m.topo.is_excluded(i, j) {
+                return;
+            }
+            let (ti, tj) = (m.topo.atom_type_of[i] as usize, m.topo.atom_type_of[j] as usize);
+            let mut force = lj_pair_typed(d, ti, tj, &m.topo, params.cutoff_sq).force;
+            if let Some(pme) = &m.pme {
+                force += ewald_real_pair(d, m.charges[i] * m.charges[j], params, pme).force;
+            }
+            f[i] += force;
+            f[j] -= force;
+            add_virial(&mut w, d, force);
+        });
+        c += step;
+    }
+    (w, f)
+}
+
+/// Adds `d_a f_a` of each axis `a`.
+#[inline]
+fn add_virial(w: &mut [f64; 3], d: Vec3, f: Vec3) {
+    w[0] += d.x * f.x;
+    w[1] += d.y * f.y;
+    w[2] += d.z * f.z;
+}
+
+impl Molecules {
+    /// The kinetic sums `sum m v_a^2` and the virial along each axis: pairs, bonds, angles, PME and constraints.
+    fn sums(&mut self, pos: &[Vec3], vel: &[Vec3], params: &SimParams, n_threads: usize) -> ([f64; 3], [f64; 3]) {
+        let l = params.box_len;
+        let mut pos = pos.to_vec();
+        for v in &self.topo.vsites {
+            pos[v.m] = place_virtual_site(v.a, pos[v.m], pos[v.o], pos[v.h1], pos[v.h2], l);
+        }
+        let cells = Cells::new(&pos, l, params.cutoff);
+        let nt = n_threads.max(1).min(cells.len());
+        let mut w = [0.0_f64; 3];
+        let mut f = vec![ZERO; pos.len()];
+        let mut parts = Vec::new();
+        if nt == 1 {
+            parts.push(molecule_pairs(&cells, params, self, 0, 1, cells.len()));
+        } else {
+            let (cells, this) = (&cells, &*self);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for t in 0..nt {
+                    handles.push(scope.spawn(move || molecule_pairs(cells, params, this, t, nt, cells.len())));
+                }
+                for h in handles {
+                    parts.push(h.join().unwrap());
+                }
+            });
+        }
+        for (wp, fp) in &parts {
+            for d in 0..3 {
+                w[d] += wp[d];
+            }
+            for (a, b) in f.iter_mut().zip(fp) {
+                *a += *b;
+            }
+        }
+        for b in &self.topo.bonds {
+            let d = (pos[b.i] - pos[b.j]).min_image(l);
+            let force = eval_bond(d, b.r0, b.kb).force;
+            f[b.i] += force;
+            f[b.j] -= force;
+            add_virial(&mut w, d, force);
+        }
+        for a in &self.topo.angles {
+            let u = (pos[a.i] - pos[a.j]).min_image(l);
+            let v = (pos[a.k] - pos[a.j]).min_image(l);
+            let (fi, fj, fk, _) = eval_angle(u, v, a.theta0, a.ktheta);
+            f[a.i] += fi;
+            f[a.j] += fj;
+            f[a.k] += fk;
+            add_virial(&mut w, u, fi);
+            add_virial(&mut w, v, fk);
+        }
+        if let Some(pme) = &self.pme {
+            for &(i, j) in &self.topo.exclusions {
+                let d = (pos[i] - pos[j]).min_image(l);
+                let force = eval_pme_exclusion(d, self.charges[i] * self.charges[j], pme).force;
+                f[i] += force;
+                f[j] -= force;
+                add_virial(&mut w, d, force);
+            }
+        }
+        if let Some(grid) = &mut self.grid {
+            let rec = grid.compute_vec3_tensor(&pos, &self.charges, &mut f);
+            for d in 0..3 {
+                w[d] += rec[d];
+            }
+        }
+        for v in &self.topo.vsites {
+            let (f_o, f_h) = spread_virtual_site_force(v.a, f[v.m]);
+            f[v.o] += f_o;
+            f[v.h1] += f_h;
+            f[v.h2] += f_h;
+        }
+        for t in &self.topo.settles {
+            let of = |x: &[Vec3]| [x[t.o], x[t.h1], x[t.h2]];
+            let c = rigid_water_constraint_tensor(&self.topo.settle_params[t.param_idx], of(&pos), of(vel), of(&f), l);
+            for d in 0..3 {
+                w[d] += c[d];
+            }
+        }
+        let mut kin = [0.0_f64; 3];
+        for (m, v) in self.topo.masses.iter().zip(vel) {
+            add_virial(&mut kin, *v * *m, *v);
+        }
+        (kin, w)
+    }
+}
+
 /// The volume of the shell `k`.
 fn shell_volume(k: usize, dr: f64) -> f64 {
     let (a, b) = (k as f64 * dr, (k + 1) as f64 * dr);
@@ -1107,6 +1241,9 @@ pub struct Analysis {
     params: SimParams,
     n_atoms: usize,
     threads: usize,
+    molecules: Option<Molecules>,
+    // The unit of the pressure: `1.0` for Lennard-Jones atoms, and `bar` for molecules.
+    scale: f64,
     n_slab: usize,
     n_shell: usize,
     tensor: Blocks,
@@ -1125,12 +1262,23 @@ pub struct Analysis {
 impl Analysis {
     pub fn new(cfg: &AnalysisConfig, sys: &System, threads: usize) -> Result<Analysis, String> {
         cfg.check()?;
-        if sys.topology().is_some() || sys.charges().iter().any(|q| *q != 0.0) {
-            return Err("the analysis options are only for Lennard-Jones atoms without charges".to_string());
-        }
+        let profiles = cfg.slab || cfg.sphere.is_some() || cfg.order.is_some();
+        let molecules = match sys.topology() {
+            Some(_) if profiles => {
+                return Err("for molecules, only --pressure-tensor is possible. The other analysis options are for Lennard-Jones atoms".to_string());
+            }
+            Some(t) => {
+                let grid = sys.pme_params().map(|p| PmeGridF64::new(sys.params().box_len, *p, sys.charges()));
+                Some(Molecules { topo: t.clone(), charges: sys.charges().to_vec(), pme: sys.pme_params().copied(), grid })
+            }
+            None if sys.charges().iter().any(|q| *q != 0.0) => {
+                return Err("the analysis options are not for Lennard-Jones atoms with charges".to_string());
+            }
+            None => None,
+        };
         let params = *sys.params();
         let l = params.box_len;
-        if cfg.r_bond > 0.5 * l.smallest() || cfg.r_void > 0.5 * l.smallest() {
+        if molecules.is_none() && (cfg.r_bond > 0.5 * l.smallest() || cfg.r_void > 0.5 * l.smallest()) {
             return Err("--r-bond and --r-void must be less than half the box".to_string());
         }
         let n_slab = if cfg.slab { ((l.z / cfg.dz).round() as usize).clamp(4, 100_000) } else { 0 };
@@ -1154,6 +1302,8 @@ impl Analysis {
             params,
             n_atoms: sys.len(),
             threads,
+            molecules,
+            scale: sys.pressure_scale(),
             n_slab,
             n_shell,
             tensor: Blocks::new(6),
@@ -1166,11 +1316,20 @@ impl Analysis {
         })
     }
 
-    /// The diagonal of the pressure tensor: `(sum m v_a^2 + sum r_a F_a) / V`.
-    pub fn pressure_tensor(&self, pos: &[Vec3], vel: &[Vec3]) -> [f64; 3] {
+    /// The diagonal of the pressure tensor: `(sum m v_a^2 + sum r_a F_a) / V`. For molecules, the unit is `bar`.
+    pub fn pressure_tensor(&mut self, pos: &[Vec3], vel: &[Vec3]) -> [f64; 3] {
+        let (kin, virial) = self.tensor_sums(pos, vel);
+        let w = self.scale / self.params.volume();
+        [0, 1, 2].map(|d| (kin[d] + virial[d]) * w)
+    }
+
+    /// The kinetic sums and the virial along each axis.
+    fn tensor_sums(&mut self, pos: &[Vec3], vel: &[Vec3]) -> ([f64; 3], [f64; 3]) {
+        if let Some(m) = &mut self.molecules {
+            return m.sums(pos, vel, &self.params, self.threads);
+        }
         let (s, kin) = self.sums(pos, vel, 0, 0, ZERO, ZERO, 0.0);
-        let w = 1.0 / self.params.volume();
-        [0, 1, 2].map(|d| (kin[d] + s.virial[d]) * w)
+        (kin, s.virial)
     }
 
     fn sums(&self, pos: &[Vec3], vel: &[Vec3], n_slab: usize, n_shell: usize, center: Vec3, velocity: Vec3, shift_z: f64) -> (Sums, [f64; 3]) {
@@ -1181,6 +1340,11 @@ impl Analysis {
 
     /// Adds one sample. The result is `true` if the simulation must stop, because `lambda` is out of its limits.
     pub fn sample(&mut self, step: usize, pos: &[Vec3], vel: &[Vec3]) -> bool {
+        if self.molecules.is_some() {
+            let (kin, w) = self.tensor_sums(pos, vel);
+            self.tensor.add(&[kin[0], kin[1], kin[2], w[0], w[1], w[2]]);
+            return false;
+        }
         let l = self.params.box_len;
         let cfg = &self.cfg;
         let needs_cluster = cfg.order == Some(OrderParam::Stillinger) || cfg.sphere_center() == Center::Cluster;
@@ -1404,8 +1568,9 @@ impl Analysis {
     }
 
     /// `P_xx`, `P_yy`, `P_zz`, their mean, and the tension of two flat surfaces: `Lz / 2 (P_zz - (P_xx + P_yy) / 2)`.
+    /// For molecules, the unit of the tension is `bar nm` (`0.1 mN/m`).
     pub fn tensor_result(&self) -> Vec<(f64, f64)> {
-        let (vol, lz) = (self.params.volume(), self.params.box_len.z);
+        let (vol, lz) = (self.params.volume() / self.scale, self.params.box_len.z);
         self.tensor.derived(|m| {
             let p = [0, 1, 2].map(|d| (m[d] + m[d + 3]) / vol);
             vec![p[0], p[1], p[2], (p[0] + p[1] + p[2]) / 3.0, 0.5 * lz * (p[2] - 0.5 * (p[0] + p[1]))]
@@ -1748,8 +1913,8 @@ impl Recorder {
     }
 
     /// `P_xx`, `P_yy` and `P_zz` for a log row, with `--pressure-tensor`.
-    pub fn log_tensor(&self, pos: &[Vec3], vel: &[Vec3]) -> Option<[f64; 3]> {
-        match &self.analysis {
+    pub fn log_tensor(&mut self, pos: &[Vec3], vel: &[Vec3]) -> Option<[f64; 3]> {
+        match &mut self.analysis {
             Some(a) if self.cfg.tensor => Some(a.pressure_tensor(pos, vel)),
             _ => None,
         }
@@ -1781,6 +1946,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::WaterModel;
 
     /// The Lennard-Jones/spline system after some steps: 864 atoms, in a box that is `f` times larger.
     #[partial]
@@ -1824,7 +1990,7 @@ mod tests {
             let (_, vir) = sys.compute_forces();
             let want = (2.0 * sys.kinetic_energy() + vir) / (3.0 * sys.params().volume());
             for threads in [1, 3] {
-                let a = Analysis::new(&config(false, None), &sys, threads).ok().unwrap();
+                let mut a = Analysis::new(&config(false, None), &sys, threads).ok().unwrap();
                 let p = a.pressure_tensor(sys.positions(), sys.velocities());
                 assert!(near((p[0] + p[1] + p[2]) / 3.0, want, 1.0e-12), "{p:?} {want}");
             }
@@ -1854,6 +2020,90 @@ mod tests {
             let slope = (8.0 * (at(h) - at(-h)) - (at(2.0 * h) - at(-2.0 * h))) / (12.0 * h);
             let rel = (slope + s.virial[d]).abs() / s.virial[d].abs();
             assert!(rel < 1.0e-10, "axis {d}: {rel:e}, {} {slope}", s.virial[d]);
+        }
+    }
+
+    /// Water after some steps, in a box that is 3 times larger along `Z`.
+    #[partial]
+    fn water_slab(model: WaterModel) -> System {
+        let mut sys = System::water_box(model, 6, 0.997, 300.0, 0.002, 0.75, 42).ok().unwrap();
+        for _ in 0..50 {
+            let _ = sys.step_velocity_verlet();
+            sys.apply_berendsen_thermostat(300.0, 0.02);
+        }
+        let l = sys.params().box_len;
+        let sites = model.spec().sites();
+        sys.enlarge_box(Vec3::new(l.x, l.y, 3.0 * l.z), sites, sys.len() / sites).ok().unwrap();
+        sys
+    }
+
+    /// A state with the PME parameters of the tests. The Coulomb energy has a step of `erfc(alpha r_c)` at `r_c`. The
+    /// test divides this step by the small length `h`. Thus `alpha` is large. The derivative is correct for each grid.
+    #[partial]
+    fn with_pme(model: WaterModel, pos: Vec<Vec3>, vel: Vec<Vec3>, params: SimParams, coulomb: f64) -> System {
+        let n = pos.len();
+        assert!(vel.len() == n);
+        let mut t = System::from_state_without_forces(pos, vel, params);
+        let (topo, q) = model.build_topology(n / model.spec().sites(), params.cutoff);
+        assert!(q.len() == t.len());
+        t.install_topology_and_pme(topo, q, PmeParams::new(7.5, [32, 32, 96], coulomb));
+        t
+    }
+
+    /// The trace of the tensor of water is the scalar pressure of the engine, for rigid, flexible and 4-site models.
+    #[test]
+    #[partial]
+    fn water_tensor_agrees_with_the_scalar_pressure() {
+        for model in [WaterModel::Spce, WaterModel::Tip4p2005, WaterModel::Spcfw] {
+            let mut sys = water_slab(model);
+            let m = sys.step_velocity_verlet();
+            // The pressure is the small difference of two large quantities. The error is relative to the kinetic pressure.
+            let kin = 2.0 * m.kinetic_energy / (3.0 * sys.params().volume()) * sys.pressure_scale();
+            for threads in [1, 3] {
+                let mut a = Analysis::new(&config(false, None), &sys, threads).ok().unwrap();
+                let p = a.pressure_tensor(sys.positions(), sys.velocities());
+                let error = ((p[0] + p[1] + p[2]) / 3.0 - m.pressure).abs() / kin;
+                assert!(error < 1.0e-13, "{}: {error:e}, {p:?} {}", model.spec().name, m.pressure);
+            }
+        }
+    }
+
+    /// Without velocities, the virial of rigid water along each axis is `-dU / d ln L` of that axis. The box and the centers of
+    /// mass move, but the molecules keep their shape and direction.
+    #[test]
+    #[partial]
+    fn water_tensor_agrees_with_finite_differences() {
+        for model in [WaterModel::Spce, WaterModel::Tip4p2005] {
+            let base = water_slab(model);
+            let (par, sites) = (*base.params(), model.spec().sites());
+            let l = par.box_len;
+            let sp = base.topology().unwrap().settle_params[0];
+            let coulomb = base.pme_params().unwrap().coulomb_const;
+            let state = |e: Vec3| {
+                let g = Vec3::new(e.x.exp(), e.y.exp(), e.z.exp());
+                let mut pos = base.positions().to_vec();
+                for m in pos.chunks_mut(sites) {
+                    let o = m[0];
+                    let com = o + ((m[1] - o).min_image(l) + (m[2] - o).min_image(l)) * (sp.m_h / (sp.m_o + 2.0 * sp.m_h));
+                    let shift = Vec3::new(com.x * (g.x - 1.0), com.y * (g.y - 1.0), com.z * (g.z - 1.0));
+                    for r in m.iter_mut() {
+                        *r = o + (*r - o).min_image(l) + shift;
+                    }
+                }
+                let params = SimParams::new(par.dt, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), par.cutoff, par.sigma, par.epsilon, par.mass).ok().unwrap();
+                let vel = vec![ZERO; pos.len()];
+                with_pme(model, pos, vel, params, coulomb)
+            };
+            let center = state(ZERO);
+            let mut a = Analysis::new(&config(false, None), &center, 2).ok().unwrap();
+            let (_, w) = a.tensor_sums(center.positions(), center.velocities());
+            for d in 0..3 {
+                let at = |h: f64| state(Vec3::new(if d == 0 { h } else { 0.0 }, if d == 1 { h } else { 0.0 }, if d == 2 { h } else { 0.0 })).compute_forces().0;
+                let h = 1.0e-5;
+                let slope = (8.0 * (at(h) - at(-h)) - (at(2.0 * h) - at(-2.0 * h))) / (12.0 * h);
+                let rel = (slope + w[d]).abs() / w[d].abs();
+                assert!(rel < 5.0e-6, "{} axis {d}: {rel:e}, {} {slope}", model.spec().name, w[d]);
+            }
         }
     }
 
