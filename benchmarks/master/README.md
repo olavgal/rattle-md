@@ -1509,7 +1509,7 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 
 **Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in reverse order.
 
-### Diagonal pressure tensor and slab surface tension (IKE)
+### Diagonal pressure tensor of water
 
 `--pressure-tensor` gives `P_xx`, `P_yy` and `P_zz` of water in `bar` on the log rows and on the sample steps, for all engines. The calculation is one pass in `f64` on the host from the positions and velocities of the engine. The force loops and the shaders have no change. The virial has three parts:
 
@@ -1542,7 +1542,7 @@ One configuration of a slab with 1000 SPC/E molecules (3.107 × 3.107 × 9.322 n
 
 </div>
 
-- **The axes of one configuration do not agree with GROMACS, but their time means do.** The virial of the rigid molecules does not include `D = d/dt sum m_a s_a (ds_a/dt)`, where `s_a` is the position of an atom from the center of mass. `D` is zero for the sum of the three axes, and its time mean is zero for each axis. In this configuration it is +27, −34 and +7 bar. The third row of the table includes it, from the accurate constraint forces.
+- **This is the molecular pressure tensor, and GROMACS gives the atomic one.** For rigid molecules, the tensor contains only the velocities of the centers of mass and the total force on each molecule. This is an accurate definition, not an approximation. The atomic tensor also has the term `D = d/dt sum m_a s_a (ds_a/dt)`, where `s_a` is the position of an atom from the center of mass. `D` comes from the rotation of the molecules. It is zero for the sum of the three axes, and its time mean is zero for each axis. Thus the two tensors have the same time means and the same surface tension, but different values for one configuration. In this configuration it is +27, −34 and +7 bar. The third row of the table includes it, from the accurate constraint forces.
 - GROMACS calculates the constraint virial from the movement in one step. The values in the table are from steps of 1 and 0.5 fs, with an error proportional to the square of the step.
 - **Not measured**: `md_gpu`, and the surface tension of slabs in long simulations against GROMACS.
 
