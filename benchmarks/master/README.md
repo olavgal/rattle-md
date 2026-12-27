@@ -1369,7 +1369,7 @@ u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r
 | Jump at $r_c$ | F: 0.039 ε/σ; slope of F: 0.108 ε/σ² | slope of F: 9.73 ε/σ² |
 | At $r_s$ | – | u, F and the slope of F continuous (inflection point of LJ) |
 | Neighbours within $r_c$ ($\rho^{\ast}$ = 0.7) | 45.8 | 15.4 |
-| $g(r_c)$; ratio of the crossings of $r_c$ per unit time, $r_c^2\,g(r_c)$ | 0.960; 2.42 | 0.823; 1 |
+| $g(r_c)$; ratio of the crossings of $r_c$ per unit time, $r_c^2\thinspace g(r_c)$ | 0.960; 2.42 | 0.823; 1 |
 | D of the total energy, LAMMPS double, 5 × 998 τ (ε²/τ) | 4.83e-3 ± 0.21e-3 | 0.667e-3 ± 0.068e-3 |
 | Slope per atom, LAMMPS double (ε/τ) | +6.1e-7 ± 4.7e-7 | +1.2e-7 ± 0.8e-7 |
 | ⟨T\*⟩, NVE from state s1, LAMMPS double | 2.00077 ± 0.00035 | 1.98973 ± 0.00025 |
