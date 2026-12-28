@@ -45,7 +45,7 @@ pub enum Center {
 
 /// The velocity of the center for `--center-velocity`. The profiles move with the center. Thus the kinetic pressure at a
 /// position is `m v_a (v_a - V_a)`, with the velocity `V` of the center. Without `V`, the pressure in a droplet with the mass
-/// `M` is `rho T m / M` too high, and `p_N` does not agree with `p_T`.
+/// `M` is `rho T m / M` too high, and `P_N` does not agree with `P_T`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CenterVelocity {
     /// The mean velocity of the atoms in the cluster. For the other centers, `V` is zero.
@@ -494,11 +494,11 @@ fn split_planar<F: FnMut(usize, f64)>(z: f64, dz: f64, w: f64, n: usize, mut f: 
 }
 
 /// Divides the contour from `a` to `a + d` between `n` spherical shells with the width `dr` (`Ikeshoji, Hafskjold and
-/// Furuholt 2003`). `fr` is the pair force along the contour. The result `f(shell, p_N V, p_T V)` has the pressure
-/// `p_N` along the radius and the pressure `p_T` across it, multiplied by the volume `V` of the shell.
+/// Furuholt 2003`). `fr` is the pair force along the contour. The result `f(shell, P_N V, P_T V)` has the pressure
+/// `P_N` along the radius and the pressure `P_T` across it, multiplied by the volume `V` of the shell.
 ///
 /// `l` is the position on the line from the point nearest to the center, and `p` is the distance of this point. Then
-/// `r^2 = l^2 + p^2`. `p_N V` is the integral of `fr l^2 / r^2 dl`, and `p_T V` is that of `fr p^2 / (2 r^2) dl`.
+/// `r^2 = l^2 + p^2`. `P_N V` is the integral of `fr l^2 / r^2 dl`, and `P_T V` is that of `fr p^2 / (2 r^2) dl`.
 #[inline]
 fn split_shells<F: FnMut(usize, f64, f64)>(a: Vec3, d: Vec3, fr: f64, dr: f64, n: usize, mut f: F) {
     let len = d.norm();
@@ -532,7 +532,7 @@ struct Sums {
     virial: [f64; 3],
     // For each bin along `Z`: number of atoms, `m (vx^2 + vy^2)`, `m vz^2`, and the sums of the pairs along `X Y` and `Z`.
     slab: Vec<[f64; 5]>,
-    // For each shell: number of atoms, `m v_t^2`, `m v_r^2`, and the sums of the pairs: `2 p_T` and `p_N`.
+    // For each shell: number of atoms, `m v_t^2`, `m v_r^2`, and the sums of the pairs: `2 P_T` and `P_N`.
     shells: Vec<[f64; 5]>,
 }
 
@@ -1554,7 +1554,7 @@ impl Analysis {
         &self.trace
     }
 
-    /// For each bin along `Z`: `z`, density, temperature, `p_N` and `p_T`. The slab is at `Lz / 2`.
+    /// For each bin along `Z`: `z`, density, temperature, `P_N` and `P_T`. The slab is at `Lz / 2`.
     pub fn slab_profile(&self) -> Vec<[(f64, f64); 5]> {
         let l = self.params.box_len;
         let width = l.z / self.n_slab.max(1) as f64;
@@ -1577,7 +1577,7 @@ impl Analysis {
         })
     }
 
-    /// For each shell: `r`, density, temperature, `p_N` and `p_T`.
+    /// For each shell: `r`, density, temperature, `P_N` and `P_T`.
     pub fn sphere_profile(&self) -> Vec<[(f64, f64); 5]> {
         let (n, dr) = (self.n_shell, self.cfg.dr);
         let v = self.shells.derived(|m| {
@@ -1608,7 +1608,7 @@ impl Analysis {
                 i_2 += diff / (4.0 * PI);
             }
             let (r_s, g_s) = ((i_2 / i_m1).cbrt(), (i_2 * i_m1 * i_m1).cbrt());
-            // `dp_N/dr = 2 (p_T - p_N) / r` gives `I_-1 = (p_N(center) - p_N(outer)) / 2`. This has a much smaller error,
+            // `dP_N/dr = 2 (P_T - P_N) / r` gives `I_-1 = (P_N(center) - P_N(outer)) / 2`. This has a much smaller error,
             // because the small shells near the center have only a small number of pairs.
             let p_n = |lo: usize, hi: usize| {
                 let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
@@ -1630,8 +1630,8 @@ impl Analysis {
         })
     }
 
-    /// The momentum balance at the edge between two shells: `p_N` minus `2 / r^2` times the integral of `r p_T`. The errors are
-    /// from the blocks of this difference. Thus they include the correlation of `p_N` and `p_T`.
+    /// The momentum balance at the edge between two shells: `P_N` minus `2 / r^2` times the integral of `r P_T`. The errors are
+    /// from the blocks of this difference. Thus they include the correlation of `P_N` and `P_T`.
     pub fn balance_result(&self) -> Vec<(f64, f64)> {
         let (n, dr) = (self.n_shell, self.cfg.dr);
         self.shells.derived(|m| {
@@ -2208,7 +2208,7 @@ mod tests {
                 }
             }
             let p = a.tensor_result()[3].0;
-            // `delta_p` must agree with the profile of `p_N`: the center minus the outer shells.
+            // `delta_p` must agree with the profile of `P_N`: the center minus the outer shells.
             let (res, shells) = (a.sphere_result(), a.sphere_profile());
             let (r_e, r_max) = (res[0].0, shells.len() as f64 * 0.8);
             let mean = |lo: usize, hi: usize| {

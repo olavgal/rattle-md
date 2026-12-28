@@ -1477,11 +1477,11 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 - `f32` engines: 1.4e-5 of `W` (`cluster-f32`) and 2.6e-5 (`md_gpu`). The limit of 1e-5 was thus not possible in this test. This is the error of the `f32` energy (less than 1e-7 of `U`), because `W` is small near zero pressure. The tensor does not use the `f32` forces.
 - The mean of `P_xx`, `P_yy` and `P_zz` is lower than the scalar pressure by exactly ρT/N. The scalar pressure uses `T` with 3N − 3 degrees of freedom, and the tensor uses the sum of `m v²`.
 
-**Liquid without a surface** (T\* = 2.0, ρ\* = 0.7, 4000 atoms, 1000 τ, 17 shells with a width of 0.5): `p_N` and `p_T` must be equal to the pressure of the box in all shells.
+**Liquid without a surface** (T\* = 2.0, ρ\* = 0.7, 4000 atoms, 1000 τ, 17 shells with a width of 0.5): `P_N` and `P_T` must be equal to the pressure of the box in all shells.
 
 <div align="center">
 
-| Engine | P\* of the box | Mean of `p_N` | Mean of `p_T` | χ²/n of `p_N` | χ²/n of `p_T` |
+| Engine | P\* of the box | Mean of `P_N` | Mean of `P_T` | χ²/n of `P_N` | χ²/n of `P_T` |
 |---|---:|---:|---:|---:|---:|
 | cluster-f32 | 4.0273 ± 0.0023 | 4.0216 | 4.0283 | 0.98 | 1.30 |
 | cluster-f32, mixed | 4.0243 ± 0.0025 | 4.0239 | 4.0265 | 0.95 | 0.90 |
@@ -1504,7 +1504,7 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 
 </div>
 
-- The difference is 0.9 standard errors. The mean of `p_N(z)` is equal to `P_zz`, and the integral of `p_T(z)` agrees with `P_xx` and `P_yy` (less than 1e-9).
+- The difference is 0.9 standard errors. The mean of `P_N(z)` is equal to `P_zz`, and the integral of `P_T(z)` agrees with `P_xx` and `P_yy` (less than 1e-9).
 - For larger `q`, the waves give a lower tension (0.22 at q = 0.78). Thus use only the smallest `q`.
 
 **Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in reverse order.
