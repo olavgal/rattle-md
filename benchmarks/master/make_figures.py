@@ -51,7 +51,12 @@ plt.rcParams.update({
 })
 PER_PS = r"kJ mol$^{-1}$ ps$^{-1}$"
 PER_NS = r"kJ mol$^{-1}$ ns$^{-1}$"
-US = "Time per step (µs)"
+# The labels of the axes have the form `Name, symbol (unit)`.
+US = r"Time per step, $t_{\mathrm{step}}$ (µs)"
+ATOMS = "Number of atoms, $N$ (–)"
+MEMORY = "Peak resident memory, $M$ (MB)"
+DRIFT = rf"Energy drift, $\mathrm{{d}}E/\mathrm{{d}}t$ ({PER_NS})"
+DRIFT_ATOM = rf"Energy drift per atom, $(\mathrm{{d}}E/\mathrm{{d}}t)/N$ (10$^{{-6}}$ {PER_PS})"
 SYSTEMS = (("LJ", "LJ, 4000 atoms"), ("SPC/E", "SPC/E, 1000 molecules"), ("SPC/Fw", "SPC/Fw, 1000 molecules"))
 
 
@@ -229,7 +234,7 @@ for yi, (bench, _) in zip(y, SYSTEMS):
         left += w
 ax.set_yticks(y, [f"{b} ({PR['total_us'][b]:.0f} µs)" for b, _ in SYSTEMS])
 ax.set_xlim(0, 100)
-ax.set_xlabel("Part of the step time (%)")
+ax.set_xlabel(r"Part of the step time, $t/t_{\mathrm{step}}$ (%)")
 rows_axis(ax)
 fig.legend(handles=[Patch(color=c, label=p[0].upper() + p[1:]) for c, p in zip(PCOL, PR["parts"])], loc="outside lower center",
            ncols=3, handlelength=1.0)
@@ -246,7 +251,7 @@ y = list(range(len(items)))[::-1]
 dots(ax, y, [v * 1e6 for _, v, _ in items], [e * 1e6 for _, _, e in items], [C[key_of(l)] for l, _, _ in items])
 ax.set_yticks(y, [l for l, _, _ in items])
 ax.set_xlim(-60, 210)
-ax.set_xlabel(rf"Energy drift per atom (10$^{{-6}}$ {PER_PS})")
+ax.set_xlabel(DRIFT_ATOM)
 save(fig, "drift_spce", "SPC/E energy drift in short NVE runs, all engines")
 
 # ---- SPC/E long runs: every engine and the rattle variants -------------------------------------------------------------
@@ -263,7 +268,7 @@ for ax, letter, lim, name in zip(axes, "ab", ((-50, 85), (-1.6, 4.8)), ("All eng
     ax.set_xlim(*lim)
     ax.set_ylim(-0.7, len(L) - 0.3)
     title(ax, letter, name)
-fig.supxlabel(rf"Energy drift per atom (10$^{{-6}}$ {PER_PS})", fontsize=7.5)
+fig.supxlabel(DRIFT_ATOM, fontsize=7.5)
 axes[0].set_yticks(y, [f"{tidy(r[0])}, {tidy(r[2])}" for r in L])
 save(fig, "drift_long_spce", "SPC/E energy drift in long NVE runs, before and after the patches")
 
@@ -292,10 +297,10 @@ for ax, letter, (name, series) in zip(axes, "ab", PANELS):
     ax.set_xticks(dts, [f"{d:g}" for d in dts])
     ax.set_xlim(0.3, 3.2)
     ax.yaxis.set_major_locator(MultipleLocator(2))
-    ax.set_xlabel("Time step (fs)")
+    ax.set_xlabel(r"Time step, $\delta t$ (fs)")
     ax.legend(loc="upper right", fontsize=6.5)
     title(ax, letter, name)
-axes[0].set_ylabel(f"Drift of the total energy ({PER_NS})")
+axes[0].set_ylabel(DRIFT)
 save(fig, "drift_vs_dt", "SPC/E energy drift against the time step")
 
 # ---- SPC/E at 2 fs: where the drift of the CPU f32 engine comes from -------------------------------------------------
@@ -308,7 +313,7 @@ y = list(range(len(rows)))[::-1]
 dots(ax1, y, [r[3] for r in rows], [r[4] for r in rows], [C[r[1]] for r in rows])
 ax1.set_yticks(y, [f"{tidy(r[0])}, {tidy(r[2])}" for r in rows])
 ax1.set_xlim(*BI["variants_xlim"])
-ax1.set_xlabel(f"Drift of the total energy ({PER_NS})")
+ax1.set_xlabel(DRIFT)
 title(ax1, "a", f"rattle at 2 fs: commit {COMMIT}, patches and tests")
 pts = BI["settle_box_k"]
 ks = [p[0] for p in pts]
@@ -327,8 +332,8 @@ ax2.text(0.98, 0.94, minus(f"weighted fit: {fit['slope_per_k']:.2f}") + rf" $\pm
 ax2.axhline(0, color=INK2, lw=0.6, zorder=1)
 ax2.set_xticks([-19, -10, 0, 10, 21])
 ax2.set_xlim(-22, 24)
-ax2.set_xlabel(r"Mismatch factor $k$ (SETTLE uses the box length $L_{32} + k\,(L_{64} - L_{32})$)")
-ax2.set_ylabel(f"Drift ({PER_NS})")
+ax2.set_xlabel(r"Mismatch factor, $k$ (–). SETTLE uses the box length $L_{32} + k\,(L_{64} - L_{32})$.")
+ax2.set_ylabel(DRIFT.replace("Energy drift, ", "Energy drift,\n"))
 title(ax2, "b", "Drift against the box-length mismatch in SETTLE (time-step patch applied)")
 save(fig, "drift_bisection_2fs", "SPC/E at 2 fs: the two causes of the drift of the CPU f32 engine")
 
@@ -345,7 +350,7 @@ ax.axhline(y[len(cut)], color=GRID, lw=0.6)
 ax.text(0.995, ycut[0], "LJ/cut (2.5 σ, shifted)", transform=ax.get_yaxis_transform(), ha="right", va="center", fontsize=6.5, color=INK2)
 ax.text(0.995, yspl[0], "LJ/spline (LAMMPS lj/cubic)", transform=ax.get_yaxis_transform(), ha="right", va="center", fontsize=6.5, color=INK2)
 ax.set_xlim(0, 9.5)
-ax.set_xlabel(r"Random-walk coefficient $D$ of the total energy (10$^{-3}$ ε$^{2}$ τ$^{-1}$)")
+ax.set_xlabel(r"Random-walk coefficient of the total energy, $D$ (10$^{-3}$ ε$^{2}$ τ$^{-1}$)")
 save(fig, "drift_lj_random_walk", "Random walk of the total energy, Lennard-Jones")
 
 # ---- LJ force agreement ------------------------------------------------------------------------------------------------------
@@ -366,7 +371,7 @@ ax.set_yticks(y, [lab for lab, _ in F])
 ax.grid(axis="x", which="major", color=GRID, lw=0.5)
 ax.set_axisbelow(True)
 rows_axis(ax)
-ax.set_xlabel("Relative rms difference of the forces to LAMMPS (double precision)")
+ax.set_xlabel(r"Relative rms difference of the forces to LAMMPS (double precision), $\Delta F/F$ (–)")
 save(fig, "forces_lj", "Lennard-Jones forces against LAMMPS double precision")
 
 # ---- peak memory ------------------------------------------------------------------------------------------------------------
@@ -376,7 +381,7 @@ y = list(range(len(M)))[::-1]
 for ax, letter, idx, name in zip(axes, "ab", (1, 2), ("LJ, 4000 atoms", "SPC/E, 1000 molecules")):
     bars(ax, y, [r[idx] for r in M], [C[key_of(r[0])] for r in M])
     title(ax, letter, name)
-    ax.set_xlabel("Peak resident memory (MB)")
+    ax.set_xlabel(MEMORY)
 axes[0].set_yticks(y, [r[0] for r in M])
 save(fig, "memory", "Peak memory of the process, Core Ultra 7 258V")
 
@@ -410,8 +415,8 @@ for ax, letter, bench, name in zip(axes, "ab", ("LJ", "SPC/E"), ("Lennard-Jones"
     ax.set_ylim(8, 800)
     ax.grid(color=GRID, lw=0.5)
     ax.set_axisbelow(True)
-    ax.set_xlabel("Number of atoms")
-    ax.set_ylabel("Peak resident memory (MB)")
+    ax.set_xlabel(ATOMS)
+    ax.set_ylabel(MEMORY)
     title(ax, letter, name)
 save(fig, "memory_scaling", "Peak memory against system size")
 
@@ -444,11 +449,11 @@ for col, (sysk, name) in enumerate((("spce", "SPC/E (rigid, SETTLE)"), ("spcfw",
     axes[0, col].set_yticks([0.1, 0.3, 1, 3, 10], ["0.1", "0.3", "1", "3", "10"])
     axes[0, col].minorticks_off()
     axes[1, col].axhline(0, color=INK2, lw=0.6, zorder=1)
-    axes[1, col].set_xlabel("Force evaluations per ps")
+    axes[1, col].set_xlabel(r"Force evaluations per time, $n_F$ (ps$^{-1}$)")
     title(axes[0, col], "ab"[col], f"{name}: fluctuation of the total energy")
     title(axes[1, col], "cd"[col], f"{name}: time-step bias of the potential energy")
-axes[0, 0].set_ylabel(r"Fluctuation (kJ mol$^{-1}$)")
-axes[1, 0].set_ylabel(r"Bias of $U$ (J mol$^{-1}$ per molecule)")
+axes[0, 0].set_ylabel(r"Energy fluctuation, $\sigma_E$ (kJ mol$^{-1}$)")
+axes[1, 0].set_ylabel(r"Bias per molecule, $\Delta U/N_{\mathrm{mol}}$ (J mol$^{-1}$)")
 fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside upper center", ncols=2)
 save(fig, "integrators_water", "Integrators for water at equal cost")
 
@@ -476,12 +481,12 @@ if TS:
             x.axhline(0, color=INK2, lw=0.6, zorder=1)
             x.grid(color=GRID, lw=0.5)
             x.set_axisbelow(True)
-        a.set_xlabel("Time (ns)")
-        b.set_xlabel("Time (ps)")
+        a.set_xlabel("Time, $t$ (ns)")
+        b.set_xlabel("Time, $t$ (ps)")
         title(a, "ab"[col], f"{name}, {steps}: means of {blk:g} ps, all runs")
         title(b, "cd"[col], f"{name}, {steps}: first {zl:g} ps of one run, all outputs")
     for x in axes[:, 0]:
-        x.set_ylabel(r"$E(t) - E(0)$ (kJ mol$^{-1}$)")
+        x.set_ylabel(r"Energy change, $E(t) - E(0)$ (kJ mol$^{-1}$)")
     fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside upper center", ncols=1)
     save(fig, "two_stage_f32", "Two-stage integrator against velocity Verlet in the f32 engine")
 
@@ -508,13 +513,13 @@ if LS:
                bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.8})
     a.set_xlim(0.95, 2.8)
     a.set_ylim(-1.15, 0.55)
-    a.set_ylabel(r"$u(r)$ ($\varepsilon$)")
+    a.set_ylabel(r"Pair potential, $u$ ($\varepsilon$)")
     b.set_xlim(0.95, 2.8)
     b.set_ylim(-2.7, 1.0)
-    b.set_ylabel(r"$F(r) = -u'(r)$ ($\varepsilon/\sigma$)")
+    b.set_ylabel(r"Pair force, $F$ ($\varepsilon/\sigma$)")
     c.set_xlim(2.2, 2.7)
     c.set_ylim(-0.085, 0.012)
-    c.set_ylabel(r"$F(r)$ ($\varepsilon/\sigma$)")
+    c.set_ylabel(r"Pair force, $F$ ($\varepsilon/\sigma$)")
     jump = pot["LJ/cut"]["force_at_r_c"]
     c.annotate(f"LJ/cut: $F$ jumps by {abs(jump):.3f} ε/σ", (rc_cut, jump / 2), xytext=(-8, 0), textcoords="offset points",
                ha="right", va="center", fontsize=6.5, color=INK2)
@@ -526,9 +531,9 @@ if LS:
     d.plot(gc["r"], [b_ - a_ for a_, b_ in zip(gc["g"], gs["g"])], color=INK, lw=1.0, zorder=3)
     d.axhline(0, color=INK2, lw=0.6, zorder=1)
     d.set_xlim(0.85, 3.6)
-    d.set_ylabel(r"$g_{\mathrm{spline}}(r) - g_{\mathrm{cut}}(r)$")
+    d.set_ylabel(r"Difference, $g_{\mathrm{spline}} - g_{\mathrm{cut}}$ (–)")
     for x in (a, b, c, d):
-        x.set_xlabel(r"$r$ ($\sigma$)")
+        x.set_xlabel(r"Distance, $r$ ($\sigma$)")
     title(a, "a", "Pair potential")
     title(b, "b", "Pair force")
     title(c, "c", "Pair force near 2.5 σ")
@@ -574,8 +579,8 @@ if "scaling" in D:
             ax.minorticks_off()
             ax.grid(color=GRID, lw=0.5)
             ax.set_axisbelow(True)
-            ax.set_xlabel("Number of atoms")
-            ax.set_ylabel("µs per step per 1000 atoms")
+            ax.set_xlabel(ATOMS)
+            ax.set_ylabel("Time per step and 1000 atoms,\n" + r"$1000\,t_{\mathrm{step}}/N$ (µs)")
             title(ax, "abcd"[2 * row + col], f"{sysl}, {'4 threads (GPU: 1 host thread)' if threads == 4 else '1 thread'}")
     got = {}
     for ax in axes.flat:  # all panels: the 1-thread engines are only in (c, d)
@@ -612,11 +617,11 @@ if "scaling" in D:
             ax.minorticks_off()
             ax.grid(color=GRID, lw=0.5)
             ax.set_axisbelow(True)
-            ax.set_xlabel("Number of atoms")
+            ax.set_xlabel(ATOMS)
         axes[0, col].axhline(0.0, color="#555555", lw=0.6, zorder=1)
         axes[1, col].set_yscale("log")
-        axes[0, col].set_ylabel(f"Slope per atom ({unit[sysname][0]})")
-        axes[1, col].set_ylabel(f"D per atom ({unit[sysname][1]})")
+        axes[0, col].set_ylabel(rf"Drift per atom, $(\mathrm{{d}}E/\mathrm{{d}}t)/N$ ({unit[sysname][0]})")
+        axes[1, col].set_ylabel(f"Random walk per atom, $D/N$ ({unit[sysname][1]})")
         title(axes[0, col], "ab"[col], f"{sysl}: slope of the total energy")
         title(axes[1, col], "cd"[col], f"{sysl}: random-walk coefficient")
     h, l = axes[0, 0].get_legend_handles_labels()
@@ -657,7 +662,7 @@ if "gpu_compare" in D:
             ax.grid(color=GRID, lw=0.5)
             ax.set_axisbelow(True)
             if row == len(order) - 1:
-                ax.set_xlabel("Number of atoms")
+                ax.set_xlabel(ATOMS)
             if col == 0:
                 ax.set_ylabel(US)
             title(ax, "abcdefgh"[2 * row + col], f"{name}, {m['gpu']}")
@@ -700,7 +705,7 @@ if "gpu_profile" in D:
             n_txt = f"{n_at:,}".replace(",", "\u2009")
             title(ax, "abc"[pi], f"{n_txt} atoms, PME grid {32 * mult}$^3$")
             if pi == 2:
-                ax.set_xlabel("Time per step, sum of the GPU passes and the host time (µs)")
+                ax.set_xlabel(US.replace("Time per step,", "Time per step, sum of the GPU passes and the host time,"))
         fig.legend(handles=[Patch(color=c, label=g) for c, g in zip(GCOL, GPR["groups"])], loc="outside lower center",
                    ncols=4, handlelength=1.0)
         save(fig, f"gpu_profile_{mach}", f"Step profile of rattle Vulkan, {M['gpu'].split(',')[0]}")
