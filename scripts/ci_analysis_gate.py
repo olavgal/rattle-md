@@ -2,8 +2,8 @@
 """Examine the analysis during a simulation, the thermostat `csvr` and the `infretis` engine with all engines.
 
 1. `tensor`: the pressure tensor of a slab against the energy at different box lengths, and its sum against the scalar pressure.
-2. `bulk`: if there is no surface, `p_N` and `p_T` in all shells and bins must be equal to the pressure of the box.
-3. `slab` and `droplet`: the integrals of the profiles, and the equation `dp_N/dr = 2 (p_T - p_N) / r`.
+2. `bulk` and `rings`: if there is no surface, the pressures in all shells, rings and bins must be equal to the pressure of the box.
+3. `slab`, `droplet` and `cylinder`: the integrals of the profiles, and the equations `dp_N/dr = 2 (p_T - p_N) / r` and `d(r p_R)/dr = p_phi`.
 4. `csvr`: the mean and the variance of the kinetic energy.
 5. `infretis`: simulations in the two directions of time (`tools/infretis/smoke_test.py`).
 """
@@ -154,6 +154,32 @@ def check_bulk(name: str, cmd: list[str], tmp: str, seed: int) -> tuple[bool, st
     return good, f"P = {p:.3f}, shells {mean:.3f}, max chi2/n {max(r[0] for r in res):.2f}, slab integrals {exact:.1e}"
 
 
+def check_rings(name: str, cmd: list[str], tmp: str, seed: int) -> tuple[bool, str]:
+    """Compare the profiles around an axis with the pressure of the box, for a box without a surface."""
+    args = ["--cells", "7", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--thermostat", "csvr", "--tau-t", "0.2", "--equil", "1000"]
+    args += ["--seed", str(seed), "--steps", "20000", "--print-every", "20000", "--sample-every", "40", "--center", "box", "--pressure-tensor"]
+    d = analysis(cmd, [*args, "--analyze-cylinder", "liquid", "--dr", "0.5"], os.path.join(tmp, f"rings-{name}.json"))
+    p, rings = d["pressure_tensor"]["P"][0], d["cylinder"]
+    res = [chi2(rings[k], rings[k + "_se"], p) for k in ("pR", "pPhi", "pZ")]
+    mean = sum((2 * i + 1) * sum(rings[k][i] for k in ("pR", "pPhi", "pZ")) / 3.0 for i in range(len(rings["r"]))) / len(rings["r"]) ** 2
+    good = max(r[0] for r in res) < 2.5 and max(r[1] for r in res) < 30.0 and abs(mean / p - 1.0) < 0.01
+    return good, f"P = {p:.3f}, rings {mean:.3f}, max chi2/n {max(r[0] for r in res):.2f}"
+
+
+def check_cylinder(tmp: str, cmd: list[str]) -> tuple[bool, str]:
+    """Compare `d(r p_R)/dr` with `p_phi` in a cylinder, and its tension from the pressures with that from the integral."""
+    args = ["--cells", "8", "--density", "0.75", "--box", "28,28,0", "--temp", "0.7", "--dt", "0.005", "--thermostat", "csvr", "--threads", "4"]
+    state = os.path.join(tmp, "cylinder.state")
+    rows(cmd, [*args, "--steps", "30000", "--print-every", "30000", "--dump-final", state])
+    args = ["--load-state", state, *args[6:], "--steps", "100000", "--print-every", "100000", "--sample-every", "50"]
+    s = analysis(cmd, [*args, "--analyze-cylinder", "liquid", "--dr", "0.25"], os.path.join(tmp, "cylinder.json"))["cylinder"]
+    # The errors of adjacent edges have a correlation. Thus the limit is not that of a usual chi2.
+    balance = chi2(s["balance"][4:], s["balance_se"][4:], 0.0)[0]
+    pressures, integral = s["gamma_dp"][0], s["gamma_integral"]
+    good = balance < 2.5 and 0.15 < pressures < 0.33 and abs(integral[0] - pressures) < 0.05 + 4.0 * integral[1]
+    return good, f"balance chi2/n {balance:.2f}, R_e = {s['R_e'][0]:.2f}, delta_p R_e = {pressures:.3f}, integral {integral[0]:.3f}"
+
+
 def check_droplet(tmp: str, cmd: list[str]) -> tuple[bool, str]:
     """Compare `dp_N/dr` with `2 (p_T - p_N) / r` in a droplet, and examine the pressure difference."""
     args = ["--cells", "8", "--density", "0.75", "--box", "26,26,26", "--temp", "0.7", "--dt", "0.005", "--thermostat", "csvr", "--threads", "4"]
@@ -208,14 +234,18 @@ def main() -> None:
             for i, (name, cmd) in enumerate(cmds.items()):
                 jobs[f"tensor {name}"] = pool.submit(check_tensor, name, cmd, tmp, state, work)
                 jobs[f"bulk {name}"] = pool.submit(check_bulk, name, cmd, tmp, 11 + i)
+                if name in ("cluster-f64", "md_gpu"):
+                    jobs[f"rings {name}"] = pool.submit(check_rings, name, cmd, tmp, 31 + i)
                 if name != "nlist":
                     jobs[f"csvr {name}"] = pool.submit(check_csvr, name, cmd, 21 + i)
             results = {key: job.result() for key, job in jobs.items()}
-        results["droplet cluster-f32"] = check_droplet(tmp, [sim, "--engine", "cluster-f32"])
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            jobs = {name: pool.submit(check, tmp, [sim, "--engine", "cluster-f32"]) for name, check in (("droplet", check_droplet), ("cylinder", check_cylinder))}
+            results.update({f"{name} cluster-f32": job.result() for name, job in jobs.items()})
         for key in sorted(results):
             good, text = results[key]
             failed |= not good
-            print(f"  {key:<20} {text}: {'PASS' if good else 'FAIL'}")
+            print(f"  {key:<21} {text}: {'PASS' if good else 'FAIL'}")
         if args.skip_infretis:
             print("  NOTE: infretis is not in this check")
         else:

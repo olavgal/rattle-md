@@ -1,5 +1,5 @@
-//! `analysis` measures the pressure tensor, profiles in bins along `Z` and in spherical shells, surface waves, and
-//! `lambda` (see `OrderParam`) during a simulation. It operates only on sample steps, on the positions and velocities of an engine. All sums
+//! `analysis` measures the pressure tensor, profiles, surface waves, and `lambda` (see `OrderParam`) during a simulation. The
+//! profiles are in bins along `Z`, in spherical shells, or in rings around an axis. It operates only on sample steps, on the positions and velocities of an engine. All sums
 //! are in `f64`.
 //!
 //! The pressure of the pairs uses the contour of `Irving and Kirkwood 1950`: the straight line between the two atoms.
@@ -28,12 +28,23 @@ pub enum Sphere {
     Bubble,
 }
 
+/// The phase in the center of the rings for `--analyze-cylinder`. The axis of the cylinder is parallel to `Z`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cylinder {
+    Liquid,
+    Vapor,
+}
+
 /// The center of the spherical shells for `--center`.
 ///
 /// `Atoms` uses the largest cluster for a droplet and the largest cavity for a bubble. `All` uses all atoms for the two
 /// types. For a bubble, the center of all atoms is half a box from the center of the bubble. The density changes in the
 /// other phase move the center of all atoms. Thus `All` makes the profiles of small systems too smooth. `Box` is the center
 /// of the box.
+///
+/// For a cylinder, `Atoms` uses the `circular_mean` of the positions from `liquid_atoms`. For a cylinder of vapor, the axis is half
+/// a box from there. The liquid atoms are then around the vapor and across the edge of the box. Thus a center of mass with the
+/// nearest images has more than one solution.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Center {
     Atoms,
@@ -48,7 +59,7 @@ pub enum Center {
 /// `M` is `rho T m / M` too high, and `P_N` does not agree with `P_T`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CenterVelocity {
-    /// The mean velocity of the atoms in the cluster. For the other centers, `V` is zero.
+    /// The mean velocity of the atoms in the cluster. For a cylinder, it is `circular_velocity` of the liquid atoms. For the other centers, `V` is zero.
     Auto,
     /// `V` is zero.
     Zero,
@@ -86,6 +97,7 @@ pub struct AnalysisConfig {
     pub center: Center,
     pub center_velocity: CenterVelocity,
     pub sphere: Option<Sphere>,
+    pub cylinder: Option<Cylinder>,
     pub dr: f64,
     pub order: Option<OrderParam>,
     pub r_bond: f64,
@@ -119,6 +131,7 @@ impl AnalysisConfig {
             center: Center::Atoms,
             center_velocity: CenterVelocity::Auto,
             sphere: None,
+            cylinder: None,
             dr: 0.1,
             order: None,
             r_bond: 1.5,
@@ -196,6 +209,13 @@ impl AnalysisConfig {
                     _ => return Err(bad()),
                 })
             }
+            "--analyze-cylinder" => {
+                self.cylinder = Some(match val {
+                    "liquid" => Cylinder::Liquid,
+                    "vapor" => Cylinder::Vapor,
+                    _ => return Err(bad()),
+                })
+            }
             "--dr" => self.dr = val.parse().map_err(|_| bad())?,
             "--order-param" => {
                 self.order = Some(match val {
@@ -230,14 +250,20 @@ impl AnalysisConfig {
 
     /// `true` if the simulation must stop for samples.
     pub fn active(&self) -> bool {
-        self.sample_every > 0 && (self.tensor || self.slab || self.sphere.is_some() || self.order.is_some())
+        self.sample_every > 0 && (self.tensor || self.slab || self.sphere.is_some() || self.cylinder.is_some() || self.order.is_some())
     }
 
     /// Examines the options together.
     pub fn check(&self) -> Result<(), String> {
-        let needs = self.slab || self.sphere.is_some() || self.order.is_some() || self.out.is_some();
+        let needs = self.slab || self.sphere.is_some() || self.cylinder.is_some() || self.order.is_some() || self.out.is_some();
         if needs && !self.active() {
-            return Err("--analyze-slab, --analyze-sphere, --order-param and --analysis-out need --sample-every".to_string());
+            return Err("--analyze-slab, --analyze-sphere, --analyze-cylinder, --order-param and --analysis-out need --sample-every".to_string());
+        }
+        if self.cylinder.is_some() && self.sphere.is_some() {
+            return Err("use only one of --analyze-sphere and --analyze-cylinder".to_string());
+        }
+        if self.cylinder.is_some() && matches!(self.center, Center::Cluster | Center::Cavity) {
+            return Err("--analyze-cylinder needs --center atoms, box or all".to_string());
         }
         if self.cw_grid.is_some() && !self.slab {
             return Err("--cw-grid needs --analyze-slab or --cw-slab".to_string());
@@ -408,13 +434,30 @@ fn root(parent: &mut [usize], i: usize) -> usize {
 
 /// The positions of the atoms that have `n_min` or more neighbors nearer than `r_bond`. These atoms are in the liquid phase.
 pub fn liquid_atoms(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> Vec<Vec3> {
+    liquid_numbers(pos, box_len, r_bond, n_min).into_iter().map(|i| pos[i]).collect()
+}
+
+/// The numbers of the atoms in `liquid_atoms`.
+fn liquid_numbers(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> Vec<usize> {
     let cells = Cells::new(pos, box_len, r_bond);
     let mut n_near = vec![0usize; pos.len()];
     cells.pairs(0, cells.len(), |i, j, _| {
         n_near[i] += 1;
         n_near[j] += 1;
     });
-    (0..pos.len()).filter(|&i| n_near[i] >= n_min).map(|i| pos[cells.id[i]]).collect()
+    (0..pos.len()).filter(|&i| n_near[i] >= n_min).map(|i| cells.id[i]).collect()
+}
+
+/// The velocity of `circular_mean` for points at `r` with the velocities `v`. It is a mean with the weights `cos(2 pi (r - c) / L)`.
+fn circular_velocity(atoms: impl Iterator<Item = (Vec3, Vec3)>, c: Vec3, box_len: Vec3) -> Vec3 {
+    let (mut sum, mut weight) = (ZERO, ZERO);
+    for (r, v) in atoms {
+        let d = r - c;
+        let w = Vec3 { x: (2.0 * PI / box_len.x * d.x).cos(), y: (2.0 * PI / box_len.y * d.y).cos(), z: (2.0 * PI / box_len.z * d.z).cos() };
+        sum = sum + Vec3 { x: w.x * v.x, y: w.y * v.y, z: w.z * v.z };
+        weight = weight + w;
+    }
+    Vec3 { x: sum.x / weight.x, y: sum.y / weight.y, z: sum.z / weight.z }
 }
 
 /// The largest cavity: its volume and its center. A grid point is empty if no atom is nearer than `r_void`. Two empty points
@@ -526,6 +569,48 @@ fn split_shells<F: FnMut(usize, f64, f64)>(a: Vec3, d: Vec3, fr: f64, dr: f64, n
     }
 }
 
+/// Divides the contour from `a` to `a + d` between `n` rings with the width `dr` around the axis `Z`. The result is
+/// `f(ring, normal, across, part)`, and `part` is the part of the contour in the ring. `u` is the direction of the contour in the
+/// plane across the axis. `normal` and `across` are the integrals of `(e_r u)^2` and `(e_phi u)^2` along the contour in this plane,
+/// divided by its length there.
+///
+/// `l` is the position on the line from the point nearest to the axis, and `p` is the distance of this point. Then `(e_r u)^2` is
+/// `l^2 / r^2` and `(e_phi u)^2` is `p^2 / r^2`, with `r^2 = l^2 + p^2`.
+#[inline]
+fn split_rings<F: FnMut(usize, f64, f64, f64)>(a: Vec3, d: Vec3, dr: f64, n: usize, mut f: F) {
+    let len = (d.x * d.x + d.y * d.y).sqrt();
+    if len < 1.0e-9 {
+        // The contour is parallel to the axis.
+        let k = ((a.x * a.x + a.y * a.y).sqrt() / dr) as usize;
+        if k < n {
+            f(k, 0.5, 0.5, 1.0);
+        }
+        return;
+    }
+    let inv = 1.0 / len;
+    let l1 = (a.x * d.x + a.y * d.y) * inv;
+    let l2 = l1 + len;
+    let p = ((a.x * d.y - a.y * d.x) * inv).abs();
+    let p2 = p * p;
+    // The distance from the axis increases along each half of the line.
+    for (s1, s2) in [((-l2).max(0.0), -l1), (l1.max(0.0), l2)] {
+        if s2 <= s1 {
+            continue;
+        }
+        let mut s = s1;
+        let mut k = ((s1 * s1 + p2).sqrt() / dr) as usize;
+        while k < n && s < s2 {
+            let edge = (k + 1) as f64 * dr;
+            let cut2 = edge * edge - p2;
+            let e = if cut2 > 0.0 { cut2.sqrt().clamp(s, s2) } else { s };
+            let across = p * (p * (e - s)).atan2(p2 + e * s);
+            f(k, (e - s - across) * inv, across * inv, (e - s) * inv);
+            s = e;
+            k += 1;
+        }
+    }
+}
+
 /// The sums of one sample, or of the part of one thread.
 struct Sums {
     // Sums of `r_a F_a` for all pairs.
@@ -534,11 +619,13 @@ struct Sums {
     slab: Vec<[f64; 5]>,
     // For each shell: number of atoms, `m v_t^2`, `m v_r^2`, and the sums of the pairs: `2 P_T` and `P_N`.
     shells: Vec<[f64; 5]>,
+    // For each ring: number of atoms, `m v^2` along `r`, `phi` and `Z`, and the sums of the pairs along the same directions.
+    rings: Vec<[f64; 7]>,
 }
 
 impl Sums {
-    fn new(n_slab: usize, n_shell: usize) -> Sums {
-        Sums { virial: [0.0; 3], slab: vec![[0.0; 5]; n_slab], shells: vec![[0.0; 5]; n_shell] }
+    fn new(fr: &Frame) -> Sums {
+        Sums { virial: [0.0; 3], slab: vec![[0.0; 5]; fr.n_slab], shells: vec![[0.0; 5]; fr.n_shell], rings: vec![[0.0; 7]; fr.n_ring] }
     }
 
     fn add(&mut self, o: &Sums) {
@@ -547,6 +634,11 @@ impl Sums {
         }
         for (a, b) in self.slab.iter_mut().zip(&o.slab).chain(self.shells.iter_mut().zip(&o.shells)) {
             for k in 0..5 {
+                a[k] += b[k];
+            }
+        }
+        for (a, b) in self.rings.iter_mut().zip(&o.rings) {
+            for k in 0..7 {
                 a[k] += b[k];
             }
         }
@@ -559,8 +651,10 @@ struct Frame {
     // The position of the center of the slab goes to `Lz / 2`.
     shift_z: f64,
     n_slab: usize,
+    // The center of the shells, or a point on the axis of the rings.
     center: Vec3,
     n_shell: usize,
+    n_ring: usize,
     dr: f64,
     // The velocity of `center`.
     velocity: Vec3,
@@ -568,10 +662,12 @@ struct Frame {
 
 /// The pair sums of the cells `first..last`.
 fn pair_sums(cells: &Cells, params: &SimParams, fr: &Frame, first: usize, last: usize) -> Sums {
-    let mut s = Sums::new(fr.n_slab, fr.n_shell);
+    let mut s = Sums::new(fr);
     let l = cells.box_len;
     let w = if fr.n_slab > 0 { l.z / fr.n_slab as f64 } else { 1.0 };
-    let r_max = fr.n_shell as f64 * fr.dr;
+    let r_max = fr.n_shell.max(fr.n_ring) as f64 * fr.dr;
+    // The contour can go out of the box. Then a different image of the contour can also be in the shells or in the rings.
+    let out = |x: f64, len: f64| if x > 0.5 * len { -len } else if x < -0.5 * len { len } else { 0.0 };
     cells.pairs(first, last, |_i, j, d| {
         let e = lj_pair(d, params);
         let v = [d.x * e.force.x, d.y * e.force.y, d.z * e.force.z];
@@ -585,12 +681,10 @@ fn pair_sums(cells: &Cells, params: &SimParams, fr: &Frame, first: usize, last: 
             });
         }
         if fr.n_shell > 0 {
-            // The contour can go out of the box. Then a different image of the contour can also be in the shells.
             let a = (cells.r[j] - fr.center).min_image(l);
             let b = a + d;
             let force = e.virial / d.norm();
-            let out = |x: f64, half: f64, len: f64| if x > half { -len } else if x < -half { len } else { 0.0 };
-            let o = [out(b.x, 0.5 * l.x, l.x), out(b.y, 0.5 * l.y, l.y), out(b.z, 0.5 * l.z, l.z)];
+            let o = [out(b.x, l.x), out(b.y, l.y), out(b.z, l.z)];
             for image in 0..8usize {
                 if (0..3).any(|k| image >> k & 1 == 1 && o[k] == 0.0) {
                     continue;
@@ -606,6 +700,30 @@ fn pair_sums(cells: &Cells, params: &SimParams, fr: &Frame, first: usize, last: 
                 }
             }
         }
+        if fr.n_ring > 0 {
+            let a = (cells.r[j] - fr.center).min_image(l);
+            let b = a + d;
+            let half = 0.5 * (d.x * d.x + d.y * d.y).sqrt();
+            for x in [0.0, out(b.x, l.x)] {
+                for y in [0.0, out(b.y, l.y)] {
+                    let a1 = Vec3 { x: a.x + x, y: a.y + y, z: 0.0 };
+                    let mid = a1 + d * 0.5;
+                    if (mid.x * mid.x + mid.y * mid.y).sqrt() - half < r_max {
+                        split_rings(a1, d, fr.dr, fr.n_ring, |k, normal, across, part| {
+                            s.rings[k][4] += (v[0] + v[1]) * normal;
+                            s.rings[k][5] += (v[0] + v[1]) * across;
+                            s.rings[k][6] += v[2] * part;
+                        });
+                    }
+                    if out(b.y, l.y) == 0.0 {
+                        break;
+                    }
+                }
+                if out(b.x, l.x) == 0.0 {
+                    break;
+                }
+            }
+        }
     });
     s
 }
@@ -613,7 +731,7 @@ fn pair_sums(cells: &Cells, params: &SimParams, fr: &Frame, first: usize, last: 
 /// All pair sums and the kinetic sums of one sample, with `n_threads` threads.
 fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threads: usize) -> (Sums, [f64; 3]) {
     let nt = n_threads.max(1).min(cells.len());
-    let mut total = Sums::new(fr.n_slab, fr.n_shell);
+    let mut total = Sums::new(fr);
     if nt == 1 {
         total = pair_sums(cells, params, fr, 0, cells.len());
     } else {
@@ -670,6 +788,20 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threa
                 total.shells[k][0] += 1.0;
                 total.shells[k][1] += params.mass * v.dot(u) - m_r;
                 total.shells[k][2] += m_r;
+            }
+        }
+        if fr.n_ring > 0 {
+            let a = (*r - fr.center).min_image(l);
+            let dist = (a.x * a.x + a.y * a.y).sqrt();
+            let k = (dist / fr.dr) as usize;
+            if k < fr.n_ring {
+                let (nx, ny) = if dist > 0.0 { (a.x / dist, a.y / dist) } else { (1.0, 0.0) };
+                let u = v - fr.velocity;
+                let m_r = params.mass * (nx * v.x + ny * v.y) * (nx * u.x + ny * u.y);
+                total.rings[k][0] += 1.0;
+                total.rings[k][1] += m_r;
+                total.rings[k][2] += params.mass * (v.x * u.x + v.y * u.y) - m_r;
+                total.rings[k][3] += mv[2];
             }
         }
     }
@@ -810,6 +942,11 @@ impl Molecules {
 fn shell_volume(k: usize, dr: f64) -> f64 {
     let (a, b) = (k as f64 * dr, (k + 1) as f64 * dr);
     4.0 / 3.0 * PI * (b - a) * (a * a + a * b + b * b)
+}
+
+/// The area of the ring `k`.
+fn ring_area(k: usize, dr: f64) -> f64 {
+    PI * dr * dr * (2 * k + 1) as f64
 }
 
 /// The means of blocks of samples with many values.
@@ -1136,6 +1273,28 @@ fn equimolar(count: &[f64], dr: f64) -> (f64, f64, f64) {
     (r_e, inner, outer)
 }
 
+/// The same as `equimolar` for the rings of a cylinder with the length `lz`.
+fn equimolar_cylinder(count: &[f64], dr: f64, lz: f64) -> (f64, f64, f64) {
+    let n = count.len();
+    let (atoms, r_max) = (count.iter().sum::<f64>(), n as f64 * dr);
+    let mut r_e = 0.5 * r_max;
+    let (mut inner, mut outer) = (ring_mean(n, dr, 0, 1, |k| count[k]) / lz, ring_mean(n, dr, n - 1, n, |k| count[k]) / lz);
+    for _ in 0..20 {
+        inner = ring_mean(n, dr, 0, (0.5 * r_e / dr).ceil() as usize, |k| count[k]) / lz;
+        outer = ring_mean(n, dr, (0.5 * (r_e + r_max) / dr) as usize, n, |k| count[k]) / lz;
+        let r2 = (atoms / (PI * lz) - outer * r_max * r_max) / (inner - outer);
+        r_e = r2.max(0.0).sqrt().clamp(dr, r_max - dr);
+    }
+    (r_e, inner, outer)
+}
+
+/// The sum of `f` for the rings `lo..hi`, divided by their area. There is always one ring or more.
+fn ring_mean<F: Fn(usize) -> f64>(n: usize, dr: f64, lo: usize, hi: usize, f: F) -> f64 {
+    let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
+    let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + f(k), v + ring_area(k, dr)));
+    c / v
+}
+
 /// The distance between 10 % and 90 % of the density change, divided by `sigma_eff`.
 const W_10_90: f64 = 2.5631031310892007;
 
@@ -1235,6 +1394,11 @@ fn power_2d(h: &[f64], nx: usize, ny: usize) -> Vec<f64> {
     out
 }
 
+/// The time in which an atom moves by approximately 0.02, for `CenterVelocity::Difference`.
+fn small_time(vel: &[Vec3]) -> f64 {
+    0.02 / vel.iter().map(|v| v.norm_sq()).sum::<f64>().max(1.0e-300).sqrt() * (3.0 * vel.len() as f64).sqrt()
+}
+
 /// The analysis during a simulation: it collects the samples and calculates the results.
 pub struct Analysis {
     cfg: AnalysisConfig,
@@ -1246,6 +1410,7 @@ pub struct Analysis {
     scale: f64,
     n_slab: usize,
     n_shell: usize,
+    n_ring: usize,
     tensor: Blocks,
     slab: Blocks,
     waves: Blocks,
@@ -1253,6 +1418,7 @@ pub struct Analysis {
     harmonics: Option<Harmonics>,
     ball: Blocks,
     shells: Blocks,
+    rings: Blocks,
     order: Blocks,
     // The rows of `--lambda-trace`.
     trace: Vec<(usize, f64)>,
@@ -1262,7 +1428,7 @@ pub struct Analysis {
 impl Analysis {
     pub fn new(cfg: &AnalysisConfig, sys: &System, threads: usize) -> Result<Analysis, String> {
         cfg.check()?;
-        let profiles = cfg.slab || cfg.sphere.is_some() || cfg.order.is_some();
+        let profiles = cfg.slab || cfg.sphere.is_some() || cfg.cylinder.is_some() || cfg.order.is_some();
         let molecules = match sys.topology() {
             Some(_) if profiles => {
                 return Err("for molecules, only --pressure-tensor is possible. The other analysis options are for Lennard-Jones atoms".to_string());
@@ -1283,7 +1449,8 @@ impl Analysis {
         }
         let n_slab = if cfg.slab { ((l.z / cfg.dz).round() as usize).clamp(4, 100_000) } else { 0 };
         let n_shell = if cfg.sphere.is_some() { (0.5 * l.smallest() / cfg.dr * (1.0 + 1.0e-12)).floor() as usize } else { 0 };
-        if cfg.sphere.is_some() && n_shell < 2 {
+        let n_ring = if cfg.cylinder.is_some() { (0.5 * l.x.min(l.y) / cfg.dr * (1.0 + 1.0e-12)).floor() as usize } else { 0 };
+        if (cfg.sphere.is_some() && n_shell < 2) || (cfg.cylinder.is_some() && n_ring < 2) {
             return Err("--dr is too large for the box".to_string());
         }
         let mut cfg = cfg.clone();
@@ -1306,10 +1473,12 @@ impl Analysis {
             scale: sys.pressure_scale(),
             n_slab,
             n_shell,
+            n_ring,
             tensor: Blocks::new(6),
             slab: Blocks::new(5 * n_slab),
             waves: Blocks::new(n_waves),
             shells: Blocks::new(6 * n_shell + 4),
+            rings: Blocks::new(7 * n_ring + 6),
             order: Blocks::new(5),
             trace: Vec::new(),
             stopped: false,
@@ -1328,14 +1497,42 @@ impl Analysis {
         if let Some(m) = &mut self.molecules {
             return m.sums(pos, vel, &self.params, self.threads);
         }
-        let (s, kin) = self.sums(pos, vel, 0, 0, ZERO, ZERO, 0.0);
+        let (s, kin) = self.sums(pos, vel, &Frame { shift_z: 0.0, n_slab: 0, center: ZERO, n_shell: 0, n_ring: 0, dr: self.cfg.dr, velocity: ZERO });
         (kin, s.virial)
     }
 
-    fn sums(&self, pos: &[Vec3], vel: &[Vec3], n_slab: usize, n_shell: usize, center: Vec3, velocity: Vec3, shift_z: f64) -> (Sums, [f64; 3]) {
+    fn sums(&self, pos: &[Vec3], vel: &[Vec3], fr: &Frame) -> (Sums, [f64; 3]) {
         let cells = Cells::new(pos, self.params.box_len, self.params.cutoff);
-        let fr = Frame { shift_z, n_slab, center, n_shell, dr: self.cfg.dr, velocity };
-        all_sums(&cells, vel, &self.params, &fr, self.threads)
+        all_sums(&cells, vel, &self.params, fr, self.threads)
+    }
+
+    /// A point on the axis of the cylinder, and the velocity of the axis. The components along `Z` are zero.
+    fn axis(&self, kind: Cylinder, pos: &[Vec3], vel: &[Vec3]) -> (Vec3, Vec3) {
+        let (l, cfg) = (self.params.box_len, &self.cfg);
+        if cfg.center == Center::Box {
+            return (l * 0.5, ZERO);
+        }
+        let numbers = |r: &[Vec3]| {
+            let found = if cfg.center == Center::Atoms { liquid_numbers(r, l, cfg.r_bond, cfg.n_min) } else { Vec::new() };
+            if found.is_empty() { (0..r.len()).collect::<Vec<usize>>() } else { found }
+        };
+        let shift = if kind == Cylinder::Vapor { l * 0.5 } else { ZERO };
+        let atoms = numbers(pos);
+        let center = circular_mean(atoms.iter().map(|&i| pos[i]), l);
+        let velocity = match (cfg.center_velocity, cfg.center) {
+            (CenterVelocity::Auto, Center::Atoms) => circular_velocity(atoms.iter().map(|&i| (pos[i], vel[i])), center, l),
+            (CenterVelocity::Difference, _) => {
+                let dt = small_time(vel);
+                let at = |dt: f64| {
+                    let r: Vec<Vec3> = pos.iter().zip(vel).map(|(p, v)| *p + *v * dt).collect();
+                    circular_mean(numbers(&r).iter().map(|&i| r[i]), l)
+                };
+                (at(dt) - at(-dt)).min_image(l) * (0.5 / dt)
+            }
+            _ => ZERO,
+        };
+        let axis = center + shift;
+        (Vec3 { x: axis.x, y: axis.y, z: 0.0 }, Vec3 { x: velocity.x, y: velocity.y, z: 0.0 })
     }
 
     /// Adds one sample. The result is `true` if the simulation must stop, because `lambda` is out of its limits.
@@ -1376,15 +1573,26 @@ impl Analysis {
                         circular_mean(largest_cluster(&r, l, cfg.r_bond, cfg.n_min).iter().map(|&i| r[i]), l)
                     }
                 };
-                let dt = 0.02 / vel.iter().map(|v| v.norm_sq()).sum::<f64>().max(1.0e-300).sqrt() * (3.0 * pos.len() as f64).sqrt();
+                let dt = small_time(vel);
                 (at(dt) - at(-dt)).min_image(l) * (0.5 / dt)
             }
             _ => ZERO,
         };
         let shift_z = if self.n_slab > 0 && cfg.center != Center::Box { 0.5 * l.z - circular_mean(pos.iter().copied(), l).z } else { 0.0 };
-        if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 {
-            let (s, kin) = self.sums(pos, vel, self.n_slab, self.n_shell, center, velocity, shift_z);
-            self.tensor.add(&[kin[0], kin[1], kin[2], s.virial[0], s.virial[1], s.virial[2]]);
+        let (center, velocity) = match self.cfg.cylinder {
+            Some(kind) => self.axis(kind, pos, vel),
+            None => (center, velocity),
+        };
+        if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 || self.n_ring > 0 {
+            let fr = Frame { shift_z, n_slab: self.n_slab, center, n_shell: self.n_shell, n_ring: self.n_ring, dr: self.cfg.dr, velocity };
+            let (s, kin) = self.sums(pos, vel, &fr);
+            let total = [kin[0], kin[1], kin[2], s.virial[0], s.virial[1], s.virial[2]];
+            self.tensor.add(&total);
+            if self.n_ring > 0 {
+                let mut row = s.rings.as_flattened().to_vec();
+                row.extend_from_slice(&total);
+                self.rings.add(&row);
+            }
             if self.n_slab > 0 {
                 self.slab.add(s.slab.as_flattened());
                 if self.cfg.cw_slab {
@@ -1695,6 +1903,63 @@ impl Analysis {
     }
 
     /// The mean temperature, from the sum of `m v^2`.
+    /// For each ring: `r`, density, temperature, and the pressures along `r`, `phi` and `Z`.
+    pub fn cylinder_profile(&self) -> Vec<[(f64, f64); 6]> {
+        let (n, dr, lz) = (self.n_ring, self.cfg.dr, self.params.box_len.z);
+        let v = self.rings.derived(|m| {
+            (0..n)
+                .flat_map(|k| {
+                    let (b, vol) = (&m[7 * k..7 * k + 7], ring_area(k, dr) * lz);
+                    [b[0] / vol, (b[1] + b[2] + b[3]) / (3.0 * b[0]), (b[1] + b[4]) / vol, (b[2] + b[5]) / vol, (b[3] + b[6]) / vol]
+                })
+                .collect()
+        });
+        v.chunks_exact(5).enumerate().map(|(k, c)| [((k as f64 + 0.5) * dr, 0.0), c[0], c[1], c[2], c[3], c[4]]).collect()
+    }
+
+    /// `R_e` from the density, the densities and `P_r` in the center and far from the axis, and the pressure difference `delta_p`. After
+    /// them are three tensions. Two are `delta_p R_e`, and `R_e` times the integral of `(P_r - P_phi) / r`. The last tension is
+    /// `(dU / dA)` for a longer and thinner box with constant volume: `V / (pi R_e Lz) ((P_xx + P_yy) / 2 - P_zz)`. The last values
+    /// are the fits of the density profile, as for the spheres.
+    pub fn cylinder_result(&self) -> Vec<(f64, f64)> {
+        let (n, dr, lz) = (self.n_ring, self.cfg.dr, self.params.box_len.z);
+        self.rings.derived(|m| {
+            let count: Vec<f64> = (0..n).map(|k| m[7 * k]).collect();
+            let r_max = n as f64 * dr;
+            let (r_e, inner, outer) = equimolar_cylinder(&count, dr, lz);
+            let p_r = |lo: usize, hi: usize| ring_mean(n, dr, lo, hi, |k| m[7 * k + 1] + m[7 * k + 4]) / lz;
+            let (p_in, p_out) = (p_r(0, (0.5 * r_e / dr).ceil() as usize), p_r((0.5 * (r_e + r_max) / dr) as usize, n));
+            // `P_r` and `P_phi` are equal on the axis. The first ring thus has only noise.
+            let integral = (1..n)
+                .map(|k| {
+                    let b = &m[7 * k..7 * k + 7];
+                    (b[1] + b[4] - b[2] - b[5]) / (ring_area(k, dr) * lz) * ((k + 1) as f64 / k as f64).ln()
+                })
+                .sum::<f64>();
+            let t = &m[7 * n..7 * n + 6];
+            let stretch = (0.5 * (t[0] + t[3] + t[1] + t[4]) - t[2] - t[5]) / (PI * r_e * lz);
+            let bins: Vec<(f64, f64, f64)> = (0..n).map(|k| ((k as f64 + 0.5) * dr, ring_area(k, dr) * lz, m[7 * k])).collect();
+            let (r_0, width) = profile_fit(&bins, Shape::Tanh, r_e, 2.0);
+            let (r_erf, sigma) = profile_fit(&bins, Shape::Erf, r_e, 1.0);
+            vec![r_e, inner, outer, p_in, p_out, p_in - p_out, (p_in - p_out) * r_e, r_e * integral, stretch, r_0, width, r_erf, sigma, W_10_90 * sigma]
+        })
+    }
+
+    /// The momentum balance at the edge between two rings: `P_r` minus `1 / r` times the integral of `P_phi`.
+    pub fn cylinder_balance(&self) -> Vec<(f64, f64)> {
+        let (n, dr, lz) = (self.n_ring, self.cfg.dr, self.params.box_len.z);
+        self.rings.derived(|m| {
+            let p = |k: usize, d: usize| (m[7 * k + d] + m[7 * k + d + 3]) / (ring_area(k, dr) * lz);
+            let mut sum = 0.0_f64;
+            (0..n - 1)
+                .map(|k| {
+                    sum += p(k, 2);
+                    0.5 * (p(k, 1) + p(k + 1, 1)) - sum / (k + 1) as f64
+                })
+                .collect()
+        })
+    }
+
     fn temperature(&self) -> f64 {
         let t = self.tensor.mean();
         (t[0] + t[1] + t[2]) / (3.0 * self.n_atoms as f64)
@@ -1721,10 +1986,11 @@ impl Analysis {
         let l = self.params.box_len;
         let num = |x: f64| if x.is_finite() { format!("{x:.10e}") } else { "null".to_string() };
         let pair = |v: &(f64, f64)| format!("[{}, {}]", num(v.0), num(v.1));
-        let table = |rows: &[[(f64, f64); 5]], names: [&str; 5]| {
+        let list = |v: Vec<f64>| v.into_iter().map(num).collect::<Vec<String>>().join(", ");
+        let table = |rows: &[&[(f64, f64)]], names: &[&str]| {
             let col = |k: usize, err: bool| rows.iter().map(|r| num(if err { r[k].1 } else { r[k].0 })).collect::<Vec<_>>().join(", ");
             let mut parts = vec![format!("    \"{}\": [{}]", names[0], col(0, false))];
-            for k in 1..5 {
+            for k in 1..names.len() {
                 parts.push(format!("    \"{}\": [{}]", names[k], col(k, false)));
                 parts.push(format!("    \"{}_se\": [{}]", names[k], col(k, true)));
             }
@@ -1760,7 +2026,7 @@ impl Analysis {
             });
             let names = ["h_e", "rho_liquid", "rho_vapor", "h_0_erf", "sigma_eff", "w_10_90"];
             let body: Vec<String> = names.iter().zip(&fit).map(|(n, v)| format!("    \"{n}\": {},\n", pair(v))).collect();
-            out.push(format!("  \"slab\": {{\n    \"gamma\": {},\n{}{}\n  }}", pair(&g[0]), body.concat(), table(&rows, ["z", "density", "temperature", "pN", "pT"])));
+            out.push(format!("  \"slab\": {{\n    \"gamma\": {},\n{}{}\n  }}", pair(&g[0]), body.concat(), table(&rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>(), &["z", "density", "temperature", "pN", "pT"])));
         }
         if let (Some([nx, ny]), true) = (self.cfg.cw_grid, self.surface.n_samples() > 0) {
             let f = self.surface.derived(|m| vec![(1..nx * ny).map(|k| m[k]).sum::<f64>(), m[nx * ny], m[nx * ny + 1]]);
@@ -1792,7 +2058,6 @@ impl Analysis {
             let body: Vec<String> = names.iter().zip(&s).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
             let off = self.shells.mean()[5 * self.n_shell + 3];
             let b = self.balance_result();
-            let list = |v: Vec<f64>| v.into_iter().map(num).collect::<Vec<String>>().join(", ");
             let balance = format!(
                 ",\n    \"balance\": [{}],\n    \"balance_se\": [{}]",
                 list(b.iter().map(|x| x.0).collect()),
@@ -1808,7 +2073,28 @@ impl Analysis {
                 },
                 body.join(",\n"),
                 if self.cfg.order == Some(OrderParam::Cavity) { num(off) } else { "null".to_string() },
-                table(&self.sphere_profile(), ["r", "density", "temperature", "pN", "pT"]) + &balance,
+                table(&self.sphere_profile().iter().map(|r| r.as_slice()).collect::<Vec<_>>(), &["r", "density", "temperature", "pN", "pT"]) + &balance,
+            ));
+        }
+        if self.n_ring > 0 && self.rings.n_samples() > 0 {
+            let names = [
+                "R_e", "rho_inner", "rho_outer", "p_inner", "p_outer", "delta_p", "gamma_dp", "gamma_integral", "gamma_A", "R_0", "width", "R_0_erf",
+                "sigma_eff", "w_10_90",
+            ];
+            let body: Vec<String> = names.iter().zip(&self.cylinder_result()).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
+            let (rows, b) = (self.cylinder_profile(), self.cylinder_balance());
+            out.push(format!(
+                "  \"cylinder\": {{\n    \"kind\": \"{}\",\n    \"center_velocity\": \"{}\",\n{},\n{},\n    \"balance\": [{}],\n    \"balance_se\": [{}]\n  }}",
+                if self.cfg.cylinder == Some(Cylinder::Vapor) { "vapor" } else { "liquid" },
+                match (self.cfg.center_velocity, self.cfg.center) {
+                    (CenterVelocity::Auto, Center::Atoms) => "liquid",
+                    (CenterVelocity::Difference, Center::Atoms | Center::All) => "difference",
+                    _ => "zero",
+                },
+                body.join(",\n"),
+                table(&rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>(), &["r", "density", "temperature", "pR", "pPhi", "pZ"]),
+                list(b.iter().map(|x| x.0).collect()),
+                list(b.iter().map(|x| x.1).collect()),
             ));
         }
         if self.ball.n_samples() > 0 {
@@ -2003,8 +2289,8 @@ mod tests {
     fn tensor_agrees_with_finite_differences() {
         let sys = liquid(Vec3::new(1.0, 1.07, 3.0));
         let l = sys.params().box_len;
-        let a = Analysis::new(&config(false, None), &sys, 1).ok().unwrap();
-        let (s, _) = a.sums(sys.positions(), sys.velocities(), 0, 0, ZERO, ZERO, 0.0);
+        let mut a = Analysis::new(&config(false, None), &sys, 1).ok().unwrap();
+        let (_, virial) = a.tensor_sums(sys.positions(), sys.velocities());
         let energy = |e: Vec3| {
             let g = Vec3::new(e.x.exp(), e.y.exp(), e.z.exp());
             let params = SimParams::lj_spline(0.004, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), 1.0, 1.0, 1.0).ok().unwrap();
@@ -2018,8 +2304,8 @@ mod tests {
             // `u''` has a step at `r_s` and `r_c`. Thus the error decreases only as `h^2`.
             let h = 1.0e-5;
             let slope = (8.0 * (at(h) - at(-h)) - (at(2.0 * h) - at(-2.0 * h))) / (12.0 * h);
-            let rel = (slope + s.virial[d]).abs() / s.virial[d].abs();
-            assert!(rel < 1.0e-10, "axis {d}: {rel:e}, {} {slope}", s.virial[d]);
+            let rel = (slope + virial[d]).abs() / virial[d].abs();
+            assert!(rel < 1.0e-10, "axis {d}: {rel:e}, {} {slope}", virial[d]);
         }
     }
 
@@ -2189,6 +2475,102 @@ mod tests {
         }
     }
 
+    /// For atoms in all rings, the sums of the rings are the pressure tensor of the box, for each position of the cylinder.
+    #[test]
+    #[partial]
+    fn cylindrical_profiles_have_the_correct_sum() {
+        let sys = liquid(Vec3::new(2.4, 2.4, 1.0));
+        let l = sys.params().box_len;
+        for (dr, s) in [(0.07, ZERO), (0.5, Vec3::new(9.0, -4.0, 13.0))] {
+            let mut cfg = config(false, None);
+            (cfg.cylinder, cfg.dr, cfg.center_velocity) = (Some(Cylinder::Liquid), dr, CenterVelocity::Zero);
+            let mut a = Analysis::new(&cfg, &sys, 2).ok().unwrap();
+            let pos: Vec<Vec3> = sys.positions().iter().map(|r| *r + s).collect();
+            a.sample(0, &pos, sys.velocities());
+            let p = a.pressure_tensor(&pos, sys.velocities());
+            let rows = a.cylinder_profile();
+            let sum = |d: usize| rows.iter().enumerate().map(|(k, r)| ring_area(k, dr) * r[d].0).sum::<f64>() / (l.x * l.y);
+            assert!(near(sum(3) + sum(4), p[0] + p[1], 1.0e-12) && near(sum(5), p[2], 1.0e-12), "dr {dr}: {} {} {} {p:?}", sum(3), sum(4), sum(5));
+        }
+    }
+
+    /// The parts of one contour agree with a numerical integral, also for a contour through the axis or parallel to it.
+    #[test]
+    #[partial]
+    fn ring_parts_agree_with_a_numerical_integral() {
+        let mut rng = crate::rng::Rng::new(22);
+        for case in 0..60 {
+            let mut u = || 2.0 * rng.next_unit_open_zero() - 1.0;
+            let mut a = Vec3::new(3.0 * u(), 3.0 * u(), 3.0 * u());
+            let mut d = Vec3::new(2.0 * u(), 2.0 * u(), 2.0 * u());
+            match case % 5 {
+                1 => d = Vec3::new(-1.7 * a.x, -1.7 * a.y, d.z),
+                2 => a = ZERO,
+                3 => a = d * 0.4,
+                4 => (d.x, d.y) = (0.0, 0.0),
+                _ => {}
+            }
+            let (dr, n, m) = (0.31, 7, 200_000);
+            let mut got = vec![[0.0_f64; 3]; n];
+            split_rings(a, d, dr, n, |k, x, y, z| {
+                got[k] = [got[k][0] + x, got[k][1] + y, got[k][2] + z];
+            });
+            let len = (d.x * d.x + d.y * d.y).sqrt();
+            let mut want = vec![[0.0_f64; 3]; n];
+            for i in 0..m {
+                let r = a + d * ((i as f64 + 0.5) / m as f64);
+                let dist = (r.x * r.x + r.y * r.y).sqrt();
+                let k = (dist / dr) as usize;
+                if k < n {
+                    let c2 = if len > 0.0 { ((r.x * d.x + r.y * d.y) / (dist * len)).powi(2) } else { 0.5 };
+                    want[k][0] += c2 / m as f64;
+                    want[k][1] += (1.0 - c2) / m as f64;
+                    want[k][2] += 1.0 / m as f64;
+                }
+            }
+            for k in 0..n {
+                for j in 0..3 {
+                    assert!((got[k][j] - want[k][j]).abs() < 4.0 / m as f64, "case {case}, ring {k}: {:?} {:?}", got[k], want[k]);
+                }
+            }
+        }
+    }
+
+    /// The axis of a cylinder of liquid and of a cylinder of vapor, also across the edge of the box.
+    #[test]
+    #[partial]
+    fn axis_of_a_cylinder_is_correct() {
+        let sys = liquid(Vec3::new(1.0, 1.0, 1.0));
+        let l = sys.params().box_len;
+        let step = l.x / 11.0;
+        for (kind, at) in [(Cylinder::Liquid, Vec3::new(4.0, 5.0, 0.0)), (Cylinder::Vapor, Vec3::new(0.2, 9.0, 0.0))] {
+            let mut cfg = config(false, None);
+            (cfg.cylinder, cfg.r_bond) = (Some(kind), 1.2 * step);
+            let a = Analysis::new(&cfg, &sys, 1).ok().unwrap();
+            let near_axis = |r: Vec3| {
+                let d = (r - at).min_image(l);
+                d.x * d.x + d.y * d.y < 9.0
+            };
+            // A simple cubic lattice with the axis at one of its points.
+            let pos: Vec<Vec3> = (0..1331)
+                .map(|i| (at + Vec3::new((i / 121) as f64, (i / 11 % 11) as f64, (i % 11) as f64) * step).wrap_box(l))
+                .filter(|r| near_axis(*r) == (kind == Cylinder::Liquid))
+                .collect();
+            let u = Vec3::new(0.3, -0.2, 0.5);
+            let (axis, velocity) = a.axis(kind, &pos, &vec![u; pos.len()]);
+            // With different velocities, `Auto` must agree with the movement of the axis in a small time.
+            let mut rng = crate::rng::Rng::new(3);
+            let mut random = || rng.next_unit_open_zero() - 0.5;
+            let vel: Vec<Vec3> = pos.iter().map(|_| Vec3::new(random(), random(), random())).collect();
+            cfg.center_velocity = CenterVelocity::Difference;
+            let (auto, moved) = (a.axis(kind, &pos, &vel).1, Analysis::new(&cfg, &sys, 1).ok().unwrap().axis(kind, &pos, &vel).1);
+            assert!((auto - moved).norm() < 1.0e-3 * auto.norm(), "{kind:?}: {} {} {} {}", auto.x, auto.y, moved.x, moved.y);
+            let d = (axis - at).min_image(l);
+            assert!(d.x.abs() < 1.0e-9 && d.y.abs() < 1.0e-9, "{kind:?}: {} {}", d.x, d.y);
+            assert!((velocity.x - u.x).abs() < 1.0e-12 && (velocity.y - u.y).abs() < 1.0e-12 && velocity.z == 0.0);
+        }
+    }
+
     /// Without a surface, all profiles have the pressure of the full box.
     #[test]
     #[partial]
@@ -2292,9 +2674,12 @@ mod tests {
         let u = Vec3::new(0.3, -0.2, 0.5);
         let vel = vec![u; sys.len()];
         let c = sys.params().box_len * 0.5;
-        let (moving, kin) = a.sums(sys.positions(), &vel, 0, a.n_shell, c, u, 0.0);
-        let (still, _) = a.sums(sys.positions(), &vel, 0, a.n_shell, c, ZERO, 0.0);
+        let frame = |velocity: Vec3| Frame { shift_z: 0.0, n_slab: 0, center: c, n_shell: a.n_shell, n_ring: a.n_shell, dr: a.cfg.dr, velocity };
+        let (moving, kin) = a.sums(sys.positions(), &vel, &frame(u));
+        let (still, _) = a.sums(sys.positions(), &vel, &frame(ZERO));
         let sum = |s: &Sums| s.shells.iter().map(|b| b[1].abs() + b[2].abs()).sum::<f64>();
+        assert!(sum(&moving) < 1.0e-12 && sum(&still) > 1.0);
+        let sum = |s: &Sums| s.rings.iter().map(|b| b[1].abs() + b[2].abs()).sum::<f64>();
         assert!(sum(&moving) < 1.0e-12 && sum(&still) > 1.0);
         assert!((kin[0] - 0.09 * sys.len() as f64).abs() < 1.0e-9);
     }

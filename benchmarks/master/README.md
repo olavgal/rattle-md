@@ -1507,6 +1507,12 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 - The difference is 0.9 standard errors. The mean of `P_N(z)` is equal to `P_zz`, and the integral of `P_T(z)` agrees with `P_xx` and `P_yy` (less than 1e-9).
 - For larger `q`, the waves give a lower tension (0.22 at q = 0.78). Thus use only the smallest `q`.
 
+**Cylinders** (`--analyze-cylinder`): the pressures along `r`, `phi` and `Z` in rings around an axis parallel to `Z`.
+
+- For the same 41 frames of a liquid cylinder with 1364 atoms and the same axis, all profiles agree with an independent program within 4e-8. The shells within one cutoff of the side of the box are different, because the independent program misses pairs there.
+- The sums of the rings agree with the pressure tensor of the box within 1e-12.
+- In a liquid without a surface, the three pressures agree with that of the box (χ²/n ≤ 1.1, `cluster-f64` and `md_gpu`).
+
 **Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in reverse order.
 
 ### Diagonal pressure tensor of water
