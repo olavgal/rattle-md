@@ -1550,7 +1550,24 @@ One configuration of a slab with 1000 SPC/E molecules (3.107 × 3.107 × 9.322 n
 
 - **This is the molecular pressure tensor, and GROMACS gives the atomic one.** For rigid molecules, the tensor contains only the velocities of the centers of mass and the total force on each molecule. This is an accurate definition, not an approximation. The atomic tensor also has the term `D = d/dt sum m_a s_a (ds_a/dt)`, where `s_a` is the position of an atom from the center of mass. `D` comes from the rotation of the molecules. It is zero for the sum of the three axes, and its time mean is zero for each axis. Thus the two tensors have the same time means and the same surface tension, but different values for one configuration. In this configuration it is +27, −34 and +7 bar. The third row of the table includes it, from the accurate constraint forces.
 - GROMACS calculates the constraint virial from the movement in one step. The values in the table are from steps of 1 and 0.5 fs, with an error proportional to the square of the step.
-- **Not measured**: `md_gpu`, and the surface tension of slabs in long simulations against GROMACS.
+- **`md_gpu`** gives the same tensor as `cluster-f64` for the same configuration, with a difference of 0.003 bar or less for each axis.
+
+**Surface tension against GROMACS**: the slab with 1000 molecules, 300 K, 4 × 10 ns for each program, 2 fs, no correction for the tail. `md_gpu` uses the `csvr` thermostat, and GROMACS `md` uses `v-rescale` on the GPU. The errors come from the scatter of the four simulations.
+
+<div align="center">
+
+| Quantity | `md_gpu` | GROMACS |
+|---|---:|---:|
+| P_xx (bar) | −117.7 ± 0.4 | −117.7 ± 0.6 |
+| P_yy (bar) | −116.8 ± 0.4 | −118.0 ± 0.7 |
+| P_zz (bar) | −0.4 ± 0.6 | 0.3 ± 0.3 |
+| Surface tension γ (mN/m) | 54.5 ± 0.2 | 55.0 ± 0.4 |
+
+</div>
+
+- The difference of γ is 1.3 standard errors.
+- The two simulations do not have exactly the same temperature. The thermostat of `md_gpu` sets the temperature of the full steps to 300 K, and that of GROMACS `md` sets the mean of the half steps. The mean of the half steps is 302.2 K in `md_gpu` and 300.0 K in GROMACS. The surface tension of water decreases with the temperature, thus a part of the difference can come from this.
+- Raw data: [`stress/285/slab_gamma.json`](stress/285/slab_gamma.json).
 
 ## Correctness
 
@@ -1893,6 +1910,8 @@ Each examined state compares the list with all pairs of the system. The CPU chec
 | SPC/E, 238 K | md_gpu | 200 | 179 402 350 | 0 | 0 |
 | LJ 4000, T\* = 4 | cluster-f32 | 400 | 43 782 656 | 0 | 0 |
 | LJ 4000, T\* = 4 | cluster-f64 | 400 | 43 779 010 | 0 | 0 |
+| Slab, SPC/E, 3000 atoms | md_gpu | 200 | 157 629 824 | 0 | 0 |
+| Slab, SPC/E, 24 000 atoms | md_gpu | 200 | 1 354 009 692 | 0 | 0 |
 | LJ 32 000, T\* = 4 | cluster-f32 | 300 | 262 795 090 | 0 | 0 |
 | LJ 32 000, T\* = 4 | cluster-f64 | 60 | 52 565 043 | 0 | 0 |
 | SPC/E, 238 K | cluster-f32 | 200 | 89 733 384 | 0 | 0 |
@@ -1920,9 +1939,59 @@ Each examined state compares the list with all pairs of the system. The CPU chec
 
 No slope is different from zero by more than 1.3 errors. Thus the lower thermal speed does not make the `f32` rounding drift larger at this resolution. The random walk of the energy is smaller at 238 K for all three engines.
 
-### Cases that are not measured
+### Water slabs
 
-**Liquid–vapor slab.** The speed of water slabs is not measured. The engines can simulate a box with three different sides (`--box Lx,Ly,Lz`, `--pme-grid Kx,Ky,Kz`).
+SPC/E liquid between two layers of vapor, 300 K, in a box of 1 × 1 × 3: 3000 atoms (3.107 × 3.107 × 9.322 nm, PME 32 × 32 × 96) and 24 000 atoms (6.215 × 6.215 × 18.644 nm, PME 64 × 64 × 192). Script: [`tools/stress/slab.py`](tools/stress/slab.py). Time per step in µs, best of 3, MD loop only.
+
+<div align="center">
+
+| RTX 5070, 1 host thread | 3000 atoms | 24 000 atoms |
+|---|---:|---:|
+| rattle Vulkan | 60.5 | 241 |
+| GROMACS md (leap-frog) | 42.6 | 164 |
+| GROMACS md-vv | 120 | 426 |
+| OpenMM single | 85.2 | 181 |
+| OpenMM mixed | 97.7 | 198 |
+
+</div>
+
+The two GROMACS rows use the default buffer.
+
+<div align="center">
+
+| Core Ultra 9 285, 1 / 4 / 8 threads | 3000 atoms | 24 000 atoms |
+|---|---:|---:|
+| rattle cluster-f32 | 1171 / 418 / 286 | 10 480 / 3676 / 2455 |
+| rattle cluster-f32 mixed | 1189 / 427 / 318 | 10 565 / 3798 / 2554 |
+| rattle cluster-f64 | 2358 / 808 / 596 | 21 422 / 7669 / 5000 |
+| GROMACS mixed | 1206 / 597 / 419 | 10 470 / 4069 / 2411 |
+| GROMACS mixed, default buffer | 960 / 571 / 385 | 8417 / 3413 / 1906 |
+| GROMACS double | 2314 / 958 / 583 | 21 415 / 7601 / 4288 |
+| OpenMM CPU | 4982 / 2085 / 1229 | 41 452 / 14 747 / 8973 |
+
+</div>
+
+- **GPU**: GROMACS `md` is the fastest, 1.4 times faster than rattle for 3000 atoms and 1.5 times for 24 000 atoms. OpenMM (single) is slower than rattle for 3000 atoms, but 1.3 times faster for 24 000 atoms.
+- **CPU, `f32`**: rattle is the fastest with 4 and 8 threads for 3000 atoms. For 24 000 atoms, GROMACS with its default buffer is faster with 1, 4 and 8 threads (1.08 times with 4 threads, 1.29 times with 8).
+- **CPU, `f64`**: rattle and GROMACS double have almost the same speed with 1 thread. With 4 threads, rattle is 1.2 times faster for 3000 atoms, and the two are equal for 24 000 atoms. With 8 threads, GROMACS is 1.2 times faster for 24 000 atoms.
+- **Threads**: with 4 threads, `cluster-f32` is 2.8 times faster than with 1 thread, and with 8 threads 4.1 times (3000 atoms) and 4.3 times (24 000 atoms). The liquid without a surface with 3000 atoms also gives 2.8 times with 4 threads. Thus the vapor does not decrease the scaling.
+- **Pair list on the GPU**: a new list every 14.3 steps for 3000 atoms (15.0 in the liquid without a surface), and every 8.4 steps for 24 000 atoms, which has a smaller buffer (0.080 and not 0.112 nm). No list was too small. In 200 examined steps of each slab, the list had 0 missed and 0 double pairs.
+
+**The FFT is the largest part of the step, and the empty cells are only a small part.** In one configuration, 55 % (3000 atoms) and 65 % (24 000 atoms) of the cells of the GPU cell grid contain no molecule. `--profile-split` gives the parts of a step. Its barriers add some time:
+
+<div align="center">
+
+| Part of the step (µs) | 3000 atoms | 24 000 atoms |
+|---|---:|---:|
+| FFT, 5 passes | 28.8 (38 %) | 100.6 (39 %) |
+| Pair forces | 14.4 (19 %) | 74.5 (29 %) |
+| PME spread and gather | 12.3 (16 %) | 45.0 (17 %) |
+| Pair list, with all cells | 6.6 (9 %) | 22.3 (9 %) |
+| Other parts | 14.3 (19 %) | 15.4 (6 %) |
+
+</div>
+
+The PME grid also fills the vapor, thus it has three times more points than the grid of the liquid without a surface. An earlier profile of that liquid ([data](gpu_profile/)) gives 22.5 µs (3000 atoms) and 47.6 µs (24 000 atoms) for the FFT. Thus the FFT of the slab takes 1.3 and 2.1 times longer. The empty cells are only in the pair list, which is 9 % of the step.
 
 ### Three box lengths: no cost for a cube
 

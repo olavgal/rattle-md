@@ -20029,7 +20029,7 @@
    "hot32k": "LJ, T* = 4.00, rho* = 0.85, 32000 atoms",
    "ctrl_lj32k": "LJ, T* = 2.0, rho* = 0.7, 32000 atoms"
   },
-  "slab": "not measured: all engines of rattle-md have only cubic boxes",
+  "slab": "SPC/E in a box of 1 x 1 x 3 with 3000 (s3k) and 24000 atoms (s24k), 300 K",
   "salt_water_2M_NaCl_madrid2019_tip4p2005": null,
   "machines": {
    "285": {
@@ -21018,6 +21018,30 @@
       "missed": 0,
       "double": 0,
       "new_lists": 42
+     },
+     {
+      "system": "slab_s3k",
+      "engine": "md_gpu",
+      "list_too_small": 0,
+      "states": 200,
+      "items": 1000,
+      "pairs": 157629824,
+      "entries": 39272992,
+      "missed": 0,
+      "double": 0,
+      "new_lists": 56
+     },
+     {
+      "system": "slab_s24k",
+      "engine": "md_gpu",
+      "list_too_small": 0,
+      "states": 200,
+      "items": 8000,
+      "pairs": 1354009692,
+      "entries": 317215782,
+      "missed": 0,
+      "double": 0,
+      "new_lists": 95
      }
     ],
     "drift": {
@@ -21221,6 +21245,249 @@
        "se": 2.2e-07,
        "D": 0.00125,
        "mean_T": 298.6
+      }
+     }
+    },
+    "slab": {
+     "speed": {
+      "s3k": {
+       "rattle GPU": {
+        "gpu": 60.52,
+        "steps_per_list": 14.3,
+        "errors": 0
+       },
+       "rattle GPU, profile": {
+        "gpu": 76.6
+       },
+       "GROMACS GPU lf, own buffer": {
+        "gpu": 42.61
+       },
+       "GROMACS GPU lf": {
+        "gpu": 88.19
+       },
+       "GROMACS GPU vv, own buffer": {
+        "gpu": 119.95
+       },
+       "GROMACS GPU vv": {
+        "gpu": 163.19
+       },
+       "OpenMM GPU single": {
+        "gpu": 85.16
+       },
+       "OpenMM GPU mixed": {
+        "gpu": 97.73
+       },
+       "rattle cluster-f32": {
+        "1": 1171.17
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 1188.81
+       },
+       "rattle cluster-f64": {
+        "1": 2358.2
+       },
+       "GROMACS mixed": {
+        "1": 1206.25,
+        "4": 596.91,
+        "8": 418.97
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 959.87,
+        "4": 570.61,
+        "8": 384.96
+       },
+       "GROMACS double": {
+        "1": 2314.4,
+        "4": 958.23,
+        "8": 583.16
+       },
+       "OpenMM CPU": {
+        "1": 4982.38,
+        "4": 2085.18,
+        "8": 1228.81
+       },
+       "rattle cluster-f32, deterministic yes": {
+        "4": 420.54,
+        "8": 309.6
+       },
+       "rattle cluster-f32, deterministic no": {
+        "4": 418.41,
+        "8": 285.85
+       },
+       "rattle cluster-f32 mixed, deterministic yes": {
+        "4": 432.41,
+        "8": 375.62
+       },
+       "rattle cluster-f32 mixed, deterministic no": {
+        "4": 427.43,
+        "8": 318.35
+       },
+       "rattle cluster-f64, deterministic yes": {
+        "4": 810.99,
+        "8": 559.27
+       },
+       "rattle cluster-f64, deterministic no": {
+        "4": 807.7,
+        "8": 595.7
+       }
+      },
+      "s24k": {
+       "rattle GPU": {
+        "gpu": 241.22,
+        "steps_per_list": 8.4,
+        "errors": 0
+       },
+       "rattle GPU, profile": {
+        "gpu": 259.34
+       },
+       "GROMACS GPU lf, own buffer": {
+        "gpu": 163.69
+       },
+       "GROMACS GPU lf": {
+        "gpu": 436.49
+       },
+       "GROMACS GPU vv, own buffer": {
+        "gpu": 426.47
+       },
+       "GROMACS GPU vv": {
+        "gpu": 703.06
+       },
+       "OpenMM GPU single": {
+        "gpu": 181.21
+       },
+       "OpenMM GPU mixed": {
+        "gpu": 197.8
+       },
+       "rattle cluster-f32": {
+        "1": 10480.38
+       },
+       "rattle cluster-f32 mixed": {
+        "1": 10565.49
+       },
+       "rattle cluster-f64": {
+        "1": 21421.69
+       },
+       "GROMACS mixed": {
+        "1": 10469.55,
+        "4": 4068.85,
+        "8": 2411.22
+       },
+       "GROMACS mixed, own buffer": {
+        "1": 8417.36,
+        "4": 3413.4,
+        "8": 1906.36
+       },
+       "GROMACS double": {
+        "1": 21415.29,
+        "4": 7600.95,
+        "8": 4288.16
+       },
+       "OpenMM CPU": {
+        "1": 41452.3,
+        "4": 14746.89,
+        "8": 8972.62
+       },
+       "rattle cluster-f32, deterministic yes": {
+        "4": 3640.3,
+        "8": 2372.25
+       },
+       "rattle cluster-f32, deterministic no": {
+        "4": 3676.42,
+        "8": 2454.96
+       },
+       "rattle cluster-f32 mixed, deterministic yes": {
+        "4": 3731.02,
+        "8": 2497.05
+       },
+       "rattle cluster-f32 mixed, deterministic no": {
+        "4": 3798.24,
+        "8": 2553.9
+       },
+       "rattle cluster-f64, deterministic yes": {
+        "4": 7607.24,
+        "8": 4781.68
+       },
+       "rattle cluster-f64, deterministic no": {
+        "4": 7669.14,
+        "8": 4999.97
+       }
+      }
+     },
+     "gpu_parts": {
+      "s3k": {
+       "kick, drift, SETTLE positions": 0.0,
+       "water pack": 4.09,
+       "PME spread": 8.18,
+       "pair forces": 14.38,
+       "FFT pass 0": 6.14,
+       "bonds and exclusions": 4.11,
+       "FFT passes 1, 2, 3": 16.5,
+       "FFT pass 4": 6.13,
+       "PME gather": 4.11,
+       "SETTLE, kick, drift": 6.13,
+       "cell list": 3.68,
+       "cell sort": 1.16,
+       "list passes": 0.12,
+       "neighbor list build": 1.6,
+       "SETTLE velocities": 0.0
+      },
+      "s24k": {
+       "kick, drift, SETTLE positions": 0.0,
+       "water pack": 4.1,
+       "PME spread": 32.7,
+       "pair forces": 74.52,
+       "FFT pass 0": 28.65,
+       "cell list": 9.63,
+       "bonds and exclusions": 4.08,
+       "FFT passes 1, 2, 3": 47.33,
+       "FFT pass 4": 24.58,
+       "PME gather": 12.27,
+       "list passes": 0.49,
+       "cell sort": 2.05,
+       "neighbor list build": 10.09,
+       "SETTLE, kick, drift": 7.18,
+       "SETTLE velocities": 0.0
+      }
+     },
+     "tension": {
+      "note": "SPC/E slab s3k, 300 K, 4 x 10 ns for each program, 2 fs, no tail correction. Pressures in bar, surface tension in bar nm: [mean, error]. rattle: md_gpu, csvr thermostat, a sample each 100 steps. GROMACS: md with all parts on the GPU, v-rescale, 0.5 to 10 ns; #Surf*SurfTen divided by the 2 surfaces.",
+      "rattle": {
+       "Pxx": [
+        -117.71,
+        0.38
+       ],
+       "Pyy": [
+        -116.78,
+        0.41
+       ],
+       "Pzz": [
+        -0.41,
+        0.59
+       ],
+       "gamma": [
+        544.59,
+        1.99
+       ],
+       "T_half": 302.21
+      },
+      "gromacs": {
+       "Pxx": [
+        -117.66,
+        0.62
+       ],
+       "Pyy": [
+        -117.99,
+        0.7
+       ],
+       "Pzz": [
+        0.25,
+        0.3
+       ],
+       "gamma": [
+        550.34,
+        4.0
+       ],
+       "T_half": 300.02
       }
      }
     }

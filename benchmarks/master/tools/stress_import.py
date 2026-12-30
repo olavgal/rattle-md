@@ -2,7 +2,7 @@
 """Put the stress tests (stress/<machine>/, from tools/stress/*.sh) into data.json "stress_tests".
 
 Input files: cpu_<case>.jsonl and gpu_<case>.jsonl (speed_bench.py and gpu_bench.py), lists.txt (steps for each list),
-skins.txt and hotskins.txt (time against the list buffer), narrow.txt (steps for each list), list_check.txt, drift.json ({run: {"t_ps", "etot"}}).
+skins.txt and hotskins.txt (time against the list buffer), narrow.txt (steps for each list), list_check.txt, slab_speed.jsonl, slab_gamma.json, drift.json ({run: {"t_ps", "etot"}}).
 """
 import collections
 import glob
@@ -118,6 +118,31 @@ def read_drift(d):
     return {"runs": fits, "mean_of_3": mean}
 
 
+def read_slab(d):
+    """Water slabs: the speed (tools/stress/slab.py), the parts of the GPU step, and the surface tension against GROMACS."""
+    out = {"speed": {}, "gpu_parts": {}}
+    for line in open(os.path.join(d, "slab_speed.jsonl")):
+        r = json.loads(line)
+        assert "us_per_step" in r, r
+        e = out["speed"].setdefault(r["system"], {}).setdefault(r["row"], {})
+        e[str(r["threads"]) if r["threads"] else "gpu"] = r["us_per_step"]
+        if r["row"] == "rattle GPU":
+            n, lists, errors = re.search(r": (\d+) steps, (\d+) new lists, (\d+) errors", r["note"]).groups()
+            e.update(steps_per_list=round(int(n) / int(lists), 1), errors=int(errors))
+        if r["row"] == "rattle GPU, profile":
+            out["gpu_parts"][r["system"]] = {k.strip(): float(v) for k, v in re.findall(r"(?m)^# (.+?)  +([0-9.]+) +[0-9.]+% ", r["note"])}
+    g = json.load(open(os.path.join(d, "slab_gamma.json")))
+    out["tension"] = {"note": g["note"]}
+    for k in ("rattle", "gromacs"):
+        for q in ("Pxx", "Pyy", "Pzz", "gamma"):
+            x = [r[q][0] for r in g[k]]
+            m = sum(x) / len(x)
+            se = (sum((v - m) ** 2 for v in x) / (len(x) - 1) / len(x)) ** 0.5
+            out["tension"].setdefault(k, {})[q] = [round(m, 2), round(se, 2)]
+        out["tension"][k]["T_half"] = round(sum(r["T_half"] for r in g[k]) / len(g[k]), 2)
+    return out
+
+
 def pack_drift(src, dst):
     """The text output of the 2 ns runs -> drift.json: the fit to all energies, and one energy each 10 ps."""
     out = {}
@@ -143,15 +168,15 @@ def main():
                   "verlet-buffer-tolerance 0.005 (the default, not an exact list); without it: the fixed buffer of the main "
                   "benchmark. ctrl: the state points of the main benchmark with the same programs. Drift: 3 runs of 2 ns, "
                   "2 fs, kJ/mol/ps per atom."),
-         "cases": CASES, "slab": "not measured: all engines of rattle-md have only cubic boxes",
+         "cases": CASES, "slab": "SPC/E in a box of 1 x 1 x 3 with 3000 (s3k) and 24000 atoms (s24k), 300 K",
          "salt_water_2M_NaCl_madrid2019_tip4p2005": None, "machines": {}}
     for d in sorted(glob.glob(os.path.join(MASTER, "stress", "*"))):
         R["machines"][os.path.basename(d)] = {"speed": read_speed(d), "lists": read_lists(d), "buffers": read_skins(d),
                                               "steps_per_list_against_buffer": read_narrow(d),
-                                              "list_check": read_checks(d), "drift": read_drift(d)}
+                                              "list_check": read_checks(d), "drift": read_drift(d), "slab": read_slab(d)}
     D["stress_tests"] = R
     text = json.dumps(D, indent=1, ensure_ascii=False)
-    open(path, "w").write(text)
+    open(path, "w").write(text + "\n")
     print(json.dumps(R["machines"]["285"]["drift"]["mean_of_3"], indent=1))
 
 

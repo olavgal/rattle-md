@@ -11,3 +11,5 @@ CPU LIST CHECK lj f64 threads=4 chunk=1 states=60 pairs=52565043 missed=0 double
 GPU hot4k # LIST CHECK 200 examined steps, 4000 items: 43782368 site pairs in the cut-off (100.0 % of the calculated pairs), 86826336 list entries, 0 missed, 0 double, 1206 boundary wraps, 197 new lists
 GPU hot32k # LIST CHECK 200 examined steps, 32000 items: 350397380 site pairs in the cut-off (100.0 % of the calculated pairs), 578459894 list entries, 0 missed, 0 double, 4789 boundary wraps, 266 new lists
 GPU cold # LIST CHECK 200 examined steps, 1000 items: 179402350 site pairs in the cut-off (58.0 % of the calculated pairs), 46337060 list entries, 0 missed, 0 double, 261 boundary wraps, 42 new lists
+GPU slab_s3k # LIST CHECK 200 examined steps, 1000 items: 157629824 site pairs in the cut-off (59.2 % of the calculated pairs), 39272992 list entries, 0 missed, 0 double, 276 boundary wraps, 56 new lists
+GPU slab_s24k # LIST CHECK 200 examined steps, 8000 items: 1354009692 site pairs in the cut-off (58.6 % of the calculated pairs), 317215782 list entries, 0 missed, 0 double, 948 boundary wraps, 95 new lists

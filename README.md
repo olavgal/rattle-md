@@ -109,7 +109,8 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 | SPC/E, 3,000 atoms, 238 K | **397** | 544 / 415 | 50.1 | **40.5** / 122 | 78.0 |
 | LJ, 4,000 atoms, $T^{\ast}=4$ | **117** | 135 / 128 | **31.4** | 32.4 / 67.8 | 62.5 |
 | LJ, 32,000 atoms, $T^{\ast}=4$ | 862 | 745 / **677** | **92.8** | 153 / 297 | 98.1 |
-| Slab, SPC/E, $1\times1\times3$ box | possible, not measured | – | possible, not measured | – | – |
+| Slab, SPC/E, 3,000 atoms, $1\times1\times3$ box | **418** | 597 / 571 | 60.5 | **42.6** / 120 | 85.2 |
+| Slab, SPC/E, 24,000 atoms, $1\times1\times3$ box | 3676 | 4069 / **3413** | 241 | **164** / 426 | 181 |
 | 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **625** | 889 / 710 | **70.7** | 117 / 206 | – |
 
 - **Rattle is faster**: On 4 CPU threads, Rattle is the fastest engine for cold water and for 4,000 hot LJ atoms. On the GPU, it is the fastest for the two hot LJ systems.
@@ -119,6 +120,7 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 - **Properties of salt water**: For the diffusion coefficients of water and ions, the difference from the known values of the model is 3 % or less. The [density and viscosity](benchmarks/master/README.md#density-diffusion-and-viscosity) also agree.
 - **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`. With `--skin 0.63`, the time decreases from 92.8 to 76.5, and the speed is `1.28x`.
 - **GROMACS is faster**: GROMACS is faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for 3-site water on the GPU (`md`), and on 1 thread with its default buffer. For 4-site water and salt water on 1 CPU thread, it is `1.07x` faster with its default buffer.
+- **Water slabs**: On the CPU, Rattle is the fastest for 3,000 atoms, and GROMACS for 24,000 atoms. On the GPU, GROMACS `md` is the fastest for the two slabs. The largest part of the GPU time is the FFT (38 %). The surface tension agrees with GROMACS: 54.5 ± 0.2 and 55.0 ± 0.4 `mN/m`.
 - **Pair lists**: The tests compared the lists with all pairs. They found 0 pairs that were not in the list and 0 double pairs, and no GPU list was too small.
 - **Energy drift**: Three simulations of 2 ns show no drift in cold water with `f32`, `--precision mixed`, or the GPU. No slope is larger than 1.3 times its error.
 
