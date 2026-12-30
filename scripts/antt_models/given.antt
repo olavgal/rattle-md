@@ -249,29 +249,30 @@ pub record system-impl-System-kinetic_energy-given {𝓁 κ} : Type (κ + 1) whe
   pub ke_loop : kinetic_energy-ke_loop → Type κ
   pub ke_loop-measure : kinetic_energy-ke_loop-measure → ℕ
 
--- `System::half_step_temperature(&self, r: &[Vec3], v: &[Vec3], f: &[Vec3]) -> f64`
-pub record half_step_temperature-half_free : Type 0 where
+-- `System::half_step_terms(&self, kick: f64, r: &[Vec3], v: &[Vec3], f: &[Vec3]) -> (f64, f64)`
+pub record half_step_terms-half_free : Type 0 where
   pub self : RefValue System
+  pub kick : Float
   pub r : RefValue (List Vec3)
   pub v : RefValue (List Vec3)
   pub f : RefValue (List Vec3)
   pub n : ℕ
-  pub dt : Float
   pub sum : Float
   pub i : ℕ
 
-pub record half_step_temperature-half_rigid : Type 0 where
+pub record half_step_terms-half_rigid : Type 0 where
   pub self : RefValue System
+  pub kick : Float
   pub r : RefValue (List Vec3)
   pub v : RefValue (List Vec3)
   pub f : RefValue (List Vec3)
   pub n : ℕ
-  pub dt : Float
   pub sum : Float
+  pub pressure : Float
 
-pub record system-impl-System-half_step_temperature-given {𝓁 κ} : Type (κ + 1) where
-  pub half_free : half_step_temperature-half_free → Type κ
-  pub half_rigid : half_step_temperature-half_rigid → Type κ
+pub record system-impl-System-half_step_terms-given {𝓁 κ} : Type (κ + 1) where
+  pub half_free : half_step_terms-half_free → Type κ
+  pub half_rigid : half_step_terms-half_rigid → Type κ
 
 -- `System::rescale_temperature(&mut self, target_temp: f64)` is a `#[total]` function.
 pub record rescale_temperature-args : Type 0 where

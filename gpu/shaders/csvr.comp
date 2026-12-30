@@ -4,8 +4,11 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 // The thermostat `csvr` (see `md/src/csvr.rt`). The host calculates the random values, thus the GPU does not wait for the host.
 // Mode `0`: each group adds the kinetic energy of 128 atoms. Mode `1`: one group adds these values and calculates the multiplier `a`.
 // Mode `2`: multiply all velocities by `a`. Each sum has two `f32` parts, because one `f32` value is not sufficient.
+// The thermostat controls the mean kinetic energy of the two adjacent half steps: `ke + extra`. The last pass of the step writes
+// `extra` for each atom into `old_pos_vir[].x`. The sums of `extra` for the groups go to `old_pos_vir[].y`, thus no buffer is necessary.
 
 layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 // `csvr[0]`: the energy from the heat bath. `csvr[1]`: the multiplier `a`. The subsequent values are the sums of the groups.
 layout(std430, set = 0, binding = 19) buffer CsvrState { vec2 csvr[]; };
 
@@ -15,9 +18,11 @@ layout(push_constant) uniform PC {
     float root_c;
     float g;
     float h;
+    float half_step; // Value `0`: the thermostat controls the kinetic energy at the full step.
 } pc;
 
 shared float part[128];
+shared float part_extra[128];
 
 // Adds `b` to the two-part sum `a`.
 vec2 add(vec2 a, vec2 b) {
@@ -39,28 +44,43 @@ void main() {
             e = 0.5 * dot(vel_im[i].xyz, vel_im[i].xyz) / vel_im[i].w;
         }
         part[k] = e;
+        part_extra[k] = (i < pc.n_atoms) ? pc.half_step * old_pos_vir[i].x : 0.0;
         barrier();
         if (k == 0u) {
             vec2 s = vec2(0.0);
-            for (uint j = 0u; j < 128u; j++) s = add(s, vec2(part[j], 0.0));
+            float extra = 0.0;
+            for (uint j = 0u; j < 128u; j++) {
+                s = add(s, vec2(part[j], 0.0));
+                extra += part_extra[j];
+            }
             csvr[2u + gl_WorkGroupID.x] = s;
+            old_pos_vir[gl_WorkGroupID.x].y = extra;
         }
     } else if (pc.mode == 1u) {
         if (k == 0u) {
             vec2 s = vec2(0.0);
             uint n = (pc.n_atoms + 127u) / 128u;
-            for (uint j = 0u; j < n; j++) s = add(s, csvr[2u + j]);
-            float ke = s.x;
+            float extra = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                s = add(s, csvr[2u + j]);
+                extra += old_pos_vir[j].y;
+            }
+            float full = s.x;
+            float ke = full + extra;
             float a = 1.0;
             if (ke > 0.0) {
                 float u = pc.root_c + pc.g / sqrt(ke);
                 a = sqrt(u * u + pc.h / ke);
                 if (u < 0.0) a = -a;
             }
-            // `a - 1` has no rounding error near 1. Thus the heat is accurate also for a small change.
+            // The velocities have no effect on `extra`. Thus the energy at the full step must get the full change of `ke`.
+            // Without `extra`, the multiplier stays `a`.
+            if (extra > 0.0) a = (a < 0.0 ? -1.0 : 1.0) * sqrt(max(1.0 + (a - 1.0) * (a + 1.0) * (ke / full), 0.0));
+            // The heat comes from the multiplier that mode `2` uses. Thus the rounding of `a` has no effect on the constant energy.
+            // `a - 1` has no rounding error near 1, and the heat is accurate also for a small change.
             precise float am = a - 1.0;
             precise float ap = a + 1.0;
-            precise float q = ke * am * ap;
+            precise float q = full * am * ap;
             csvr[0] = add(csvr[0], vec2(q, 0.0));
             csvr[1] = vec2(a, 0.0);
         }

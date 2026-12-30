@@ -11,6 +11,7 @@ use core::f64::consts::{PI, SQRT_2};
 use crate::params::SimParams;
 use crate::pme::{erfc_f64, ewald_real_pair, PmeGridF64, PmeParams};
 use crate::potential::lj_pair;
+use crate::rng::Rng;
 use crate::system::System;
 use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_tensor, spread_virtual_site_force,
@@ -20,6 +21,9 @@ use crate::vec3::{Vec3, ZERO};
 
 /// The largest number of blocks for the standard errors. If there are more samples, two blocks become one block.
 const MAX_BLOCKS: usize = 64;
+
+/// The number of test insertions with one start value of the random numbers. One thread does all insertions of a part.
+const INSERTIONS_PER_PART: usize = 512;
 
 /// The object at the center of the spherical shells.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,6 +84,9 @@ pub enum OrderParam {
 #[derive(Clone, Debug)]
 pub struct AnalysisConfig {
     pub sample_every: usize,
+    /// `--kinetic half`: the kinetic energy is the mean of the two adjacent half steps. This applies to the temperature, the pressure
+    /// and the thermostat. `--kinetic full` uses the velocities at the full step.
+    pub half_step: bool,
     pub tensor: bool,
     pub slab: bool,
     pub dz: f64,
@@ -100,6 +107,9 @@ pub struct AnalysisConfig {
     pub cylinder: Option<Cylinder>,
     pub dr: f64,
     pub order: Option<OrderParam>,
+    /// `--widom`: the number of test insertions in each sample. `--widom-temp` is the temperature of the simulation.
+    pub widom: usize,
+    pub widom_temp: Option<f64>,
     pub r_bond: f64,
     pub n_min: usize,
     pub grid_spacing: f64,
@@ -117,6 +127,7 @@ impl AnalysisConfig {
     pub fn new() -> AnalysisConfig {
         AnalysisConfig {
             sample_every: 0,
+            half_step: true,
             tensor: false,
             slab: false,
             dz: 0.1,
@@ -134,6 +145,8 @@ impl AnalysisConfig {
             cylinder: None,
             dr: 0.1,
             order: None,
+            widom: 0,
+            widom_temp: None,
             r_bond: 1.5,
             n_min: 5,
             grid_spacing: 0.5,
@@ -174,6 +187,13 @@ impl AnalysisConfig {
         let bad = || format!("invalid {flag}: {val}");
         match flag {
             "--sample-every" => self.sample_every = val.parse().map_err(|_| bad())?,
+            "--kinetic" => {
+                self.half_step = match val {
+                    "half" => true,
+                    "full" => false,
+                    _ => return Err(bad()),
+                }
+            }
             "--dz" => self.dz = val.parse().map_err(|_| bad())?,
             "--cw-grid" => {
                 let (a, b) = val.split_once(',').ok_or_else(bad)?;
@@ -224,6 +244,8 @@ impl AnalysisConfig {
                     _ => return Err(bad()),
                 })
             }
+            "--widom" => self.widom = val.parse().map_err(|_| bad())?,
+            "--widom-temp" => self.widom_temp = Some(val.parse().map_err(|_| bad())?),
             "--r-bond" => self.r_bond = val.parse().map_err(|_| bad())?,
             "--n-min" => self.n_min = val.parse().map_err(|_| bad())?,
             "--grid-spacing" => self.grid_spacing = val.parse().map_err(|_| bad())?,
@@ -250,20 +272,23 @@ impl AnalysisConfig {
 
     /// `true` if the simulation must stop for samples.
     pub fn active(&self) -> bool {
-        self.sample_every > 0 && (self.tensor || self.slab || self.sphere.is_some() || self.cylinder.is_some() || self.order.is_some())
+        self.sample_every > 0 && (self.tensor || self.slab || self.sphere.is_some() || self.cylinder.is_some() || self.order.is_some() || self.widom > 0)
     }
 
     /// Examines the options together.
     pub fn check(&self) -> Result<(), String> {
-        let needs = self.slab || self.sphere.is_some() || self.cylinder.is_some() || self.order.is_some() || self.out.is_some();
+        let needs = self.slab || self.sphere.is_some() || self.cylinder.is_some() || self.order.is_some() || self.widom > 0 || self.out.is_some();
         if needs && !self.active() {
-            return Err("--analyze-slab, --analyze-sphere, --analyze-cylinder, --order-param and --analysis-out need --sample-every".to_string());
+            return Err("--analyze-slab, --analyze-sphere, --analyze-cylinder, --order-param, --widom and --analysis-out need --sample-every".to_string());
         }
         if self.cylinder.is_some() && self.sphere.is_some() {
             return Err("use only one of --analyze-sphere and --analyze-cylinder".to_string());
         }
         if self.cylinder.is_some() && matches!(self.center, Center::Cluster | Center::Cavity) {
             return Err("--analyze-cylinder needs --center atoms, box or all".to_string());
+        }
+        if self.widom > 0 && !self.widom_temp.is_some_and(|x| x.is_finite() && x > 0.0) {
+            return Err("--widom needs --widom-temp above zero: the temperature of the simulation".to_string());
         }
         if self.cw_grid.is_some() && !self.slab {
             return Err("--cw-grid needs --analyze-slab or --cw-slab".to_string());
@@ -336,6 +361,34 @@ impl Cells {
 
     fn len(&self) -> usize {
         self.start.len() - 1
+    }
+
+    /// The energy `dU` of one more atom at the position `p`. The sum stops when `dU` is very large, because `exp(-dU / T)` is then zero.
+    fn insertion_energy(&self, p: Vec3, params: &SimParams, temp: f64) -> f64 {
+        let (n, l) = (self.n, self.box_len);
+        let p = p.wrap_box(l);
+        let at = |x: f64, l: f64, k: usize| ((x / l * k as f64) as usize).min(k - 1);
+        let near = |c: usize, n: usize| if n == 1 { (0, 1) } else { (c + n - 1, 3) };
+        let ((x0, kx), (y0, ky), (z0, kz)) = (near(at(p.x, l.x, n[0]), n[0]), near(at(p.y, l.y, n[1]), n[1]), near(at(p.z, l.z, n[2]), n[2]));
+        let too_large = 800.0 * temp + 100.0 * params.epsilon;
+        let mut energy = 0.0_f64;
+        for x in x0..x0 + kx {
+            for y in y0..y0 + ky {
+                for z in z0..z0 + kz {
+                    let c = ((x % n[0]) * n[1] + y % n[1]) * n[2] + z % n[2];
+                    for q in &self.r[self.start[c]..self.start[c + 1]] {
+                        let d = (p - *q).min_image(l);
+                        if d.norm_sq() < self.r2_max {
+                            energy += lj_pair(d, params).energy;
+                        }
+                    }
+                    if energy > too_large {
+                        return f64::INFINITY;
+                    }
+                }
+            }
+        }
+        energy
     }
 
     /// Gives each pair with a distance less than `r_max` one time: `f(i, j, r_i - r_j)`. `i` is in a cell of `first..last`.
@@ -728,8 +781,67 @@ fn pair_sums(cells: &Cells, params: &SimParams, fr: &Frame, first: usize, last: 
     s
 }
 
-/// All pair sums and the kinetic sums of one sample, with `n_threads` threads.
-fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threads: usize) -> (Sums, [f64; 3]) {
+/// The forces on the atoms of the cells `first..last`, in the sequence of the cells. Each atom calculates all of its pairs. Thus
+/// one buffer is sufficient for all threads, and the result is the same for each number of threads.
+fn cell_forces(cells: &Cells, params: &SimParams, first: usize, last: usize) -> Vec<Vec3> {
+    let near = |c: usize, n: usize| if n == 1 { (0, 1) } else { (c + n - 1, 3) };
+    let n = cells.n;
+    let mut out = Vec::with_capacity(cells.start[last] - cells.start[first]);
+    for c in first..last {
+        let ((x0, kx), (y0, ky), (z0, kz)) = (near(c / (n[1] * n[2]), n[0]), near(c / n[2] % n[1], n[1]), near(c % n[2], n[2]));
+        for i in cells.start[c]..cells.start[c + 1] {
+            let mut f = ZERO;
+            for x in x0..x0 + kx {
+                for y in y0..y0 + ky {
+                    for z in z0..z0 + kz {
+                        let o = ((x % n[0]) * n[1] + y % n[1]) * n[2] + z % n[2];
+                        for j in cells.start[o]..cells.start[o + 1] {
+                            if j != i {
+                                f += lj_pair((cells.r[i] - cells.r[j]).min_image(cells.box_len), params).force;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// The change of each velocity in the time `kick`: `kick f / m`, in the sequence of the cells. It is empty if `kick` is zero.
+fn velocity_changes(cells: &Cells, params: &SimParams, kick: f64, n_threads: usize) -> Vec<Vec3> {
+    if kick == 0.0 {
+        return Vec::new();
+    }
+    let nt = n_threads.max(1).min(cells.len());
+    let mut out = if nt == 1 {
+        cell_forces(cells, params, 0, cells.len())
+    } else {
+        // Each thread gets approximately the same number of atoms.
+        let bound = |t: usize| cells.start.partition_point(|s| s * nt < t * cells.r.len()).min(cells.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..nt)
+                .map(|t| {
+                    let (first, last) = (if t == 0 { 0 } else { bound(t) }, if t + 1 == nt { cells.len() } else { bound(t + 1) });
+                    scope.spawn(move || cell_forces(cells, params, first, last))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(cells.r.len());
+            for h in handles {
+                out.extend(h.join().unwrap());
+            }
+            out
+        })
+    };
+    let s = kick / params.mass;
+    out.iter_mut().for_each(|f| *f = *f * s);
+    out
+}
+
+/// All pair sums and the kinetic sums of one sample, with `n_threads` threads. The kinetic parts are the means of the velocities at the
+/// times `-kick` and `+kick` from the sample: `v_a^2 + dv_a^2` for each direction (`Jung, Kobayashi and Sugita 2018`).
+fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, kick: f64, n_threads: usize) -> (Sums, [f64; 3]) {
     let nt = n_threads.max(1).min(cells.len());
     let mut total = Sums::new(fr);
     if nt == 1 {
@@ -763,10 +875,12 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threa
         }
     }
     let l = cells.box_len;
+    let changes = velocity_changes(cells, params, kick, n_threads);
     let mut kin = [0.0_f64; 3];
     for (i, r) in cells.r.iter().enumerate() {
         let v = vel[cells.id[i]];
-        let mv = [params.mass * v.x * v.x, params.mass * v.y * v.y, params.mass * v.z * v.z];
+        let dv = changes.get(i).copied().unwrap_or(ZERO);
+        let mv = [v.x * v.x + dv.x * dv.x, v.y * v.y + dv.y * dv.y, v.z * v.z + dv.z * dv.z].map(|x| params.mass * x);
         for d in 0..3 {
             kin[d] += mv[d];
         }
@@ -784,9 +898,9 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threa
             if k < fr.n_shell {
                 let n = if dist > 0.0 { a / dist } else { Vec3 { x: 1.0, y: 0.0, z: 0.0 } };
                 let u = v - fr.velocity;
-                let m_r = params.mass * n.dot(v) * n.dot(u);
+                let m_r = params.mass * (n.dot(v) * n.dot(u) + n.dot(dv) * n.dot(dv));
                 total.shells[k][0] += 1.0;
-                total.shells[k][1] += params.mass * v.dot(u) - m_r;
+                total.shells[k][1] += params.mass * (v.dot(u) + dv.norm_sq()) - m_r;
                 total.shells[k][2] += m_r;
             }
         }
@@ -797,10 +911,11 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, n_threa
             if k < fr.n_ring {
                 let (nx, ny) = if dist > 0.0 { (a.x / dist, a.y / dist) } else { (1.0, 0.0) };
                 let u = v - fr.velocity;
-                let m_r = params.mass * (nx * v.x + ny * v.y) * (nx * u.x + ny * u.y);
+                let dv_r = nx * dv.x + ny * dv.y;
+                let m_r = params.mass * ((nx * v.x + ny * v.y) * (nx * u.x + ny * u.y) + dv_r * dv_r);
                 total.rings[k][0] += 1.0;
                 total.rings[k][1] += m_r;
-                total.rings[k][2] += params.mass * (v.x * u.x + v.y * u.y) - m_r;
+                total.rings[k][2] += params.mass * (v.x * u.x + v.y * u.y + dv.x * dv.x + dv.y * dv.y) - m_r;
                 total.rings[k][3] += mv[2];
             }
         }
@@ -852,7 +967,7 @@ fn add_virial(w: &mut [f64; 3], d: Vec3, f: Vec3) {
 
 impl Molecules {
     /// The kinetic sums `sum m v_a^2` and the virial along each axis: pairs, bonds, angles, PME and constraints.
-    fn sums(&mut self, pos: &[Vec3], vel: &[Vec3], params: &SimParams, n_threads: usize) -> ([f64; 3], [f64; 3]) {
+    fn sums(&mut self, pos: &[Vec3], vel: &[Vec3], params: &SimParams, kick: f64, n_threads: usize) -> ([f64; 3], [f64; 3]) {
         let l = params.box_len;
         let mut pos = pos.to_vec();
         for v in &self.topo.vsites {
@@ -934,8 +1049,109 @@ impl Molecules {
         for (m, v) in self.topo.masses.iter().zip(vel) {
             add_virial(&mut kin, *v * *m, *v);
         }
+        // The half steps. A rigid molecule adds only the change of the velocity of its center of mass. In the sum with the constraint
+        // forces, the movement around this center has no effect on the pressure.
+        if kick != 0.0 {
+            let mut single = vec![true; f.len()];
+            for t in &self.topo.settles {
+                let p = &self.topo.settle_params[t.param_idx];
+                let dv = (f[t.o] + f[t.h1] + f[t.h2]) * (kick / (p.m_o + 2.0 * p.m_h));
+                add_virial(&mut kin, dv * (p.m_o + 2.0 * p.m_h), dv);
+                (single[t.o], single[t.h1], single[t.h2]) = (false, false, false);
+            }
+            for ((m, f), _) in self.topo.masses.iter().zip(&f).zip(&single).filter(|((m, _), s)| **s && **m > 0.0) {
+                let dv = *f * (kick / *m);
+                add_virial(&mut kin, dv * *m, dv);
+            }
+        }
         (kin, w)
     }
+}
+
+/// The sums of the test insertions in one sample (`Widom 1963`). Each pair has the number of insertions and the
+/// sum of `exp(-dU / T)`.
+struct Insertions {
+    // Insertions at random positions in the full box.
+    all: [f64; 2],
+    // For each bin along `Z`, and for each shell.
+    slab: Vec<[f64; 2]>,
+    shells: Vec<[f64; 2]>,
+}
+
+/// Does `n` test insertions at random positions, and records them in the bins and the shells of `fr`. With shells, there are `n`
+/// more insertions, with the same number in each shell. The small shells near the center get only a very small number of the
+/// random positions.
+/// The random numbers are different in each `sample`, and the result is the same for each number of threads.
+fn insertions(cells: &Cells, params: &SimParams, fr: &Frame, n: usize, temp: f64, sample: usize, n_threads: usize) -> Insertions {
+    let l = cells.box_len;
+    let work = |part: usize, last: usize| {
+        let mut s = Insertions { all: [0.0; 2], slab: vec![[0.0; 2]; fr.n_slab], shells: vec![[0.0; 2]; fr.n_shell] };
+        let mut rng = Rng::new((sample as u64).wrapping_mul(1 << 32).wrapping_add(part as u64 + 1));
+        for i in part * INSERTIONS_PER_PART..last {
+            let p = Vec3 { x: l.x * rng.next_unit_open_zero(), y: l.y * rng.next_unit_open_zero(), z: l.z * rng.next_unit_open_zero() };
+            let w = (-cells.insertion_energy(p, params, temp) / temp).exp();
+            s.all[0] += 1.0;
+            s.all[1] += w;
+            if fr.n_slab > 0 {
+                let z = Vec3 { x: 0.0, y: 0.0, z: p.z + fr.shift_z }.wrap_box(l).z;
+                let b = ((z / l.z * fr.n_slab as f64) as usize).min(fr.n_slab - 1);
+                s.slab[b][0] += 1.0;
+                s.slab[b][1] += w;
+            }
+            if fr.n_shell > 0 {
+                let k = ((p - fr.center).min_image(l).norm() / fr.dr) as usize;
+                if k < fr.n_shell {
+                    s.shells[k][0] += 1.0;
+                    s.shells[k][1] += w;
+                }
+                // The density of the positions is constant in the volume of the shell `k`.
+                let k = i % fr.n_shell;
+                let (a, b) = (k as f64, (k + 1) as f64);
+                let r = fr.dr * (a * a * a + (b * b * b - a * a * a) * rng.next_unit_open_zero()).cbrt();
+                let (c, phi) = (2.0 * rng.next_unit_open_zero() - 1.0, 2.0 * PI * rng.next_unit_open_zero());
+                let across = (1.0 - c * c).max(0.0).sqrt();
+                let q = fr.center + Vec3 { x: across * phi.cos(), y: across * phi.sin(), z: c } * r;
+                s.shells[k][0] += 1.0;
+                s.shells[k][1] += (-cells.insertion_energy(q, params, temp) / temp).exp();
+            }
+        }
+        s
+    };
+    let n_parts = n.div_ceil(INSERTIONS_PER_PART);
+    let nt = n_threads.max(1).min(n_parts.max(1));
+    let mut parts: Vec<Option<Insertions>> = (0..n_parts).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for t in 0..nt {
+            let work = &work;
+            handles.push(scope.spawn(move || {
+                (t..n_parts).step_by(nt).map(|k| (k, work(k, ((k + 1) * INSERTIONS_PER_PART).min(n)))).collect::<Vec<(usize, Insertions)>>()
+            }));
+        }
+        for h in handles {
+            for (k, s) in h.join().unwrap() {
+                parts[k] = Some(s);
+            }
+        }
+    });
+    let mut total = Insertions { all: [0.0; 2], slab: vec![[0.0; 2]; fr.n_slab], shells: vec![[0.0; 2]; fr.n_shell] };
+    for p in parts.iter().flatten() {
+        for k in 0..2 {
+            total.all[k] += p.all[k];
+        }
+        for (a, b) in total.slab.iter_mut().zip(&p.slab).chain(total.shells.iter_mut().zip(&p.shells)) {
+            a[0] += b[0];
+            a[1] += b[1];
+        }
+    }
+    total
+}
+
+/// The chemical potential of a part of the box: `T ln(sum N / sum(V W))`, with `W` the mean of `exp(-dU / T)` in each bin. Each row has the
+/// number of insertions, the sum of `exp(-dU / T)`, and the number of atoms. The `de Broglie` length of the atoms has the value 1.
+fn region_mu<'a>(rows: impl Iterator<Item = (&'a [f64], f64)>, temp: f64) -> f64 {
+    let (n, w) = rows.filter(|(b, _)| b[0] > 0.0).fold((0.0_f64, 0.0_f64), |(n, w), (b, vol)| (n + b[2], w + vol * b[1] / b[0]));
+    temp * (n / w).ln()
 }
 
 /// The volume of the shell `k`.
@@ -1420,6 +1636,8 @@ pub struct Analysis {
     shells: Blocks,
     rings: Blocks,
     order: Blocks,
+    // For the full box, each bin along `Z` and each shell: number of insertions, sum of `exp(-dU / T)`, and number of atoms.
+    widom: Blocks,
     // The rows of `--lambda-trace`.
     trace: Vec<(usize, f64)>,
     stopped: bool,
@@ -1428,7 +1646,7 @@ pub struct Analysis {
 impl Analysis {
     pub fn new(cfg: &AnalysisConfig, sys: &System, threads: usize) -> Result<Analysis, String> {
         cfg.check()?;
-        let profiles = cfg.slab || cfg.sphere.is_some() || cfg.cylinder.is_some() || cfg.order.is_some();
+        let profiles = cfg.slab || cfg.sphere.is_some() || cfg.cylinder.is_some() || cfg.order.is_some() || cfg.widom > 0;
         let molecules = match sys.topology() {
             Some(_) if profiles => {
                 return Err("for molecules, only --pressure-tensor is possible. The other analysis options are for Lennard-Jones atoms".to_string());
@@ -1480,6 +1698,7 @@ impl Analysis {
             shells: Blocks::new(6 * n_shell + 4),
             rings: Blocks::new(7 * n_ring + 6),
             order: Blocks::new(5),
+            widom: Blocks::new(3 * (1 + n_slab + n_shell)),
             trace: Vec::new(),
             stopped: false,
         })
@@ -1495,7 +1714,8 @@ impl Analysis {
     /// The kinetic sums and the virial along each axis.
     fn tensor_sums(&mut self, pos: &[Vec3], vel: &[Vec3]) -> ([f64; 3], [f64; 3]) {
         if let Some(m) = &mut self.molecules {
-            return m.sums(pos, vel, &self.params, self.threads);
+            let kick = if self.cfg.half_step { 0.5 * self.params.dt } else { 0.0 };
+            return m.sums(pos, vel, &self.params, kick, self.threads);
         }
         let (s, kin) = self.sums(pos, vel, &Frame { shift_z: 0.0, n_slab: 0, center: ZERO, n_shell: 0, n_ring: 0, dr: self.cfg.dr, velocity: ZERO });
         (kin, s.virial)
@@ -1503,7 +1723,7 @@ impl Analysis {
 
     fn sums(&self, pos: &[Vec3], vel: &[Vec3], fr: &Frame) -> (Sums, [f64; 3]) {
         let cells = Cells::new(pos, self.params.box_len, self.params.cutoff);
-        all_sums(&cells, vel, &self.params, fr, self.threads)
+        all_sums(&cells, vel, &self.params, fr, if self.cfg.half_step { 0.5 * self.params.dt } else { 0.0 }, self.threads)
     }
 
     /// A point on the axis of the cylinder, and the velocity of the axis. The components along `Z` are zero.
@@ -1583,9 +1803,18 @@ impl Analysis {
             Some(kind) => self.axis(kind, pos, vel),
             None => (center, velocity),
         };
-        if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 || self.n_ring > 0 {
+        if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 || self.n_ring > 0 || self.cfg.widom > 0 {
             let fr = Frame { shift_z, n_slab: self.n_slab, center, n_shell: self.n_shell, n_ring: self.n_ring, dr: self.cfg.dr, velocity };
             let (s, kin) = self.sums(pos, vel, &fr);
+            if let (true, Some(temp)) = (self.cfg.widom > 0, self.cfg.widom_temp) {
+                let cells = Cells::new(pos, l, self.params.cutoff);
+                let w = insertions(&cells, &self.params, &fr, self.cfg.widom, temp, self.widom.n_samples(), self.threads);
+                let mut row = vec![w.all[0], w.all[1], pos.len() as f64];
+                for (a, b) in w.slab.iter().zip(&s.slab).chain(w.shells.iter().zip(&s.shells)) {
+                    row.extend([a[0], a[1], b[0]]);
+                }
+                self.widom.add(&row);
+            }
             let total = [kin[0], kin[1], kin[2], s.virial[0], s.virial[1], s.virial[2]];
             self.tensor.add(&total);
             if self.n_ring > 0 {
@@ -1981,6 +2210,59 @@ impl Analysis {
         })
     }
 
+    /// The mean of `exp(-dU / T)` and the chemical potential, for the full box, each bin along `Z` and each shell. At equilibrium, the
+    /// chemical potential is the same at all positions, also in a surface (`Widom 1982`).
+    pub fn widom_profile(&self) -> Vec<[(f64, f64); 2]> {
+        let (temp, l) = (self.cfg.widom_temp.unwrap_or(f64::NAN), self.params.box_len);
+        let v = self.widom.derived(|m| {
+            m.chunks_exact(3)
+                .enumerate()
+                .flat_map(|(k, b)| [b[1] / b[0], region_mu(std::iter::once((b, self.widom_volume(k, l))), temp)])
+                .collect()
+        });
+        v.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
+    }
+
+    /// The volume of the row `k` of `widom`.
+    fn widom_volume(&self, k: usize, l: Vec3) -> f64 {
+        if k == 0 {
+            self.params.volume()
+        } else if k <= self.n_slab {
+            l.x * l.y * l.z / self.n_slab as f64
+        } else {
+            shell_volume(k - 1 - self.n_slab, self.cfg.dr)
+        }
+    }
+
+    /// The chemical potential in the two phases: the liquid and the vapor of a slab, then the center and the outer part of the shells.
+    /// The inner part goes from the center to half the distance to the surface. The outer part starts at half the distance between the
+    /// surface and the edge, as for the densities in `film` and `equimolar`.
+    pub fn widom_phases(&self) -> Vec<(f64, f64)> {
+        let (temp, l, dr) = (self.cfg.widom_temp.unwrap_or(f64::NAN), self.params.box_len, self.cfg.dr);
+        let (n_slab, n_shell) = (self.n_slab, self.n_shell);
+        self.widom.derived(|m| {
+            let mut out = Vec::new();
+            let bins: Vec<(&[f64], f64)> = m.chunks_exact(3).enumerate().map(|(k, b)| (b, self.widom_volume(k, l))).collect();
+            let (slab, shells) = bins[1..].split_at(n_slab);
+            if n_slab > 0 {
+                let (width, half) = (l.z / n_slab as f64, 0.5 * l.z);
+                let count: Vec<f64> = slab.iter().map(|b| b.0[2]).collect();
+                let h = film(&count, width, l.x * l.y * width).0;
+                let far = |k: usize| ((k as f64 + 0.5) * width - half).abs();
+                out.push(region_mu(slab.iter().enumerate().filter(|(k, _)| far(*k) < 0.5 * h).map(|(_, b)| *b), temp));
+                out.push(region_mu(slab.iter().enumerate().filter(|(k, _)| far(*k) > 0.5 * (h + half)).map(|(_, b)| *b), temp));
+            }
+            if n_shell > 0 {
+                let count: Vec<f64> = shells.iter().map(|b| b.0[2]).collect();
+                let (r_e, r_max) = (equimolar(&count, dr).0, n_shell as f64 * dr);
+                let at = |k: usize| (k as f64 + 0.5) * dr;
+                out.push(region_mu(shells.iter().enumerate().filter(|(k, _)| at(*k) < 0.5 * r_e).map(|(_, b)| *b), temp));
+                out.push(region_mu(shells.iter().enumerate().filter(|(k, _)| at(*k) > 0.5 * (r_e + r_max)).map(|(_, b)| *b), temp));
+            }
+            out
+        })
+    }
+
     /// All results as `JSON`. `seconds` is the time of the analysis.
     pub fn json(&self, seconds: f64) -> String {
         let l = self.params.box_len;
@@ -2002,6 +2284,7 @@ impl Analysis {
             format!("  \"samples\": {}", self.n_samples()),
             format!("  \"sample_every\": {}", self.cfg.sample_every),
             format!("  \"seconds\": {}", num(seconds)),
+            format!("  \"kinetic_stress\": \"{}\"", if self.cfg.half_step { "half_step" } else { "full_step" }),
         ];
         if self.tensor.n_samples() > 0 {
             let t = self.tensor_result();
@@ -2111,6 +2394,29 @@ impl Analysis {
             out.push(format!(
                 "  \"surface_harmonics\": {{\n    \"R_mean\": {},\n    \"sigma_cw2\": {},\n    \"rho_iso\": {},\n    \"missing\": {},\n    \"spectrum\": [\n{}\n    ]\n  }}",
                 pair(&h[0]), pair(&h[1]), pair(&h[2]), pair(&h[3]), rows.join(",\n"),
+            ));
+        }
+        if self.widom.n_samples() > 0 {
+            let (rows, phases) = (self.widom_profile(), self.widom_phases());
+            let mut names = Vec::new();
+            if self.n_slab > 0 {
+                names.extend(["mu_liquid", "mu_vapor"]);
+            }
+            if self.n_shell > 0 {
+                names.extend(["mu_inner", "mu_outer"]);
+            }
+            let mut body: Vec<String> = names.iter().zip(&phases).map(|(n, v)| format!("    \"{n}\": {}", pair(v))).collect();
+            for (name, first, n) in [("slab", 1, self.n_slab), ("sphere", 1 + self.n_slab, self.n_shell)] {
+                for (k, what) in ["boltzmann", "mu"].iter().enumerate().filter(|_| n > 0) {
+                    let part = &rows[first..first + n];
+                    body.push(format!("    \"{name}_{what}\": [{}]", list(part.iter().map(|r| r[k].0).collect())));
+                    body.push(format!("    \"{name}_{what}_se\": [{}]", list(part.iter().map(|r| r[k].1).collect())));
+                }
+            }
+            out.push(format!(
+                "  \"widom\": {{\n    \"temperature\": {},\n    \"insertions\": {},\n    \"boltzmann\": {},\n    \"mu\": {}{}{}\n  }}",
+                num(self.cfg.widom_temp.unwrap_or(f64::NAN)), self.cfg.widom, pair(&rows[0][0]), pair(&rows[0][1]),
+                if body.is_empty() { "" } else { ",\n" }, body.join(",\n"),
             ));
         }
         if self.order.n_samples() > 0 {
@@ -2276,9 +2582,21 @@ mod tests {
             let (_, vir) = sys.compute_forces();
             let want = (2.0 * sys.kinetic_energy() + vir) / (3.0 * sys.params().volume());
             for threads in [1, 3] {
-                let mut a = Analysis::new(&config(false, None), &sys, threads).ok().unwrap();
-                let p = a.pressure_tensor(sys.positions(), sys.velocities());
-                assert!(near((p[0] + p[1] + p[2]) / 3.0, want, 1.0e-12), "{p:?} {want}");
+                let mut cfg = config(false, None);
+                for half in [false, true] {
+                    // The half steps: `v - kick f / m` and `v + kick f / m`.
+                    let kick = if half { 0.5 * sys.params().dt } else { 0.0 };
+                    let extra = sys.half_step_terms(kick, sys.positions(), sys.velocities(), sys.forces());
+                    let at = |s: f64| sys.velocities().iter().zip(sys.forces()).map(|(v, f)| (*v + *f * (s * kick)).norm_sq()).sum::<f64>();
+                    let two_k = 0.5 * (at(-1.0) + at(1.0));
+                    assert!(near(two_k, 2.0 * (sys.kinetic_energy() + extra.0), 1.0e-12) && near(2.0 * extra.0, extra.1, 1.0e-12));
+                    cfg.half_step = half;
+                    let mut a = Analysis::new(&cfg, &sys, threads).ok().unwrap();
+                    let p = a.pressure_tensor(sys.positions(), sys.velocities());
+                    let want = want + extra.1 / (3.0 * sys.params().volume());
+                    assert!(near((p[0] + p[1] + p[2]) / 3.0, want, 1.0e-12), "{p:?} {want}");
+                    assert!(half == (extra.0 > 0.0));
+                }
             }
         }
     }
@@ -2345,8 +2663,12 @@ mod tests {
             let m = sys.step_velocity_verlet();
             // The pressure is the small difference of two large quantities. The error is relative to the kinetic pressure.
             let kin = 2.0 * m.kinetic_energy / (3.0 * sys.params().volume()) * sys.pressure_scale();
-            for threads in [1, 3] {
-                let mut a = Analysis::new(&config(false, None), &sys, threads).ok().unwrap();
+            for (threads, half) in [(1, false), (3, false), (1, true), (3, true)] {
+                let mut cfg = config(false, None);
+                cfg.half_step = half;
+                let kick = if half { 0.5 * sys.params().dt } else { 0.0 };
+                let m = sys.half_step_metrics(m, kick, sys.positions(), sys.velocities(), sys.forces());
+                let mut a = Analysis::new(&cfg, &sys, threads).ok().unwrap();
                 let p = a.pressure_tensor(sys.positions(), sys.velocities());
                 let error = ((p[0] + p[1] + p[2]) / 3.0 - m.pressure).abs() / kin;
                 assert!(error < 1.0e-13, "{}: {error:e}, {p:?} {}", model.spec().name, m.pressure);
@@ -2385,7 +2707,8 @@ mod tests {
             let (_, w) = a.tensor_sums(center.positions(), center.velocities());
             for d in 0..3 {
                 let at = |h: f64| state(Vec3::new(if d == 0 { h } else { 0.0 }, if d == 1 { h } else { 0.0 }, if d == 2 { h } else { 0.0 })).compute_forces().0;
-                let h = 1.0e-5;
+                // No pair goes across the cutoff in this small change. There, the derivative of the energy has a step.
+                let h = 2.0e-6;
                 let slope = (8.0 * (at(h) - at(-h)) - (at(2.0 * h) - at(-2.0 * h))) / (12.0 * h);
                 let rel = (slope + w[d]).abs() / w[d].abs();
                 assert!(rel < 5.0e-6, "{} axis {d}: {rel:e}, {} {slope}", model.spec().name, w[d]);
@@ -2571,6 +2894,56 @@ mod tests {
         }
     }
 
+    /// For atoms at random positions, the mean of `exp(-dU / T)` is `(1 + I / V)^N` at all positions. `I` is the integral
+    /// of `exp(-u / T) - 1` in space. The result is the same for each number of threads.
+    #[test]
+    #[partial]
+    fn insertions_agree_with_the_integral_for_random_atoms() {
+        let (l, n, temp) = (Vec3::new(7.0, 8.0, 9.5), 12usize, 1.5);
+        let params = SimParams::lj_spline(0.004, l, 1.0, 1.0, 1.0).ok().unwrap();
+        let dr = params.cutoff / 20000.0;
+        let integral: f64 = (0..20000)
+            .map(|k| {
+                let r = (k as f64 + 0.5) * dr;
+                4.0 * PI * r * r * dr * ((-lj_pair(Vec3::new(r, 0.0, 0.0), &params).energy / temp).exp() - 1.0)
+            })
+            .sum();
+        let want = (1.0 + integral / params.volume()).powi(n as i32);
+        let mut cfg = config(true, Some(Sphere::Droplet));
+        cfg.center = Center::Box;
+        (cfg.dz, cfg.dr, cfg.widom, cfg.widom_temp) = (0.95, 0.5, 700, Some(temp));
+        let mut rng = Rng::new(11);
+        let state = System::from_state(vec![ZERO; n], vec![ZERO; n], params);
+        let mut a = [1, 3].map(|threads| Analysis::new(&cfg, &state, threads).ok().unwrap());
+        let vel = vec![ZERO; n];
+        for step in 0..4000 {
+            let pos: Vec<Vec3> =
+                (0..n).map(|_| Vec3::new(l.x * rng.next_unit_open_zero(), l.y * rng.next_unit_open_zero(), l.z * rng.next_unit_open_zero())).collect();
+            if step == 0 {
+                // The cells give the same energy as all atoms.
+                let cells = Cells::new(&pos, l, params.cutoff);
+                for _ in 0..200 {
+                    let p = Vec3::new(l.x * rng.next_unit_open_zero(), l.y * rng.next_unit_open_zero(), l.z * rng.next_unit_open_zero());
+                    let sum: f64 = pos.iter().map(|q| lj_pair((p - *q).min_image(l), &params).energy).sum();
+                    let e = cells.insertion_energy(p, &params, temp);
+                    assert!((e - sum).abs() < 1.0e-9 * (1.0 + sum.abs()) || (e == f64::INFINITY && sum > 700.0 * temp), "{e} {sum}");
+                }
+            }
+            for b in &mut a {
+                b.sample(step, &pos, &vel);
+            }
+        }
+        let rows = a[0].widom_profile();
+        assert!(rows.len() == 1 + 10 + 7);
+        for (k, r) in rows.iter().enumerate() {
+            assert!((r[0].0 - want).abs() < 4.5 * r[0].1 && r[0].1 < 0.1 * want, "{k}: {:?} {want}", r[0]);
+            assert!(r[0].0 == a[1].widom_profile()[k][0].0);
+        }
+        // The box: `T ln(N / (V W))`.
+        assert!((rows[0][1].0 - temp * (n as f64 / params.volume() / rows[0][0].0).ln()).abs() < 1.0e-12);
+        assert!(a[0].json(0.0).contains("\"mu_vapor\""));
+    }
+
     /// Without a surface, all profiles have the pressure of the full box.
     #[test]
     #[partial]
@@ -2670,7 +3043,9 @@ mod tests {
     #[partial]
     fn center_velocity_removes_the_movement_of_a_droplet() {
         let sys = liquid(Vec3::new(1.0, 1.0, 1.0));
-        let a = Analysis::new(&config(false, Some(Sphere::Droplet)), &sys, 1).ok().unwrap();
+        let mut cfg = config(false, Some(Sphere::Droplet));
+        cfg.half_step = false;
+        let a = Analysis::new(&cfg, &sys, 1).ok().unwrap();
         let u = Vec3::new(0.3, -0.2, 0.5);
         let vel = vec![u; sys.len()];
         let c = sys.params().box_len * 0.5;

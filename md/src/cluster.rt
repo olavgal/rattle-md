@@ -24,7 +24,7 @@ use crate::pme::{
 use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::topology::{
-    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_virial,
+    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_virial, rigid_water_ma2,
     settle_positions_one, settle_velocities_one, spread_virtual_site_force, Topology,
 };
 use crate::neighbor::images_near;
@@ -946,6 +946,34 @@ impl ClusterSystemF32 {
         self.bath.map(|b| b.q_bath())
     }
 
+    /// The mean kinetic energy of the two adjacent half steps minus that of the full step (see `System::half_step_terms`).
+    fn half_step_extra(&self, kick: f64) -> f64 {
+        if kick == 0.0 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for (((fx, fy), fz), w) in self.fx.iter().zip(&self.fy).zip(&self.fz).zip(&self.inv_m) {
+            for k in 0..8 {
+                let f = Vec3::new(fx.0[k] as f64, fy.0[k] as f64, fz.0[k] as f64);
+                sum += (w.0[k] as f64) * f.norm_sq();
+            }
+        }
+        if let Some(topo) = self.topology.as_ref() {
+            let at = |a: &[F32x8], b: &[F32x8], c: &[F32x8], s: usize| {
+                Vec3::new(a[s >> 3].0[s & 7] as f64, b[s >> 3].0[s & 7] as f64, c[s >> 3].0[s & 7] as f64)
+            };
+            for t in &topo.settles {
+                let sl = [self.atom_slot[t.o], self.atom_slot[t.h1], self.atom_slot[t.h2]];
+                let r = sl.map(|s| at(&self.x, &self.y, &self.z, s));
+                let v = sl.map(|s| at(&self.vx, &self.vy, &self.vz, s));
+                let f = sl.map(|s| at(&self.fx, &self.fy, &self.fz, s));
+                let p = &topo.settle_params[t.param_idx];
+                sum += rigid_water_ma2(p, r, v, f, kick, self.params.box_len) - f[0].norm_sq() / p.m_o - (f[1].norm_sq() + f[2].norm_sq()) / p.m_h;
+            }
+        }
+        0.5 * kick * kick * sum
+    }
+
     /// The thermostat at the end of a step. `open` is the time of the last velocity change if the step did not do it.
     /// The result is `true` if the velocities are different.
     fn thermostat_step(&mut self, open: f32) -> bool
@@ -961,7 +989,7 @@ impl ClusterSystemF32 {
                 self.kick(open);
             }
             let ke = self.kinetic_energy();
-            self.scale_velocities(draw.factor(ke));
+            self.scale_velocities(draw.half_step_factor(ke, self.half_step_extra(bath.kick())));
             bath.add_heat(ke, self.kinetic_energy());
             self.full_step = true;
         }
@@ -6069,6 +6097,34 @@ impl ClusterSystemF64 {
         self.bath.map(|b| b.q_bath())
     }
 
+    /// The mean kinetic energy of the two adjacent half steps minus that of the full step (see `System::half_step_terms`).
+    fn half_step_extra(&self, kick: f64) -> f64 {
+        if kick == 0.0 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for (((fx, fy), fz), w) in self.fx.iter().zip(&self.fy).zip(&self.fz).zip(&self.inv_m) {
+            for k in 0..4 {
+                let f = Vec3::new(fx.0[k], fy.0[k], fz.0[k]);
+                sum += (w.0[k]) * f.norm_sq();
+            }
+        }
+        if let Some(topo) = self.topology.as_ref() {
+            let at = |a: &[F64x4], b: &[F64x4], c: &[F64x4], s: usize| {
+                Vec3::new(a[s >> 2].0[s & 3], b[s >> 2].0[s & 3], c[s >> 2].0[s & 3])
+            };
+            for t in &topo.settles {
+                let sl = [self.atom_slot[t.o], self.atom_slot[t.h1], self.atom_slot[t.h2]];
+                let r = sl.map(|s| at(&self.x, &self.y, &self.z, s));
+                let v = sl.map(|s| at(&self.vx, &self.vy, &self.vz, s));
+                let f = sl.map(|s| at(&self.fx, &self.fy, &self.fz, s));
+                let p = &topo.settle_params[t.param_idx];
+                sum += rigid_water_ma2(p, r, v, f, kick, self.params.box_len) - f[0].norm_sq() / p.m_o - (f[1].norm_sq() + f[2].norm_sq()) / p.m_h;
+            }
+        }
+        0.5 * kick * kick * sum
+    }
+
     /// The thermostat at the end of a step. `open` is the time of the last velocity change if the step did not do it.
     /// The result is `true` if the velocities are different.
     fn thermostat_step(&mut self, open: f64) -> bool
@@ -6084,7 +6140,7 @@ impl ClusterSystemF64 {
                 self.kick(open);
             }
             let ke = self.kinetic_energy();
-            self.scale_velocities(draw.factor(ke));
+            self.scale_velocities(draw.half_step_factor(ke, self.half_step_extra(bath.kick())));
             bath.add_heat(ke, self.kinetic_energy());
             self.full_step = true;
         }
@@ -9170,14 +9226,16 @@ mod tests {
                 _ => System::water_box(WaterModel::Tip4p2005, 6, 0.99, 300.0, 0.001, 0.8, 7).ok().unwrap(),
             };
             let mut scalar = make();
-            let bath = Csvr::for_system(&scalar, 2.0 * scalar.instantaneous_temperature(), 0.05, 4, 100, 9);
+            let bath = Csvr::for_system(&scalar, 2.0 * scalar.instantaneous_temperature(), 0.05, 4, 100, 9).with_half_steps(0.5 * scalar.params().dt);
             let mut b = bath;
             let mut e_ref = 0.0_f64;
             for _ in 0..13 {
                 e_ref = scalar.step_velocity_verlet().total_energy;
                 if let Some(draw) = b.tick() {
                     let ke = scalar.kinetic_energy();
-                    scalar.scale_velocities(draw.factor(ke));
+                    let extra = scalar.half_step_terms(b.kick(), scalar.positions(), scalar.velocities(), scalar.forces()).0;
+                    assert!(extra > 0.0 && extra < 0.02 * ke, "kind {kind}: {extra} {ke}");
+                    scalar.scale_velocities(draw.half_step_factor(ke, extra));
                     b.add_heat(ke, scalar.kinetic_energy());
                 }
             }

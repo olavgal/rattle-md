@@ -31,6 +31,18 @@ impl CsvrDraw {
         let a = (u * u + self.h / ke).sqrt();
         if u < 0.0 { -a } else { a }
     }
+
+    /// The multiplier for the velocities at a full step, if the thermostat controls the mean kinetic energy of the two adjacent
+    /// half steps. This energy is `ke + extra`. `extra` comes from the forces, and the velocities have no effect on it. Thus
+    /// `ke` must get the full change of `ke + extra`.
+    pub fn half_step_factor(&self, ke: f64, extra: f64) -> f64 {
+        let a = self.factor(ke + extra);
+        if !(ke > 0.0) || extra == 0.0 {
+            return a;
+        }
+        let b = (a * a + (a * a - 1.0) * extra / ke).max(0.0).sqrt();
+        if a < 0.0 { -b } else { b }
+    }
 }
 
 /// `Csvr` contains the state of the thermostat and the energy from the heat bath.
@@ -42,6 +54,8 @@ pub struct Csvr {
     width: f64,
     n_dof: usize,
     q_bath: f64,
+    // Half the time step, or zero for a thermostat that controls the kinetic energy at the full steps.
+    kick: f64,
     // The steps between two scalings, and the steps from the start.
     every: usize,
     step: usize,
@@ -52,7 +66,18 @@ impl Csvr {
     pub fn new(kt: f64, tau: f64, dt: f64, every: usize, n_dof: usize, seed: u64) -> Csvr {
         let every = every.max(1);
         let c = (-dt * (every as f64) / tau).exp();
-        Csvr { rng: Rng::new(seed ^ STREAM), root_c: c.sqrt(), width: 0.5 * kt * (1.0 - c), n_dof, q_bath: 0.0, every, step: 0 }
+        Csvr { rng: Rng::new(seed ^ STREAM), root_c: c.sqrt(), width: 0.5 * kt * (1.0 - c), n_dof, q_bath: 0.0, kick: 0.0, every, step: 0 }
+    }
+
+    /// The thermostat controls the mean kinetic energy of the half steps at the times `-kick` and `+kick` from the full step.
+    pub fn with_half_steps(mut self, kick: f64) -> Csvr {
+        self.kick = kick;
+        self
+    }
+
+    /// See `with_half_steps`. The value is zero if the thermostat controls the kinetic energy at the full steps.
+    pub fn kick(&self) -> f64 {
+        self.kick
     }
 
     /// The thermostat for the system `sys`. `n_dof` of the system does not include the movement of its center of mass. If

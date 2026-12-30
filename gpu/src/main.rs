@@ -325,18 +325,18 @@ fn parse_args() -> Result<Config, String> {
     Ok(cfg)
 }
 
-/// `t_half` is the temperature from the mean kinetic energy of the two adjacent half steps, as in GROMACS `md`.
+/// `t_full` is the temperature from the velocities at the full step. The values of `m` come from the two adjacent half steps, as in GROMACS `md`.
 fn print_row(
     phase: &str,
     step: usize,
     time: f64,
     m: StepMetrics,
     p_norm: f64,
-    t_half: f64,
+    t_full: f64,
     extra: &[f64],
 ) {
     print!(
-        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_half:>10.5}",
+        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_full:>10.5}",
         ke = m.kinetic_energy,
         pe = m.potential_energy,
         etot = m.total_energy,
@@ -690,6 +690,12 @@ fn main() {
         return;
     }
 
+    // The kinetic energy is the mean of the two adjacent half steps.
+    let kick = if cfg.analysis.half_step {
+        0.5 * p.dt
+    } else {
+        0.0
+    };
     if cfg.csvr {
         let tau_t = cfg
             .tau_t
@@ -705,7 +711,8 @@ fn main() {
             cfg.tcouple_every,
             cfg.comm_every,
             cfg.seed,
-        );
+        )
+        .with_half_steps(kick);
         gpu.set_thermostat(bath).unwrap_or_else(|e| {
             eprintln!("GPU thermostat failed: {e}");
             std::process::exit(1);
@@ -713,14 +720,16 @@ fn main() {
     }
     let mut rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
     let [sample_every, traj_every] = rec.intervals();
-    let t_half0 = system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
+    let half = |m: StepMetrics, gpu: &VulkanMdSystem| {
+        system.half_step_metrics(m, kick, &gpu.positions(), &gpu.velocities(), &gpu.forces())
+    };
     print_row(
         "NVE",
         0,
         0.0,
-        m0,
+        half(m0, &gpu),
         gpu.total_momentum().norm(),
-        t_half0,
+        m0.temperature,
         &extra_columns(
             m0.total_energy,
             cfg.csvr.then_some(0.0),
@@ -768,13 +777,13 @@ fn main() {
         if done % cfg.print_every != 0 && done != last {
             continue;
         }
+        let t_full = m_last.temperature;
+        let m_last = half(m_last, &gpu);
         sums[0] += m_last.kinetic_energy;
         sums[1] += m_last.potential_energy;
         sums[2] += m_last.temperature;
         sums[3] += m_last.pressure;
-        let t_half =
-            system.half_step_temperature(&gpu.positions(), &gpu.velocities(), &gpu.forces());
-        sums[4] += t_half;
+        sums[4] += t_full;
         n_samples += 1;
         let q = cfg.csvr.then(|| gpu.bath_energy());
         let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
@@ -787,7 +796,7 @@ fn main() {
             (done as f64) * p.dt,
             m_last,
             gpu.total_momentum().norm(),
-            t_half,
+            t_full,
             &extra_columns(
                 m_last.total_energy,
                 q,
@@ -832,7 +841,7 @@ fn main() {
         let rel_drift = max_abs_de / e0.abs().max(1.0);
         println!();
         println!(
-            "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_half*>={:.5}",
+            "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_full*>={:.5}",
             done,
             n_samples,
             sums[0] / n_samples as f64,

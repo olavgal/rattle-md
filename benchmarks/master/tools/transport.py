@@ -17,9 +17,14 @@ XI = 2.837297
 
 
 def nve_rows(log):
-    """The NVE rows without row 0: step, time, KE, PE, E, T, P. T is `T_half` if the log has this column."""
-    rows = [[float(v) for v in l.split()[1:]] for l in open(log) if l.startswith("NVE")][1:]
-    return np.array([r[:5] + [r[8] if len(r) > 8 else r[5], r[6]] for r in rows])
+    """The NVE rows without row 0: step, time, KE, PE, E, T, P. T is the temperature of the half steps, if the log has it.
+
+    New logs have this temperature in the column `T`. Older logs have it in the last column, with the name `T_half`.
+    """
+    text = open(log).read()
+    rows = [[float(v) for v in l.split()[1:]] for l in text.splitlines() if l.startswith("NVE")][1:]
+    old = "T_half" in text
+    return np.array([r[:5] + [r[8] if old and len(r) > 8 else r[5], r[6]] for r in rows])
 
 
 def msd(x):

@@ -285,6 +285,7 @@ struct PcCsvr {
     root_c: f32,
     g: f32,
     h: f32,
+    half_step: f32,
 }
 
 #[repr(C)]
@@ -2659,6 +2660,7 @@ impl VulkanMdSystem {
                 root_c: d.root_c as f32,
                 g: d.g as f32,
                 h: d.h as f32,
+                half_step: self.bath.map_or(0.0, |b| (b.kick() > 0.0) as u32 as f32),
             };
             unsafe {
                 self.dispatch(&self.p_csvr, &pc, groups);

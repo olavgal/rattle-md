@@ -1401,24 +1401,24 @@ u(r) = \begin{cases} u_\mathrm{LJ}(r), & r < r_s = (26/7)^{1/6}\,\sigma \\ a\,(r
 
 ### Thermostat `csvr` with LJ/spline
 
-4000 atoms, T\* = 2.0, ρ\* = 0.7, step 0.005 τ, time constant 0.5 τ, one scaling every 10 steps. One simulation of 10000 τ for each engine (the first 50 τ are not used). Core Ultra 9 285 and RTX 5070. Tool: [`tools/spline/csvr_stats.py`](tools/spline/csvr_stats.py). The errors are 1 standard error from 40 blocks.
+4000 atoms, T\* = 2.0, ρ\* = 0.7, time constant 0.5 τ, one scaling every 10 steps. The engines use the mean kinetic energy of the two adjacent half steps for the thermostat, the temperature and the pressure (`--kinetic half`, the default). `md_gpu`: one simulation of 10000 τ for each row (the first 50 τ are not used), RTX 3060 Ti. Tool: [`tools/spline/csvr_stats.py`](tools/spline/csvr_stats.py). The errors are 1 standard error from 40 blocks.
 
 <div align="center">
 
-| Engine | ⟨T\*⟩ | Var(K)/⟨K⟩² × N_dof/2 | P\* | U/NkT |
+| `md_gpu` | ⟨T\*⟩ | Var(K)/⟨K⟩² × N_dof/2 | P\* | U/NkT |
 |---|---:|---:|---:|---:|
-| cluster-f32 | 2.00011 ± 0.00024 | 0.994 ± 0.010 | 4.0332 ± 0.0008 | −1.43381 ± 0.00008 |
-| cluster-f32, mixed | 1.99988 ± 0.00026 | 1.012 ± 0.011 | 4.0325 ± 0.0007 | −1.43384 ± 0.00008 |
-| cluster-f64 | 2.00023 ± 0.00024 | 1.005 ± 0.009 | 4.0334 ± 0.0009 | −1.43377 ± 0.00009 |
-| `md_gpu` | 2.00020 ± 0.00024 | 1.007 ± 0.010 | 4.0333 ± 0.0008 | −1.43375 ± 0.00009 |
-| `md_gpu`, step 0.0025 τ | 2.00009 ± 0.00027 | 0.992 ± 0.009 | 4.0278 ± 0.0008 | −1.43462 ± 0.00008 |
-| `md_gpu`, step 0.00125 τ | 2.00014 ± 0.00036 | 1.002 ± 0.012 | 4.0268 ± 0.0011 | −1.43477 ± 0.00012 |
+| step 0.005 τ | 1.99983 ± 0.00028 | 0.997 ± 0.012 | 4.0256 ± 0.0009 | −1.43480 ± 0.00010 |
+| step 0.0025 τ | 2.00006 ± 0.00027 | 1.001 ± 0.011 | 4.0255 ± 0.0009 | −1.43486 ± 0.00011 |
+| step 0.00125 τ | 2.00040 ± 0.00028 | 0.987 ± 0.009 | 4.0269 ± 0.0009 | −1.43478 ± 0.00011 |
+| step 0.005 τ, `--kinetic full` | 1.99984 ± 0.00028 | 1.003 ± 0.012 | 4.0332 ± 0.0008 | −1.43375 ± 0.00010 |
 | Hafskjold et al. 2019, Table 4 | 2 | – | 4.028 ± 0.003 | −1.4345 ± 0.0004 |
 
 </div>
 
-- **Time step**: At 0.005 τ, the pressure is 0.0055 too high (0.14 %). All engines show this error of the integrator. Use 0.0025 τ if the pressure must be more accurate than 0.1 %.
-- **Distribution**: The mean temperature is less than 1 standard error from 2.0. The variance of K agrees with 2/N_dof (the limit was 5 %).
+- **Time step**: With the velocities at full steps, the pressure at 0.005 τ is 0.007 too high (0.2 %). The thermostat sets the temperature of the full steps to 2.0, and the liquid is then too warm. With the half steps, the pressure and the energy do not change with the time step within the errors.
+- **Distribution**: The mean temperature is less than 1.5 standard errors from 2.0. The variance of K agrees with 2/N_dof (the limit was 5 %).
+- **Scaling**: The kinetic energy of the half steps is K + δt²/(8m) F² for each atom. The thermostat selects the new value of this energy. Then it scales the velocities at the full step, and the part with F² stays the same. Thus the heat is the accurate change of the energy at the full step.
+- **GPU**: The last pass of a step puts δt²/(8m) F² into a part of a buffer that was free. Thus the GPU uses no more memory, and it does not wait for the host. For rigid water, this value includes the constraint forces.
 
 Slope of the constant energy (E − Q_bath, or E for NVE) per atom, 5 simulations of 2000 τ for each row, in 1e-7 ε/τ:
 
@@ -1433,6 +1433,7 @@ Slope of the constant energy (E − Q_bath, or E for NVE) per atom, 5 simulation
 
 </div>
 
+- These values are for the thermostat with the kinetic energy at full steps. With the half steps, 5 simulations of 2000 τ for each engine give +0.6 ± 0.7 (`cluster-f32`), +0.4 ± 0.9 (mixed), −0.3 ± 0.6 (`cluster-f64`) and −1.3 ± 0.6 (`md_gpu`, RTX 3060 Ti).
 - The first 5 simulations of `cluster-f32` with `csvr` gave +2.4 ± 0.8. Thus 20 more simulations with different random numbers followed, and the table shows these. The simulation of 10000 τ gave +0.01 ± 0.7.
 - The thermostat increases the time per step by 1 to 3 % (Core Ultra 7 258V, 4 threads, and Arc 140V). Without the thermostat, the digits on the CPU are the same as before.
 - The host draws the random numbers in `f64` when it records the commands. They do not depend on the kinetic energy. Thus the GPU calculates the sum of K and the factor without a wait for the host, and CPU and GPU use the same random numbers.
@@ -1513,6 +1514,12 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 - The sums of the rings agree with the pressure tensor of the box within 1e-12.
 - In a liquid without a surface, the three pressures agree with that of the box (χ²/n ≤ 1.1, `cluster-f64` and `md_gpu`).
 
+**Chemical potential** (`--widom N --widom-temp T`): the mean of exp(−ΔU/T) for `N` insertions in each sample (Widom 1963, [doi:10.1063/1.1734110](https://doi.org/10.1063/1.1734110)). At equilibrium, the chemical potential is the same at all positions, also in an interface (Widom 1982, [doi:10.1021/j100395a005](https://doi.org/10.1021/j100395a005)).
+
+- For atoms at random positions, all bins and shells agree with the known value (unit test).
+- In a vapor at T\* = 1, −ln⟨exp(−ΔU/T)⟩ is −0.0582 ± 0.0003 at ρ\* = 0.01 and −0.1711 ± 0.0004 at 0.03. The virial equation gives −0.0581 and −0.1714.
+- The method converges slowly in a dense liquid at a low temperature, because almost all insertions overlap with an atom.
+
 **Path sampling**: The `infretis` engine does shooting forward and backward with 200 steps. The atoms go back to their start positions (error less than 1e-13), and `lambda` has the same values in reverse order.
 
 ### Diagonal pressure tensor of water
@@ -1522,6 +1529,8 @@ Time for one sample in `md_gpu`, with the copy from the GPU (4000 atoms, but 109
 - **Pairs, bonds, angles and exclusions**: the straight contour of `Irving and Kirkwood`.
 - **Reciprocal space**: the derivative of the PME energy along each axis, with the same `G(k)` as the energy.
 - **Rigid molecules**: `-sum [m_a (v_a - V)² + (r_a - R) f_a]` for each axis.
+
+The kinetic part uses the mean of the two adjacent half steps (see [Thermostat `csvr`](#thermostat-csvr-with-ljspline)). For a rigid molecule, only the center of mass adds δt² F²/(4M). In the sum with the virial of the constraints, the movement of the atoms around the center of mass has no effect. The tests below use `--kinetic full` or a system without velocities, because the virial is the same for the two definitions.
 
 The Hamiltonian is that of the simulation: LJ with a potential shift at 0.9 nm, and PME. There is no correction for the tail.
 
@@ -1811,7 +1820,7 @@ The published values are from arXiv 2512.22571 (r_c = 1.0 nm, 4440 molecules, Gr
 
 **Density at 1 bar:** 1.0725 ± 0.0002 g/cm³, from 10 NVE runs at 3 densities and an analytic tail correction of −321 bar. Constant-pressure MD with GROMACS gives 1.0727 ± 0.0005 g/cm³ (4 ns).
 
-**The temperature scale is important.** Rattle calculates the temperature from the velocities at full steps. GROMACS `md` uses the mean kinetic energy of the two half steps. For the same mean potential energy at 2 fs, the temperature of rattle is 2.3 K lower for the solution and 2.5 K lower for pure water. The logs of `md_sim` and `md_gpu` now also give the temperature with the definition of GROMACS, in the last column (`T_half`). It is 2.4 K higher than `T` for the solution and 2.5 K higher for pure water. All values in this section use the scale of GROMACS. Without this correction, D is 5 % too large in comparison with GROMACS. With it, the two programs agree for the same small box:
+**The temperature scale is important.** For the simulations in this section, rattle calculated the temperature from the velocities at full steps. GROMACS `md` uses the mean kinetic energy of the two half steps. For the same mean potential energy at 2 fs, the first temperature is 2.3 K lower for the solution and 2.5 K lower for pure water. Rattle now has the definition of GROMACS as its default, and the last column of the log (`T_full`) gives the other temperature. All values in this section use the scale of GROMACS. Without this correction, D is 5 % too large in comparison with GROMACS. With it, the two programs agree for the same small box:
 
 <div align="center">
 

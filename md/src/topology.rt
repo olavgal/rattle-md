@@ -837,6 +837,24 @@ pub fn rigid_water_constraint_virial(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3
     -(ke2 + w_f)
 }
 
+/// `sum m |dv|^2 / kick^2` of one rigid water molecule. `dv` is the change of the velocities in the half step `kick` after the full
+/// step, together with the constraint forces of the drift. `v` must obey the constraints, and `f` contains all other forces.
+///
+/// The constraint forces do no work at the full step. Thus the kinetic energy of the half step is larger by `sum m |dv|^2 / 2`. The mean for the half step
+/// before the full step is the same, because the integrator is the same in the two directions of time. With the constraint forces
+/// at the full step, the mean temperature of `TIP4P/2005` at 2 fs is 0.15 K too low.
+pub fn rigid_water_ma2(p: &SettleParams, r: [Vec3; 3], v: [Vec3; 3], f: [Vec3; 3], kick: f64, box_len: Vec3) -> f64 {
+    let dt = 2.0 * kick;
+    let a = [f[0] * (1.0 / p.m_o), f[1] * (1.0 / p.m_h), f[2] * (1.0 / p.m_h)];
+    // The positions after the drift, without and with the constraints.
+    let free = [0, 1, 2].map(|k| r[k] + (v[k] + a[k] * kick) * dt);
+    let (c0, c1, c2, _) = settle_positions_one(p, r[0], r[1], r[2], free[0], free[1], free[2], box_len);
+    let s = 1.0 / (kick * dt);
+    let m = [p.m_o, p.m_h, p.m_h];
+    let c = [c0, c1, c2];
+    (0..3).map(|k| m[k] * (a[k] + (c[k] - free[k]) * s).norm_sq()).sum()
+}
+
 /// `rigid_water_constraint_virial` along each axis: `-sum_a (m_a (v_a - V)^2 + (r_a - R) f_a)` for the components of `x`, `y`, `z`.
 /// The time mean of each axis is correct. At one time, a change of `sum_a m_a s_a ds_a/dt` with time is missing, with `s_a = r_a - R`.
 /// This quantity is zero in the sum of the three components.

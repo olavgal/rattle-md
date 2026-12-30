@@ -5,7 +5,8 @@
 2. `bulk` and `rings`: if there is no surface, the pressures in all shells, rings and bins must be equal to the pressure of the box.
 3. `slab`, `droplet` and `cylinder`: the integrals of the profiles, and the equations `dp_N/dr = 2 (p_T - p_N) / r` and `d(r p_R)/dr = p_phi`.
 4. `csvr`: the mean and the variance of the kinetic energy.
-5. `infretis`: simulations in the two directions of time (`tools/infretis/smoke_test.py`).
+5. `widom`: the mean of `exp(-dU / T)` from test insertions in a vapor against the virial coefficients.
+6. `infretis`: simulations in the two directions of time (`tools/infretis/smoke_test.py`).
 """
 
 import argparse
@@ -102,7 +103,7 @@ def virial_integrals(cmd: list[str], tmp: str, state: str) -> list[float]:
         path = os.path.join(tmp, f"w{axis}-{k}")
         x = STRAIN * (2.0 * k / NODES - 1.0)
         scaled(state, path, [math.exp(x) if a == axis else 1.0 for a in range(3)])
-        d = analysis(cmd, ["--load-state", path, "--steps", "0", "--sample-every", "1", "--pressure-tensor"], path + ".json")
+        d = analysis(cmd, ["--load-state", path, "--steps", "0", "--sample-every", "1", "--pressure-tensor", "--kinetic", "full"], path + ".json")
         return d["pressure_tensor"]["P" + 2 * "xyz"[axis]][0] * math.prod(d["box"])
 
     weights = [1.0 if k in (0, NODES) else 4.0 if k % 2 == 1 else 2.0 for k in range(NODES + 1)]
@@ -180,6 +181,20 @@ def check_cylinder(tmp: str, cmd: list[str]) -> tuple[bool, str]:
     return good, f"balance chi2/n {balance:.2f}, R_e = {s['R_e'][0]:.2f}, delta_p R_e = {pressures:.3f}, integral {integral[0]:.3f}"
 
 
+def check_widom(tmp: str, cmd: list[str]) -> tuple[bool, str]:
+    """Compare `-ln <exp(-dU / T)>` in a vapor at T* = 1 with `2 B2 rho + 3/2 B3 rho^2`."""
+    # The coefficients of the Lennard-Jones/spline potential at T* = 1, from numerical integrals.
+    b2, b3 = -2.93261, 3.4064
+    args = ["--cells", "6", "--density", "0.02", "--temp", "1.0", "--dt", "0.004", "--thermostat", "csvr", "--tau-t", "0.5", "--steps", "40000"]
+    args += ["--print-every", "40000", "--sample-every", "40", "--widom", "2000", "--widom-temp", "1.0"]
+    d = analysis(cmd, args, os.path.join(tmp, "widom.json"))
+    rho = d["atoms"] / math.prod(d["box"])
+    value, error = d["widom"]["boltzmann"]
+    got, error, want = -math.log(value), error / value, 2.0 * b2 * rho + 1.5 * b3 * rho**2
+    # The error of this equation is approximately `4/3 B4 rho^3`, and `B4` is approximately 10.
+    return abs(got - want) < 4.0 * error + 2.0e-4 and error < 2.0e-3, f"-ln W = {got:.5f} +- {error:.5f}, virial equation {want:.5f}"
+
+
 def check_droplet(tmp: str, cmd: list[str]) -> tuple[bool, str]:
     """Compare `dp_N/dr` with `2 (p_T - p_N) / r` in a droplet, and examine the pressure difference."""
     args = ["--cells", "8", "--density", "0.75", "--box", "26,26,26", "--temp", "0.7", "--dt", "0.005", "--thermostat", "csvr", "--threads", "4"]
@@ -240,7 +255,7 @@ def main() -> None:
                     jobs[f"csvr {name}"] = pool.submit(check_csvr, name, cmd, 21 + i)
             results = {key: job.result() for key, job in jobs.items()}
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            jobs = {name: pool.submit(check, tmp, [sim, "--engine", "cluster-f32"]) for name, check in (("droplet", check_droplet), ("cylinder", check_cylinder))}
+            jobs = {name: pool.submit(check, tmp, [sim, "--engine", "cluster-f32"]) for name, check in (("droplet", check_droplet), ("cylinder", check_cylinder), ("widom", check_widom))}
             results.update({f"{name} cluster-f32": job.result() for name, job in jobs.items()})
         for key in sorted(results):
             good, text = results[key]

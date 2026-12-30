@@ -124,9 +124,9 @@ system-impl-System-kinetic_energy = record {
   ke_loop-measure = λ now. now.n - now.i;
 }
 
-abbrev pub system-impl-System-half_step_temperature {𝓁} :
-    given.system-impl-System-half_step_temperature-given {𝓁, _}
-system-impl-System-half_step_temperature = record {
+abbrev pub system-impl-System-half_step_terms {𝓁} :
+    given.system-impl-System-half_step_terms-given {𝓁, _}
+system-impl-System-half_step_terms = record {
   half_free = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.self.now.velocities)

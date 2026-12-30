@@ -117,7 +117,6 @@ void move_water(uint io) {
                 pos_q[io + k].xyz = r[k];
             }
             if (SITES == 4u) pos_q[io + 3u].xyz -= wsh;
-            return;
         }
     }
 
@@ -140,6 +139,12 @@ void move_water(uint io) {
         l += newton(q, n, f);
     }
     add_constraint(q, l / pc.dt, dv);
+    if (pc.mode == 1u) {
+        // The thermostat uses the kinetic energy of `dv` (see `rigid_water_ma2` in `md/src/topology.rt`). There is no drift in this mode.
+        old_pos_vir[io].x = 0.5 * (dot(dv[0], dv[0]) / pc.inv_mo + (dot(dv[1], dv[1]) + dot(dv[2], dv[2])) / pc.inv_mh);
+        for (uint k = 1u; k < SITES; k++) old_pos_vir[io + k].x = 0.0;
+        return;
+    }
     for (uint k = 0u; k < 3u; k++) {
         v[k] += dv[k];
         r[k] += pc.dt * v[k];
@@ -159,7 +164,10 @@ void move_ion(uint i) {
     float kick = (pc.mode == 2u) ? pc.dt : 0.5 * pc.dt;
     vec3 v = vel_im[i].xyz + force_pe[i].xyz * (kick * vel_im[i].w);
     vel_im[i].xyz = v;
-    if (pc.mode != 1u) {
+    if (pc.mode == 1u) {
+        vec3 dv = force_pe[i].xyz * (kick * vel_im[i].w);
+        old_pos_vir[i].x = 0.5 * dot(dv, dv) / vel_im[i].w;
+    } else {
         vec3 l = BOX;
         vec3 p = pos_q[i].xyz;
         p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, l)));
