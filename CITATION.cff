@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata below."
 type: software
-title: "rattle-md: Molecular dynamics simulator in Rattle and Vulkan"
+title: "rattle-md: Molecular dynamics simulator"
 authors:
   - family-names: Galteland
     given-names: Olav
@@ -10,12 +10,12 @@ license: MIT
 date-released: "2026-12-31"
 abstract: >-
   A molecular dynamics simulator written in Rattle with AnTT contracts and proofs,
-  multi-core CPU SIMD and Vulkan GPU backends, standard molecular format support,
+  multi-core CPU SIMD and GPU backends, standard molecular format support,
   and open computational thermodynamics benchmarks and examples.
 keywords:
   - molecular dynamics
   - computational thermodynamics
   - statistical physics
   - formal verification
-  - Vulkan
+  - GPU
   - Rattle
