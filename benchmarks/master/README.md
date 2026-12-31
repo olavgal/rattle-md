@@ -701,7 +701,7 @@ Drift of GROMACS on the GPU: md-vv, `-nb gpu -pme gpu`, SPC/E, 2 fs, 199 ps, the
 
 ### gamdpy CUDA on LJ/cut and LJ/spline (RTX 5070)
 
-Time per step in µs (best of 3) and peak GPU memory on the RTX 5070 (`Core Ultra 9 285`, one host thread), from the same equilibrated states ($\rho^{\ast} = 0.7$, $T^{\ast} = 2.0$, $\Delta t^{\ast} = 0.005$, NVE). Step-0 potential energies agree to `< 1e-7` relative across all six systems. Tool: [`tools/gamdpy_lj.py`](tools/gamdpy_lj.py). Data: [`gpu/285_gamdpy_lj.jsonl`](gpu/285_gamdpy_lj.jsonl).
+Time per step in µs (best of 3) and peak GPU memory on the RTX 5070 (`Core Ultra 9 285`, one host thread), from the same equilibrated states ($\rho^{\ast} = 0.7$, $T^{\ast} = 2.0$, $\Delta t^{\ast} = 0.005$, NVE). Step-0 potential energies agree to `< 1e-7` relative across all six systems. Tool: [`tools/gamdpy_bench.py`](tools/gamdpy_bench.py). Data: [`gpu/285_gamdpy_lj.jsonl`](gpu/285_gamdpy_lj.jsonl).
 
 <div align="center">
 
