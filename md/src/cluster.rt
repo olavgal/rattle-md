@@ -11134,8 +11134,9 @@ mod tests {
             c4.set_integrator(Integrator::TwoStage { lambda: TWO_STAGE_MIN_ERROR_LAMBDA });
             let m1 = c1.run_nve(steps);
             let m4 = c4.run_nve_parallel(steps, 4);
-            let rel = (m1.total_energy - m4.total_energy).abs() / m1.total_energy.abs();
-            assert!(rel < 2.0e-5, "{name} two-stage parallel vs single E rel diff = {rel}");
+            // The total energy of flexible water is almost zero, thus the limit is relative to the kinetic energy.
+            let rel = (m1.total_energy - m4.total_energy).abs() / m1.kinetic_energy;
+            assert!(rel < 5.0e-6, "{name} two-stage parallel vs single: energy difference / kinetic energy = {rel}");
             assert!(
                 (m1.pressure - m4.pressure).abs() < 500.0_f64.max(1.0e-3 * m1.pressure.abs()),
                 "{name} two-stage parallel pressure {} vs single {}",
