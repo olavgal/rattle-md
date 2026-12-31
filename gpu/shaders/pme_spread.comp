@@ -12,7 +12,7 @@ layout(constant_id = 16) const uint KY = 32u;
 layout(constant_id = 17) const uint KZ = 32u;
 
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
-layout(std430, set = 0, binding = 12) buffer PmeQI32 { int pme_q_i32[]; };
+layout(std430, set = 0, binding = 12) buffer PmeGridQ { int pme_q_i32[]; };
 
 layout(push_constant) uniform PC {
     uint n_atoms;

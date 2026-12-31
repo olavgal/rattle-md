@@ -178,6 +178,23 @@ Now one shader (`water_step.comp`) does the PME gather, SETTLE with the integrat
 
 The pair forces in two parts, at the same time as the first two passes of the FFT, did not give a gain.
 
+### The charges on the PME grid
+
+In the pass of the water step, the PME spread is the largest part. For 24 000 atoms, this pass has a time of 52 µs, and 25 µs without the spread. Each charge changes 64 grid points, and each change was one atomic operation. Now one 64-bit atomic operation changes two adjacent points along `z`. Each charge then needs 32 or 48 operations. The sums are integers, thus the grid has the same values as before.
+
+The charges are real numbers, but the FFT along `z` used complex numbers with a zero imaginary part. Now two lines of the grid go into one complex line, which is half the work.
+
+| System | Before (µs) | After (µs) | Change |
+|---|---:|---:|---:|
+| SPC/E, liquid, 3000 atoms | 44.4 | 42.3 | −5 % |
+| SPC/E, liquid, 8232 atoms | 79.7 | 77.0 | −3 % |
+| SPC/E, liquid, 24 000 atoms | 174.1 | 161.1 | −7 % |
+| SPC/E, liquid, 52 728 atoms | 342.9 | 321.8 | −6 % |
+| SPC/E, slab, 3000 atoms | 46.6 | 44.4 | −5 % |
+| SPC/E, slab, 24 000 atoms | 202.5 | 182.9 | −10 % |
+
+A GPU without 64-bit atomic operations uses one pass for each part, as before. In a different test, each group had molecules that are far apart, thus fewer threads change the same point at the same time. This was slower (61 µs, not 52 µs).
+
 ## 4. Analysis during the simulation
 
 Simulations of droplets, bubbles and slabs have a sample every 100 steps, with the profiles, the center at three times and the surface waves. The CPU now does this analysis in `f64` while the GPU continues, and its algorithms are faster. The results are the same. The table gives the time for each step (µs) for one simulation on the full machine, and for 8 simulations at the same time.

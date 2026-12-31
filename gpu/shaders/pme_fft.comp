@@ -6,7 +6,7 @@ layout(constant_id = 15) const uint KX = 32u;
 layout(constant_id = 16) const uint KY = 32u;
 layout(constant_id = 17) const uint KZ = 32u;
 
-layout(std430, set = 0, binding = 12) buffer PmeQI32 { int pme_q_i32[]; };
+layout(std430, set = 0, binding = 12) buffer PmeGridQ { int pme_q_i32[]; };
 layout(std430, set = 0, binding = 13) buffer PmeFftA { vec2 pme_fft_a[]; };
 layout(std430, set = 0, binding = 14) buffer PmeFftB { vec2 pme_fft_b[]; };
 layout(std430, set = 0, binding = 15) readonly buffer PmeGTable { vec2 pme_g_table[]; };
@@ -18,6 +18,7 @@ layout(push_constant) uniform PC {
     float inv_q_fixed;
     uint f0;
     uint f1;
+    uint pairs; // With `1`, each value of the grid is a part of a 64-bit pair from `water_step.comp`. Mode `0` corrects this.
     uint ev_offset; // Initial index in `pme_fft_b` for the energy and virial tail of each workgroup.
 } pc;
 
@@ -155,30 +156,44 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint a = gl_WorkGroupID.x;
     uint b0 = gl_WorkGroupID.y * 8u;
+    // The Z-axis passes put two lines of the grid into one complex line. Thus each workgroup has 16 lines along `Z`, and half the FFT work.
+    uint z0 = gl_WorkGroupID.y * 16u;
     const uint half_k = KZ >> 1u;
     const uint kh = half_k + 1u;
 
     if (pc.mode == 0u) {
-        // Forward Z-axis pass (`a = ix`, `b = iy` from `b0` to `b0 + nb_tile`).
-        uint nb_tile = min(8u, KY - b0);
-        // Read `pme_q_i32[(ix*KY + iy)*KZ + iz]` with coalesced access.
-        uint total_in = nb_tile * KZ;
+        // Forward Z-axis pass (`a = ix`, and `iy` from `z0` to `z0 + lines`). `KY` is a multiple of 2.
+        uint lines = min(16u, KY - z0);
+        // Read `pme_q_i32[(ix*KY + iy)*KZ + iz]`: the line `iy` gives `val.x`, and the line `iy + 1` gives `val.y`.
+        uint total_in = (lines >> 1u) * KZ;
         for (uint idx = tid; idx < total_in; idx += 128u) {
             uint p = idx / KZ;
             uint iz = idx - p * KZ;
-            uint q_idx = (a * KY + (b0 + p)) * KZ + iz;
-            int qv = pme_q_i32[q_idx];
-            pme_q_i32[q_idx] = 0;
-            T(0, p, iz) = vec2(float(qv) * pc.inv_q_fixed, 0.0);
+            uint q_idx = (a * KY + (z0 + 2u * p)) * KZ + iz;
+            ivec2 qv = ivec2(pme_q_i32[q_idx], pme_q_i32[q_idx + KZ]);
+            // In a pair `lo + 2^32 hi`, a negative `lo` decreases the bits of `hi` by 1.
+            if (pc.pairs != 0u && (iz & 1u) != 0u) {
+                qv += ivec2(lessThan(ivec2(pme_q_i32[q_idx - 1u], pme_q_i32[q_idx + KZ - 1u]), ivec2(0)));
+            }
+            T(0, p, iz) = vec2(qv) * pc.inv_q_fixed;
         }
         barrier();
-        uint cur = run_stockham_tile(tid, KZ, nb_tile, -1.0, 0u);
-        // Write `pme_fft_a[(iz*KX + ix)*KY + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
-        uint total_out = kh * nb_tile;
+        // After all threads read the values, write zero for the next step.
+        uint total_q = lines * KZ;
+        for (uint idx = tid; idx < total_q; idx += 128u) {
+            pme_q_i32[(a * KY + z0) * KZ + idx] = 0;
+        }
+        uint cur = run_stockham_tile(tid, KZ, lines >> 1u, -1.0, 0u);
+        // Write `pme_fft_a[(iz*KX + ix)*KY + iy]` for `iz` in `0..kh` with coalesced access. A line without
+        // `val.y` has `f(KZ - iz) = conj(f(iz))`. Thus the values at `iz` and at `KZ - iz` give the two lines.
+        uint total_out = kh * lines;
         for (uint idx = tid; idx < total_out; idx += 128u) {
-            uint iz = idx / nb_tile;
-            uint p = idx - iz * nb_tile;
-            pme_fft_a[(iz * KX + a) * KY + (b0 + p)] = T(cur, p, iz);
+            uint iz = idx / lines;
+            uint l = idx - iz * lines;
+            vec2 u = T(cur, l >> 1u, iz);
+            vec2 v = T(cur, l >> 1u, iz == 0u ? 0u : KZ - iz);
+            vec2 val = (l & 1u) == 0u ? vec2(u.x + v.x, u.y - v.y) : vec2(u.y + v.y, v.x - u.x);
+            pme_fft_a[(iz * KX + a) * KY + (z0 + l)] = 0.5 * val;
         }
     } else if (pc.mode == 1u) {
         // Forward Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
@@ -266,27 +281,33 @@ void main() {
             pme_fft_b[(iy * kh + a) * KX + (b0 + p)] = T(cur, p, iy);
         }
     } else {
-        // Inverse Z-axis C2R pass (`a = iy` in `0..KY`, `b = ix` from `b0` to `b0 + nb_tile`).
-        uint nb_tile = min(8u, KX - b0);
-        // Read `pme_fft_b[(iy*kh + iz)*KX + (b0 + p)]` for `iz` in `0..kh` with coalesced access.
-        uint total_in = kh * nb_tile;
+        // Inverse Z-axis C2R pass (`a = iy` in `0..KY`, and `ix` from `z0` to `z0 + lines`). `KX` is a multiple of 2.
+        uint lines = min(16u, KX - z0);
+        // Read `pme_fft_b[(iy*kh + iz)*KX + ix]` for `iz` in `0..kh`: the lines `ix` and `ix + 1` give the values `v + i w`.
+        uint total_in = kh * (lines >> 1u);
         for (uint idx = tid; idx < total_in; idx += 128u) {
-            uint iz = idx / nb_tile;
-            uint p = idx - iz * nb_tile;
-            vec2 v = pme_fft_b[(a * kh + iz) * KX + (b0 + p)];
-            T(0, p, iz) = v;
+            uint iz = idx / (lines >> 1u);
+            uint p = idx - iz * (lines >> 1u);
+            uint k = (a * kh + iz) * KX + (z0 + 2u * p);
+            vec2 v = pme_fft_b[k];
+            vec2 w = pme_fft_b[k + 1u];
             if (iz > 0u && iz < half_k) {
-                T(0, p, KZ - iz) = vec2(v.x, -v.y);
+                T(0, p, iz) = vec2(v.x - w.y, v.y + w.x);
+                T(0, p, KZ - iz) = vec2(v.x + w.y, w.x - v.y);
+            } else {
+                // For these values, `y` is zero.
+                T(0, p, iz) = vec2(v.x, w.x);
             }
         }
         barrier();
-        uint cur = run_stockham_tile(tid, KZ, nb_tile, 1.0, 0u);
-        // Write scalar `phi` into the `pme_fft_a[((b0 + p)*KY + iy)*KZ + iz]` array with coalesced access.
-        uint total_out = nb_tile * KZ;
+        uint cur = run_stockham_tile(tid, KZ, lines >> 1u, 1.0, 0u);
+        // Write scalar `phi` into the `pme_fft_a[(ix*KY + iy)*KZ + iz]` array with coalesced access.
+        uint total_out = lines * KZ;
         for (uint idx = tid; idx < total_out; idx += 128u) {
-            uint p = idx / KZ;
-            uint iz = idx - p * KZ;
-            pme_fft_a[((b0 + p) * KY + a) * KZ + iz] = vec2(T(cur, p, iz).x, 0.0);
+            uint l = idx / KZ;
+            uint iz = idx - l * KZ;
+            vec2 val = T(cur, l >> 1u, iz);
+            pme_fft_a[((z0 + l) * KY + a) * KZ + iz] = vec2((l & 1u) == 0u ? val.x : val.y, 0.0);
         }
     }
 }

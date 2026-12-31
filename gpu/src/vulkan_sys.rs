@@ -159,6 +159,34 @@ impl VkPhysicalDeviceFeatures {
     }
 }
 
+/// The index of `shaderInt64` in `VkPhysicalDeviceFeatures`.
+pub const FEATURE_SHADER_INT64: usize = 40;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: u32 = 1_000_180_000;
+pub const VK_KHR_SHADER_ATOMIC_INT64: &std::ffi::CStr = c"VK_KHR_shader_atomic_int64";
+
+#[repr(C)]
+pub struct VkPhysicalDeviceFeatures2 {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub features: VkPhysicalDeviceFeatures,
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceShaderAtomicInt64Features {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub shaderBufferInt64Atomics: VkBool32,
+    pub shaderSharedInt64Atomics: VkBool32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkExtensionProperties {
+    pub extensionName: [c_char; 256],
+    pub specVersion: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VkPhysicalDeviceProperties {
@@ -483,6 +511,16 @@ unsafe extern "C" {
         physicalDevice: VkPhysicalDevice,
         pProperties: *mut VkPhysicalDeviceProperties,
     );
+    pub fn vkGetPhysicalDeviceFeatures2(
+        physicalDevice: VkPhysicalDevice,
+        pFeatures: *mut VkPhysicalDeviceFeatures2,
+    );
+    pub fn vkEnumerateDeviceExtensionProperties(
+        physicalDevice: VkPhysicalDevice,
+        pLayerName: *const c_char,
+        pPropertyCount: *mut u32,
+        pProperties: *mut VkExtensionProperties,
+    ) -> VkResult;
     pub fn vkGetPhysicalDeviceMemoryProperties(
         physicalDevice: VkPhysicalDevice,
         pMemoryProperties: *mut VkPhysicalDeviceMemoryProperties,

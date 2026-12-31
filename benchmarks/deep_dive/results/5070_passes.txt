@@ -18,3 +18,21 @@ LJ 6912   28.0 27.8
 LJ 10976  34.9 32.6
 LJ 16384  39.6 37.6
 LJ 32000  55.5 55.5
+# Two lines in one FFT, then also 64-bit charge pairs: us for each step (before, after)
+SPC/E liquid 3000    44.4 42.3
+SPC/E liquid 8232    79.7 77.0
+SPC/E liquid 24000   174.1 161.1
+SPC/E liquid 52728   342.9 321.8
+SPC/E slab 3000      46.6 44.4
+SPC/E slab 24000     202.5 182.9
+# Only the two lines in one FFT
+SPC/E liquid 3000    44.4 44.3
+SPC/E liquid 24000   173.1 170.3
+SPC/E slab 3000      46.7 46.3
+SPC/E slab 24000     200.3 191.5
+# Tests in the water step (time of this pass, 3000 and 24000 atoms)
+all parts                        10.3 52.3
+without the PME spread           6.1 24.6
+without the PME gather           10.2 47.5
+distant molecules in each group  12.3 61.3
+64-bit charge pairs              8.4 43.6

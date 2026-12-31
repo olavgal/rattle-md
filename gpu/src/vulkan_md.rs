@@ -162,6 +162,42 @@ struct PcCellScatter {
 /// sequence of the pair list. For more atoms, one more pass is faster.
 const MERGE_ATOMS_MAX: usize = 20_000;
 
+/// Finds if the GPU has 64-bit integers and 64-bit atomic operations on buffers.
+unsafe fn has_atomic64(phys: VkPhysicalDevice) -> Result<bool, String> {
+    unsafe {
+        let mut n = 0u32;
+        vk_check(
+            vkEnumerateDeviceExtensionProperties(phys, ptr::null(), &mut n, ptr::null_mut()),
+            "vkEnumerateDeviceExtensionProperties",
+        )?;
+        let mut ext: Vec<VkExtensionProperties> = vec![std::mem::zeroed(); n as usize];
+        vk_check(
+            vkEnumerateDeviceExtensionProperties(phys, ptr::null(), &mut n, ext.as_mut_ptr()),
+            "vkEnumerateDeviceExtensionProperties",
+        )?;
+        let found = ext.iter().take(n as usize).any(|e| {
+            std::ffi::CStr::from_ptr(e.extensionName.as_ptr()) == VK_KHR_SHADER_ATOMIC_INT64
+        });
+        if !found {
+            return Ok(false);
+        }
+        let mut atomic64 = VkPhysicalDeviceShaderAtomicInt64Features {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES,
+            pNext: ptr::null_mut(),
+            shaderBufferInt64Atomics: 0,
+            shaderSharedInt64Atomics: 0,
+        };
+        let mut feats = VkPhysicalDeviceFeatures2 {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: &mut atomic64 as *mut _ as *mut c_void,
+            features: VkPhysicalDeviceFeatures::empty(),
+        };
+        vkGetPhysicalDeviceFeatures2(phys, &mut feats);
+        Ok(feats.features.features[FEATURE_SHADER_INT64] != 0
+            && atomic64.shaderBufferInt64Atomics != 0)
+    }
+}
+
 /// The parts of a step that are in the same pass as the movement of the atoms. After each pass, the GPU waits for the end of all work.
 /// This time is up to 2 us. Thus a step with a smaller number of passes is faster.
 #[derive(Clone, Copy, Default)]
@@ -331,6 +367,7 @@ struct PcPmeFft {
     inv_q_fixed: f32,
     f0: u32,
     f1: u32,
+    pairs: u32,
     ev_offset: u32,
 }
 
@@ -456,7 +493,8 @@ pub struct VulkanMdSystem {
     p_cell_prefix: ComputePipe,
     p_cell_scatter: ComputePipe,
     p_sync_pos: ComputePipe,
-    p_water_step: ComputePipe,
+    /// `None` for a GPU without 64-bit atomic operations.
+    p_water_step: Option<ComputePipe>,
     p_water_pack: ComputePipe,
     p_nlist_build: ComputePipe,
     p_list_state: ComputePipe,
@@ -1002,17 +1040,31 @@ impl VulkanMdSystem {
                 queueCount: 1,
                 pQueuePriorities: &prio,
             };
-            let enabled_feats = VkPhysicalDeviceFeatures::empty();
+            // `water_step.comp` adds the PME charges with 64-bit atomic operations. A GPU without them uses one pass for each part.
+            let atomic64 = has_atomic64(chosen_phys)?;
+            let mut enabled_feats = VkPhysicalDeviceFeatures::empty();
+            enabled_feats.features[FEATURE_SHADER_INT64] = atomic64 as VkBool32;
+            let atomic64_feats = VkPhysicalDeviceShaderAtomicInt64Features {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES,
+                pNext: ptr::null_mut(),
+                shaderBufferInt64Atomics: 1,
+                shaderSharedInt64Atomics: 0,
+            };
+            let extensions = [VK_KHR_SHADER_ATOMIC_INT64.as_ptr()];
             let dev_ci = VkDeviceCreateInfo {
                 sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                pNext: ptr::null(),
+                pNext: if atomic64 {
+                    &atomic64_feats as *const _ as *const c_void
+                } else {
+                    ptr::null()
+                },
                 flags: 0,
                 queueCreateInfoCount: 1,
                 pQueueCreateInfos: &q_ci,
                 enabledLayerCount: 0,
                 ppEnabledLayerNames: ptr::null(),
-                enabledExtensionCount: 0,
-                ppEnabledExtensionNames: ptr::null(),
+                enabledExtensionCount: atomic64 as u32,
+                ppEnabledExtensionNames: extensions.as_ptr(),
                 pEnabledFeatures: &enabled_feats,
             };
             let mut device: VkDevice = ptr::null_mut();
@@ -1458,7 +1510,14 @@ impl VulkanMdSystem {
             let p_cell_scatter =
                 load_pipe("cell_scatter", std::mem::size_of::<PcCellScatter>() as u32)?;
             let p_sync_pos = load_pipe("sync_sorted_pos", std::mem::size_of::<PcSyncPos>() as u32)?;
-            let p_water_step = load_pipe("water_step", std::mem::size_of::<PcWaterStep>() as u32)?;
+            let p_water_step = if atomic64 {
+                Some(load_pipe(
+                    "water_step",
+                    std::mem::size_of::<PcWaterStep>() as u32,
+                )?)
+            } else {
+                None
+            };
             let p_water_pack = load_pipe("water_pack", std::mem::size_of::<PcWaterPack>() as u32)?;
             let p_nlist_build =
                 load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
@@ -2212,7 +2271,14 @@ impl VulkanMdSystem {
             let kh = self.pme_kh as u32;
             // For each mode of `pme_fft.comp`: the number of workgroups, and the axis of its FFT.
             let gx_modes = [kx, kh, kh, kh, ky];
-            let gy_modes = [ky, kx, ky, kx, kx].map(|k| k.div_ceil(8));
+            // Each workgroup of the passes along `Z` has 16 lines, and that of the other passes has 8.
+            let gy_modes = [
+                ky.div_ceil(16),
+                kx.div_ceil(8),
+                ky.div_ceil(8),
+                kx.div_ceil(8),
+                kx.div_ceil(16),
+            ];
             let fft_modes = [2, 1, 0, 1, 2].map(|a: usize| self.fft[a]);
 
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
@@ -2284,6 +2350,7 @@ impl VulkanMdSystem {
                         inv_q_fixed: INV_Q_FIXED_SCALE,
                         f0: fft_modes[0].1,
                         f1: fft_modes[0].2,
+                        pairs: merged.packed as u32,
                         ev_offset: self.pme_ev_offset as u32,
                     },
                     gx_modes[0],
@@ -2379,6 +2446,7 @@ impl VulkanMdSystem {
                             inv_q_fixed: INV_Q_FIXED_SCALE,
                             f0: fft_modes[mode as usize].1,
                             f1: fft_modes[mode as usize].2,
+                            pairs: 0,
                             ev_offset: self.pme_ev_offset as u32,
                         },
                         gx_modes[mode as usize],
@@ -3042,11 +3110,14 @@ impl VulkanMdSystem {
                         let mode = if is_first { 0 } else { 2 };
                         // For water with PME, this pass also does the PME gather, the list positions and the PME spread. The option
                         // `split` of the profile uses one pass for each part.
-                        let merged = self.has_coul && self.use_water_mol && !self.profile_split();
-                        if merged {
+                        let water_step = self.p_water_step.as_ref().filter(|_| {
+                            self.has_coul && self.use_water_mol && !self.profile_split()
+                        });
+                        let merged = water_step.is_some();
+                        if let Some(p_water_step) = water_step {
                             let s = self.settle_pc(mode, with_energy, dt_f32);
                             self.dispatch(
-                                &self.p_water_step,
+                                p_water_step,
                                 &PcWaterStep {
                                     n_items: s.n_items,
                                     mode: s.mode,
@@ -3199,7 +3270,6 @@ impl Drop for VulkanMdSystem {
                 &self.p_cell_prefix,
                 &self.p_cell_scatter,
                 &self.p_sync_pos,
-                &self.p_water_step,
                 &self.p_water_pack,
                 &self.p_nlist_build,
                 &self.p_list_state,
@@ -3215,7 +3285,10 @@ impl Drop for VulkanMdSystem {
                 &self.p_csvr,
                 &self.p_analysis_pairs,
                 &self.p_com,
-            ] {
+            ]
+            .into_iter()
+            .chain(&self.p_water_step)
+            {
                 vkDestroyPipeline(self.device, p.pipeline, ptr::null());
                 vkDestroyPipelineLayout(self.device, p.layout, ptr::null());
                 vkDestroyShaderModule(self.device, p.module, ptr::null());

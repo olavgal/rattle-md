@@ -1,4 +1,6 @@
 #version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // This pass moves the water molecules, and it also does the parts of the step that use only the data of one molecule:
 // - the PME forces (`pme_gather.comp`),
@@ -41,7 +43,9 @@ layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 layout(std430, set = 0, binding = 4) readonly buffer AtomMeta { uvec4 atom_meta[]; };
 layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
-layout(std430, set = 0, binding = 12) buffer PmeQI32 { int pme_q_i32[]; };
+// Each value is `lo + 2^32 hi`, with the charges at `iz` and `iz + 1`. Thus one atomic operation adds the two charges. If `lo` is
+// negative, the bits of `hi` are those of `hi - 1`. `pme_fft.comp` corrects this.
+layout(std430, set = 0, binding = 12) buffer PmeGridQ { int64_t pme_q[]; };
 layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { vec2 pme_fft_a[]; };
 layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
 layout(std430, set = 0, binding = 17) readonly buffer ListRef { vec4 list_ref[]; };
@@ -208,10 +212,11 @@ void pme_add(vec4 pq) {
     bspline4_wd(f.y, wy, dw);
     bspline4_wd(f.z, wz, dw);
 
-    uint iz_idx[4];
-    for (uint c = 0u; c < 4u; c++) {
-        uint iz = iz0 + c;
-        iz_idx[c] = (iz < KZ) ? iz : (iz - KZ);
+    bool odd = (iz0 & 1u) != 0u;
+    uint iz_pair[3];
+    for (uint c = 0u; c < 3u; c++) {
+        uint iz = (iz0 & ~1u) + 2u * c;
+        iz_pair[c] = (iz < KZ) ? iz : (iz - KZ);
     }
 
     float qscale = q * pc.q_fixed_scale;
@@ -225,11 +230,11 @@ void pme_add(vec4 pq) {
             if (iy >= KY) iy -= KY;
             uint oxy = (ox + iy) * KZ;
             float qxy = qx * wy[b];
-            for (uint c = 0u; c < 4u; c++) {
-                int val = int(round(qxy * wz[c]));
-                if (val != 0) {
-                    atomicAdd(pme_q_i32[oxy + iz_idx[c]], val);
-                }
+            ivec4 v = ivec4(round(qxy * vec4(wz[0], wz[1], wz[2], wz[3])));
+            // The four values are in two pairs if `iz0` is a multiple of 2. If not, they are in three pairs.
+            ivec2 pair[3] = odd ? ivec2[3](ivec2(0, v.x), v.yz, ivec2(v.w, 0)) : ivec2[3](v.xy, v.zw, ivec2(0));
+            for (uint c = 0u; c < (odd ? 3u : 2u); c++) {
+                atomicAdd(pme_q[(oxy + iz_pair[c]) >> 1u], int64_t(pair[c].x) + (int64_t(pair[c].y) << 32));
             }
         }
     }
