@@ -543,7 +543,7 @@ Time per step in µs (not for each 1000 atoms):
 
 ### GPU engines on NVIDIA GPUs: GROMACS, OpenMM and LAMMPS
 
-> The rattle times in this section are from an earlier version. A later version is 1.04 to 2.4 times faster than GROMACS `md` on the RTX 5070 for all systems that we measured: see [`../gromacs`](../gromacs/README.md).
+> The rattle times in this section are from an earlier version. A later version is 1.04 to 2.4 times faster than GROMACS `md` with one CPU thread on the RTX 5070: see [`../gromacs`](../gromacs/README.md).
 
 Tool: [`tools/gpu_bench.py`](tools/gpu_bench.py). All engines use the same start states (1×, 2× and 3× the box in each direction) and the same cut-offs: LJ 2.5 σ with potential shift; water 0.9 nm. PME grids are 32³, 64³ and 96³, with α = 3.4705 nm⁻¹. All runs are NVE, with one host thread on one P-core. The time is for the MD loop only, best of 3.
 

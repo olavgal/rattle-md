@@ -421,6 +421,9 @@ fn parse_args() -> Result<Config, String> {
     if cfg.mixed && !matches!(cfg.engine, EngineKind::ClusterF32) {
         return Err("--precision mixed needs --engine cluster-f32".to_string());
     }
+    if cfg.list_move != 1.0 && !matches!(cfg.engine, EngineKind::ClusterF32 | EngineKind::ClusterF64) {
+        return Err("--list-move needs --engine cluster-f32 or cluster-f64".to_string());
+    }
     if cfg.lambda_set && !cfg.two_stage {
         return Err("--lambda needs --integrator two-stage".to_string());
     }
@@ -434,11 +437,10 @@ fn parse_args() -> Result<Config, String> {
     }
     // If a different simulation uses the CPU of one thread, all other threads must wait for it at each barrier. A step is then 100
     // times slower. Thus the default number of threads does not include the CPUs that are in use.
-    let busy = cpus_in_use();
+    // With `taskset` or a queue system, `md_sim` gets some of the CPUs. Other simulations then use different CPUs.
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let busy = if all == cpus_online() { cpus_in_use() } else { 0 };
     if cfg.threads == 0 {
-        let all = std::thread::available_parallelism().map_or(1, |n| n.get());
-        // With `taskset` or a queue system, `md_sim` gets some of the CPUs. Other simulations then use different CPUs.
-        let busy = if all == cpus_online() { busy } else { 0 };
         cfg.threads = all.saturating_sub(busy).max(1);
         if busy > 0 {
             eprintln!("note: other programs use {busy} CPUs, thus md_sim uses {} threads (--threads N changes this)", cfg.threads);
@@ -456,8 +458,7 @@ fn parse_args() -> Result<Config, String> {
     }
     // With a thread for each CPU, the system possibly puts two threads on one CPU. `pin_threads` prevents this. But if there are other
     // simulations, or CPUs without a thread, the system must select the CPUs.
-    let all = std::thread::available_parallelism().is_ok_and(|n| n.get() == cfg.threads);
-    md::shared::pin_threads(cfg.pin.unwrap_or(all && busy == 0 && cfg.threads > 1));
+    md::shared::pin_threads(cfg.pin.unwrap_or(all == cfg.threads && busy == 0 && cfg.threads > 1));
     if cfg.print_every == 0 {
         cfg.print_every = 1;
     }

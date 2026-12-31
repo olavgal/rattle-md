@@ -1,4 +1,6 @@
-# Rattle and GROMACS 2026.3, each with its fastest setup
+# Rattle and GROMACS 2026.3
+
+> **Correction**: In these tests, GROMACS did not use its fastest options. On the GPU, it had only one CPU thread, and its search for pairs used 20 to 38 % of the time for the large systems. For LJ on the GPU, its pair lists were too large. On the CPU, it used the `md-vv` integrator, and `md` is faster. Thus GROMACS can be faster than the values on this page. We will replace these values with new tests.
 
 Time for each MD step on a Core Ultra 9 285 (8 P-cores and 16 E-cores) and an RTX 5070. The start states, the cutoffs, the time steps and the PME grids are the same for the two programs. The tests ran as SLURM jobs with the full computer, and no other program used the GPU or the CPUs.
 
@@ -7,7 +9,7 @@ Time for each MD step on a Core Ultra 9 285 (8 P-cores and 16 E-cores) and an RT
 | Rattle, GPU | `md_gpu`, `f32`, one host thread |
 | Rattle, CPU | `md_sim --engine cluster-f32 --threads N` |
 | GROMACS, GPU | CUDA build, `md` (leap-frog), `-nb gpu -pme gpu -update gpu`, `nstlist` 100, default buffer (0.005 kJ/mol/ps), one host thread, with or without `GMX_CUDA_GRAPH=1`. For salt water, the update is on the CPU, because GROMACS cannot move virtual sites on the GPU. |
-| GROMACS, CPU | mixed precision, AVX2. The best of these options: N, N/2 or 1 ranks, with and without ranks for PME only, and a fixed or the default buffer |
+| GROMACS, CPU | mixed precision, AVX2, `md-vv`. The best of these options: N, N/2 or 1 ranks, with and without ranks for PME only, and a fixed or the default buffer |
 
 - **Rattle** is the default. Its pair lists contain all pairs in the cutoff.
 - **Rattle, `--list-move`** makes a new list less frequently (value 1.5 for LJ and 3 for water). A small number of pairs near the cutoff is then possibly not in the list for some steps. The default buffer of GROMACS accepts such an error too. The [deep dive](../deep_dive/README.md) gives the effect on the energy.
@@ -65,7 +67,7 @@ Water is SPC/E with a cutoff of 0.9 nm. The slabs are in boxes of 1 × 1 × 3 wi
 
 ## Results
 
-- **GPU**: Rattle is faster than GROMACS for all 12 systems, by 1.04 to 2.4 times. The difference is largest for salt water, because GROMACS moves the atoms on the CPU there, and for large LJ systems. It is smallest for water with 24 000 atoms.
+- **GPU**: Rattle is faster than GROMACS with one CPU thread for all 12 systems, by 1.04 to 2.4 times. The difference is largest for salt water, because GROMACS moves the atoms on the CPU there, and for large LJ systems. It is smallest for water with 24 000 atoms.
 - **CPU**: GROMACS is faster for LJ and for liquid water: by 1.06 to 1.45 times on 8 and 24 cores. For hot LJ, it is 1.3 to 1.5 times faster, and for cold water 1.2 to 1.3 times. The two have similar speeds for salt water on 4 and 8 cores.
 - **CPU, slabs**: Rattle is faster on 8 cores (1.29 and 1.03 times). On 24 cores, GROMACS is 1.4 times faster for the large slab.
 - **`--list-move`** makes Rattle 2 to 19 % faster on the GPU, and 5 to 16 % faster on the CPU.

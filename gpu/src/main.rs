@@ -1012,7 +1012,12 @@ fn main() {
         );
     }
     if let Ok((lists, n)) = gpu.list_stats() {
-        println!("# Pair list: {n} steps, {lists} new lists, 0 errors");
+        let limit = if cfg.list_move > 1.0 {
+            " for the limit of --list-move, thus pairs near the cutoff can be missing"
+        } else {
+            ""
+        };
+        println!("# Pair list: {n} steps, {lists} new lists, 0 errors{limit}");
     }
     if let Some(prof) = gpu.profile() {
         print_profile(&prof, gpu.timestamp_properties(), elapsed_s, done);
