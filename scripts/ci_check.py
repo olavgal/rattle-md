@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """The `rattle-md` CI script does static checks, compiles all binaries, and validates physics.
 
-The script does eight checks:
+The script does nine checks:
 
 1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
 2. `antt`: Examine `md/specs` and `md/proofs` with the `antt` binary. The script does not do this check when the `antt` binary or the Rattle toolchain source is not available.
-3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all 14 SPIR-V shaders.
+3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all SPIR-V shaders.
 4. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
 5. `trust`: Make sure that `strip_rattle` only removes annotations. Compare each operation of the AVX2 and FMA shim with scalar code (`scripts/simd_parity.rs`).
 6. `test`: Operate all unit tests in the `md` crate.
 7. `energy`: Validate deterministic NVE energy and momentum for neutral LJ, charged LJ with PME, rigid `SPC/E` water, and flexible `SPC/Fw` water.
-8. `proof`: Prove `md`, its tests and `md_sim` with the Rattle compiler and `bazel`. The script does not do this check when `bazel` or the compiler is not available.
+8. `memory`: Measure maximum `RAM` of `md_sim` for large LJ and `SPC/E` systems against set limits.
+9. `proof`: Prove `md`, its tests and `md_sim` with the Rattle compiler and `bazel`. The script does not do this check when `bazel` or the compiler is not available.
 """
 
 import argparse
@@ -718,6 +719,71 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
     print(f"  All {len(cases)} NVE energy, momentum & cross-engine consistency tests passed!")
 
 
+def measure_max_rss_mib(cmd: list[str]) -> float:
+    """Operate a command and give its maximum `RAM` in `MiB`."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    _, status, usage = os.wait4(proc.pid, 0)
+    err = proc.stderr.read() if proc.stderr else ""
+    if proc.stderr:
+        proc.stderr.close()
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise RuntimeError(f"command failed ({status}): {' '.join(cmd)}\n{err[-800:]}")
+    return usage.ru_maxrss / 1024.0
+
+
+def do_memory_tests(build_dir: str, md_sim: str | None = None) -> None:
+    """Examine maximum `RAM` of `md_sim` on large systems to prevent memory regressions."""
+    print("\n=== [MEMORY] Maximum RAM limits for cluster engines ===", flush=True)
+    if md_sim is None or not os.path.exists(md_sim):
+        s_dir = os.path.join(build_dir, "stable")
+        md_lib, sim_main = stage_rust_sources(s_dir, use_real_simd=False)
+        lib_md = os.path.join(s_dir, "libmd.rlib")
+        md_sim = os.path.join(s_dir, "md_sim")
+        flags = ["--edition=2024", "-C", "opt-level=3", *rustc_target_flags(), "-A", "warnings"]
+        run(["rustc", *flags, "--crate-type=lib", "--crate-name=md", md_lib, "-o", lib_md])
+        run(["rustc", *flags, "--extern", f"md={lib_md}", sim_main, "-o", md_sim])
+
+    st_dir = os.path.join(build_dir, "mem_states")
+    os.makedirs(st_dir, exist_ok=True)
+    st_lj = os.path.join(st_dir, "lj_32k.state")
+    st_spce = os.path.join(st_dir, "spce_24k.state")
+    run(
+        [md_sim, "--cells", "20", "--density", "0.7", "--temp", "2.0", "--equil", "0", "--steps", "0", "--engine", "cluster-f32", "--dump-state", st_lj],
+        capture=True,
+    )
+    run(
+        [md_sim, "--water", "spce", "--molecules-side", "20", "--equil", "0", "--steps", "0", "--engine", "cluster-f32", "--dump-state", st_spce],
+        capture=True,
+    )
+
+    # The cluster engines read each state file without scalar forces, thus the scalar pair list stays empty.
+    cases = [
+        ("LJ 32k cluster-f32 (1t)",   [md_sim, "--load-state", st_lj, "--equil", "0", "--steps", "10", "--engine", "cluster-f32", "--threads", "1"], 32000, 40.0),
+        ("LJ 32k cluster-f64 (1t)",   [md_sim, "--load-state", st_lj, "--equil", "0", "--steps", "10", "--engine", "cluster-f64", "--threads", "1"], 32000, 50.0),
+        ("SPC/E 24k cluster-f32 (1t)", [md_sim, "--water", "spce", "--load-state", st_spce, "--equil", "0", "--steps", "5", "--engine", "cluster-f32", "--threads", "1"], 24000, 65.0),
+        ("SPC/E 24k cluster-f32 (4t)", [md_sim, "--water", "spce", "--load-state", st_spce, "--equil", "0", "--steps", "5", "--engine", "cluster-f32", "--threads", "4"], 24000, 100.0),
+        ("SPC/E 24k cluster-f64 (1t)", [md_sim, "--water", "spce", "--load-state", st_spce, "--equil", "0", "--steps", "5", "--engine", "cluster-f64", "--threads", "1"], 24000, 100.0),
+    ]
+
+    print(f"  {'Case':<28} {'Max RAM (MiB)':>14} {'Limit (MiB)':>12} {'Bytes/atom':>11}  Status")
+    print("  " + "-" * 76)
+    failures: list[str] = []
+    for label, cmd, n_atoms, limit_mib in cases:
+        rss_mib = measure_max_rss_mib(cmd)
+        bytes_per_atom = (rss_mib * 1024.0 * 1024.0) / n_atoms
+        ok = rss_mib <= limit_mib
+        print(f"  {label:<28} {rss_mib:14.1f} {limit_mib:12.1f} {bytes_per_atom:11.0f}  {'PASS' if ok else 'FAIL'}")
+        if not ok:
+            failures.append(f"{label}: {rss_mib:.1f} MiB > limit {limit_mib:.1f} MiB")
+
+    if failures:
+        print("\nMEMORY LIMIT FAILURES:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        sys.exit(1)
+    print(f"  All {len(cases)} memory limit tests passed!")
+
+
 def strip_rust_comments_and_strings(src: str) -> str:
     """Remove comments and strings from Rust or Rattle source code."""
     out: list[str] = []
@@ -1343,7 +1409,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="CI checks for rattle-md")
     parser.add_argument(
         "--check",
-        choices=["style", "antt", "typecheck", "consistency", "trust", "test", "energy", "proof", "all"],
+        choices=["style", "antt", "typecheck", "consistency", "trust", "test", "energy", "memory", "proof", "all"],
         default="all",
     )
     args = parser.parse_args()
@@ -1365,6 +1431,8 @@ def main() -> None:
             do_unit_tests(build_dir)
         if args.check in ("energy", "all"):
             do_energy_tests(build_dir, md_sim=md_sim)
+        if args.check in ("memory", "all"):
+            do_memory_tests(build_dir, md_sim=md_sim)
         if args.check in ("proof", "all"):
             do_proof()
     finally:

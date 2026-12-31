@@ -1,0 +1,51 @@
+# Conditions for New Code and Files
+
+This file gives the conditions for a `PR` to `rattle-md`. All code must show correct results, speed values, and memory values.
+
+## Conditions by Type of File
+
+- **Prose and example files**: Pass the format checks, link checks, and `ASD-STE100` checks (where `scripts/ste_check.py` examines the file). Example results must come from scripts and data in the tree.
+- **Engine, physics, shader, and analysis code (`md/`, `sim/`, `gpu/`)**: Pass all `CI` checks, add tests for new functions, and give speed and memory values before and after the change.
+
+## 1. Correct Results
+
+Operate the local checks before you open a `PR`:
+
+```sh
+python3 scripts/ci_check.py --check all
+python3 scripts/ci_physics_gate.py
+python3 scripts/ci_threads.py
+```
+
+If you have the environments in `.tools/` (`python3 scripts/setup_env.py`), operate `python3 scripts/run_ci_local.py`.
+
+For new physics, options, or analysis:
+
+- Add unit tests in `md/src/` that compare results with a known value: finite-difference forces, virials against the energy derivative, or `all-pairs` and `cluster-f64` parity.
+- Compare `1` thread with `4` threads for parallel code.
+- For new potentials, integrators, thermostats, or pair lists, show that the `NVE` energy has no drift above the random-walk error. Make sure that default pair lists have zero pairs that are not in the list and zero double pairs.
+- For `gpu/` code, operate `md_gpu --validate` and `md_gpu --check-list`. If you have no `Vulkan` `GPU`, state this condition in the `PR`.
+
+## 2. Speed
+
+For `md/`, `sim/`, or `gpu/` code, measure the previous version and the new version on the same host:
+
+- Operate 3 or more tests of the previous version and the new version one after the other. Give the median or shortest time.
+- State the `CPU` or `GPU` model, the thread count, the previous version, and the full commands.
+- Standard workloads (`LJ 4k/32k`, `SPC/E 3k/24k`, and `TIP4P/2005` or salt water when used) must not become slower by more than the usual noise. Only make a step slower if a correction makes it necessary.
+
+## 3. Memory
+
+For `md/`, `sim/`, or `gpu/` code, measure the maximum `RAM` of the previous version and the new version:
+
+- Measure one small system and one large system (for example, 3,000 and 24,000 `SPC/E` atoms, or 4,000 and 32,000 `LJ` atoms) with `/usr/bin/time -v` or `python3 scripts/ci_check.py --check memory`.
+- For `gpu/` code, also give the maximum `VRAM`.
+- `python3 scripts/ci_check.py --check memory` examines maximum `RAM` automatically in `CI`.
+
+## 4. Safety, Proofs, and Prose
+
+- **Safe `Rattle` source files**: Keep `md/src/*.rt` and `sim/src/main.rt` without `unsafe` code. Put `unsafe` blocks only in `gpu/` or `md/shim/`.
+- **Thread safety**: Code that changes [`md/shim/shared.rs`](md/shim/shared.rs) or thread barriers must pass `python3 scripts/ci_threads.py` (`ThreadSanitizer`).
+- **Rattle and AnTT contracts**: Do not remove contracts in `.rt` files or specifications in `md/specs/`. If you have no local `Rattle` compiler, we operate `scripts/ci_check.py --check antt` and `scripts/ci_check.py --check proof` before we accept the `PR`.
+- **`ASD-STE100` prose**: Root `*.md` files, `.rt`, `.rs`, `.comp`, `.py`, and `.antt` comments and docstrings must pass `scripts/ste_check.py --fail-on error`.
+- **`LLM` information**: If an `LLM` wrote code, tests, or prose in the `PR`, state this fact clearly. Make sure that all results come from tests and scripts that you operated.

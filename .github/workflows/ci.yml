@@ -13,9 +13,9 @@ concurrency:
 
 jobs:
   ci:
-    name: Build, Verify, STE & GROMACS Gate
+    name: Build, Verify, STE, Physics, Threads & GROMACS Gate
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -32,8 +32,14 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Style, Typecheck, Consistency, Unit Tests & NVE Energy
+      - name: Style, Typecheck, Consistency, Unit Tests, Energy & Memory
         run: python3 scripts/ci_check.py --check all
+
+      - name: Physics invariants gate (CPU engines)
+        run: python3 -S scripts/ci_physics_gate.py --skip-gpu
+
+      - name: ThreadSanitizer check (lock-free shared shim)
+        run: python3 -S scripts/ci_threads.py
 
       - name: Setup Python 3.12 (for ASD-STE100)
         id: setup-py

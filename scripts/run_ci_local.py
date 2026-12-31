@@ -2,7 +2,7 @@
 """The script operates the full GitHub CI suite locally before you push the code.
 
 The runner does seven stages in sequence:
-1. The script operates standard checks (`style`, `antt`, `typecheck`, `consistency`, `trust`, `test`, `energy`, `proof`) with `python3 -S`.
+1. The script operates standard checks (`style`, `antt`, `typecheck`, `consistency`, `trust`, `test`, `energy`, `memory`, `proof`) with `python3 -S`.
 2. The script operates ASD-STE100 validation on all prose with `ste_check.py`.
 3. The script compares Lennard-Jones forces of all CPU engines with LAMMPS with `ci_lammps_gate.py`.
 4. The script examines the analysis, the thermostat and `infretis` with `ci_analysis_gate.py`.
