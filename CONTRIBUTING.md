@@ -1,13 +1,13 @@
-# Conditions for New Code and Files
+# Conditions for new code and files
 
 This file gives the conditions for a `PR` to `rattle-md`. All code must show correct results, speed values, and memory values.
 
-## Conditions by Type of File
+## Conditions by type of file
 
 - **Prose and example files**: Pass the format checks, link checks, and `ASD-STE100` checks (where `scripts/ste_check.py` examines the file). Example results must come from scripts and data in the tree.
 - **Engine, physics, shader, and analysis code (`md/`, `sim/`, `gpu/`)**: Pass all `CI` checks, add tests for new functions, and give speed and memory values before and after the change.
 
-## 1. Correct Results
+## 1. Correct results
 
 Operate the local checks before you open a `PR`:
 
@@ -42,7 +42,7 @@ For `md/`, `sim/`, or `gpu/` code, measure the maximum `RAM` of the previous ver
 - For `gpu/` code, also give the maximum `VRAM`.
 - `python3 scripts/ci_check.py --check memory` examines maximum `RAM` automatically in `CI`.
 
-## 4. Safety, Proofs, and Prose
+## 4. Safety, proofs, and prose
 
 - **Safe `Rattle` source files**: Keep `md/src/*.rt` and `sim/src/main.rt` without `unsafe` code. Put `unsafe` blocks only in `gpu/` or `md/shim/`.
 - **Thread safety**: Code that changes [`md/shim/shared.rs`](md/shim/shared.rs) or thread barriers must pass `python3 scripts/ci_threads.py` (`ThreadSanitizer`).

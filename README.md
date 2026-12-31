@@ -1,10 +1,10 @@
-# Rattle Simulator for Molecular Dynamics
+# Rattle simulator for molecular dynamics
 
 > **LLM information**: `LLM` systems wrote the code, scripts, and `Markdown` files in this project with direction from persons. Tests, `AnTT` proofs (where noted), and tests that compare with `LAMMPS` and `GROMACS` examine the output.
 
-The molecular dynamics simulator uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle Is Not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
+The molecular dynamics simulator uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle is not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
 
-## Rattle Is Not Rust
+## Rattle is not Rust
 
 The CPU code of this project is [Rattle](https://github.com/anthropics/rattle) code, not `Rust` code. The syntax of the `.rt` files is almost the same as `Rust` syntax, because the files use `#![dialect(Rust)]`. But the files also contain contracts (`requires` and `ensures`), `ghost` fields, and marks such as `#[total]`. `rustc` cannot compile them. The specifications (`md/specs/`) and proofs (`md/proofs/`, `sim/proofs/`) are `AnTT` files. Rattle uses `AnTT` for all proofs.
 
@@ -20,7 +20,7 @@ Two procedures compile the same source files:
 
 Thus the fast binary does not have a proof. Its source code has a proof, but the proof does not include `rustc`, the script, and the shims.
 
-## Physics and Force Fields
+## Physics and force fields
 
 - **Lennard-Jones 12-6**: The truncated LJ potential is zero at the cutoff and uses Lorentz-Berthelot pair tables for each atom type. The simulator uses dimensionless LJ units or physical GROMACS and OpenMM units (`nm, ps, u, kJ/mol, e, K, bar`).
 - **Lennard-Jones/spline** (`--potential lj-spline`): The potential of `Hafskjold et al. 2019` is the LJ potential for $r < r_s = (26/7)^{1/6}\sigma$ and a cubic spline for $r_s \le r < r_c = \frac{67}{48}r_s$. The potential and the force are zero at $r_c \approx 1.737\sigma$, thus the energy has no constant part. All engines and `md_gpu` have this potential, for atoms without charges. The forces agree with LAMMPS `lj/cubic` ([`scripts/ci_lammps_gate.py`](scripts/ci_lammps_gate.py)).
@@ -38,7 +38,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
 - **Analysis during the simulation**: For Lennard-Jones atoms, `--sample-every M` measures the pressure tensor, surface waves, and the largest cluster or cavity. It also measures the profiles of slabs, spheres and cylinders. With `--widom N`, test insertions give the chemical potential of the box, and of each part of the profiles of slabs and spheres. All pressures use the straight contour of `Irving and Kirkwood`. Steps without a sample do no analysis. For molecules, only the pressure tensor (`--pressure-tensor`, in `bar`) is available. [`tools/infretis`](tools/infretis/rattle_engine.py) connects `md_sim` with `infretis`.
 - **Analysis with `md_gpu`**: The CPU does the analysis in `f64` while the GPU calculates the subsequent steps. Thus the analysis increases the time of a simulation only if the CPU is slower than the GPU. With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f32`, and the CPU has less work. `--validate` gives the difference between the two methods.
 
-## Simulation Backends
+## Simulation backends
 
 | Backend | Files | Precision | Highlights |
 |---|---|---|---|
@@ -48,6 +48,27 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
 | **Vulkan 1.1+ GPU** (`md_gpu`) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` | 100% GPU-resident NVE loop with multi-step command-buffer batching (zero per-step CPU↔GPU copies): GPU cell-list + transposed-SoA Verlet neighbor list, 4-way subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z 8-pencil coalesced tiled mixed-radix Stockham 3D PME FFT (overlapped with nonbonded/bonded kernels and zero-on-read charge grid), and `f32` constraints of rigid water. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
 
 Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd_ops.rt`](md/src/simd_ops.rt). All `md/src/*.rt` files and `sim/src/main.rt` contain zero `unsafe` code. The two shims for `rustc` contain `unsafe` code.
+
+## Input files, standard formats, and Python
+
+The `rattle` binary ([`cli/src/`](cli/src/main.rs)) operates simulations from `TOML` or `JSON` input files. The [`schema/simulation.schema.json`](schema/simulation.schema.json) file gives each correct property and range for local `LLM` tools and tests.
+
+- **Standard structure formats**: Read and write GROMACS `.gro`, `PDB` `.pdb`, `.xyz`, Extended `XYZ` `.extxyz`, and full-precision `.state` files. `rattle convert` changes files between these formats.
+- **Standard force-field files**: Read GROMACS `.itp` and `.top` files (`[ atomtypes ]`, `[ nonbond_params ]`, `[ moleculetype ]`, `[ atoms ]`, `[ bonds ]`, `[ angles ]`, `[ settles ]`, `[ virtual_sites3 ]`, `[ exclusions ]`, `[ molecules ]`). Standard models are in [`models/`](models/README.md), and example files are in [`examples/specs/`](examples/specs/spce.toml).
+- **Mixtures on GPU and CPU**: Set atom types, `lorentz-berthelot` or `geometric` pair values, and pair overrides. The `Vulkan` GPU engine (`gpu/shaders/nb_forces.comp`) calculates forces for up to 8 atom types with a device pair table.
+- **Checks before a simulation**: `rattle check <spec> --json` examines syntax, format limits, box and cutoff limits, total charge, and overlapping atoms, and writes `JSON` diagnostics.
+- **Python interface**: [`python/rattle_md/`](python/rattle_md/__init__.py) uses standard Python only. The package compiles and operates `rattle`, reads and writes `.gro`, `.pdb`, and `.xyz` structures, and gives `JSON` results.
+
+```sh
+# Examine a specification and show the calculated parameters
+rattle check examples/specs/spce.toml --json
+
+# Operate a simulation from an input file (CPU or Vulkan GPU)
+rattle run examples/specs/kob_andersen.toml --json
+
+# Change coordinate formats
+rattle convert final.gro final.pdb --units real
+```
 
 ## Benchmarks
 
@@ -89,7 +110,7 @@ These tests use a `Core Ultra 9 285` (8 `P-cores` and 16 `E-cores`) and an `RTX 
 - **CPU, 24 cores**: GROMACS is faster for 4,000 LJ atoms (`1.43x`), 32,000 LJ atoms (`1.39x`), and water with 3,000 atoms (`1.47x`). It is also faster for water with 24,000 atoms (`1.48x`), the small slab (`1.12x`), and the large slab (`1.49x`).
 - **New pair kernel**: These tests do not include the new pair kernel of `cluster-f32`. It decreases the time of Rattle by 3 to 9 % with 8 threads. With 24 threads, the time decreases by 3 to 6 %. The [`deep_dive`](benchmarks/deep_dive/) tests give the values.
 
-### 2. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
+### 2. CPU benchmarks against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
 The tests in parts 2 and 3 used an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
 
@@ -112,7 +133,7 @@ The [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) script meas
 | | OpenMM 8.6.1 CPU | 5251.6 | 2251.7 (`2.33x`) | 1798.7 (`2.92x`) | 24.0 ns/day |
 | | LAMMPS 2025 (`-sf omp`) | 6542.8 | 4673.3 (`1.40x`) | 4553.9 (`1.44x`) | 9.5 ns/day |
 
-### 3. Vulkan 1.1+ GPU (`Intel Arc 140V Xe2`) Against Multiple CPU Cores
+### 3. Vulkan 1.1+ GPU (`Intel Arc 140V Xe2`) against multiple CPU cores
 
 The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) records these times:
 
@@ -129,7 +150,7 @@ The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) reco
 
 GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README.md#gromacs-sycl-on-the-arc-140v)). Rattle is faster for the three LJ systems (`1.1x` to `1.8x`) and for water with 3,000 atoms (`1.2x`). GROMACS `md` is faster for water with 24,000 atoms (`1.3x`) and 81,000 atoms (`1.1x`).
 
-### 4. Precision Validation
+### 4. Precision validation
 
 - **Water validation** ([`benchmarks/bench_water.py`](benchmarks/bench_water.py)): Step-0 potential energies agree with GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025 to `1.9e-5`–`5.5e-5` relative. This parity holds for rigid `SPC/E` and flexible `SPC/Fw`, and `cluster-f64` agrees with `all-pairs` to `< 1e-11`.
 - **Vulkan GPU and CPU `f64` parity** ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)): The GPU solver agrees with the CPU `f64` solver across four workloads.
@@ -140,7 +161,7 @@ GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README
 - **Kinetic energy at half steps**: The temperature, the pressure and the thermostat use the mean kinetic energy of the two adjacent half steps (`Jung, Kobayashi and Sugita 2018`). This value is necessary for the virial theorem, and GROMACS `md` uses the same temperature. The last column `T_full` comes from the velocities at the full step. For rigid water at 2 fs, it is approximately 2.5 K lower. The column `E_tot` uses the kinetic energy at the full step, because the potential energy is from the same time. Thus `E_tot` is not `KE + PE`. `--kinetic full` gives the values at the full step. The two-stage integrator always uses them.
 - **Test suite**: The `md` crate includes 69 unit tests. Many of them are for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water. One test compares the 4-site water models with `all-pairs`, and the forces with the derivative of the energy. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread. One test makes sure that the cluster engines give the same bits when the scalar system does not calculate the start forces. One test makes sure that the state of a cluster engine, in the atom sequence of the start state, is the start state. One test makes sure that the charges of a water state file agree with the water model. Other tests examine the analysis, the thermostat, the units (`md/src/units.rt`), and salt water. `scripts/ci_physics_gate.py` examines the forces, the energies, and the time step of all engines.
 
-### 5. Stress Tests
+### 5. Stress tests
 
 The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water at a low temperature (238 K) and LJ at a high temperature and density ($T^{\ast}=4$, $\rho^{\ast}=0.85$). The table gives the time for each step in microseconds, best of 3, on a `Core Ultra 9 285` (4 cores) and an `RTX 5070`. The options of GROMACS are the same as in part 1, and Rattle uses its default lists:
 
@@ -167,7 +188,7 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 - **Pair lists**: The tests compared the lists with all pairs. They found 0 pairs that were not in the list and 0 double pairs, and no GPU list was too small.
 - **Energy drift**: Three simulations of 2 ns show no drift in cold water with `f32`, `--precision mixed`, or the GPU. No slope is larger than 1.3 times its error.
 
-## Command Examples
+## Command examples
 
 ```sh
 # 4,000-atom supercritical LJ on 4 CPU threads
@@ -233,7 +254,7 @@ python3 scripts/run_ci_local.py
 .tools/md-env/bin/python benchmarks/bench_gpu.py
 ```
 
-## Contracts and Proofs
+## Contracts and proofs
 
 The Rattle compiler (toolchain version `3237c14`) proves the `md` library, its tests, and `md_sim`. This project adds no axioms.
 
@@ -268,7 +289,7 @@ The `analysis.rt`, `csvr.rt`, `input.rt`, `params.rt`, `pme.rt`, `potential.rt`,
 - **Other systems**: The proof is only for Linux on `x86-64` CPUs.
 - **Scripts**: The benchmark and CI scripts are Python code without proofs.
 
-### Trust Boundary
+### Trust boundary
 
 The proofs do not include these parts. An error in one of these parts can give incorrect results, although all proofs are correct:
 

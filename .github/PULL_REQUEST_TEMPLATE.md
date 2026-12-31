@@ -25,7 +25,7 @@
 
 ---
 
-## 2. Speed (Before vs After)
+## 2. Speed (before vs after)
 
 <!-- Required for engine, kernel, shader, or hot-path changes. Alternate base vs PR runs on the same machine (median or best of >= 3 runs). Write N/A for docs-only PRs. -->
 
@@ -42,7 +42,7 @@
 
 ---
 
-## 3. Memory (Before vs After)
+## 3. Memory (before vs after)
 
 <!-- Required for engine, data-structure, or GPU changes. Report peak RSS (e.g. `/usr/bin/time -v`) and GPU VRAM if applicable. Write N/A for docs-only PRs. -->
 
