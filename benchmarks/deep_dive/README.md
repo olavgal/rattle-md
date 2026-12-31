@@ -209,6 +209,21 @@ Most steps do not calculate the energy. But the shader had the code for the ener
 
 For 24 000 water atoms, approximately half of the time of the pair forces is for the list and the distances between the centers of the molecules. Two changes did not give a gain: a list with 16-bit numbers, and a calculation without branches at the cutoff.
 
+### A polynomial for the Ewald force
+
+The pair forces are limited by arithmetic, not by memory: a separate array with only the centers of the molecules did not give a gain. The force of each pair of charges had one division, in the rational function for the correction of Ewald. At the start, the engine now fits a polynomial to the exact function, for the `alpha` and the cutoff of the simulation. It uses the smallest degree with an error below 2.5 × 10<sup>−7</sup> (in units of $q_iq_j\alpha^2$), which is 12 for the usual values. The error of the rational function is 7 × 10<sup>−7</sup>. The new force is thus faster and also more precise.
+
+| System | Before (µs) | After (µs) | Change |
+|---|---:|---:|---:|
+| SPC/E, liquid, 3000 atoms | 40.6 | 40.2 | −1 % |
+| SPC/E, liquid, 24 000 atoms | 154.5 | 149.2 | −3 % |
+| SPC/E, slab, 3000 atoms | 44.2 | 42.2 | −5 % |
+| SPC/E, slab, 24 000 atoms | 175.1 | 170.2 | −3 % |
+
+A polynomial of degree 10 is 1 % faster, but its error is 6 times that of the rational function. The engine does not use it. Three other changes of the loop did not give a gain (`results/5070_passes.txt`).
+
+These tests also found an error. The functions for the Ewald force are correct only for $\alpha r_c \le 4$. For larger values, the GPU engine gave incorrect forces without a message. It now stops with an error. The usual value is 3.1, and the CPU engines were correct.
+
 ## 4. Analysis during the simulation
 
 Simulations of droplets, bubbles and slabs have a sample every 100 steps, with the profiles, the center at three times and the surface waves. The CPU now does this analysis in `f64` while the GPU continues, and its algorithms are faster. The results are the same. The table gives the time for each step (µs) for one simulation on the full machine, and for 8 simulations at the same time.

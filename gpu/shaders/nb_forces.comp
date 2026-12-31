@@ -46,11 +46,52 @@ layout(constant_id = 5) const uint LJ_SPLINE = 0u;
 // The host makes two pipelines from this shader: one with the energy and the virial, and one with the forces only. Without the
 // code for the energy, the forces are faster.
 layout(constant_id = 19) const uint ENERGY = 1u;
+// The polynomial of `ewald.rs` for `f(z)`, for the `alpha` and the cutoff of the simulation. With `EWALD_DEG = 0`, there is no polynomial.
+layout(constant_id = 20) const uint EWALD_DEG = 0u;
+layout(constant_id = 21) const float EWALD_SCALE = 1.0;
+layout(constant_id = 22) const float EC0 = 0.0;
+layout(constant_id = 23) const float EC1 = 0.0;
+layout(constant_id = 24) const float EC2 = 0.0;
+layout(constant_id = 25) const float EC3 = 0.0;
+layout(constant_id = 26) const float EC4 = 0.0;
+layout(constant_id = 27) const float EC5 = 0.0;
+layout(constant_id = 28) const float EC6 = 0.0;
+layout(constant_id = 29) const float EC7 = 0.0;
+layout(constant_id = 30) const float EC8 = 0.0;
+layout(constant_id = 31) const float EC9 = 0.0;
+layout(constant_id = 32) const float EC10 = 0.0;
+layout(constant_id = 33) const float EC11 = 0.0;
+layout(constant_id = 34) const float EC12 = 0.0;
+layout(constant_id = 35) const float EC13 = 0.0;
+layout(constant_id = 36) const float EC14 = 0.0;
 
 shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe`.
 shared float s_vir[4][32];
 
+// One step of the polynomial, from the last value `EC` to the first. The compiler removes the steps that `EWALD_DEG` does not use.
+#define EWALD_TERM(n, c) if (EWALD_DEG == n) y = c; else if (EWALD_DEG > n) y = fma(y, x, c);
 float ewald_fcorr(float v) {
+    if (EWALD_DEG != 0u) {
+        float x = fma(v, EWALD_SCALE, -1.0);
+        float y = 0.0;
+        EWALD_TERM(14u, EC14)
+        EWALD_TERM(13u, EC13)
+        EWALD_TERM(12u, EC12)
+        EWALD_TERM(11u, EC11)
+        EWALD_TERM(10u, EC10)
+        EWALD_TERM(9u, EC9)
+        EWALD_TERM(8u, EC8)
+        EWALD_TERM(7u, EC7)
+        EWALD_TERM(6u, EC6)
+        EWALD_TERM(5u, EC5)
+        EWALD_TERM(4u, EC4)
+        EWALD_TERM(3u, EC3)
+        EWALD_TERM(2u, EC2)
+        EWALD_TERM(1u, EC1)
+        EWALD_TERM(0u, EC0)
+        return y;
+    }
+    v = min(v, 1.0);
     float v2 = v * v;
     float v4 = v2 * v2;
     float p01 = fma(0.24512704, v, 0.7522574);
@@ -65,6 +106,7 @@ float ewald_fcorr(float v) {
 }
 
 float ewald_ecorr(float v) {
+    v = min(v, 1.0);
     float num = fma(fma(fma(fma(fma(2.070915, v, 18.87232), v, 16.389282), v, 13.685803), v, 3.1391468), v, 1.128379);
     float den = fma(fma(fma(fma(fma(39.299145, v, 79.675476), v, 63.24114), v, 29.812336), v, 8.115295), v, 1.0);
     return num / den;
@@ -124,7 +166,7 @@ void main() {
                 if (r2 < pc.rc2) {
                     float inv_r = inversesqrt(r2);
                     float inv_r2 = inv_r * inv_r;
-                    float v = min(r2 * pc.alpha2_div16, 1.0);
+                    float v = r2 * pc.alpha2_div16;
                     float fc = fma(-pc.alpha3, ewald_fcorr(v), inv_r * inv_r2);
                     float qq = qi_ke * pjq.w;
                     float fs_c = qq * fc;

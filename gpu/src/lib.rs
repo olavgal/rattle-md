@@ -1,3 +1,4 @@
+pub mod ewald;
 pub mod vulkan_md;
 pub mod vulkan_sys;
 

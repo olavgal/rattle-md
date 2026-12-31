@@ -837,6 +837,15 @@ impl VulkanMdSystem {
         };
         let r_center = cutoff + 2.0 * site_max;
         let r_list = (r_center + skin).min(0.49 * box_len.smallest());
+        // The functions for the Ewald force and energy in the shaders are correct for `alpha r <= 4`.
+        if let Some(p) = pme_opt
+            && p.alpha * cutoff > 4.0
+        {
+            return Err(format!(
+                "alpha * cutoff is {:.2}, but the GPU engine is correct only for 4.0 or less (use a smaller --pme-alpha or --cutoff)",
+                p.alpha * cutoff
+            ));
+        }
         if r_list <= r_center {
             return Err(format!(
                 "the box ({:.3} nm or sigma) is too small: the pair list needs an edge of more than {:.3}",
@@ -1391,13 +1400,21 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
-            // The values of `constant_id` 0 to 19 in the shaders. Vulkan ignores a value that a shader does not use.
+            // The values of `constant_id` 0 to 36 in the shaders. Vulkan ignores a value that a shader does not use.
             let m_on_line = if use_water_mol {
                 vsite_a / center_w as f32
             } else {
                 0.0
             };
             let n_water = if use_water_mol { n_mol as u32 } else { 0 };
+            // The Ewald force: `EWALD_DEG`, `EWALD_SCALE` (from `v` to `x`), and the coefficients.
+            let ewald_fit = pme_opt.and_then(|p| crate::ewald::fit(p.alpha, cutoff));
+            let ewald_deg = ewald_fit.as_ref().map_or(0, |c| c.len() as u32 - 1);
+            let ewald_scale = pme_opt.map_or(1.0, |p| 32.0 / (p.alpha * cutoff).powi(2)) as f32;
+            let ewald_c = |k: usize| {
+                let c = ewald_fit.as_ref().and_then(|c| c.get(k));
+                c.copied().unwrap_or(0.0).to_bits()
+            };
             let spec_data = [
                 sites as u32,
                 vsite_a.to_bits(),
@@ -1420,6 +1437,23 @@ impl VulkanMdSystem {
                 fft_tile as u32,
                 // `ENERGY`
                 1,
+                ewald_deg,
+                ewald_scale.to_bits(),
+                ewald_c(0),
+                ewald_c(1),
+                ewald_c(2),
+                ewald_c(3),
+                ewald_c(4),
+                ewald_c(5),
+                ewald_c(6),
+                ewald_c(7),
+                ewald_c(8),
+                ewald_c(9),
+                ewald_c(10),
+                ewald_c(11),
+                ewald_c(12),
+                ewald_c(13),
+                ewald_c(14),
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
