@@ -2,7 +2,7 @@
 
 `--widom 2000`, with a sample every 100 steps.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `a36938d`).
 
 ## Slab, 4000 atoms
 

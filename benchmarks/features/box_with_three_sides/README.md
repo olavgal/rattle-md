@@ -2,7 +2,7 @@
 
 The same liquid with vacuum along `Z`: the box is three times longer.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `a36938d`).
 
 ## SPC/E, 3000 atoms, slab
 

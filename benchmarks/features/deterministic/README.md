@@ -2,7 +2,7 @@
 
 `--deterministic yes` gives the same bits in each run with the same number of threads.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `a36938d`).
 
 ## LJ, 4000 atoms
 

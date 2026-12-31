@@ -1,6 +1,6 @@
 # Cost of each feature
 
-Each folder has one feature, its cases, its results and a table. The table below gives the change of the time for each step, on Core Ultra 9 285, RTX 5070 (commit `464b6e5`). Two values are the smallest and the largest change of the cases.
+Each folder has one feature, its cases, its results and a table. The table below gives the change of the time for each step, on Core Ultra 9 285, RTX 5070 (commit `a36938d`). Two values are the smallest and the largest change of the cases.
 
 | Feature | `cluster-f32`, 4 threads | `cluster-f64`, 4 threads | `md_gpu` |
 |---|---:|---:|---:|

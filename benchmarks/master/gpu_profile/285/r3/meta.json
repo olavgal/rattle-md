@@ -1,5 +1,5 @@
 {
- "before": "p of r2: 113abbf, one SETTLE pass, 3 FFT passes, SETTLE values from the host; a new pair list each 10 steps (p)",
+ "before": "p of r2: 7690cc1, one SETTLE pass, 3 FFT passes, SETTLE values from the host; a new pair list each 10 steps (p)",
  "after": "this commit (q): the GPU makes a new pair list before an item moves more than half of the skin; the list center of a molecule is not the oxygen atom; thin cells; the passes of the list operate at the same time as the PME passes",
  "old_code_nstlist_5": {
   "lj_1x": 22.85,

@@ -2,7 +2,7 @@
 
 The spectrum of the waves, with a sample every 100 steps. The time without the feature includes the profiles.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `a36938d`).
 
 ## Slab, columns
 

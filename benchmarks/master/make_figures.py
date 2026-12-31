@@ -72,7 +72,7 @@ def key_of(label):
 
 
 def tidy(text):
-    """Label text for the figures. 'repo' and 'repository' mean commit 57545ce. Box lengths are italic."""
+    """Label text for the figures. 'repo' and 'repository' mean commit e981d1c. Box lengths are italic."""
     return (text.replace("repository", COMMIT).replace(", repo", ", " + COMMIT).replace(" x ", " × ")
             .replace("L$_{32}$", "$L_{32}$").replace("L$_{64}$", "$L_{64}$"))
 
@@ -387,7 +387,7 @@ save(fig, "memory", "Peak memory of the process, Core Ultra 7 258V")
 
 # ---- memory against system size -------------------------------------------------------------------------------------------
 M2 = D["memory_scaling"]
-NAMES = {"rattle f32": "rattle cluster-f32", "rattle f32 57545ce": "rattle, 57545ce", "GROMACS": "GROMACS", "LAMMPS": "LAMMPS",
+NAMES = {"rattle f32": "rattle cluster-f32", "rattle f32 e981d1c": "rattle, e981d1c", "GROMACS": "GROMACS", "LAMMPS": "LAMMPS",
          "OpenMM": "OpenMM"}
 fig, axes = plt.subplots(1, 2, figsize=(W, 2.35), layout="constrained")
 for ax, letter, bench, name in zip(axes, "ab", ("LJ", "SPC/E"), ("Lennard-Jones", "SPC/E water")):
@@ -396,7 +396,7 @@ for ax, letter, bench, name in zip(axes, "ab", ("LJ", "SPC/E"), ("Lennard-Jones"
         if key.startswith("rattle f64"):
             continue  # within 40 % of cluster-f32; the README table gives the numbers
         ys = lj if bench == "LJ" else w
-        old = key.endswith("57545ce")  # the old set-up of rattle: dashed line, open markers
+        old = key.endswith("e981d1c")  # the old set-up of rattle: dashed line, open markers
         ax.plot(xs, ys, color=C["rattle f32" if old else key], marker="o", ms=4, mec=C["rattle f32"] if old else "white",
                 mfc="white" if old else C[key], mew=0.8 if old else 0.6, lw=1.0 if old else 1.2, ls=(0, (3, 1.6)) if old else "-",
                 zorder=3)
@@ -675,7 +675,7 @@ if "gpu_profile" in D:
     GPR = D["gpu_profile"]
     GCOL = [C["rattle f32"], C["rattle f64"], C["rattle GPU"], C["GROMACS"], C["LAMMPS"], C["OpenMM"], VIOLET, "#a3a3a3"]
     for mach, M in GPR["machines"].items():
-        # The newest pair of versions: 113abbf (in `r2`) and ffc7705 (in `r3`) when they are there.
+        # The newest pair of versions: 7690cc1 (in `r2`) and b70326f (in `r3`) when they are there.
         split, names = (({"h": M["r2"]["split"]["h"], "q": M["r3"]["split"]["q"]}, {"h": "before", "q": "after"}) if "r3" in M
                         else (M["split"], {"before": "before", "after": "after"}))
         vers = [v for v in names if v in split]

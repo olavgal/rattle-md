@@ -1,7 +1,7 @@
 {
  "meta": {
   "date": "2026-12-21",
-  "rattle_commit": "57545ce",
+  "rattle_commit": "e981d1c",
   "units": {
    "speed": "microseconds per MD step (lower is better)",
    "memory": "peak resident set size, MB",
@@ -9,7 +9,7 @@
    "water_drift": "kJ/mol/ps per atom; D in kJ^2/mol^2/ps"
   },
   "engines": {
-   "rattle": "rattle-md 57545ce (cluster-f32, cluster-f64, Vulkan GPU)",
+   "rattle": "rattle-md e981d1c (cluster-f32, cluster-f64, Vulkan GPU)",
    "gromacs": "GROMACS 2026.3, mixed precision",
    "lammps": "LAMMPS 2025, double precision",
    "openmm": "OpenMM 8.6.1 (CPU platform: single precision forces; Reference platform: double)",
@@ -22,7 +22,7 @@
    "core-ultra-9-275hx": "Intel Core Ultra 9 275HX (8 P + 16 E cores), NVIDIA GeForce RTX 5090 Laptop GPU, 24 GB",
    "core-i5-12600k": "Intel Core i5-12600K (6 P + 4 E cores), NVIDIA GeForce RTX 3060 Ti, 8 GB"
   },
-  "rattle_two_stage": "two_stage_f32: the commit after 8320647 (adds --integrator two-stage)"
+  "rattle_two_stage": "two_stage_f32: the commit after 18efa3a (adds --integrator two-stage)"
  },
  "speed_core_ultra_7_258v": {
   "note": "From README.md (repo benchmark scripts, 1000 NVE steps, best of 1 / 4 P-cores / 8 cores). Not measured again in this session.",
@@ -97,7 +97,7 @@
   }
  },
  "speed_rattle": {
-  "note": "Measured in this session, pristine build of 57545ce, best of 3, taskset pinning. SPC/Fw step is 0.5 fs, SPC/E step is 2 fs.",
+  "note": "Measured in this session, pristine build of e981d1c, best of 3, taskset pinning. SPC/Fw step is 0.5 fs, SPC/E step is 2 fs.",
   "core-ultra-9-275hx": {
    "LJ": {
     "1 thread": 226.4,
@@ -597,7 +597,7 @@
   ]
  },
  "memory_core_ultra_7_258v": {
-  "note": "Peak resident set size of the process (host memory), short runs, 1 thread unless stated. Measured on the Core Ultra 7 258V. rattle cluster rows: set-up without scalar forces (System::from_state_without_forces, after 35eff7b); rattle_57545ce: the same runs with 57545ce. rattle Vulkan GPU row: md_gpu without scalar forces in the set-up (2026-12-21; before: 18.4, 38.2, 38.3).",
+  "note": "Peak resident set size of the process (host memory), short runs, 1 thread unless stated. Measured on the Core Ultra 7 258V. rattle cluster rows: set-up without scalar forces (System::from_state_without_forces, after eba3adf); rattle_57545ce: the same runs with e981d1c. rattle Vulkan GPU row: md_gpu without scalar forces in the set-up (2026-12-21; before: 18.4, 38.2, 38.3).",
   "rows": [
    [
     "rattle cluster-f32",
@@ -662,7 +662,7 @@
   }
  },
  "long_drift": {
-  "note": "Slope of the total energy per atom (SPC/E: kJ/mol/ps; LJ: eps/tau) with 1 standard error (the larger of the scatter between runs and the random-walk prediction). Runs on Core Ultra 9 275HX (275HX) and the Core i5-12600K (12600K). rattle rows marked 'patch' use the patches that the commit after 57545ce adds to the source code. Rows marked 'test' are test builds that are not in the repository.",
+  "note": "Slope of the total energy per atom (SPC/E: kJ/mol/ps; LJ: eps/tau) with 1 standard error (the larger of the scatter between runs and the random-walk prediction). Runs on Core Ultra 9 275HX (275HX) and the Core i5-12600K (12600K). rattle rows marked 'patch' use the patches that the commit after e981d1c adds to the source code. Rows marked 'test' are test builds that are not in the repository.",
   "spce": [
    [
     "GROMACS mixed, md-vv (258V)",
@@ -798,14 +798,14 @@
     2.1e-07
    ],
    [
-    "rattle GPU RTX 5090, 897bb84",
+    "rattle GPU RTX 5090, b23936f",
     "rattle GPU",
     "1 x 10 ns",
     -9.42e-08,
     9.3e-08
    ],
    [
-    "rattle GPU RTX 3060 Ti, 897bb84",
+    "rattle GPU RTX 3060 Ti, b23936f",
     "rattle GPU",
     "1 x 10 ns",
     -1.62e-07,
@@ -1103,7 +1103,7 @@
   }
  },
  "memory_scaling": {
-  "note": "Peak resident memory (MB), Core Ultra 7 258V, 1 thread, short runs. Systems are 1x, 2x and 3x replicas per side. rattle rows: set-up without scalar forces; rows with 57545ce: the old set-up.",
+  "note": "Peak resident memory (MB), Core Ultra 7 258V, 1 thread, short runs. Systems are 1x, 2x and 3x replicas per side. rattle rows: set-up without scalar forces; rows with e981d1c: the old set-up.",
   "atoms": {
    "LJ": [
     4000,
@@ -1132,8 +1132,8 @@
     ]
    ],
    [
-    "rattle cluster-f32, `57545ce`",
-    "rattle f32 57545ce",
+    "rattle cluster-f32, `e981d1c`",
+    "rattle f32 e981d1c",
     [
      12.4,
      41.1,
@@ -1160,8 +1160,8 @@
     ]
    ],
    [
-    "rattle cluster-f64, `57545ce`",
-    "rattle f64 57545ce",
+    "rattle cluster-f64, `e981d1c`",
+    "rattle f64 e981d1c",
     [
      12.4,
      45.2,
@@ -1221,14 +1221,14 @@
     "GROMACS": 0.23,
     "LAMMPS": 0.48,
     "OpenMM": 0.84,
-    "rattle f32 57545ce": 1.14,
+    "rattle f32 e981d1c": 1.14,
     "rattle f32": 0.31
    },
    "SPC/E": {
     "GROMACS": 0.67,
     "LAMMPS": 3.7,
     "OpenMM": 2.3,
-    "rattle f32 57545ce": 7.3,
+    "rattle f32 e981d1c": 7.3,
     "rattle f32": 1.11
    }
   },
@@ -2088,13 +2088,13 @@
     1.4e-05
    ],
    [
-    "rattle GPU RTX 5090, 897bb84",
+    "rattle GPU RTX 5090, b23936f",
     "1 x 2 ns",
     1.3e-07,
     5.2e-07
    ],
    [
-    "rattle GPU RTX 3060 Ti, 897bb84",
+    "rattle GPU RTX 3060 Ti, b23936f",
     "1 x 2 ns",
     2.13e-06,
     1.08e-06
@@ -2108,7 +2108,7 @@
   ]
  },
  "bisection_2fs": {
-  "note": "SPC/E, 2 fs, 3000 atoms. Drift of the total energy of the box in kJ/mol per ns with 1 standard error (the larger of the scatter between runs and the random-walk value). All f32 rows except the first have the SETTLE time-step patch. k: SETTLE box length = L32 + k (L64 - L32), L64 - L32 = -2.003e-8 nm; k = 1 is commit 57545ce; the box-length patch (in the source code after 57545ce) is k = 0. Test variants are not in the repository. The box-length patch gives the same trajectory as the test switch RATTLE_BOX_F32 (checked to all printed digits at step 1000).",
+  "note": "SPC/E, 2 fs, 3000 atoms. Drift of the total energy of the box in kJ/mol per ns with 1 standard error (the larger of the scatter between runs and the random-walk value). All f32 rows except the first have the SETTLE time-step patch. k: SETTLE box length = L32 + k (L64 - L32), L64 - L32 = -2.003e-8 nm; k = 1 is commit e981d1c; the box-length patch (in the source code after e981d1c) is k = 0. Test variants are not in the repository. The box-length patch gives the same trajectory as the test switch RATTLE_BOX_F32 (checked to all printed digits at step 1000).",
   "variants": [
    [
     "f32 CPU, repository (275HX)",
@@ -2479,8 +2479,8 @@
    }
   },
   "gpu_rattle_builds": {
-   "note": "rattle Vulkan, RTX 3060 Ti, pinned to CPU 0, 3 runs each, the builds alternate: 57545ce against 57545ce + patches 1 and 2 (the GPU code of 35eff7b)",
-   "57545ce": {
+   "note": "rattle Vulkan, RTX 3060 Ti, pinned to CPU 0, 3 runs each, the builds alternate: e981d1c against e981d1c + patches 1 and 2 (the GPU code of eba3adf)",
+   "e981d1c": {
     "lj": [
      23.88,
      22.91,
@@ -13150,7 +13150,7 @@
     },
     "row_notes": {
      "rattle cluster-f32 mixed": {
-      "note": "measured on 2026-12-22 (commit 5669120), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
+      "note": "measured on 2026-12-22 (commit 36a400a), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
       "paired_f32": {
        "spcfw": {
         "4": 389.8
@@ -13308,7 +13308,7 @@
     "platform": {},
     "row_notes": {
      "rattle cluster-f32 mixed": {
-      "note": "measured on 2026-12-22 (commit 5669120), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
+      "note": "measured on 2026-12-22 (commit 36a400a), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
       "paired_f32": {
        "spcfw": {
         "4": 428.47
@@ -13494,7 +13494,7 @@
     },
     "row_notes": {
      "rattle cluster-f32 mixed": {
-      "note": "measured on 2026-12-22 (commit 5669120), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
+      "note": "measured on 2026-12-22 (commit 36a400a), after the other rows; paired_f32_us_per_step: cluster-f32 in the same run, one after the other",
       "paired_f32": {
        "spcfw": {
         "4": 351.25
@@ -13674,7 +13674,7 @@
     },
     "row_notes": {
      "rattle Vulkan": {
-      "note": "gpu/285.jsonl: the GPU code after 113abbf"
+      "note": "gpu/285.jsonl: the GPU code after 7690cc1"
      }
     }
    }
@@ -16321,21 +16321,21 @@
    "Host and gaps"
   ],
   "variants": {
-   "v0": "before (5669120)",
+   "v0": "before (36a400a)",
    "v1": "v0 + f32 SETTLE, and one pass for the half step, the drift and SETTLE",
    "v2": "v1 + spread sequence: the same site of adjacent molecules",
    "v3": "v2 + water pair list: cut-off + 2 d_OH + 0.005 nm (was cut-off + 0.25 nm)",
    "v4p1": "v3 + pair forces in parts at the same time as the FFT passes, 1 part",
    "v4p2": "v4 with 2 parts",
    "v4p4": "v4 with 4 parts",
-   "f": "113abbf: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"
+   "f": "7690cc1: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"
   },
   "machines": {
    "285": {
     "gpu": "RTX 5070 (12 GB), NVIDIA driver 580.196.07",
     "host": "Core Ultra 9 285, one host thread on CPU 0",
-    "before": "commit 5669120 and the profile code of 113abbf (md_gpu --profile-split)",
-    "after": "113abbf",
+    "before": "commit 36a400a and the profile code of 7690cc1 (md_gpu --profile-split)",
+    "after": "7690cc1",
     "split": {
      "before": {
       "lj_3x": {
@@ -17019,7 +17019,7 @@
      }
     },
     "drift": {
-     "note": "NVE from the same 1x start state, Etot every 1 ps (SPC/E, 2 fs, 10 ns) or every 1 ps (SPC/Fw, 0.5 fs, 2 ns); drift_fit of tools/gpu_import.py. Units: kJ/mol/ps per atom. v0: commit 5669120. v3: the f32 SETTLE (not in the repository). f: 113abbf.",
+     "note": "NVE from the same 1x start state, Etot every 1 ps (SPC/E, 2 fs, 10 ns) or every 1 ps (SPC/Fw, 0.5 fs, 2 ns); drift_fit of tools/gpu_import.py. Units: kJ/mol/ps per atom. v0: commit 36a400a. v3: the f32 SETTLE (not in the repository). f: 7690cc1.",
      "spce_10ns": {
       "v0": [
        -1.19e-07,
@@ -17046,9 +17046,9 @@
      }
     },
     "r2": {
-     "before": "113abbf (h)",
+     "before": "7690cc1 (h)",
      "after": "p: n, and the host calculates the constant f64 values of SETTLE one time",
-     "s": "113abbf with one pass for the SETTLE velocities, the half-step velocity integration, the drift and the SETTLE positions (all SETTLE operations in f64)",
+     "s": "7690cc1 with one pass for the SETTLE velocities, the half-step velocity integration, the drift and the SETTLE positions (all SETTLE operations in f64)",
      "n": "s, and the FFT passes 1 to 3 in one pass for grids up to 64^3",
      "gpu": "RTX 5070 (12 GB), NVIDIA driver 580.196.07",
      "host": "Core Ultra 9 285, one host thread on CPU 0",
@@ -18420,8 +18420,8 @@
      }
     },
     "r3": {
-     "before": "p of r2: 113abbf, one SETTLE pass, 3 FFT passes, SETTLE values from the host; a new pair list each 10 steps (p)",
-     "after": "ffc7705 (q): the GPU makes a new pair list before an item moves more than half of the skin; the list center of a molecule is not the oxygen atom; thin cells; the passes of the list run concurrently with the PME passes",
+     "before": "p of r2: 7690cc1, one SETTLE pass, 3 FFT passes, SETTLE values from the host; a new pair list each 10 steps (p)",
+     "after": "b70326f (q): the GPU makes a new pair list before an item moves more than half of the skin; the list center of a molecule is not the oxygen atom; thin cells; the passes of the list run concurrently with the PME passes",
      "old_code_nstlist_5": {
       "lj_1x": 22.85,
       "lj_2x": 63.0,

@@ -2,12 +2,12 @@
 """Put the GPU step profiles (gpu_profile/<machine>/) and the f64 FFT speed (f64fft/<machine>.jsonl) into data.json.
 
 Input files (the output of md_gpu --profile / --profile-split and of tools/f64fft_bench.py):
-  gpu_profile/<machine>/before/profile-split_<sys>_<m>x.txt   the GPU code before the changes (5669120 + profile code)
-  gpu_profile/<machine>/after/profile-split_<sys>_<m>x.txt    the GPU code of 113abbf
+  gpu_profile/<machine>/before/profile-split_<sys>_<m>x.txt   the GPU code before the changes (36a400a + profile code)
+  gpu_profile/<machine>/after/profile-split_<sys>_<m>x.txt    the GPU code of 7690cc1
   gpu_profile/<machine>/ab/ab_<variant>_<sys>_<m>x.txt         --profile of each variant (see VARIANTS)
   gpu_profile/<machine>/{ab/,}speed_default.txt               time per step without the profile: "sys mx variant rep us"
   gpu_profile/<machine>/{ab/,}validate_<variant>_<sys>.txt    md_gpu --validate
-  gpu_profile/<machine>/r2/                                    the changes after 113abbf (one SETTLE pass, 3 FFT passes):
+  gpu_profile/<machine>/r2/                                    the changes after 7690cc1 (one SETTLE pass, 3 FFT passes):
       meta.json, <variant>_profile-split_<sys>_<m>x.txt, speed_default_job*.txt, validate_<variant>_<sys>[_2x].txt,
       drift_<variant>_<name>.json ({"t_ps": [...], "etot": [...]}), cpu_f64_dt.txt (cluster-f64: time and list updates)
   gpu_profile/<machine>/r3/                                    the pair list from the displacements: meta.json,
@@ -36,12 +36,12 @@ GROUPS = [
     ("Integration and SETTLE", ("kick + drift", "SETTLE positions", "SETTLE velocities", "kick + drift + SETTLE positions",
                                 "final half kick", "kick, drift, SETTLE positions", "SETTLE, kick, drift")),
 ]
-VARIANTS = {"v0": "before (5669120)", "v1": "v0 + f32 SETTLE, and one pass for the half step, the drift and SETTLE",
+VARIANTS = {"v0": "before (36a400a)", "v1": "v0 + f32 SETTLE, and one pass for the half step, the drift and SETTLE",
             "v2": "v1 + spread sequence: the same site of adjacent molecules",
             "v3": "v2 + water pair list: cut-off + 2 d_OH + 0.005 nm (was cut-off + 0.25 nm)",
             "v4p1": "v3 + pair forces in parts at the same time as the FFT passes, 1 part",
             "v4p2": "v4 with 2 parts", "v4p4": "v4 with 4 parts",
-            "f": "113abbf: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"}
+            "f": "7690cc1: v0 + the v3 water pair list (SETTLE in f64 as v0; v1 fails the drift test)"}
 
 
 def parse_profile(path):
@@ -70,7 +70,7 @@ def name_of(path):
 
 
 def round2(d):
-    """The r2 folder: 113abbf (h), one f64 SETTLE pass (s), one pass for the FFT passes 1 to 3 (n),
+    """The r2 folder: 7690cc1 (h), one f64 SETTLE pass (s), one pass for the FFT passes 1 to 3 (n),
     and the constant SETTLE values from the host (p)."""
     R = dict(json.load(open(os.path.join(d, "meta.json"))), split={}, speed_default={}, validate={}, drift={}, cpu_f64_dt={})
     for f in sorted(glob.glob(os.path.join(d, "?_profile-split_*.txt"))):

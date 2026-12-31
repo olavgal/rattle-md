@@ -1,6 +1,6 @@
 {
  "hardware": "Core Ultra 9 285, RTX 5070",
- "commit": "464b6e5",
+ "commit": "a36938d",
  "cases": [
   {
    "name": "LJ, 4000 atoms",

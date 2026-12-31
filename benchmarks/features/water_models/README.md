@@ -2,7 +2,7 @@
 
 The time of SPC/E against a flexible model and a model with 4 sites, for 1000 molecules.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `a36938d`).
 
 ## SPC/Fw, flexible
 

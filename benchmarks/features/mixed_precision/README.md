@@ -2,7 +2,7 @@
 
 `--precision mixed` keeps the positions in `f64` and the forces in `f32`.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `a36938d`).
 
 ## LJ, 4000 atoms
 

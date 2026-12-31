@@ -1,5 +1,5 @@
 {
- "note": "NVE from the same 1x start state, Etot every 1 ps (SPC/E, 2 fs, 10 ns) or every 1 ps (SPC/Fw, 0.5 fs, 2 ns); drift_fit of tools/gpu_import.py. Units: kJ/mol/ps per atom. v0: commit 5669120. v3: the f32 SETTLE (not in the repository). f: 113abbf.",
+ "note": "NVE from the same 1x start state, Etot every 1 ps (SPC/E, 2 fs, 10 ns) or every 1 ps (SPC/Fw, 0.5 fs, 2 ns); drift_fit of tools/gpu_import.py. Units: kJ/mol/ps per atom. v0: commit 36a400a. v3: the f32 SETTLE (not in the repository). f: 7690cc1.",
  "spce_10ns": {"v0": [-1.19e-07, 8.7e-08], "v3": [4.37e-05, 1.8e-05], "f": [4.67e-08, 9.9e-08]},
  "spcfw_2ns": {"v0": [1.67e-06, 1.5e-06], "v3": [1.17e-07, 1.5e-06]}
 }
