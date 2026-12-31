@@ -81,7 +81,7 @@ The table gives the time for each step in µs: rattle / GROMACS with one rank / 
 - **`f32`**: GROMACS is the fastest for LJ and for the liquids, by 1.05 to 1.3 times on 4 cores, 1.3 to 1.6 times on 8 cores, and 2.0 to 2.1 times on 24 cores. For the slab with 3000 atoms, rattle and GROMACS have almost the same speed.
 - (\*) With this pair list, we measured only one rank on 4 cores.
 - **`f64`**: rattle is 1.1 to 1.2 times faster for the slab with 3000 atoms. GROMACS is faster for the other systems, by 1.1 to 1.3 times.
-- **Cause**: rattle has no division of the box. One thread sorts the atoms, sums the lists and changes the positions, and this work does not become faster with more threads (see the [deep dive](../deep_dive/)).
+- **Cause**: in this version, rattle has no division of the box. One thread sorts the atoms, sums the lists and changes the positions, and this work does not become faster with more threads (later changes in the [deep dive](../deep_dive/) move most of this work to all threads).
 - **Not measured with more ranks**: the other computers, cold water, hot LJ, 4-site water and salt water.
 
 ### Core Ultra 7 258V and Arc 140V

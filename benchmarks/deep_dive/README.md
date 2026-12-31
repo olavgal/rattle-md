@@ -8,7 +8,7 @@ Rattle is not the fastest engine for each system. This folder measures the parts
 
 1. **A defect in rattle, now corrected.** With the default options, the CPU engines calculated the energy on one thread each time they removed the total momentum (every 100 steps) and for each row of the log. With 8 threads, the correction decreases the time of a water simulation by 27 to 31 %.
 2. **GROMACS calculates fewer pairs.** Its default buffer is almost zero, and it accepts a small error from pairs that are not in the list. The lists of rattle contain all pairs. For 24 000 atoms, this is the largest part of the remaining difference on the CPU.
-3. **Work on one thread.** With 8 threads and 24 000 atoms, rattle uses 29 % of the step for the pair list, the sort and the constraints, and a part of this work uses only one thread.
+3. **Work on one thread.** In the initial measurement (`65586e1`), with 8 threads and 24 000 atoms, rattle uses 29 % of the step for the pair list, the sort and the constraints, and a part of this work uses only one thread. Later subsections of Section 2 move most of this work to all threads.
 4. **GPU.** GROMACS `md` is 1.2 to 1.5 times faster for rigid water. OpenMM is also faster for 24 000 atoms (1.1 and 1.3 times), but slower for 3000 atoms. The pair forces and the FFT are the largest parts of the step of rattle. The timers of GROMACS stop with an error on this GPU, thus a comparison of the parts is not available.
 
 ## 1. The energy on one thread
@@ -324,10 +324,6 @@ Simulations of droplets, bubbles and slabs have a sample every 100 steps, with t
 | Bubble, 25 206 atoms | 586 | 155 | 819 | 251 | 32.3 |
 
 With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f32`. One simulation of the bubble is then 5 % faster, but the droplet and the slab are slower, because the GPU must wait for the center.
-
-## Possible next steps
-
-- A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
 
 ## Files
 
