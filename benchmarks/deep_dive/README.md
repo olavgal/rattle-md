@@ -77,9 +77,24 @@ Shortest time of three runs in µs for each step, before → after, with `--comm
 
 - The large systems are faster with all numbers of threads. For the small systems with 16 or 24 threads, the differences are not larger than the noise. For 3000 water atoms with 16 threads, eight more runs gave 241 µs before and 242 µs after.
 - With `--deterministic yes` and `f32`, the change of the owner of the atoms gives the same bits as before. With mixed precision, the positions are different by less than 1e-9 after 400 steps, because the molecules go to the SIMD code in other groups.
-- One thread continues to do the sort of the atoms (76 µs with 8 threads, 88 µs with 24), the copy of the positions (20 and 17 µs) and the connection of the lists (24 and 29 µs). This is 134 of 1200 µs with 24 threads and 24 000 atoms. Before, it was approximately 460 of 1360 µs.
+- After this change, one thread continued to do the sort of the atoms (76 µs with 8 threads, 88 µs with 24), the copy of the positions (20 and 17 µs) and the connection of the lists (24 and 29 µs). This is 134 of 1200 µs with 24 threads and 24 000 atoms. Before, it was approximately 460 of 1360 µs.
 - GROMACS with one rank for each core and its default buffer continues to be faster for this liquid (see [`../master/README.md`](../master/README.md)).
 - `cluster-f64` does not have this change.
+
+### All threads sort the atoms
+
+Then the sort of the atoms changed. Each thread finds the columns of its atoms, and makes the new clusters of some columns. One thread connects the results. The clusters are the same as before, and all 31 comparisons with `--deterministic yes` give the same bits, also with mixed precision.
+
+Shortest time of three runs in µs for each step, before → after:
+
+| System | 4 threads | 8 threads | 24 threads |
+|---|---:|---:|---:|
+| SPC/E water, 24 000 atoms | 2820 → 2776 | 1546 → 1499 | 1217 → 1148 |
+| SPC/E water, 3000 atoms | 376 → 375 | 245 → 236 | 254 → 258 |
+| LJ, 32 000 atoms | 564 → 538 | 367 → 335 | 351 → 316 |
+| LJ, 4000 atoms | 84.7 → 81.1 | 60.2 → 59.7 | 77.3 → 81.9 |
+
+With 24 threads and 24 000 water atoms, the sort uses 24 µs for each step, and before it used 88 µs. For the small systems with 24 threads, the runs do not show a gain: 3000 water atoms are 2 % slower and 4000 LJ atoms are 6 % slower.
 
 ## 3. GPU
 
@@ -118,13 +133,14 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 
 ## Possible next steps
 
-- On the CPU, sort the atoms with all threads, and divide the box between the threads for `cluster-f64` also.
+- On the CPU, divide the box between the threads for `cluster-f64` also.
 - A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
 
 ## Files
 
 - `timers.py SRC` puts the timers in a copy of the source, and `run.py CONFIG.json OUT.json` measures the parts. Results: [`results/285_parts.json`](results/285_parts.json).
 - [`results/285_regions.txt`](results/285_regions.txt): the times and the timers of the step in which each thread has a part of the box.
+- [`results/285_sort.txt`](results/285_sort.txt): the same measurements for the sort with all threads.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
 - Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
 - The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).

@@ -319,6 +319,209 @@ impl PartF32 {
     }
 }
 
+/// The atoms of one block of clusters, in the sequence of their slots, and their columns.
+#[derive(Default)]
+struct AtomsF32 {
+    r: [Vec<f32>; 3],
+    v: [Vec<f32>; 3],
+    q: Vec<f32>,
+    mass: Vec<f32>,
+    atype: Vec<u8>,
+    id: Vec<usize>,
+    /// Mixed precision: the `f64` positions.
+    m: Vec<[f64; 3]>,
+    /// The number of atoms in each cell of a grid (see `packing_density`).
+    cells: Vec<usize>,
+    /// The column of each atom. The atoms of the column `c` are `order[start[c]..start[c + 1]]`.
+    col: Vec<u32>,
+    start: Vec<usize>,
+    order: Vec<u32>,
+    /// The number of LJ atoms with no charge in each column, if they have their clusters (`split_kinds`).
+    n_first: Vec<usize>,
+}
+
+/// The number of columns, and the number of clusters and atoms before each column.
+#[derive(Default)]
+struct ColumnPlan {
+    ncx: usize,
+    ncy: usize,
+    jc: Vec<usize>,
+    atoms: Vec<usize>,
+}
+
+/// The new clusters of some columns, with the arrays of the engine.
+#[derive(Default)]
+struct ClustersF32 {
+    /// `x`, `y`, `z`, `vx`, `vy`, `vz`, `q`, `mass`, `inv_m`, `c6_j` and `c12_j`.
+    lanes: [Vec<F32x8>; 11],
+    /// The minimum and maximum along `X`, `Y` and `Z`, for each half of a cluster and for each cluster.
+    half_box: [Vec<f32>; 6],
+    full_box: [Vec<f32>; 6],
+    m: [Vec<f64>; 3],
+    row_c6: Vec<F32x8>,
+    row_c12: Vec<F32x8>,
+    atype: Vec<[u8; 8]>,
+    i_n_lj: Vec<u8>,
+    jc_kind: Vec<u8>,
+    self_mask: Vec<[u8; 4]>,
+    orig_id: Vec<usize>,
+    order: Vec<(f32, u32, u32)>,
+}
+
+impl ClustersF32 {
+    fn clear(&mut self) {
+        self.lanes.iter_mut().for_each(|v| v.clear());
+        self.half_box.iter_mut().for_each(|v| v.clear());
+        self.full_box.iter_mut().for_each(|v| v.clear());
+        self.m.iter_mut().for_each(|v| v.clear());
+        self.row_c6.clear();
+        self.row_c12.clear();
+        self.atype.clear();
+        self.i_n_lj.clear();
+        self.jc_kind.clear();
+        self.self_mask.clear();
+        self.orig_id.clear();
+    }
+}
+
+/// The cells along each side of the grid for `packing_density`, with a mean of approximately 32 atoms or more in each cell.
+fn cells_per_side(n: usize) -> usize {
+    ((n as f64 / 32.0).cbrt() as usize).clamp(1, 8)
+}
+
+/// The masks of the pairs in one cluster that are not exclusions.
+fn self_mask_of(topo: &Topology, ids: &[usize; 8]) -> [u8; 4] {
+    let mut m4 = [0xFFu8; 4];
+    for rot in 1..=4usize {
+        for lane in 0..8usize {
+            let (ia, ib) = (ids[lane], ids[(lane + rot) & 7]);
+            if ia != usize::MAX && ib != usize::MAX && topo.is_excluded(ia, ib) {
+                m4[rot - 1] &= !(1u8 << lane);
+            }
+        }
+    }
+    m4
+}
+
+impl AtomsF32 {
+    /// Replaces the atoms with those of the clusters from `lo`. `r`, `v` and `m` have the positions, the velocities and the `f64`
+    /// positions of these clusters. The positions go back into the box.
+    fn add(&mut self, sim: &ClusterSystemF32, lo: usize, r: [&[F32x8]; 3], v: [&[F32x8]; 3], m: [&[f64]; 3]) {
+        self.r.iter_mut().for_each(|v| v.clear());
+        self.v.iter_mut().for_each(|v| v.clear());
+        self.q.clear();
+        self.mass.clear();
+        self.atype.clear();
+        self.id.clear();
+        self.m.clear();
+        let l = sim.params.box_len;
+        let l64 = [l.x, l.y, l.z];
+        for i in 0..r[0].len() {
+            let jc = lo + i;
+            for k in 0..8 {
+                let a = sim.orig_id[jc * 8 + k];
+                if a == usize::MAX {
+                    continue;
+                }
+                if sim.mixed {
+                    // Mixed precision: put the `f64` positions into the box in `f64`. The `f32` copies come from these values.
+                    let mut p = [0.0_f64; 3];
+                    for d in 0..3 {
+                        let q = m[d][8 * i + k];
+                        p[d] = if (0.0..l64[d]).contains(&q) { q } else { into_box(q - l64[d] * (q / l64[d]).floor(), l64[d]) };
+                        self.r[d].push(p[d] as f32);
+                    }
+                    self.m.push(p);
+                } else {
+                    for d in 0..3 {
+                        self.r[d].push(wrap_near_f32(r[d][i].0[k], l64[d] as f32, 1.0_f32 / l64[d] as f32));
+                    }
+                }
+                for d in 0..3 {
+                    self.v[d].push(v[d][i].0[k]);
+                }
+                self.q.push(sim.q[jc].0[k]);
+                self.mass.push(sim.mass[jc].0[k]);
+                self.atype.push(sim.atype[jc][k]);
+                self.id.push(a);
+            }
+        }
+    }
+
+    /// Counts the atoms in the cells of the grid.
+    fn count_cells(&mut self, sim: &ClusterSystemF32) {
+        let l = sim.params.box_len;
+        let g = cells_per_side(sim.n);
+        self.cells.clear();
+        self.cells.resize(g * g * g, 0);
+        let (gx, gy, gz) = (g as f32 / l.x as f32, g as f32 / l.y as f32, g as f32 / l.z as f32);
+        for i in 0..self.id.len() {
+            let cx = ((self.r[0][i] * gx) as usize).min(g - 1);
+            let cy = ((self.r[1][i] * gy) as usize).min(g - 1);
+            let cz = ((self.r[2][i] * gz) as usize).min(g - 1);
+            self.cells[(cx * g + cy) * g + cz] += 1;
+        }
+    }
+
+    /// Finds the column of each atom, and sorts the atoms by the column.
+    fn sort_columns(&mut self, sim: &ClusterSystemF32, plan: &ColumnPlan) {
+        let (ncx, ncy) = (plan.ncx, plan.ncy);
+        let ncols = ncx * ncy;
+        let inv_col_x = (ncx as f32) / sim.params.box_len.x as f32;
+        let inv_col_y = (ncy as f32) / sim.params.box_len.y as f32;
+        self.col.clear();
+        self.start.clear();
+        self.start.resize(ncols + 1, 0);
+        self.n_first.clear();
+        self.n_first.resize(ncols, 0);
+        for i in 0..self.id.len() {
+            let cx = ((self.r[0][i] * inv_col_x) as usize).min(ncx - 1);
+            let cy = ((self.r[1][i] * inv_col_y) as usize).min(ncy - 1);
+            let c = cx * ncy + cy;
+            self.col.push(c as u32);
+            self.start[c + 1] += 1;
+            if sim.split_kinds && self.atype[i] == sim.lj_type_id {
+                self.n_first[c] += 1;
+            }
+        }
+        for c in 0..ncols {
+            self.start[c + 1] += self.start[c];
+        }
+        let mut fill = self.start.clone();
+        self.order.clear();
+        self.order.resize(self.id.len(), 0);
+        for (i, &c) in self.col.iter().enumerate() {
+            self.order[fill[c as usize]] = i as u32;
+            fill[c as usize] += 1;
+        }
+    }
+}
+
+impl ColumnPlan {
+    /// Calculates the first cluster and the number of atoms before each column, from the columns of all blocks.
+    fn place(&mut self, atoms: &[&AtomsF32]) {
+        self.jc.clear();
+        self.atoms.clear();
+        let (mut jc, mut n) = (0, 0);
+        for c in 0..self.ncx * self.ncy {
+            self.jc.push(jc);
+            self.atoms.push(n);
+            let all: usize = atoms.iter().map(|a| a.start[c + 1] - a.start[c]).sum();
+            let first: usize = atoms.iter().map(|a| a.n_first[c]).sum();
+            jc += (first + 7) / 8 + (all - first + 7) / 8;
+            n += all;
+        }
+        self.jc.push(jc);
+        self.atoms.push(n);
+    }
+
+    /// The first column of thread `tid`. Each thread gets approximately the same number of clusters.
+    fn first_column(&self, tid: usize, nt: usize) -> usize {
+        let ncols = self.ncx * self.ncy;
+        if tid == nt { ncols } else { self.jc[..ncols].partition_point(|&j| j < (tid * self.jc[ncols]) / nt) }
+    }
+}
+
 /// Keeps the two largest values in `top[o]` and `top[o + 1]`.
 fn keep_two(top: &mut [f32; 4], o: usize, x: f32) {
     if x > top[o] {
@@ -588,19 +791,6 @@ pub struct ClusterSystemF32 {
     shift_y: [f32; 27],
     shift_z: [f32; 27],
 
-    tmp_px: Vec<f32>,
-    tmp_py: Vec<f32>,
-    tmp_pz: Vec<f32>,
-    tmp_vx: Vec<f32>,
-    tmp_vy: Vec<f32>,
-    tmp_vz: Vec<f32>,
-    tmp_q: Vec<f32>,
-    tmp_mass: Vec<f32>,
-    tmp_atype: Vec<u8>,
-    tmp_id: Vec<usize>,
-    col_start: Vec<usize>,
-    col_fill: Vec<usize>,
-    col_atoms: Vec<usize>,
     col_jc_start: Vec<usize>,
     buckets0: [Vec<u32>; 27],
     buckets1: [Vec<u32>; 27],
@@ -621,8 +811,6 @@ pub struct ClusterSystemF32 {
     old_mx: Vec<f64>,
     old_my: Vec<f64>,
     old_mz: Vec<f64>,
-    /// The `f64` positions in the sequence of the atoms (3 values for each atom) while the engine makes new clusters.
-    m_by_id: Vec<f64>,
     /// Output of SETTLE of the positions on one thread (mixed precision).
     settle_out_scratch: Vec<(usize, [f64; 6])>,
     /// Each thread does the same chunks of work in each simulation (see `next_chunk`).
@@ -806,16 +994,7 @@ impl ClusterSystemF32 {
             ),
             None => (0.0, 0.0, 0.0, None),
         };
-        let mut tmp_px = Vec::with_capacity(n);
-        let mut tmp_py = Vec::with_capacity(n);
-        let mut tmp_pz = Vec::with_capacity(n);
-        let mut tmp_vx = Vec::with_capacity(n);
-        let mut tmp_vy = Vec::with_capacity(n);
-        let mut tmp_vz = Vec::with_capacity(n);
-        let mut tmp_q = Vec::with_capacity(n);
-        let mut tmp_mass = Vec::with_capacity(n);
-        let mut tmp_atype = Vec::with_capacity(n);
-        let mut tmp_id = Vec::with_capacity(n);
+        let mut atoms = AtomsF32::default();
         for i in 0..n {
             // Put the start position into `[0, L)` in `f64` before the engine makes the `f32` value.
             // For a position in the box, `floor` gives 0, and the position stays the same.
@@ -823,22 +1002,22 @@ impl ClusterSystemF32 {
             let xf = into_box_f32((pos[i].x - lb.x * (pos[i].x / lb.x).floor()) as f32, lb.x as f32);
             let yf = into_box_f32((pos[i].y - lb.y * (pos[i].y / lb.y).floor()) as f32, lb.y as f32);
             let zf = into_box_f32((pos[i].z - lb.z * (pos[i].z / lb.z).floor()) as f32, lb.z as f32);
-            tmp_px.push(xf);
-            tmp_py.push(yf);
-            tmp_pz.push(zf);
-            tmp_vx.push(vel[i].x as f32);
-            tmp_vy.push(vel[i].y as f32);
-            tmp_vz.push(vel[i].z as f32);
-            tmp_q.push(chg[i] as f32);
-            tmp_mass.push(sys.mass_of(i) as f32);
-            tmp_atype.push(match topology.as_ref() {
+            atoms.r[0].push(xf);
+            atoms.r[1].push(yf);
+            atoms.r[2].push(zf);
+            atoms.v[0].push(vel[i].x as f32);
+            atoms.v[1].push(vel[i].y as f32);
+            atoms.v[2].push(vel[i].z as f32);
+            atoms.q.push(chg[i] as f32);
+            atoms.mass.push(sys.mass_of(i) as f32);
+            atoms.atype.push(match topology.as_ref() {
                 Some(t) => t.atom_type_of[i],
                 None => 0,
             });
-            tmp_id.push(i);
+            atoms.id.push(i);
         }
 
-        let split_kinds = water_lj && has_coulomb && (0..n).all(|i| tmp_atype[i] != lj_type_id || chg[i] == 0.0);
+        let split_kinds = water_lj && has_coulomb && (0..n).all(|i| atoms.atype[i] != lj_type_id || chg[i] == 0.0);
         let mut sim = ClusterSystemF32 {
             n,
             params,
@@ -912,19 +1091,6 @@ impl ClusterSystemF32 {
             shift_x,
             shift_y,
             shift_z,
-            tmp_px,
-            tmp_py,
-            tmp_pz,
-            tmp_vx,
-            tmp_vy,
-            tmp_vz,
-            tmp_q,
-            tmp_mass,
-            tmp_atype,
-            tmp_id,
-            col_start: Vec::new(),
-            col_fill: Vec::new(),
-            col_atoms: Vec::new(),
             col_jc_start: Vec::new(),
             buckets0: [
                 Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
@@ -952,7 +1118,6 @@ impl ClusterSystemF32 {
             old_mx: Vec::new(),
             old_my: Vec::new(),
             old_mz: Vec::new(),
-            m_by_id: Vec::new(),
             settle_out_scratch: Vec::new(),
             deterministic: false,
             bath: None,
@@ -962,7 +1127,7 @@ impl ClusterSystemF32 {
             energy_threads: 1,
             energy: true,
         };
-        sim.rebuild_outer_from_tmp();
+        sim.rebuild_outer_from(&mut atoms);
         sim.eval_forces_no_energy(2);
         sim
     }
@@ -977,14 +1142,14 @@ impl ClusterSystemF32 {
         ensures placed { specs.Placed 8 result.n result.n_jclusters result.orig_id result.atom_slot }
     {
         let l = self.params.box_len;
-        self.m_by_id = vec![0.0; 3 * self.n];
+        let mut by_id = vec![0.0_f64; 3 * self.n];
         for (i, p) in sys.positions().iter().enumerate() {
-            self.m_by_id[3 * i] = into_box(p.x - l.x * (p.x / l.x).floor(), l.x);
-            self.m_by_id[3 * i + 1] = into_box(p.y - l.y * (p.y / l.y).floor(), l.y);
-            self.m_by_id[3 * i + 2] = into_box(p.z - l.z * (p.z / l.z).floor(), l.z);
+            by_id[3 * i] = into_box(p.x - l.x * (p.x / l.x).floor(), l.x);
+            by_id[3 * i + 1] = into_box(p.y - l.y * (p.y / l.y).floor(), l.y);
+            by_id[3 * i + 2] = into_box(p.z - l.z * (p.z / l.z).floor(), l.z);
         }
         self.mixed = true;
-        self.fill_master_from_ids();
+        self.fill_master(&by_id);
         self.rebuild_outer();
         self.eval_forces_no_energy(2);
         self
@@ -1017,9 +1182,9 @@ impl ClusterSystemF32 {
         self.mixed
     }
 
-    /// Mixed precision: this method puts the `f64` positions of `m_by_id` into the slots of the clusters, and
+    /// Mixed precision: this method puts the `f64` positions `by_id` (3 values for each atom) into the slots of the clusters, and
     /// sets the `f32` copies. An empty slot gets its `f32` position.
-    fn fill_master_from_ids(&mut self)
+    fn fill_master(&mut self, by_id: &[f64])
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
@@ -1034,9 +1199,9 @@ impl ClusterSystemF32 {
                 let sl = jc * 8 + k;
                 if self.orig_id[sl] != usize::MAX {
                     let a = self.orig_id[sl];
-                    self.mx[sl] = self.m_by_id[3 * a];
-                    self.my[sl] = self.m_by_id[3 * a + 1];
-                    self.mz[sl] = self.m_by_id[3 * a + 2];
+                    self.mx[sl] = by_id[3 * a];
+                    self.my[sl] = by_id[3 * a + 1];
+                    self.mz[sl] = by_id[3 * a + 2];
                     self.x[jc].0[k] = self.mx[sl] as f32;
                     self.y[jc].0[k] = self.my[sl] as f32;
                     self.z[jc].0[k] = self.mz[sl] as f32;
@@ -1386,188 +1551,91 @@ impl ClusterSystemF32 {
         gather_8(&self.atom_slot, &self.vx, &self.vy, &self.vz)
     }
 
-    /// This method unpacks atoms into `tmp_*`, sorts columns, and makes 8-wide clusters, AABBs,
-    /// and `self_mask`. It gives `(ncx, ncy, d_col, multi_z_shift)` for parallel column-pair AABB checks.
-    fn rebuild_clusters_only(&mut self) -> (usize, usize, [usize; 2], bool)
-        ensures keep_n { self.new.n ≡ self.old.n }
-        ensures placed { specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
-    {
-        let l = self.params.box_len;
-        let inv_l = [1.0_f32 / l.x as f32, 1.0_f32 / l.y as f32, 1.0_f32 / l.z as f32];
-        self.tmp_px.clear(); self.tmp_py.clear(); self.tmp_pz.clear();
-        self.tmp_vx.clear(); self.tmp_vy.clear(); self.tmp_vz.clear();
-        self.tmp_q.clear();
-        self.tmp_mass.clear();
-        self.tmp_atype.clear();
-        self.tmp_id.clear();
-
-        let l64 = [self.params.box_len.x, self.params.box_len.y, self.params.box_len.z];
-        for jc in 0..self.n_jclusters {
-            for k in 0..8 {
-                if self.orig_id[jc * 8 + k] != usize::MAX {
-                    if self.mixed {
-                        // Mixed precision: put the `f64` positions into the box in `f64`. The `f32` copies come from these values.
-                        let sl = jc * 8 + k;
-                        let a = self.orig_id[sl];
-                        for (d, m) in [self.mx[sl], self.my[sl], self.mz[sl]].into_iter().enumerate() {
-                            self.m_by_id[3 * a + d] = if (0.0..l64[d]).contains(&m) { m } else { into_box(m - l64[d] * (m / l64[d]).floor(), l64[d]) };
-                        }
-                        self.tmp_px.push(self.m_by_id[3 * a] as f32);
-                        self.tmp_py.push(self.m_by_id[3 * a + 1] as f32);
-                        self.tmp_pz.push(self.m_by_id[3 * a + 2] as f32);
-                        self.tmp_vx.push(self.vx[jc].0[k]);
-                        self.tmp_vy.push(self.vy[jc].0[k]);
-                        self.tmp_vz.push(self.vz[jc].0[k]);
-                        self.tmp_q.push(self.q[jc].0[k]);
-                        self.tmp_mass.push(self.mass[jc].0[k]);
-                        self.tmp_atype.push(self.atype[jc][k]);
-                        self.tmp_id.push(a);
-                        continue;
-                    }
-                    let x = wrap_near_f32(self.x[jc].0[k], l.x as f32, inv_l[0]);
-                    let y = wrap_near_f32(self.y[jc].0[k], l.y as f32, inv_l[1]);
-                    let z = wrap_near_f32(self.z[jc].0[k], l.z as f32, inv_l[2]);
-                    self.tmp_px.push(x);
-                    self.tmp_py.push(y);
-                    self.tmp_pz.push(z);
-                    self.tmp_vx.push(self.vx[jc].0[k]);
-                    self.tmp_vy.push(self.vy[jc].0[k]);
-                    self.tmp_vz.push(self.vz[jc].0[k]);
-                    self.tmp_q.push(self.q[jc].0[k]);
-                    self.tmp_mass.push(self.mass[jc].0[k]);
-                    self.tmp_atype.push(self.atype[jc][k]);
-                    self.tmp_id.push(self.orig_id[jc * 8 + k]);
-                }
-            }
-        }
-        let r = self.rebuild_clusters_from_tmp();
-        if self.mixed {
-            self.fill_master_from_ids();
-        }
-        r
-    }
-
+    /// Sorts the atoms into columns, and makes new clusters and the outer list, on one thread.
     fn rebuild_outer(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures placed { specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
     {
-        let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_only();
-        self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
+        let mut atoms = AtomsF32::default();
+        atoms.add(self, 0, [&self.x, &self.y, &self.z], [&self.vx, &self.vy, &self.vz], [&self.mx, &self.my, &self.mz]);
+        self.rebuild_outer_from(&mut atoms);
     }
 
-    fn rebuild_outer_from_tmp(&mut self)
+    /// `rebuild_outer` for the atoms in `atoms`.
+    fn rebuild_outer_from(&mut self, atoms: &mut AtomsF32)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures placed { specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
     {
-        let (ncx, ncy, d_col, multi_z_shift) = self.rebuild_clusters_from_tmp();
+        atoms.count_cells(self);
+        let mut plan = self.plan_columns(&[&*atoms]);
+        atoms.sort_columns(self, &plan);
+        plan.place(&[&*atoms]);
+        let mut block = ClustersF32::default();
+        self.build_clusters(&[&*atoms], &plan, 0, plan.ncx * plan.ncy, &mut block);
+        let (ncx, ncy, d_col, multi_z_shift) = self.install_clusters(&plan, &[&block]);
         self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
     }
 
-    fn rebuild_clusters_from_tmp(&mut self) -> (usize, usize, [usize; 2], bool)
-        ensures keep_n { self.new.n ≡ self.old.n }
-        ensures placed { specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
-    {
-        // `l` is the length along `Z`. The columns are along `Z`.
-        let (lx, ly, l) = (self.params.box_len.x as f32, self.params.box_len.y as f32, self.params.box_len.z as f32);
-        let n = self.tmp_px.len();
-
-        // This grid has `g` cells along each side, with a mean of approximately 32 atoms or more in each cell.
-        // The counts use the memory of `col_fill`, which gets its usual values below.
-        let g = ((n as f64 / 32.0).cbrt() as usize).clamp(1, 8);
-        self.col_fill.clear();
-        self.col_fill.resize(g * g * g, 0);
-        let (gx, gy, gz) = (g as f32 / lx, g as f32 / ly, g as f32 / l);
-        for i in 0..n {
-            let cx = ((self.tmp_px[i] * gx) as usize).min(g - 1);
-            let cy = ((self.tmp_py[i] * gy) as usize).min(g - 1);
-            let cz = ((self.tmp_pz[i] * gz) as usize).min(g - 1);
-            self.col_fill[(cx * g + cy) * g + cz] += 1;
+    /// Calculates the number of columns from the cells of all blocks.
+    fn plan_columns(&self, atoms: &[&AtomsF32]) -> ColumnPlan {
+        let g = cells_per_side(self.n);
+        let mut counts = vec![0usize; g * g * g];
+        for a in atoms {
+            for (s, c) in counts.iter_mut().zip(&a.cells) {
+                *s += c;
+            }
         }
         let volume = self.params.volume();
-        let rho = packing_density(&self.col_fill, volume / (g * g * g) as f64, (n as f64) / volume);
+        let rho = packing_density(&counts, volume / (g * g * g) as f64, (self.n as f64) / volume);
         let target_w = (8.0 / rho).cbrt() * if self.split_kinds { SPLIT_COLUMN_SCALE } else { 1.0 };
-        let ncx = column_count(self.params.box_len.x, target_w);
-        let ncy = column_count(self.params.box_len.y, target_w);
-        let ncols = ncx * ncy;
-        let inv_col_x = (ncx as f32) / lx;
-        let inv_col_y = (ncy as f32) / ly;
+        ColumnPlan { ncx: column_count(self.params.box_len.x, target_w), ncy: column_count(self.params.box_len.y, target_w), jc: Vec::new(), atoms: Vec::new() }
+    }
 
-        self.col_start.clear();
-        self.col_start.resize(ncols + 1, 0);
-        for i in 0..n {
-            let mut cx = (self.tmp_px[i] * inv_col_x) as usize;
-            if cx >= ncx { cx = ncx - 1; }
-            let mut cy = (self.tmp_py[i] * inv_col_y) as usize;
-            if cy >= ncy { cy = ncy - 1; }
-            self.col_start[cx * ncy + cy + 1] += 1;
-        }
-        for c in 0..ncols {
-            self.col_start[c + 1] += self.col_start[c];
-        }
-        self.col_fill.clear();
-        self.col_fill.extend_from_slice(&self.col_start[..ncols]);
-        self.col_atoms.clear();
-        self.col_atoms.resize(n, 0);
-        for i in 0..n {
-            let mut cx = (self.tmp_px[i] * inv_col_x) as usize;
-            if cx >= ncx { cx = ncx - 1; }
-            let mut cy = (self.tmp_py[i] * inv_col_y) as usize;
-            if cy >= ncy { cy = ncy - 1; }
-            let c = cx * ncy + cy;
-            let slot = self.col_fill[c];
-            self.col_atoms[slot] = i;
-            self.col_fill[c] = slot + 1;
-        }
-
-        self.x.clear(); self.y.clear(); self.z.clear();
-        self.vx.clear(); self.vy.clear(); self.vz.clear();
-        self.q.clear(); self.mass.clear(); self.inv_m.clear();
-        self.c6_j.clear(); self.c12_j.clear(); self.atype.clear(); self.row_c6.clear(); self.row_c12.clear();
-        self.orig_id.clear();
-        self.j_min_x.clear(); self.j_max_x.clear();
-        self.j_min_y.clear(); self.j_max_y.clear();
-        self.j_min_z.clear(); self.j_max_z.clear();
-        self.i_min_x.clear(); self.i_max_x.clear();
-        self.i_min_y.clear(); self.i_max_y.clear();
-        self.i_min_z.clear(); self.i_max_z.clear();
-        self.i_n_lj.clear();
-        self.jc_kind.clear();
-        self.col_jc_start.clear();
-
+    /// Makes the clusters of the columns `cs..ce` from the atoms of all blocks.
+    fn build_clusters(&self, src: &[&AtomsF32], plan: &ColumnPlan, cs: usize, ce: usize, b: &mut ClustersF32) {
+        let kind = |a: (f32, u32, u32)| src[a.1 as usize].atype[a.2 as usize];
+        let excluded = self.topology.as_ref().filter(|t| t.has_exclusions());
         let lj_tid = self.lj_type_id;
         let c6_lj = self.c6;
         let c12_lj = self.c12;
         let water_lj = self.water_lj;
 
-        let mut dummy_seq: u32 = 1;
-        for c in 0..ncols {
-            self.col_jc_start.push(self.x.len());
-            let (c_start, c_end) = (self.col_start[c], self.col_start[c + 1]);
+        b.clear();
+        // The number of empty slots before these columns. Each empty slot has a different position, far from the box.
+        let mut dummy_seq = (8 * plan.jc[cs] - plan.atoms[cs]) as u32 + 1;
+        let mut order = std::mem::take(&mut b.order);
+        for c in cs..ce {
+            // The atoms of the column, as the length along `Z`, the block and the index.
+            order.clear();
+            for (t, a) in src.iter().enumerate() {
+                for &i in &a.order[a.start[c]..a.start[c + 1]] {
+                    order.push((a.r[2][i as usize], t as u32, i));
+                }
+            }
+            let (c_start, c_end) = (0, order.len());
             // A column starts with the LJ atoms with no charge. All other atoms come after them.
             let mut c_mid = c_start;
             if self.split_kinds {
                 for k in c_start..c_end {
-                    if self.tmp_atype[self.col_atoms[k]] == lj_tid {
-                        self.col_atoms.swap(k, c_mid);
+                    if kind(order[k]) == lj_tid {
+                        order.swap(k, c_mid);
                         c_mid += 1;
                     }
                 }
             }
             for (s, e) in [(c_start, c_mid), (c_mid, c_end)] {
                 for k in (s + 1)..e {
-                    let a = self.col_atoms[k];
-                    let za = self.tmp_pz[a];
+                    let a = order[k];
                     let mut m = k;
-                    while m > s && self.tmp_pz[self.col_atoms[m - 1]] > za {
-                        self.col_atoms[m] = self.col_atoms[m - 1];
+                    while m > s && order[m - 1].0 > a.0 {
+                        order[m] = order[m - 1];
                         m -= 1;
                     }
-                    self.col_atoms[m] = a;
+                    order[m] = a;
                 }
                 let count = e - s;
                 let n_jc = (count + 7) / 8;
                 for jc_local in 0..n_jc {
-                    let jc_idx = self.x.len();
                     let mut bx = [0.0f32; 8];
                     let mut by = [0.0f32; 8];
                     let mut bz = [0.0f32; 8];
@@ -1580,6 +1648,7 @@ impl ClusterSystemF32 {
                     let mut bc6 = [0.0f32; 8];
                     let mut bc12 = [0.0f32; 8];
                     let mut bat = [255u8; 8];
+                    let mut bid = [usize::MAX; 8];
                     let mut jminx = 1e30f32; let mut jmaxx = -1e30f32;
                     let mut jminy = 1e30f32; let mut jmaxy = -1e30f32;
                     let mut jminz = 1e30f32; let mut jmaxz = -1e30f32;
@@ -1588,15 +1657,15 @@ impl ClusterSystemF32 {
                         let mut iminy = 1e30f32; let mut imaxy = -1e30f32;
                         let mut iminz = 1e30f32; let mut imaxz = -1e30f32;
                         // Pack LJ-active atoms (water `O`) into lanes `0..n_lj` to keep force kernels branchless.
-                        let mut half_atoms = [usize::MAX; 4];
+                        let mut half_atoms = [(0.0f32, 0u32, 0u32); 4];
                         let mut n_real = 0usize;
                         let mut n_lj = 0usize;
                         if water_lj {
                             for lane in 0..4 {
                                 let off = jc_local * 8 + half * 4 + lane;
                                 if off < count {
-                                    let a = self.col_atoms[s + off];
-                                    if self.tmp_atype[a] == lj_tid {
+                                    let a = order[s + off];
+                                    if kind(a) == lj_tid {
                                         half_atoms[n_lj] = a;
                                         n_lj += 1;
                                     }
@@ -1606,8 +1675,8 @@ impl ClusterSystemF32 {
                             for lane in 0..4 {
                                 let off = jc_local * 8 + half * 4 + lane;
                                 if off < count {
-                                    let a = self.col_atoms[s + off];
-                                    if self.tmp_atype[a] != lj_tid {
+                                    let a = order[s + off];
+                                    if kind(a) != lj_tid {
                                         half_atoms[n_real] = a;
                                         n_real += 1;
                                     }
@@ -1617,33 +1686,33 @@ impl ClusterSystemF32 {
                             for lane in 0..4 {
                                 let off = jc_local * 8 + half * 4 + lane;
                                 if off < count {
-                                    half_atoms[n_real] = self.col_atoms[s + off];
+                                    half_atoms[n_real] = order[s + off];
                                     n_real += 1;
                                 }
                             }
                             n_lj = n_real;
                         }
                         // The value 5 selects the kernel with the pair table, for a cluster with an ion. The value 6 selects the LJ kernel.
-                        let has_other = half_atoms[..n_real].iter().any(|&a| self.other_lj(self.tmp_atype[a]));
+                        let has_other = half_atoms[..n_real].iter().any(|&a| self.other_lj(kind(a)));
                         let no_charge = self.split_kinds && s == c_start && c_mid > c_start;
-                        self.i_n_lj.push(if has_other { 5 } else if no_charge { 6 } else { n_lj as u8 });
+                        b.i_n_lj.push(if has_other { 5 } else if no_charge { 6 } else { n_lj as u8 });
                         for lane in 0..4 {
                             let k8 = half * 4 + lane;
                             if lane < n_real {
-                                let a = half_atoms[lane];
-                                let x = self.tmp_px[a];
-                                let y = self.tmp_py[a];
-                                let z = self.tmp_pz[a];
+                                let (z, t, i) = half_atoms[lane];
+                                let (from, a) = (src[t as usize], i as usize);
+                                let x = from.r[0][a];
+                                let y = from.r[1][a];
                                 bx[k8] = x; by[k8] = y; bz[k8] = z;
-                                bvx[k8] = self.tmp_vx[a];
-                                bvy[k8] = self.tmp_vy[a];
-                                bvz[k8] = self.tmp_vz[a];
-                                bq[k8] = self.tmp_q[a];
-                                let m_a = self.tmp_mass[a];
+                                bvx[k8] = from.v[0][a];
+                                bvy[k8] = from.v[1][a];
+                                bvz[k8] = from.v[2][a];
+                                bq[k8] = from.q[a];
+                                let m_a = from.mass[a];
                                 bm[k8] = m_a;
                                 // A virtual site has no mass. Forces and constraints do not move it.
                                 bim[k8] = if m_a > 0.0 { 1.0_f32 / m_a } else { 0.0 };
-                                let at = self.tmp_atype[a];
+                                let at = from.atype[a];
                                 bat[k8] = at;
                                 if !water_lj {
                                     bc6[k8] = c6_lj;
@@ -1651,9 +1720,12 @@ impl ClusterSystemF32 {
                                 } else {
                                     (bc6[k8], bc12[k8]) = self.lj_pair(lj_tid, at);
                                 }
-                                let oid = self.tmp_id[a];
-                                self.orig_id.push(oid);
-                                self.atom_slot[oid] = jc_idx * 8 + k8;
+                                bid[k8] = from.id[a];
+                                if self.mixed {
+                                    for (d, m) in b.m.iter_mut().enumerate() {
+                                        m.push(from.m[a][d]);
+                                    }
+                                }
                                 if x < iminx { iminx = x; }
                                 if x > imaxx { imaxx = x; }
                                 if y < iminy { iminy = y; }
@@ -1664,12 +1736,14 @@ impl ClusterSystemF32 {
                                 let dc = -1.0e4_f32 - (dummy_seq as f32) * 50.0;
                                 dummy_seq += 1;
                                 bx[k8] = dc; by[k8] = dc; bz[k8] = dc;
-                                self.orig_id.push(usize::MAX);
+                                if self.mixed {
+                                    b.m.iter_mut().for_each(|m| m.push(dc as f64));
+                                }
                             }
                         }
-                        self.i_min_x.push(iminx); self.i_max_x.push(imaxx);
-                        self.i_min_y.push(iminy); self.i_max_y.push(imaxy);
-                        self.i_min_z.push(iminz); self.i_max_z.push(imaxz);
+                        for (list, v) in b.half_box.iter_mut().zip([iminx, imaxx, iminy, imaxy, iminz, imaxz]) {
+                            list.push(v);
+                        }
                         if iminx < jminx { jminx = iminx; }
                         if imaxx > jmaxx { jmaxx = imaxx; }
                         if iminy < jminy { jminy = iminy; }
@@ -1677,62 +1751,81 @@ impl ClusterSystemF32 {
                         if iminz < jminz { jminz = iminz; }
                         if imaxz > jmaxz { jmaxz = imaxz; }
                     }
-                    self.x.push(F32x8(bx)); self.y.push(F32x8(by)); self.z.push(F32x8(bz));
-                    self.vx.push(F32x8(bvx)); self.vy.push(F32x8(bvy)); self.vz.push(F32x8(bvz));
-                    self.q.push(F32x8(bq));
-                    self.mass.push(F32x8(bm));
-                    self.inv_m.push(F32x8(bim));
-                    self.c6_j.push(F32x8(bc6));
-                    self.c12_j.push(F32x8(bc12));
+                    for (list, v) in b.lanes.iter_mut().zip([bx, by, bz, bvx, bvy, bvz, bq, bm, bim, bc6, bc12]) {
+                        list.push(F32x8(v));
+                    }
+                    b.orig_id.extend_from_slice(&bid);
+                    if let Some(topo) = excluded {
+                        b.self_mask.push(self_mask_of(topo, &bid));
+                    }
                     let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != 255 });
-                    self.jc_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
-                    self.atype.push(bat);
+                    b.jc_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
+                    b.atype.push(bat);
                     if self.lj_table {
                         // The last row is zero, for the empty lanes.
                         for ti in 0..=self.lj_nt {
                             let row: [(f32, f32); 8] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
-                            self.row_c6.push(F32x8(row.map(|r| r.0)));
-                            self.row_c12.push(F32x8(row.map(|r| r.1)));
+                            b.row_c6.push(F32x8(row.map(|r| r.0)));
+                            b.row_c12.push(F32x8(row.map(|r| r.1)));
                         }
                     }
-                    self.j_min_x.push(jminx); self.j_max_x.push(jmaxx);
-                    self.j_min_y.push(jminy); self.j_max_y.push(jmaxy);
-                    self.j_min_z.push(jminz); self.j_max_z.push(jmaxz);
+                    for (list, v) in b.full_box.iter_mut().zip([jminx, jmaxx, jminy, jmaxy, jminz, jmaxz]) {
+                        list.push(v);
+                    }
                 }
             }
         }
-        self.col_jc_start.push(self.x.len());
-        self.n_jclusters = self.x.len();
-        self.check_placed();
+        b.order = order;
+    }
 
-        // Calculate exclusion masks for pairs in one cluster when the topology has exclusions.
-        let has_excl = match self.topology.as_ref() {
-            Some(t) => t.has_exclusions(),
-            None => false,
-        };
-        self.self_mask.clear();
-        self.excl_tiles.clear();
-        if has_excl {
-            if let Some(topo) = self.topology.as_ref() {
-                self.self_mask.reserve(self.n_jclusters);
-                for jc in 0..self.n_jclusters {
-                    let base = jc * 8;
-                    let mut m4 = [0xFFu8; 4];
-                    for rot in 1..=4usize {
-                        let mut bits = 0xFFu8;
-                        for lane in 0..8usize {
-                            let ia = self.orig_id[base + lane];
-                            let ib = self.orig_id[base + ((lane + rot) & 7)];
-                            if ia != usize::MAX && ib != usize::MAX && topo.is_excluded(ia, ib) {
-                                bits &= !(1u8 << lane);
-                            }
-                        }
-                        m4[rot - 1] = bits;
-                    }
-                    self.self_mask.push(m4);
-                }
+    /// Puts the clusters of all blocks into the engine. It gives `(ncx, ncy, d_col, multi_z_shift)` for the outer list.
+    fn install_clusters(&mut self, plan: &ColumnPlan, blocks: &[&ClustersF32]) -> (usize, usize, [usize; 2], bool)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures placed { specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
+    {
+        // `l` is the length along `Z`. The columns are along `Z`.
+        let (lx, ly, l) = (self.params.box_len.x as f32, self.params.box_len.y as f32, self.params.box_len.z as f32);
+        let (ncx, ncy) = (plan.ncx, plan.ncy);
+        fn join<T: Copy>(to: &mut Vec<T>, blocks: &[&ClustersF32], from: impl Fn(&ClustersF32) -> &Vec<T>) {
+            to.clear();
+            for b in blocks {
+                to.extend_from_slice(from(b));
             }
         }
+        for (k, to) in [
+            &mut self.x, &mut self.y, &mut self.z, &mut self.vx, &mut self.vy, &mut self.vz, &mut self.q, &mut self.mass, &mut self.inv_m,
+            &mut self.c6_j, &mut self.c12_j,
+        ].into_iter().enumerate() {
+            join(to, blocks, |b| &b.lanes[k]);
+        }
+        for (k, to) in [&mut self.i_min_x, &mut self.i_max_x, &mut self.i_min_y, &mut self.i_max_y, &mut self.i_min_z, &mut self.i_max_z].into_iter().enumerate() {
+            join(to, blocks, |b| &b.half_box[k]);
+        }
+        for (k, to) in [&mut self.j_min_x, &mut self.j_max_x, &mut self.j_min_y, &mut self.j_max_y, &mut self.j_min_z, &mut self.j_max_z].into_iter().enumerate() {
+            join(to, blocks, |b| &b.full_box[k]);
+        }
+        if self.mixed {
+            for (k, to) in [&mut self.mx, &mut self.my, &mut self.mz].into_iter().enumerate() {
+                join(to, blocks, |b| &b.m[k]);
+            }
+        }
+        join(&mut self.row_c6, blocks, |b| &b.row_c6);
+        join(&mut self.row_c12, blocks, |b| &b.row_c12);
+        join(&mut self.atype, blocks, |b| &b.atype);
+        join(&mut self.i_n_lj, blocks, |b| &b.i_n_lj);
+        join(&mut self.jc_kind, blocks, |b| &b.jc_kind);
+        join(&mut self.self_mask, blocks, |b| &b.self_mask);
+        join(&mut self.orig_id, blocks, |b| &b.orig_id);
+        self.excl_tiles.clear();
+        self.col_jc_start.clear();
+        self.col_jc_start.extend_from_slice(&plan.jc);
+        self.n_jclusters = self.x.len();
+        for (slot, &a) in self.orig_id.iter().enumerate() {
+            if a != usize::MAX {
+                self.atom_slot[a] = slot;
+            }
+        }
+        self.check_placed();
 
         // Pad SoA AABBs by `+8` for safe 8-wide SIMD reads without masks.
         for _ in 0..8 {
@@ -1766,7 +1859,6 @@ impl ClusterSystemF32 {
         let multi_z_shift = 2.0 * (r_outer + max_z_span) >= l;
         (ncx, ncy, d_col, multi_z_shift)
     }
-
     fn rebuild_outer_pairs_serial(&mut self, ncx: usize, ncy: usize, d_col: [usize; 2], multi_z_shift: bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
@@ -5571,6 +5663,10 @@ impl ClusterSystemF32 {
 
         let mut workers: Vec<RwLock<WorkerBufF32>> = Vec::with_capacity(nt);
         let parts: Vec<RwLock<PartF32>> = (0..nt).map(|_| RwLock::new(PartF32::new())).collect();
+        // The sort of the atoms: the atoms of each thread, the columns, and the new clusters of each thread.
+        let sort_atoms: Vec<RwLock<AtomsF32>> = (0..nt).map(|_| RwLock::new(AtomsF32::default())).collect();
+        let col_plan = RwLock::new(ColumnPlan::default());
+        let sort_blocks: Vec<RwLock<ClustersF32>> = (0..nt).map(|_| RwLock::new(ClustersF32::default())).collect();
         // The largest displacements of each thread (see `two_largest`).
         let moves: Vec<RwLock<[f32; 4]>> = (0..nt).map(|_| RwLock::new([0.0; 4])).collect();
         for _ in 0..nt {
@@ -5716,16 +5812,8 @@ impl ClusterSystemF32 {
                         }
                         action = sim.action_for(top);
                     }
-                    sim.take_positions(&parts);
-                    if action == 2 {
-                        sim.take_velocities(&parts);
-                        let (ncx, ncy, d_col, multi_z) = sim.rebuild_clusters_only();
-                        reb_ncx.store(ncx, Ordering::Relaxed);
-                        reb_ncy.store(ncy, Ordering::Relaxed);
-                        reb_reach_x.store(d_col[0], Ordering::Relaxed);
-                        reb_reach_y.store(d_col[1], Ordering::Relaxed);
-                        reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
-                        next_col.reset();
+                    if action != 2 {
+                        sim.take_positions(&parts);
                     }
                     for q in [&next_self, &next_slab, &next_excl, &next_spread, &next_gather] {
                         q.reset();
@@ -5742,6 +5830,49 @@ impl ClusterSystemF32 {
 
                 // Examine outer column AABBs with parallel threads when `act == 2` (approximately 1 in 20 steps).
                 if act == 2 {
+                    // Each thread sorts its atoms into the columns. Then it makes the clusters of some columns.
+                    {
+                        let sim = sim_lock.read().unwrap();
+                        let p = parts[tid].read().unwrap();
+                        let mut a = sort_atoms[tid].write().unwrap();
+                        a.add(&sim, p.lo, [&p.x, &p.y, &p.z], [&p.vx, &p.vy, &p.vz], [&p.m[0], &p.m[1], &p.m[2]]);
+                        a.count_cells(&sim);
+                    }
+                    barrier.wait();
+                    if tid == 0 {
+                        let a: Vec<_> = sort_atoms.iter().map(|a| a.read().unwrap()).collect();
+                        let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
+                        *col_plan.write().unwrap() = sim_lock.read().unwrap().plan_columns(&a);
+                    }
+                    barrier.wait();
+                    sort_atoms[tid].write().unwrap().sort_columns(&sim_lock.read().unwrap(), &col_plan.read().unwrap());
+                    barrier.wait();
+                    if tid == 0 {
+                        let a: Vec<_> = sort_atoms.iter().map(|a| a.read().unwrap()).collect();
+                        let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
+                        col_plan.write().unwrap().place(&a);
+                    }
+                    barrier.wait();
+                    {
+                        let a: Vec<_> = sort_atoms.iter().map(|a| a.read().unwrap()).collect();
+                        let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
+                        let plan = col_plan.read().unwrap();
+                        let (cs, ce) = (plan.first_column(tid, nt), plan.first_column(tid + 1, nt));
+                        sim_lock.read().unwrap().build_clusters(&a, &plan, cs, ce, &mut sort_blocks[tid].write().unwrap());
+                    }
+                    barrier.wait();
+                    if tid == 0 {
+                        let b: Vec<_> = sort_blocks.iter().map(|b| b.read().unwrap()).collect();
+                        let b: Vec<&ClustersF32> = b.iter().map(|b| &**b).collect();
+                        let (ncx, ncy, d_col, multi_z) = sim_lock.write().unwrap().install_clusters(&col_plan.read().unwrap(), &b);
+                        reb_ncx.store(ncx, Ordering::Relaxed);
+                        reb_ncy.store(ncy, Ordering::Relaxed);
+                        reb_reach_x.store(d_col[0], Ordering::Relaxed);
+                        reb_reach_y.store(d_col[1], Ordering::Relaxed);
+                        reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
+                        next_col.reset();
+                    }
+                    barrier.wait();
                     {
                         // The clusters are new, thus each thread gets its new atoms.
                         let sim = sim_lock.read().unwrap();
