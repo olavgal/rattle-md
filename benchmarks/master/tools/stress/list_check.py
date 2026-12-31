@@ -44,6 +44,7 @@ i32=s.index('impl ClusterSystemF32 {')+len('impl ClusterSystemF32 {'); s=s[:i32]
 open(p,'w').write(s)
 open(sys.argv[2],'w').write('''
 use md::*;
+use md::units::{Energy, Length, Mass, Time};
 fn load(path: &str) -> (Vec<Vec3>, Vec<Vec3>, SimParams) {
     let t = std::fs::read_to_string(path).unwrap(); let mut l = t.lines();
     let mut h: Vec<f64> = l.next().unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
@@ -53,7 +54,7 @@ fn load(path: &str) -> (Vec<Vec3>, Vec<Vec3>, SimParams) {
     for r in l { let f: Vec<f64> = r.split_whitespace().map(|x| x.parse().unwrap()).collect(); if f.len() < 6 { continue; }
         p.push(Vec3::new(f[0], f[1], f[2])); v.push(Vec3::new(f[3], f[4], f[5])); }
     assert_eq!(p.len(), h[0] as usize);
-    (p, v, SimParams::new(h[3], side, h[2], h[4], h[5], h[6]).ok().unwrap())
+    (p, v, SimParams::new(Time(h[3]), side, Length(h[2]), Length(h[4]), Energy(h[5]), Mass(h[6])).ok().unwrap())
 }
 /// All pairs with r2 < rc2 + tol, with the flag "near the cut-off", on nt threads.
 fn brute(pos: &[[f64; 3]], b: Vec3, rc2: f64, tol: f64, water: bool, nt: usize) -> Vec<(u32, u32, bool)> {

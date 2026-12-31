@@ -5,6 +5,7 @@
 //! Then the velocity after `STEPS` steps is `STEPS * dt * force / mass`.
 
 use md::{ClusterSystemF32, ClusterSystemF64, SimParams, System, Vec3};
+use md::units::{Energy, Length, Mass, Time};
 
 const STEPS: usize = 100;
 
@@ -34,8 +35,8 @@ fn main() {
     assert!(pos.len() == h[0] as usize && reference.len() == pos.len());
     let dt = 1.0e-12;
     let params = match args[1].as_str() {
-        "lj-spline" => SimParams::lj_spline(dt, side, h[4], h[5], h[6]),
-        _ => SimParams::new(dt, side, h[2], h[4], h[5], h[6]),
+        "lj-spline" => SimParams::lj_spline(Time(dt), side, Length(h[4]), Energy(h[5]), Mass(h[6])),
+        _ => SimParams::new(Time(dt), side, Length(h[2]), Length(h[4]), Energy(h[5]), Mass(h[6])),
     }
     .ok()
     .expect("the parameters are not correct");
