@@ -62,6 +62,25 @@ Time in µs for each step of the liquid. "Equal buffer" is GROMACS with a list r
 - **PME**: rattle is faster in PME for all systems with 4 and 8 threads, by 1.4 to 2.3 times. This is for GROMACS with one rank.
 - **Pair list and update**: rattle needs more time for these parts with 24 000 atoms. One part of this work uses only one thread: the kick (50 µs), the displacements and the sort (180 µs), the copy of the positions (54 µs) and the sum of the forces (13 µs).
 
+### Each thread has a part of the box
+
+After these measurements, the parallel step of `cluster-f32` changed. Each thread now has a block of the clusters, which is a part of the box. The thread changes the velocities and positions of its atoms, does SETTLE for its molecules, and adds the forces on its atoms. For the pair forces and PME, a thread first does its part of the box, then it helps the other threads.
+
+Shortest time of three runs in µs for each step, before → after, with `--comm-every 0`:
+
+| System | 4 threads | 8 threads | 16 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| SPC/E water, 24 000 atoms | 3012 → 2814 | 1770 → 1555 | 1502 → 1332 | 1411 → 1198 |
+| SPC/E water, 3000 atoms | 402 → 376 | 264 → 240 | 241 → 284 | 266 → 247 |
+| LJ, 32 000 atoms | 631 → 562 | 435 → 367 | 394 → 343 | 369 → 349 |
+| LJ, 4000 atoms | 90.3 → 93.3 | 64.7 → 60.6 | 69.4 → 65.3 | 77.4 → 77.5 |
+
+- The large systems are faster with all numbers of threads. For the small systems with 16 or 24 threads, the differences are not larger than the noise. For 3000 water atoms with 16 threads, eight more runs gave 241 µs before and 242 µs after.
+- With `--deterministic yes` and `f32`, the change of the owner of the atoms gives the same bits as before. With mixed precision, the positions are different by less than 1e-9 after 400 steps, because the molecules go to the SIMD code in other groups.
+- One thread continues to do the sort of the atoms (76 µs with 8 threads, 88 µs with 24), the copy of the positions (20 and 17 µs) and the connection of the lists (24 and 29 µs). This is 134 of 1200 µs with 24 threads and 24 000 atoms. Before, it was approximately 460 of 1360 µs.
+- GROMACS with one rank for each core and its default buffer continues to be faster for this liquid (see [`../master/README.md`](../master/README.md)).
+- `cluster-f64` does not have this change.
+
 ## 3. GPU
 
 | System | rattle | GROMACS `md` | GROMACS `md-vv` | OpenMM single |
@@ -99,12 +118,13 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 
 ## Possible next steps
 
-- On the CPU, divide the box between the threads. Each thread then does all the work for its atoms. At this time, one thread uses 460 of 1360 µs with 24 threads and 24 000 atoms.
+- On the CPU, sort the atoms with all threads, and divide the box between the threads for `cluster-f64` also.
 - A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
 
 ## Files
 
 - `timers.py SRC` puts the timers in a copy of the source, and `run.py CONFIG.json OUT.json` measures the parts. Results: [`results/285_parts.json`](results/285_parts.json).
+- [`results/285_regions.txt`](results/285_regions.txt): the times and the timers of the step in which each thread has a part of the box.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
 - Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
 - The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).

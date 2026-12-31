@@ -1,0 +1,28 @@
+AB 4 before b24k 3024.0  b3k 405.5  lj32k 631.0  lj4k 90.3 
+AB 4 after b24k 2846.1  b3k 382.7  lj32k 563.2  lj4k 93.3 
+AB 4 before b24k 3012.0  b3k 402.4  lj32k 632.7  lj4k 100.6 
+AB 4 after b24k 2842.2  b3k 380.1  lj32k 564.7  lj4k 97.2 
+AB 4 before b24k 3011.5  b3k 403.3  lj32k 638.1  lj4k 90.3 
+AB 4 after b24k 2814.4  b3k 376.4  lj32k 562.5  lj4k 96.5 
+b24k 4 TIMERS wait_end=0.8 kick_drift=4.0 settle_pos=122.0 moves=4.1 publish=13.4 sort=74.4 outer_list=182.6 pairs=1853.2 spread=77.0 wait_pairs=2.5 fft1=90.1 fft2=79.4 fft3=80.9 gather=82.0 wait_gather=1.0 reduce=7.3 vsites=0.1 lists=23.8 settle_vel=64.1
+AB 16 before b24k 1501.8  b3k 241.6  lj32k 393.8  lj4k 69.4 
+AB 16 after b24k 1332.0  b3k 288.9  lj32k 345.0  lj4k 70.8 
+AB 16 before b24k 1593.9  b3k 241.3  lj32k 396.4  lj4k 152.6 
+AB 16 after b24k 1367.8  b3k 284.0  lj32k 347.3  lj4k 65.3 
+AB 16 before b24k 1562.1  b3k 271.4  lj32k 397.8  lj4k 71.4 
+AB 16 after b24k 1344.9  b3k 301.8  lj32k 343.3  lj4k 69.0 
+b24k 16 TIMERS wait_end=9.2 kick_drift=2.2 settle_pos=66.5 moves=12.3 publish=17.8 sort=84.3 outer_list=98.5 pairs=679.3 spread=33.2 wait_pairs=20.9 fft1=56.4 fft2=37.1 fft3=38.3 gather=34.5 wait_gather=7.9 reduce=35.2 vsites=0.2 lists=28.5 settle_vel=49.4
+AB 8 before b24k 1770.0  b3k 276.0  lj32k 438.8  lj4k 65.1 
+AB 8 after b24k 1555.5  b3k 292.6  lj32k 369.0  lj4k 60.6 
+AB 8 before b24k 1799.1  b3k 264.4  lj32k 438.3  lj4k 64.7 
+AB 8 after b24k 1555.0  b3k 306.2  lj32k 367.4  lj4k 61.4 
+AB 8 before b24k 1770.4  b3k 264.5  lj32k 434.6  lj4k 66.5 
+AB 8 after b24k 1555.7  b3k 239.7  lj32k 367.8  lj4k 61.9 
+b24k 8 TIMERS wait_end=2.1 kick_drift=2.8 settle_pos=70.2 moves=3.5 publish=19.7 sort=75.7 outer_list=103.5 pairs=935.2 spread=41.6 wait_pairs=2.7 fft1=55.0 fft2=41.8 fft3=42.9 gather=46.3 wait_gather=0.8 reduce=13.3 vsites=0.2 lists=23.6 settle_vel=43.2
+AB 24 before b24k 1495.1  b3k 317.3  lj32k 370.7  lj4k 77.4 
+AB 24 after b24k 1202.9  b3k 247.4  lj32k 349.3  lj4k 77.5 
+AB 24 before b24k 1437.2  b3k 615.9  lj32k 369.2  lj4k 78.4 
+AB 24 after b24k 1198.4  b3k 257.9  lj32k 372.1  lj4k 77.5 
+AB 24 before b24k 1410.9  b3k 266.2  lj32k 373.0  lj4k 78.3 
+AB 24 after b24k 1215.7  b3k 292.8  lj32k 366.7  lj4k 78.9 
+b24k 24 TIMERS wait_end=16.4 kick_drift=2.6 settle_pos=58.4 moves=11.0 publish=17.2 sort=87.9 outer_list=73.7 pairs=562.6 spread=31.6 wait_pairs=16.6 fft1=74.0 fft2=34.2 fft3=38.6 gather=31.8 wait_gather=4.2 reduce=48.8 vsites=0.3 lists=29.0 settle_vel=47.3

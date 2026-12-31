@@ -94,6 +94,11 @@ impl Csvr {
         CsvrDraw { root_c: self.root_c, g: r * self.width.sqrt(), h: s * self.width }
     }
 
+    /// `true` if the subsequent `tick` gives random values.
+    pub fn due(&self) -> bool {
+        self.step.wrapping_add(1) % self.every == 0
+    }
+
     /// Counts one step of the integrator. It gives the random values if the thermostat must scale the velocities after this step.
     pub fn tick(&mut self) -> Option<CsvrDraw> {
         self.step = self.step.wrapping_add(1);
