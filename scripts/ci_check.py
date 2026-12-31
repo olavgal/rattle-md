@@ -62,8 +62,11 @@ def load_avx2_simd_shim() -> str:
     raise RuntimeError(f"AVX2_SIMD_OPS_SHIM not found in {shim_path}")
 
 
-def stage_rust_sources(build_dir: str, *, use_real_simd: bool) -> tuple[str, str]:
-    """Write clean `.rs` files from `.rt` sources into `build_dir`."""
+def stage_rust_sources(build_dir: str, *, use_real_simd: bool, checked: bool = False) -> tuple[str, str]:
+    """Write clean `.rs` files from `.rt` sources into `build_dir`.
+
+    With `checked`, the threads use locks, and a simulation stops if two threads use one value at the same time (`shared.rt`).
+    """
     md_src = os.path.join(build_dir, "md", "src")
     sim_src = os.path.join(build_dir, "sim", "src")
     os.makedirs(md_src, exist_ok=True)
@@ -79,6 +82,9 @@ def stage_rust_sources(build_dir: str, *, use_real_simd: bool) -> tuple[str, str
             code = "#![feature(portable_simd)]\n" + code
         with open(os.path.join(md_src, name[:-3] + ".rs"), "w", encoding="utf-8") as f:
             f.write(code)
+
+    if not checked:
+        shutil.copy(os.path.join(ROOT, "md", "shim", "shared.rs"), os.path.join(md_src, "shared.rs"))
 
     if not use_real_simd:
         with open(os.path.join(md_src, "simd_ops.rs"), "w", encoding="utf-8") as f:
@@ -559,7 +565,8 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
 def do_unit_tests(build_dir: str) -> None:
     print("\n=== [UNIT TESTS] Building and running all `md` tests ===", flush=True)
     t_dir = os.path.join(build_dir, "tests")
-    md_lib, _ = stage_rust_sources(t_dir, use_real_simd=False)
+    # With the locks of `shared.rt`, a test stops if two threads use one value at the same time.
+    md_lib, _ = stage_rust_sources(t_dir, use_real_simd=False, checked=True)
     test_bin = os.path.join(t_dir, "md_test")
     flags = ["--edition=2024", "-C", "opt-level=3", *rustc_target_flags(), "-A", "warnings"]
     run(["rustc", *flags, "--test", "--crate-name=md", md_lib, "-o", test_bin])
@@ -890,6 +897,18 @@ def parse_simd_api(src: str) -> tuple[set[str], dict[str, dict[str, int]]]:
     return structs, methods
 
 
+def check_shared_parity() -> list[str]:
+    """Make sure `md/src/shared.rt` and `md/shim/shared.rs` have the same public functions."""
+
+    def functions(path: str) -> dict[str, int]:
+        with open(os.path.join(ROOT, *path.split("/")), encoding="utf-8") as fh:
+            found = re.findall(r"pub fn (\w+)\(([^{;]*?)\)(?: ->[^{]*)? \{", fh.read())
+        return {name: args.count(":") for name, args in found}
+
+    checked, fast = functions("md/src/shared.rt"), functions("md/shim/shared.rs")
+    return [] if checked == fast and checked else [f"shared.rt has {checked}, but the shim has {fast}"]
+
+
 def check_simd_shim_parity() -> list[str]:
     """Make sure `md/src/simd_ops.rt` and `AVX2_SIMD_OPS_SHIM` have the same public API."""
     errors: list[str] = []
@@ -1074,6 +1093,7 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
         ("Zero-unsafe boundary (md/src + sim/src)", check_zero_unsafe_boundary),
         ("Vulkan shader <-> Rust ABI parity (16 shaders)", check_vulkan_shader_abi),
         ("simd_ops.rt <-> AVX2 shim API parity", check_simd_shim_parity),
+        ("shared.rt <-> lock-free shim API parity", check_shared_parity),
         ("Modules, README links, CLI flags & strip_rattle", check_modules_docs_and_cli),
         ("Water model constants parity (6 models)", check_water_model_parity),
     ]

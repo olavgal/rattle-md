@@ -14,6 +14,7 @@ Two procedures compile the same source files:
 |---|---|---|
 | Procedure | The Rattle compiler proves the contracts and makes the binary. | A script removes the contracts and marks. Then `rustc` compiles the remaining Rust code. |
 | SIMD | `md/src/simd_ops.rt` with `core::simd` | The benchmark scripts replace `simd_ops.rt` with an AVX2 and FMA shim for stable `rustc`. The stress tests in `benchmarks/master/` compile `simd_ops.rt`. |
+| Threads | `md/src/shared.rt` with locks. The simulation stops if two threads use one value at the same time. | [`md/shim/shared.rs`](md/shim/shared.rs) has no locks and contains `unsafe` code. `scripts/ci_threads.py` examines it with `ThreadSanitizer`. |
 | Speed | 8 to 17 % slower | All benchmarks on this page use this binary. |
 | Proof | The proof applies to this binary. | **There is no proof of this binary.** The tests compare it with other engines. |
 
@@ -46,7 +47,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
 | `nlist` / `all-pairs` (CPU) | [`md/src/system.rt`](md/src/system.rt), [`md/src/neighbor.rt`](md/src/neighbor.rt) | `f64` scalar | Full Verlet neighbor list and $O(N^2)$ reference solver. |
 | **Vulkan 1.1+ GPU** (`md_gpu`) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` | 100% GPU-resident NVE loop with multi-step command-buffer batching (zero per-step CPU↔GPU copies): GPU cell-list + transposed-SoA Verlet neighbor list, 4-way subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z 8-pencil coalesced tiled mixed-radix Stockham 3D PME FFT (overlapped with nonbonded/bonded kernels and zero-on-read charge grid), and `f32` constraints of rigid water. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
 
-Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd_ops.rt`](md/src/simd_ops.rt). All other `md/src/*.rt` and `sim/src/main.rt` files contain zero `unsafe` code.
+Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd_ops.rt`](md/src/simd_ops.rt). All `md/src/*.rt` files and `sim/src/main.rt` contain zero `unsafe` code. The two shims for `rustc` contain `unsafe` code.
 
 ## Benchmarks
 

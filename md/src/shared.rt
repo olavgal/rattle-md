@@ -1,0 +1,57 @@
+//! `Shared` holds a value for all threads of a parallel step.
+//!
+//! In each part of a step, one thread changes a value, or some threads read it. A barrier is between two such parts. Thus a thread
+//! does not wait for a value. This version makes sure that this is correct. If a thread changes a value while a different thread has
+//! it, the simulation stops. The tests and the Rattle compiler use this version. `md_sim` for `rustc` uses
+//! `md/shim/shared.rs`, which has no locks. With 24 threads, the locks make the step of a small system 1.5 to 2 times slower.
+
+#![dialect(Rust)]
+
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+pub struct Shared<T>(RwLock<T>);
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Shared<T> {
+        Shared(RwLock::new(value))
+    }
+
+    /// Gives the value to a thread that reads it.
+    #[partial]
+    pub fn read(&self) -> RwLockReadGuard<'_, T> {
+        match self.0.try_read() {
+            Ok(guard) => guard,
+            Err(_) => panic!("a thread changes a shared value while a different thread reads it"),
+        }
+    }
+
+    /// Gives the value to the thread that changes it.
+    #[partial]
+    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
+        match self.0.try_write() {
+            Ok(guard) => guard,
+            Err(_) => panic!("two threads change a shared value at the same time"),
+        }
+    }
+}
+
+/// The fast version keeps each thread on one CPU. This version has no effect on the threads.
+#[total]
+pub fn pin_threads(_on: bool) {}
+
+/// The thread that makes this value stays on its CPU until the end of the life of this value (see `pin_threads`).
+pub struct Pinned(());
+
+impl Pinned {
+    #[total]
+    pub fn new(_tid: usize) -> Pinned {
+        Pinned(())
+    }
+}
+
+/// Does the part `tid` of a parallel step. `ci_threads.py` finds the name of this function in the reports of `ThreadSanitizer`.
+#[inline(never)]
+#[partial]
+pub fn run_thread(work: &(dyn Fn(usize) + Sync), tid: usize) {
+    work(tid)
+}

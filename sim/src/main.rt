@@ -74,6 +74,8 @@ struct Config {
     box_len: Option<Vec3>,
     pme_rtol: f64,
     threads: usize,
+    /// `None`: each thread stays on one CPU if there is a thread for each CPU.
+    pin: Option<bool>,
     two_stage: bool,
     lambda: f64,
     lambda_set: bool,
@@ -131,6 +133,7 @@ impl Config {
             box_len: None,
             pme_rtol: DEFAULT_PME_RTOL,
             threads: 0,
+            pin: None,
             two_stage: false,
             lambda: TWO_STAGE_MIN_ERROR_LAMBDA,
             lambda_set: false,
@@ -214,6 +217,7 @@ fn usage() {
     eprintln!("                    the grid spacing is 0.12 nm or less, as GROMACS fourierspacing)");
     eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
     eprintln!("  --threads N       Worker threads for cluster engines (default: 0 = all available CPUs, as GROMACS)");
+    eprintln!("  --pin auto|on|off Keep each thread on one CPU (default: auto, only if the threads use all CPUs)");
     eprintln!("  --integrator NAME NVE integrator: vv | two-stage (default: vv; two-stage only with cluster-f32)");
     eprintln!("                    two-stage: two force calculations in each step of length --dt");
     eprintln!("  --lambda L        Parameter of two-stage, 0 < L < 0.5 (default: 0.1931833275, minimum error;");
@@ -355,6 +359,14 @@ fn parse_args() -> Result<Config, String> {
             "--pme-grid" => cfg.pme_grid = Some(parse_grid(&val)?),
             "--box" => cfg.box_len = Some(parse_box(&val)?),
             "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| format!("invalid --pme-rtol: {val}"))?,
+            "--pin" => {
+                cfg.pin = match val {
+                    "auto" => None,
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => return Err(format!("invalid --pin: {val} (auto, on or off)")),
+                }
+            }
             "--threads" => cfg.threads = val.parse().map_err(|_| format!("invalid --threads: {val}"))?,
             "--integrator" => {
                 cfg.two_stage = match val {
@@ -435,6 +447,10 @@ fn parse_args() -> Result<Config, String> {
             n.get()
         );
     }
+    // If two threads are on one CPU, all other threads must wait for them. If some CPUs have no thread, a different simulation
+    // possibly uses the same CPUs. Then the system selects the CPUs.
+    let all = std::thread::available_parallelism().is_ok_and(|n| n.get() == cfg.threads);
+    md::shared::pin_threads(cfg.pin.unwrap_or(all && cfg.threads > 1));
     if cfg.print_every == 0 {
         cfg.print_every = 1;
     }

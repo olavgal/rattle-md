@@ -18,6 +18,7 @@ AVX2 and FMA shim before `rustc -C opt-level=3 -C target-cpu=native` compiles th
 
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -354,6 +355,9 @@ def build_with_simd():
             code = strip_rattle(f.read())
         with open(os.path.join(build_dir, "md", "src", fn.replace(".rt", ".rs")), "w") as f:
             f.write(code)
+
+    # The version of `shared.rs` without locks.
+    shutil.copy(os.path.join(ce.RATTLE_MD_ROOT, "md", "shim", "shared.rs"), os.path.join(build_dir, "md", "src", "shared.rs"))
 
     # Write the AVX2 and FMA shim for `simd_ops.rs` on stable rustc.
     with open(os.path.join(build_dir, "md", "src", "simd_ops.rs"), "w") as f:

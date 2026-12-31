@@ -118,6 +118,28 @@ With 8 threads and 24 000 water atoms, the pair forces are 65 % of the step, the
 - **No bounds checks.** A kernel with `unsafe` access to the arrays was not faster. For water it was 6 % slower. The safe code thus has no cost here.
 - **A polynomial for the Ewald force**, as on the GPU, gave no gain. The CPU has a fast approximate division.
 
+### Threads without locks, and one CPU for each thread
+
+Small systems were slower with 24 threads than with 8. SETTLE for 3000 atoms had a time of 63 µs with 24 threads, and 13 µs with 8. The cause was not the calculation. In each part of the step, each thread locked the data of all threads, thus there were many hundred operations on the same locks. But a lock is not necessary, because barriers already separate the parts.
+
+- **`md/src/shared.rt`** has the locks. It does not wait for a lock: the simulation stops if two threads use one value at the same time. The unit tests and the Rattle compiler use this version.
+- **`md/shim/shared.rs`** has no locks, and contains `unsafe` code. The builds with `rustc` use this version. `scripts/ci_threads.py` examines each memory access of the unit tests with ThreadSanitizer. It finds no error, and 54 errors if we remove one barrier.
+
+The results have the same bits as before with `--deterministic yes`. The test also showed that one barrier for each step was necessary only for water with four sites.
+
+Then some runs were still 1.5 to 2 times slower than others, because the system sometimes put two threads on one CPU. Now each thread stays on one CPU if the threads use all CPUs of the program. `--pin on` and `--pin off` change this. GROMACS has the same rule.
+
+Median in µs for each step:
+
+| System | 8 threads | 16 threads | 24 threads |
+|---|---:|---:|---:|
+| SPC/E water, 3000 atoms | 237 → 225 | 291 → 183 | 394 → 182 |
+| LJ, 4000 atoms | 58.5 → 54 | 61 → 49.5 | 78 → 51.5 |
+| SPC/E water, 24 000 atoms | 1670 → 1671 | 1459 → 1412 | 1495 → 1335 |
+| LJ, 32 000 atoms | 344 → 344 | 312 → 303 | 318 → 295 |
+
+These runs write four rows of the log, thus they include four calculations of the energy.
+
 ### Fewer pairs: `--list-move`
 
 GROMACS calculates 30 % fewer pairs with its default buffer, because it permits a small number of missing pairs. The lists of rattle are exact: they become new before any two atoms can enter the cutoff without being in the list. The few fastest atoms control this. The option `--list-move F` of `md_sim` and `md_gpu` permits movements that are `F` times larger. The default is 1, which is exact.
@@ -315,6 +337,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_f64.txt`](results/285_f64.txt): the same measurements for `cluster-f64`.
 - [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
 - [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
+- [`results/285_locks.txt`](results/285_locks.txt): the runs with and without locks.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
