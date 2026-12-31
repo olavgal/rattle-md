@@ -29,7 +29,7 @@ use crate::topology::{
 };
 use crate::neighbor::images_near;
 use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 /// Gives the start of the next chunk of work of thread `tid`. With `det == false`, the threads get chunks from the
@@ -532,7 +532,7 @@ impl ColumnPlan {
 }
 
 /// Keeps the two largest values in `top[o]` and `top[o + 1]`.
-fn keep_two(top: &mut [f32; 4], o: usize, x: f32) {
+fn keep_two<T: Copy + PartialOrd>(top: &mut [T; 4], o: usize, x: T) {
     if x > top[o] {
         (top[o], top[o + 1]) = (x, top[o]);
     } else if x > top[o + 1] {
@@ -548,10 +548,101 @@ struct WorkerBufF64 {
     inner_j: Vec<u32>,
     outer_slabs_tmp: Vec<(u32, u8, u32, u32)>,
     outer_j_tmp: Vec<u32>,
-    settle_pos_out: Vec<(usize, [f64; 6])>,
-    settle_vel_out: Vec<(usize, [f64; 3])>,
+    /// The results of this thread for the atoms of each thread, as in `WorkerBufF32`.
+    pos_to: Vec<Vec<(usize, [f64; 6])>>,
+    vel_to: Vec<Vec<(usize, [f64; 3])>>,
+    force_to: Vec<Vec<(usize, [f64; 3])>>,
     buckets: [Vec<u32>; 27],
     reb_excl_tiles: Vec<(u32, u8, u32, u16)>,
+}
+
+/// The clusters `lo..hi` of one thread during `ClusterSystemF64::run_nve_parallel` (see `PartF32`).
+#[derive(Default)]
+struct PartF64 {
+    lo: usize,
+    hi: usize,
+    r: [Vec<F64x4>; 3],
+    v: [Vec<F64x4>; 3],
+    f: [Vec<F64x4>; 3],
+    /// The rigid molecules with the oxygen atom in these clusters.
+    mols: Vec<u32>,
+}
+
+impl PartF64 {
+    /// Copies the state of the clusters of thread `tid`, and finds their molecules. `mol_of[a]` is the molecule with the oxygen
+    /// atom `a`, or `u32::MAX`.
+    fn load(&mut self, sim: &ClusterSystemF64, tid: usize, nt: usize, mol_of: &[u32]) {
+        let nc = sim.n_clusters;
+        (self.lo, self.hi) = (PartF32::first(tid, nc, nt), PartF32::first(tid + 1, nc, nt));
+        let from = [[&sim.x, &sim.y, &sim.z], [&sim.vx, &sim.vy, &sim.vz], [&sim.fx, &sim.fy, &sim.fz]];
+        for (to, from) in [&mut self.r, &mut self.v, &mut self.f].into_iter().zip(from) {
+            for (a, b) in to.iter_mut().zip(from) {
+                a.clear();
+                a.extend_from_slice(&b[self.lo..self.hi]);
+            }
+        }
+        self.mols.clear();
+        for &a in &sim.orig_id[4 * self.lo..4 * self.hi] {
+            if a < mol_of.len() && mol_of[a] != u32::MAX {
+                self.mols.push(mol_of[a]);
+            }
+        }
+    }
+
+    /// Changes the velocities with the forces for the time `kick_dt`.
+    fn kick(&mut self, sim: &ClusterSystemF64, kick_dt: f64) {
+        let kdt_v = V4::splat(kick_dt);
+        for (v, f) in self.v.iter_mut().zip(&self.f) {
+            for ((v, f), w) in v.iter_mut().zip(f).zip(&sim.inv_m[self.lo..self.hi]) {
+                let h = kdt_v.mul(V4::from_array(w.0));
+                *v = F64x4(V4::from_array(f.0).fmadd(h, V4::from_array(v.0)).to_array());
+            }
+        }
+    }
+
+    /// Changes the velocities for the time `kick_dt`, then the positions for the time `drift_dt`.
+    fn kick_drift(&mut self, sim: &ClusterSystemF64, kick_dt: f64, drift_dt: f64) {
+        self.kick(sim, kick_dt);
+        let ddt_v = V4::splat(drift_dt);
+        for (r, v) in self.r.iter_mut().zip(&self.v) {
+            for (r, v) in r.iter_mut().zip(v) {
+                *r = F64x4(V4::from_array(v.0).fmadd(ddt_v, V4::from_array(r.0)).to_array());
+            }
+        }
+    }
+
+    /// The three components of `a` for the atom in the slot `sl`.
+    fn get(&self, a: &[Vec<F64x4>; 3], sl: usize) -> Vec3 {
+        let (c, l) = ((sl >> 2) - self.lo, sl & 3);
+        Vec3::new(a[0][c].0[l], a[1][c].0[l], a[2][c].0[l])
+    }
+
+    /// The largest square of the displacements from the positions of the last inner list.
+    fn largest_move(&self, sim: &ClusterSystemF64) -> f64 {
+        let near = [&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z];
+        let mut max_v = V4::zero();
+        for i in 0..self.hi - self.lo {
+            let d = [0, 1, 2].map(|k| V4::from_array(self.r[k][i].0).sub(V4::from_array(near[k][self.lo + i].0)));
+            max_v = max_v.max(d[2].fmadd(d[2], d[1].fmadd(d[1], d[0].mul(d[0]))));
+        }
+        max_v.to_array().into_iter().fold(0.0_f64, f64::max)
+    }
+
+    /// The two largest squares of the displacements from the positions of the inner list, and the two largest for the outer list.
+    fn two_largest(&self, sim: &ClusterSystemF64) -> [f64; 4] {
+        let near = [&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z];
+        let far = [&sim.ref_outer_x, &sim.ref_outer_y, &sim.ref_outer_z];
+        let mut top = [0.0_f64; 4];
+        for i in 0..self.hi - self.lo {
+            for k in 0..4 {
+                for (o, q) in [(0, &near), (2, &far)] {
+                    let d = [0, 1, 2].map(|a| self.r[a][i].0[k] - q[a][self.lo + i].0[k]);
+                    keep_two(&mut top, o, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                }
+            }
+        }
+        top
+    }
 }
 
 pub const DEFAULT_SKIN_OUTER: f64 = 1.15;
@@ -8367,13 +8458,46 @@ impl ClusterSystemF64 {
                 if o2 > out1 { out2 = out1; out1 = o2; } else if o2 > out2 { out2 = o2; }
             }
         }
-        if in1.sqrt() + in2.sqrt() <= self.skin_inner - 1.0e-12 {
+        self.action_for([in1, in2, out1, out2])
+    }
+
+    /// The change of the lists (see `ClusterSystemF32::action_for`).
+    fn action_for(&self, top: [f64; 4]) -> u8 {
+        if top[0].sqrt() + top[1].sqrt() <= self.skin_inner - 1.0e-12 {
             return 0;
         }
-        if out1.sqrt() + out2.sqrt() > (self.skin_outer - self.skin_inner) - 1.0e-12 {
+        if top[2].sqrt() + top[3].sqrt() > (self.skin_outer - self.skin_inner) - 1.0e-12 {
             2
         } else {
             1
+        }
+    }
+
+    /// `true` if the subsequent `thermostat_step` changes velocities.
+    fn velocities_change(&self) -> bool {
+        self.bath.as_ref().is_some_and(|b| b.due()) || (self.comm_every > 0 && self.comm_steps + 1 == self.comm_every)
+    }
+
+    /// Copies the positions of the parts into the engine.
+    fn take_positions(&mut self, parts: &[RwLock<PartF64>]) {
+        for part in parts {
+            let p = part.read().unwrap();
+            self.x[p.lo..p.hi].copy_from_slice(&p.r[0]);
+            self.y[p.lo..p.hi].copy_from_slice(&p.r[1]);
+            self.z[p.lo..p.hi].copy_from_slice(&p.r[2]);
+        }
+    }
+
+    /// Copies the velocities and the forces of the parts into the engine.
+    fn take_velocities(&mut self, parts: &[RwLock<PartF64>]) {
+        for part in parts {
+            let p = part.read().unwrap();
+            self.vx[p.lo..p.hi].copy_from_slice(&p.v[0]);
+            self.vy[p.lo..p.hi].copy_from_slice(&p.v[1]);
+            self.vz[p.lo..p.hi].copy_from_slice(&p.v[2]);
+            self.fx[p.lo..p.hi].copy_from_slice(&p.f[0]);
+            self.fy[p.lo..p.hi].copy_from_slice(&p.f[1]);
+            self.fz[p.lo..p.hi].copy_from_slice(&p.f[2]);
         }
     }
 
@@ -8857,62 +8981,43 @@ impl ClusterSystemF64 {
         }
     }
 
-    /// SETTLE positions (as `apply_settle_positions`) for the molecules `s..e`. The method writes
-    /// `(atom slot, [x, y, z, dvx, dvy, dvz])` into `out` and does not change the state.
-    fn settle_positions_range_into(&self, s: usize, e: usize, dt: f64, out: &mut Vec<(usize, [f64; 6])>) {
+    /// SETTLE positions (as `apply_settle_positions`) for the molecules `mols`. The method gives `(atom slot, [x, y, z, dvx, dvy, dvz])`
+    /// to `out` and does not change the state. `old` and `new` give the position of a slot before and after the position change.
+    fn settle_positions_for(&self, mols: &[u32], dt: f64, old: impl Fn(usize) -> Vec3, new: impl Fn(usize) -> Vec3, mut out: impl FnMut(usize, [f64; 6])) {
         let box_len = self.params.box_len;
         let inv_dt = 1.0 / dt;
         let Some(topo) = self.topology.as_ref() else { return };
-        for (k, t) in topo.settles[s..e].iter().enumerate() {
-            let sp = &topo.settle_params[t.param_idx];
-            let so = self.atom_slot[t.o];
-            let s1 = self.atom_slot[t.h1];
-            let s2 = self.atom_slot[t.h2];
-            let (co, lo) = (so >> 2, so & 3);
-            let (c1, l1) = (s1 >> 2, s1 & 3);
-            let (c2, l2) = (s2 >> 2, s2 & 3);
-            let ro0 = Vec3::new(self.old_x[co].0[lo], self.old_y[co].0[lo], self.old_z[co].0[lo]);
-            let r10 = Vec3::new(self.old_x[c1].0[l1], self.old_y[c1].0[l1], self.old_z[c1].0[l1]);
-            let r20 = Vec3::new(self.old_x[c2].0[l2], self.old_y[c2].0[l2], self.old_z[c2].0[l2]);
-            let ro1 = Vec3::new(self.x[co].0[lo], self.y[co].0[lo], self.z[co].0[lo]);
-            let r11 = Vec3::new(self.x[c1].0[l1], self.y[c1].0[l1], self.z[c1].0[l1]);
-            let r21 = Vec3::new(self.x[c2].0[l2], self.y[c2].0[l2], self.z[c2].0[l2]);
-            let (ro_n, r1_n, r2_n, _) = settle_positions_one(sp, ro0, r10, r20, ro1, r11, r21, box_len);
-            for (slot, n, o) in [(so, ro_n, ro1), (s1, r1_n, r11), (s2, r2_n, r21)] {
-                out.push((slot, [n.x, n.y, n.z, (n.x - o.x) * inv_dt, (n.y - o.y) * inv_dt, (n.z - o.z) * inv_dt]));
+        for &m in mols {
+            let t = &topo.settles[m as usize];
+            let sl = [self.atom_slot[t.o], self.atom_slot[t.h1], self.atom_slot[t.h2]];
+            let (r0, r1) = (sl.map(&old), sl.map(&new));
+            let (ro_n, r1_n, r2_n, _) = settle_positions_one(&topo.settle_params[t.param_idx], r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], box_len);
+            for (k, n) in [ro_n, r1_n, r2_n].into_iter().enumerate() {
+                let o = r1[k];
+                out(sl[k], [n.x, n.y, n.z, (n.x - o.x) * inv_dt, (n.y - o.y) * inv_dt, (n.z - o.z) * inv_dt]);
             }
             // Topologies with virtual sites have one site for each SETTLE molecule, in the same sequence.
-            if let Some(v) = topo.vsites.get(s + k) {
+            if let Some(v) = topo.vsites.get(m as usize) {
                 let sm = self.atom_slot[v.m];
-                let r = place_virtual_site(v.a, self.slot_pos(sm), ro_n, r1_n, r2_n, box_len);
-                out.push((sm, [r.x, r.y, r.z, 0.0, 0.0, 0.0]));
+                let r = place_virtual_site(v.a, new(sm), ro_n, r1_n, r2_n, box_len);
+                out(sm, [r.x, r.y, r.z, 0.0, 0.0, 0.0]);
             }
         }
     }
 
-    /// SETTLE velocities (as `apply_settle_velocities`) for the molecules `s..e`. The method writes
-    /// `(atom slot, [vx, vy, vz])` into `out` and does not change the state.
-    fn settle_velocities_range_into(&self, s: usize, e: usize, out: &mut Vec<(usize, [f64; 3])>) {
+    /// SETTLE velocities (as `apply_settle_velocities`) for the molecules `mols`. The method gives `(atom slot, [vx, vy, vz])` to `out`
+    /// and does not change the state. `vel` gives the velocity of a slot.
+    fn settle_velocities_for(&self, mols: &[u32], vel: impl Fn(usize) -> Vec3, mut out: impl FnMut(usize, [f64; 3])) {
         let box_len = self.params.box_len;
         let Some(topo) = self.topology.as_ref() else { return };
-        for t in &topo.settles[s..e] {
-            let sp = &topo.settle_params[t.param_idx];
-            let so = self.atom_slot[t.o];
-            let s1 = self.atom_slot[t.h1];
-            let s2 = self.atom_slot[t.h2];
-            let (co, lo) = (so >> 2, so & 3);
-            let (c1, l1) = (s1 >> 2, s1 & 3);
-            let (c2, l2) = (s2 >> 2, s2 & 3);
-            let ro = Vec3::new(self.x[co].0[lo], self.y[co].0[lo], self.z[co].0[lo]);
-            let r1 = Vec3::new(self.x[c1].0[l1], self.y[c1].0[l1], self.z[c1].0[l1]);
-            let r2 = Vec3::new(self.x[c2].0[l2], self.y[c2].0[l2], self.z[c2].0[l2]);
-            let vo = Vec3::new(self.vx[co].0[lo], self.vy[co].0[lo], self.vz[co].0[lo]);
-            let v1 = Vec3::new(self.vx[c1].0[l1], self.vy[c1].0[l1], self.vz[c1].0[l1]);
-            let v2 = Vec3::new(self.vx[c2].0[l2], self.vy[c2].0[l2], self.vz[c2].0[l2]);
-            let (vo_n, v1_n, v2_n, _) = settle_velocities_one(sp, ro, r1, r2, vo, v1, v2, box_len);
-            out.push((so, [vo_n.x, vo_n.y, vo_n.z]));
-            out.push((s1, [v1_n.x, v1_n.y, v1_n.z]));
-            out.push((s2, [v2_n.x, v2_n.y, v2_n.z]));
+        for &m in mols {
+            let t = &topo.settles[m as usize];
+            let sl = [self.atom_slot[t.o], self.atom_slot[t.h1], self.atom_slot[t.h2]];
+            let (r, v) = (sl.map(|s| self.slot_pos(s)), sl.map(&vel));
+            let (vo_n, v1_n, v2_n, _) = settle_velocities_one(&topo.settle_params[t.param_idx], r[0], r[1], r[2], v[0], v[1], v[2], box_len);
+            for (s, n) in sl.into_iter().zip([vo_n, v1_n, v2_n]) {
+                out(s, [n.x, n.y, n.z]);
+            }
         }
     }
 
@@ -8990,10 +9095,18 @@ impl ClusterSystemF64 {
             }
         }
 
-        let n_settles = match self.topology.as_ref() {
-            Some(t) => t.settles.len(),
-            None => 0,
-        };
+        let mut mol_of: Vec<u32> = Vec::new();
+        if let Some(t) = self.topology.as_ref().filter(|t| t.has_settle()) {
+            mol_of.resize(n_atoms, u32::MAX);
+            for (m, s) in t.settles.iter().enumerate() {
+                mol_of[s.o] = m as u32;
+            }
+        }
+        let has_vsites = self.topology.as_ref().is_some_and(|t| !t.vsites.is_empty());
+        let inner_half = 0.5 * self.skin_inner;
+        let parts: Vec<RwLock<PartF64>> = (0..nt).map(|_| RwLock::new(PartF64::default())).collect();
+        // The largest displacements of each thread (see `two_largest`).
+        let moves: Vec<RwLock<[f64; 4]>> = (0..nt).map(|_| RwLock::new([0.0; 4])).collect();
         let mut workers: Vec<RwLock<WorkerBufF64>> = Vec::with_capacity(nt);
         for _ in 0..nt {
             workers.push(RwLock::new(WorkerBufF64 {
@@ -9004,8 +9117,9 @@ impl ClusterSystemF64 {
                 inner_j: Vec::with_capacity(16384),
                 outer_slabs_tmp: Vec::with_capacity(1024),
                 outer_j_tmp: Vec::with_capacity(16384),
-                settle_pos_out: Vec::new(),
-                settle_vel_out: Vec::new(),
+                pos_to: vec![Vec::new(); nt],
+                vel_to: vec![Vec::new(); nt],
+                force_to: vec![Vec::new(); nt],
                 buckets: std::array::from_fn(|_| Vec::new()),
                 reb_excl_tiles: Vec::new(),
             }));
@@ -9017,106 +9131,111 @@ impl ClusterSystemF64 {
         self.energy_threads = nt;
         let sim_lock = RwLock::new(&mut *self);
         let step_action = AtomicUsize::new(0);
-        let next_slab = AtomicUsize::new(0);
+        let next_slab = WorkQueue::new(nt);
         let final_metrics: RwLock<Option<StepMetrics>> = RwLock::new(None);
-        let next_spread = AtomicUsize::new(0);
+        let next_spread = WorkQueue::new(nt);
+        // The bits of the largest displacement of all threads. For positive values, the bits have the same sequence as the values.
+        let largest_move = AtomicU64::new(0);
         let next_p1 = AtomicUsize::new(0);
         let next_p2 = AtomicUsize::new(0);
         let next_p3 = AtomicUsize::new(0);
-        let next_gather = AtomicUsize::new(0);
-        let next_self = AtomicUsize::new(0);
+        let next_gather = WorkQueue::new(nt);
+        let next_self = WorkQueue::new(nt);
         let reb_ncx = AtomicUsize::new(0);
         let reb_ncy = AtomicUsize::new(0);
         let reb_reach_x = AtomicUsize::new(0);
         let reb_reach_y = AtomicUsize::new(0);
         let reb_multi_z = AtomicUsize::new(0);
-        let next_excl = AtomicUsize::new(0);
-        let next_settle_p = AtomicUsize::new(0);
-        let next_settle_v = AtomicUsize::new(0);
+        let next_excl = WorkQueue::new(nt);
 
         let run_worker = |tid: usize| {
             let hdt_v = V4::splat(hdt);
-            let dt_v = V4::splat(dt);
+            parts[tid].write().unwrap().load(&sim_lock.read().unwrap(), tid, nt, &mol_of);
             for step in 1..=steps {
+                // Each thread must be at the end of the step before.
+                barrier.wait();
                 // Thread 0 does the last step without the other threads. Without the energy, all threads do all steps.
                 let alone = step == steps && !quiet;
                 if alone && tid != 0 {
                     // The energy starts other threads. Thus this thread must not wait at a barrier.
                     break;
                 }
-                // SETTLE positions on all threads. A step on only thread 0 uses the serial SETTLE.
-                let par_settle = has_settle && !alone;
-                if par_settle {
-                    if tid == 0 {
-                        let mut sim_guard = sim_lock.write().unwrap();
-                        let sim: &mut Self = &mut *sim_guard;
-                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
-                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
-                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
-                        for c in 0..sim.n_clusters {
-                            let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
-                            let vx = V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0));
-                            let vy = V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0));
-                            let vz = V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0));
-                            sim.vx[c] = F64x4(vx.to_array());
-                            sim.vy[c] = F64x4(vy.to_array());
-                            sim.vz[c] = F64x4(vz.to_array());
-                            sim.x[c] = F64x4(vx.fmadd(dt_v, V4::from_array(sim.x[c].0)).to_array());
-                            sim.y[c] = F64x4(vy.fmadd(dt_v, V4::from_array(sim.y[c].0)).to_array());
-                            sim.z[c] = F64x4(vz.fmadd(dt_v, V4::from_array(sim.z[c].0)).to_array());
-                        }
-                        next_settle_p.store(0, Ordering::Relaxed);
-                    }
-                    barrier.wait();
+                // Thread 0 changes this value only at the end of the step. Thus all threads get the same value here.
+                let change = sim_lock.read().unwrap().velocities_change();
+                let mut examine = false;
+                if !alone {
+                    // Each thread calculates the new velocities and positions of its atoms. The engine continues to have the
+                    // positions before the change.
                     {
                         let sim = sim_lock.read().unwrap();
-                        let mut w_guard = workers[tid].write().unwrap();
-                        let w: &mut WorkerBufF64 = &mut *w_guard;
-                        w.settle_pos_out.clear();
-                        let mut chunk_k = 0usize;
-                        loop {
-                            let s = next_chunk(&next_settle_p, det, &mut chunk_k, tid, nt, 32);
-                            if s >= n_settles { break; }
-                            let e = (s + 32).min(n_settles);
-                            sim.settle_positions_range_into(s, e, dt, &mut w.settle_pos_out);
+                        let kick_dt = if has_settle || step == 1 || sim.full_step { hdt } else { dt };
+                        parts[tid].write().unwrap().kick_drift(&sim, kick_dt, dt);
+                    }
+                    if has_settle {
+                        barrier.wait();
+                        {
+                            let sim = sim_lock.read().unwrap();
+                            let p: Vec<_> = parts.iter().map(|p| p.read().unwrap()).collect();
+                            let owner = |sl: usize| PartF32::owner(sl >> 2, sim.n_clusters, nt);
+                            let mut w_guard = workers[tid].write().unwrap();
+                            let to = &mut w_guard.pos_to;
+                            to.iter_mut().for_each(|v| v.clear());
+                            let new = |sl: usize| {
+                                let q = &p[owner(sl)];
+                                q.get(&q.r, sl)
+                            };
+                            sim.settle_positions_for(&p[tid].mols, dt, |sl| sim.slot_pos(sl), new, |sl, v| to[owner(sl)].push((sl, v)));
+                        }
+                        barrier.wait();
+                        {
+                            let mut part_guard = parts[tid].write().unwrap();
+                            let part: &mut PartF64 = &mut *part_guard;
+                            for wk in &workers {
+                                for &(sl, v) in &wk.read().unwrap().pos_to[tid] {
+                                    let (c, l) = ((sl >> 2) - part.lo, sl & 3);
+                                    for d in 0..3 {
+                                        part.r[d][c].0[l] = v[d];
+                                        part.v[d][c].0[l] += v[3 + d];
+                                    }
+                                }
+                            }
                         }
                     }
+                    largest_move.fetch_max(parts[tid].read().unwrap().largest_move(&sim_lock.read().unwrap()).to_bits(), Ordering::Relaxed);
                     barrier.wait();
+                    examine = f64::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
+                    if examine {
+                        *moves[tid].write().unwrap() = parts[tid].read().unwrap().two_largest(&sim_lock.read().unwrap());
+                        barrier.wait();
+                    }
                 }
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write().unwrap();
                     let sim: &mut Self = &mut *sim_guard;
-                    let action = if par_settle {
-                        for wk in &workers {
-                            let w = wk.read().unwrap();
-                            for &(slot, v) in &w.settle_pos_out {
-                                let (c, l) = (slot >> 2, slot & 3);
-                                sim.x[c].0[l] = v[0]; sim.y[c].0[l] = v[1]; sim.z[c].0[l] = v[2];
-                                sim.vx[c].0[l] += v[3]; sim.vy[c].0[l] += v[4]; sim.vz[c].0[l] += v[5];
+                    let action = if !alone {
+                        let mut top = [0.0_f64; 4];
+                        for m in &moves {
+                            let m = *m.read().unwrap();
+                            for k in 0..4 {
+                                keep_two(&mut top, k / 2 * 2, m[k]);
                             }
                         }
-                        sim.check_displacement()
-                    } else if has_settle {
-                        sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
-                        sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
-                        sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
-                        for c in 0..sim.n_clusters {
-                            let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
-                            let vx = V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0));
-                            let vy = V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0));
-                            let vz = V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0));
-                            sim.vx[c] = F64x4(vx.to_array());
-                            sim.vy[c] = F64x4(vy.to_array());
-                            sim.vz[c] = F64x4(vz.to_array());
-                            sim.x[c] = F64x4(vx.fmadd(dt_v, V4::from_array(sim.x[c].0)).to_array());
-                            sim.y[c] = F64x4(vy.fmadd(dt_v, V4::from_array(sim.y[c].0)).to_array());
-                            sim.z[c] = F64x4(vz.fmadd(dt_v, V4::from_array(sim.z[c].0)).to_array());
-                        }
-                        sim.apply_settle_positions(dt);
-                        sim.check_displacement()
+                        sim.take_positions(&parts);
+                        largest_move.store(0, Ordering::Relaxed);
+                        if examine { sim.action_for(top) } else { 0 }
                     } else {
-                        let kick_dt = if step == 1 || sim.full_step { hdt } else { dt };
-                        sim.kick_drift(kick_dt, dt)
+                        sim.take_velocities(&parts);
+                        if has_settle {
+                            sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
+                            sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
+                            sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
+                            let _ = sim.kick_drift(hdt, dt);
+                            sim.apply_settle_positions(dt);
+                            sim.check_displacement()
+                        } else {
+                            let kick_dt = if step == 1 || sim.full_step { hdt } else { dt };
+                            sim.kick_drift(kick_dt, dt)
+                        }
                     };
 
                     if alone {
@@ -9167,6 +9286,7 @@ impl ClusterSystemF64 {
                         break;
                     } else {
                         if action == 2 {
+                            sim.take_velocities(&parts);
                             sim.gather_tmp();
                             let (ncx, ncy, d_col, multi_z) = sim.rebuild_clusters_from_tmp();
                             reb_ncx.store(ncx, Ordering::Relaxed);
@@ -9175,14 +9295,12 @@ impl ClusterSystemF64 {
                             reb_reach_y.store(d_col[1], Ordering::Relaxed);
                             reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
                         }
-                        next_slab.store(0, Ordering::Relaxed);
-                        next_spread.store(0, Ordering::Relaxed);
-                        next_p1.store(0, Ordering::Relaxed);
-                        next_p2.store(0, Ordering::Relaxed);
-                        next_p3.store(0, Ordering::Relaxed);
-                        next_gather.store(0, Ordering::Relaxed);
-                        next_self.store(0, Ordering::Relaxed);
-                        next_excl.store(0, Ordering::Relaxed);
+                        for q in [&next_slab, &next_spread, &next_gather, &next_self, &next_excl] {
+                            q.reset();
+                        }
+                        for n in [&next_p1, &next_p2, &next_p3] {
+                            n.store(0, Ordering::Relaxed);
+                        }
                         step_action.store(action as usize, Ordering::Release);
                     }
                 }
@@ -9195,6 +9313,8 @@ impl ClusterSystemF64 {
                 if act == 2 {
                     {
                         let sim = sim_lock.read().unwrap();
+                        // The clusters are new, thus each thread gets its new atoms.
+                        parts[tid].write().unwrap().load(&sim, tid, nt, &mol_of);
                         let ncx = reb_ncx.load(Ordering::Relaxed);
                         let ncy = reb_ncy.load(Ordering::Relaxed);
                         let d_col = [reb_reach_x.load(Ordering::Relaxed), reb_reach_y.load(Ordering::Relaxed)];
@@ -9262,10 +9382,7 @@ impl ClusterSystemF64 {
                     if act == 0 {
                         let n_slabs = sim.inner_slabs.len();
                         let mut chunk_k = 0usize;
-                        loop {
-                            let s = next_chunk(&next_slab, det, &mut chunk_k, tid, nt, 8);
-                            if s >= n_slabs { break; }
-                            let e = (s + 8).min(n_slabs);
+                        while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
                             for s_idx in s..e {
                                 let (ci_u, sh_u, js, je) = sim.inner_slabs[s_idx];
                                 let ci = ci_u as usize;
@@ -9373,10 +9490,7 @@ impl ClusterSystemF64 {
                         if compact { w.outer_slabs_tmp.clear(); w.outer_j_tmp.clear(); }
                         let n_slabs = sim.outer_slabs.len();
                         let mut chunk_k = 0usize;
-                        loop {
-                            let s = next_chunk(&next_slab, det, &mut chunk_k, tid, nt, 8);
-                            if s >= n_slabs { break; }
-                            let e = (s + 8).min(n_slabs);
+                        while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
                             for s_idx in s..e {
                                 let (ci_u, sh_u, js, je) = sim.outer_slabs[s_idx];
                                 let ci = ci_u as usize;
@@ -9509,10 +9623,7 @@ impl ClusterSystemF64 {
                     let mut w_guard = workers[tid].write().unwrap();
                     let w: &mut WorkerBufF64 = &mut *w_guard;
                     let mut chunk_k = 0usize;
-                    loop {
-                        let s = next_chunk(&next_self, det, &mut chunk_k, tid, nt, 16);
-                        if s >= nc { break; }
-                        let e = (s + 16).min(nc);
+                    while let Some((s, e)) = next_self.next(det, &mut chunk_k, tid, nc, 16) {
                         if has_coul && water_lj {
                             sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else if has_coul {
@@ -9527,10 +9638,7 @@ impl ClusterSystemF64 {
                     }
                     let n_et = sim.excl_tiles.len();
                     let mut chunk_k = 0usize;
-                    loop {
-                        let s = next_chunk(&next_excl, det, &mut chunk_k, tid, nt, 32);
-                        if s >= n_et { break; }
-                        let e = (s + 32).min(n_et);
+                    while let Some((s, e)) = next_excl.next(det, &mut chunk_k, tid, n_et, 32) {
                         sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                     }
                     sim.eval_bonded_exclusions_slice_into(tid, nt, &mut w.fx, &mut w.fy, &mut w.fz);
@@ -9547,10 +9655,7 @@ impl ClusterSystemF64 {
                         let (ref mut sg, ref mut touched) = *sg_guard;
                         pme.clear_touched_slabs(sg, touched);
                         let mut chunk_k = 0usize;
-                        loop {
-                            let s = next_chunk(&next_spread, det, &mut chunk_k, tid, nt, sp_chunk);
-                            if s >= nc { break; }
-                            let e = (s + sp_chunk).min(nc);
+                        while let Some((s, e)) = next_spread.next(det, &mut chunk_k, tid, nc, sp_chunk) {
                             for c in s..e {
                                 pme.spread_cluster_into(&sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], sg, touched);
                             }
@@ -9670,10 +9775,7 @@ impl ClusterSystemF64 {
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF64 = &mut *w_guard;
                         let mut chunk_k = 0usize;
-                        loop {
-                            let s = next_chunk(&next_gather, det, &mut chunk_k, tid, nt, 16);
-                            if s >= nc { break; }
-                            let e = (s + 16).min(nc);
+                        while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
                             for c in s..e {
                                 pme.gather_cluster_from_slabs(
                                     &sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], &r_slices,
@@ -9686,12 +9788,14 @@ impl ClusterSystemF64 {
 
                 barrier.wait();
 
-                if tid == 0 {
-                    let mut sim_guard = sim_lock.write().unwrap();
-                    let sim: &mut Self = &mut *sim_guard;
-                    let nc = sim.n_clusters;
+                // Each thread adds the forces of all threads on its atoms.
+                {
                     let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
-                    for c in 0..nc {
+                    let mut part_guard = parts[tid].write().unwrap();
+                    let part: &mut PartF64 = &mut *part_guard;
+                    let lo = part.lo;
+                    for i in 0..part.hi - lo {
+                        let c = lo + i;
                         let mut fx = V4::from_array(w_reads[0].fx[c].0);
                         let mut fy = V4::from_array(w_reads[0].fy[c].0);
                         let mut fz = V4::from_array(w_reads[0].fz[c].0);
@@ -9700,10 +9804,59 @@ impl ClusterSystemF64 {
                             fy = fy.add(V4::from_array(w_reads[t].fy[c].0));
                             fz = fz.add(V4::from_array(w_reads[t].fz[c].0));
                         }
-                        sim.fx[c] = F64x4(fx.to_array());
-                        sim.fy[c] = F64x4(fy.to_array());
-                        sim.fz[c] = F64x4(fz.to_array());
+                        part.f[0][i] = F64x4(fx.to_array());
+                        part.f[1][i] = F64x4(fy.to_array());
+                        part.f[2][i] = F64x4(fz.to_array());
                     }
+                }
+                barrier.wait();
+
+                // The forces on the virtual sites go to the atoms of their molecules.
+                if has_vsites {
+                    {
+                        let sim = sim_lock.read().unwrap();
+                        let p: Vec<_> = parts.iter().map(|p| p.read().unwrap()).collect();
+                        let owner = |sl: usize| PartF32::owner(sl >> 2, sim.n_clusters, nt);
+                        let mut w_guard = workers[tid].write().unwrap();
+                        let to = &mut w_guard.force_to;
+                        to.iter_mut().for_each(|v| v.clear());
+                        if let Some(topo) = sim.topology.as_ref() {
+                            for &m in &p[tid].mols {
+                                let v = &topo.vsites[m as usize];
+                                let sm = sim.atom_slot[v.m];
+                                let q = &p[owner(sm)];
+                                let f_m = q.get(&q.f, sm);
+                                let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
+                                // The force on the site becomes zero.
+                                to[owner(sm)].push((sm, [-f_m.x, -f_m.y, -f_m.z]));
+                                for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+                                    let sl = sim.atom_slot[atom];
+                                    to[owner(sl)].push((sl, [f.x, f.y, f.z]));
+                                }
+                            }
+                        }
+                    }
+                    barrier.wait();
+                    {
+                        let mut part_guard = parts[tid].write().unwrap();
+                        let part: &mut PartF64 = &mut *part_guard;
+                        for wk in &workers {
+                            for &(sl, f) in &wk.read().unwrap().force_to[tid] {
+                                let (c, l) = ((sl >> 2) - part.lo, sl & 3);
+                                for d in 0..3 {
+                                    part.f[d][c].0[l] += f[d];
+                                }
+                            }
+                        }
+                    }
+                    barrier.wait();
+                }
+
+                // Thread 0 puts together the lists.
+                if tid == 0 && act != 0 {
+                    let mut sim_guard = sim_lock.write().unwrap();
+                    let sim: &mut Self = &mut *sim_guard;
+                    let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
                     if act == 1 || act == 2 {
                         sim.ref_inner_x.clear(); sim.ref_inner_x.extend_from_slice(&sim.x);
                         sim.ref_inner_y.clear(); sim.ref_inner_y.extend_from_slice(&sim.y);
@@ -9730,53 +9883,63 @@ impl ClusterSystemF64 {
                             sim.outer_tiles = sim.outer_j.len() as u64;
                         }
                     }
-                    drop(w_reads);
-                    sim.spread_virtual_sites();
-                    if has_settle {
-                        for c in 0..nc {
-                            let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
-                            sim.vx[c] = F64x4(V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0)).to_array());
-                            sim.vy[c] = F64x4(V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0)).to_array());
-                            sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
-                        }
-                        next_settle_v.store(0, Ordering::Relaxed);
-                    } else {
-                        let full = sim.thermostat_step(hdt);
-                        if step == steps && !full {
-                            sim.kick(hdt);
+                }
+                if act != 0 {
+                    barrier.wait();
+                }
+
+                // The end of the step. For rigid water, this is the last velocity change and SETTLE of the velocities.
+                if has_settle {
+                    parts[tid].write().unwrap().kick(&sim_lock.read().unwrap(), hdt);
+                    barrier.wait();
+                    {
+                        let sim = sim_lock.read().unwrap();
+                        let p: Vec<_> = parts.iter().map(|p| p.read().unwrap()).collect();
+                        let owner = |sl: usize| PartF32::owner(sl >> 2, sim.n_clusters, nt);
+                        let mut w_guard = workers[tid].write().unwrap();
+                        let to = &mut w_guard.vel_to;
+                        to.iter_mut().for_each(|v| v.clear());
+                        let vel = |sl: usize| {
+                            let q = &p[owner(sl)];
+                            q.get(&q.v, sl)
+                        };
+                        sim.settle_velocities_for(&p[tid].mols, vel, |sl, v| to[owner(sl)].push((sl, v)));
+                    }
+                    barrier.wait();
+                    {
+                        let mut part_guard = parts[tid].write().unwrap();
+                        let part: &mut PartF64 = &mut *part_guard;
+                        for wk in &workers {
+                            for &(sl, v) in &wk.read().unwrap().vel_to[tid] {
+                                let (c, l) = ((sl >> 2) - part.lo, sl & 3);
+                                for d in 0..3 {
+                                    part.v[d][c].0[l] = v[d];
+                                }
+                            }
                         }
                     }
                 }
 
-                // SETTLE velocities on all threads.
-                if has_settle {
+                // The thermostat and the removal of the total momentum use one thread, but not in each step.
+                let last = step == steps;
+                if change || last {
                     barrier.wait();
-                    {
-                        let sim = sim_lock.read().unwrap();
-                        let mut w_guard = workers[tid].write().unwrap();
-                        let w: &mut WorkerBufF64 = &mut *w_guard;
-                        w.settle_vel_out.clear();
-                        let mut chunk_k = 0usize;
-                        loop {
-                            let s = next_chunk(&next_settle_v, det, &mut chunk_k, tid, nt, 32);
-                            if s >= n_settles { break; }
-                            let e = (s + 32).min(n_settles);
-                            sim.settle_velocities_range_into(s, e, &mut w.settle_vel_out);
-                        }
+                }
+                if tid == 0 {
+                    let mut sim_guard = sim_lock.write().unwrap();
+                    let sim: &mut Self = &mut *sim_guard;
+                    if change || last {
+                        sim.take_velocities(&parts);
                     }
+                    let open = if has_settle { 0.0 } else { hdt };
+                    let full = sim.thermostat_step(open);
+                    if last && !full && !has_settle {
+                        sim.kick(hdt);
+                    }
+                }
+                if change && !last {
                     barrier.wait();
-                    if tid == 0 {
-                        let mut sim_guard = sim_lock.write().unwrap();
-                        let sim: &mut Self = &mut *sim_guard;
-                        for wk in &workers {
-                            let w = wk.read().unwrap();
-                            for &(slot, v) in &w.settle_vel_out {
-                                let (c, l) = (slot >> 2, slot & 3);
-                                sim.vx[c].0[l] = v[0]; sim.vy[c].0[l] = v[1]; sim.vz[c].0[l] = v[2];
-                            }
-                        }
-                        sim.thermostat_step(0.0);
-                    }
+                    parts[tid].write().unwrap().load(&sim_lock.read().unwrap(), tid, nt, &mol_of);
                 }
             }
         };
