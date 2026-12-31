@@ -127,7 +127,100 @@ impl SpinBarrier {
     }
 }
 
+/// The clusters in one block of `Touched`.
+const TOUCH: usize = 8;
+
+/// The blocks of clusters for which a thread has forces. The other blocks of its force arrays are zero. Thus a thread clears only these
+/// blocks, and the sum of the forces of all threads reads only these blocks.
+#[derive(Default)]
+struct Touched {
+    blocks: Vec<bool>,
+}
+
+impl Touched {
+    /// Sets the forces of the last step to zero, for `nc` clusters.
+    fn clear<T: Copy>(&mut self, nc: usize, zero: T, forces: [&mut Vec<T>; 3]) {
+        for f in forces {
+            for (b, _) in self.blocks.iter().enumerate().filter(|(_, t)| **t) {
+                let (s, e) = ((b * TOUCH).min(f.len()), ((b + 1) * TOUCH).min(f.len()));
+                f[s..e].fill(zero);
+            }
+            f.resize(nc, zero);
+        }
+        self.blocks.clear();
+        self.blocks.resize(nc.div_ceil(TOUCH), false);
+    }
+
+    /// Records the clusters `s..e`.
+    #[inline]
+    fn range(&mut self, s: usize, e: usize) {
+        if s < e {
+            self.blocks[s / TOUCH..=(e - 1) / TOUCH].fill(true);
+        }
+    }
+
+    #[inline]
+    fn one(&mut self, c: usize) {
+        self.blocks[c / TOUCH] = true;
+    }
+
+    /// Records all clusters in the lists `slabs` and `js`. `per_j` is the number of `i` clusters in one `j` cluster.
+    fn lists(&mut self, slabs: &[(u32, u8, u32, u32)], js: &[u32], per_j: usize) {
+        for &(ci, _, s, e) in slabs {
+            self.one(ci as usize / per_j);
+            for &j in &js[s as usize..e as usize] {
+                self.one(j as usize);
+            }
+        }
+    }
+}
+
+/// The bonds, the angles and the exclusions that start with each atom.
+struct BondedOf {
+    lists: [(Vec<u32>, Vec<u32>); 3],
+}
+
+impl BondedOf {
+    fn new(topo: Option<&Topology>, n: usize) -> BondedOf {
+        // The atom `a` is the first atom of the items `idx[start[a]..start[a + 1]]`.
+        let index = |first: &mut dyn Iterator<Item = usize>| {
+            let first: Vec<usize> = first.collect();
+            let mut start = vec![0u32; n + 1];
+            for &a in &first {
+                start[a + 1] += 1;
+            }
+            for a in 0..n {
+                start[a + 1] += start[a];
+            }
+            let mut fill = start.clone();
+            let mut idx = vec![0u32; first.len()];
+            for (k, &a) in first.iter().enumerate() {
+                idx[fill[a] as usize] = k as u32;
+                fill[a] += 1;
+            }
+            (start, idx)
+        };
+        match topo {
+            Some(t) => BondedOf { lists: [index(&mut t.bonds.iter().map(|b| b.i)), index(&mut t.angles.iter().map(|a| a.i)), index(&mut t.exclusions.iter().map(|e| e.0))] },
+            None => BondedOf { lists: [index(&mut std::iter::empty()), index(&mut std::iter::empty()), index(&mut std::iter::empty())] },
+        }
+    }
+
+    /// The items that start with an atom in the slots `ids`.
+    fn find(&self, ids: &[usize], to: &mut [Vec<u32>; 3]) {
+        for (to, (start, idx)) in to.iter_mut().zip(&self.lists) {
+            to.clear();
+            if !idx.is_empty() {
+                for &a in ids.iter().filter(|a| **a != usize::MAX) {
+                    to.extend_from_slice(&idx[start[a] as usize..start[a + 1] as usize]);
+                }
+            }
+        }
+    }
+}
+
 struct WorkerBufF32 {
+    touched: Touched,
     fx: Vec<F32x8>,
     fy: Vec<F32x8>,
     fz: Vec<F32x8>,
@@ -167,12 +260,14 @@ struct PartF32 {
     old_m: [Vec<f64>; 3],
     /// The rigid molecules with the oxygen atom in these clusters. Most of their atoms are in the same part.
     mols: Vec<u32>,
+    /// The bonds, the angles and the exclusions that start in these clusters.
+    bonded: [Vec<u32>; 3],
 }
 
 impl PartF32 {
     fn new() -> PartF32 {
         let e = Vec::new;
-        PartF32 { lo: 0, hi: 0, x: e(), y: e(), z: e(), vx: e(), vy: e(), vz: e(), fx: e(), fy: e(), fz: e(), m: [Vec::new(), Vec::new(), Vec::new()], old_m: [Vec::new(), Vec::new(), Vec::new()], mols: Vec::new() }
+        PartF32 { lo: 0, hi: 0, x: e(), y: e(), z: e(), vx: e(), vy: e(), vz: e(), fx: e(), fy: e(), fz: e(), m: [Vec::new(), Vec::new(), Vec::new()], old_m: [Vec::new(), Vec::new(), Vec::new()], mols: Vec::new(), bonded: Default::default() }
     }
 
     /// The first cluster of thread `tid`, for `nc` clusters and `nt` threads.
@@ -193,6 +288,11 @@ impl PartF32 {
                 self.mols.push(mol_of[a]);
             }
         }
+    }
+
+    /// Finds the bonds, the angles and the exclusions of this part.
+    fn find_bonded(&mut self, sim: &ClusterSystemF32, of: &BondedOf) {
+        of.find(&sim.orig_id[8 * self.lo..8 * self.hi], &mut self.bonded);
     }
 
     /// Copies the velocities, and with mixed precision the `f64` positions, of the clusters of thread `tid`.
@@ -5001,10 +5101,11 @@ impl ClusterSystemF32 {
         }
     }
 
-    fn eval_bonded_exclusions_slice_into(
+    /// The forces of the bonds, the angles and the exclusions in the lists `items`. `touched` records the clusters.
+    fn eval_bonded_exclusions_into(
         &self,
-        tid: usize,
-        nt: usize,
+        items: &[Vec<u32>; 3],
+        touched: &mut Touched,
         out_fx: &mut [F32x8],
         out_fy: &mut [F32x8],
         out_fz: &mut [F32x8],
@@ -5018,10 +5119,8 @@ impl ClusterSystemF32 {
         let half_v = V8::splat(0.5_f32);
 
         if let Some(topo) = self.topology.as_ref() {
-            let nb = topo.bonds.len();
-            let bs = nb * tid / nt;
-            let be = nb * (tid + 1) / nt;
-            for b in &topo.bonds[bs..be] {
+            for &b in &items[0] {
+                let b = &topo.bonds[b as usize];
                 let si = self.atom_slot[b.i];
                 let sj = self.atom_slot[b.j];
                 let (ci, li) = (si >> 3, si & 7);
@@ -5033,13 +5132,13 @@ impl ClusterSystemF32 {
                 )
                 .min_image(box_len);
                 let ev = eval_bond(dr, b.r0, b.kb);
+                touched.one(ci);
+                touched.one(cj);
                 out_fx[ci].0[li] += ev.force.x as f32; out_fy[ci].0[li] += ev.force.y as f32; out_fz[ci].0[li] += ev.force.z as f32;
                 out_fx[cj].0[lj] -= ev.force.x as f32; out_fy[cj].0[lj] -= ev.force.y as f32; out_fz[cj].0[lj] -= ev.force.z as f32;
             }
-            let na = topo.angles.len();
-            let a_s = na * tid / nt;
-            let a_e = na * (tid + 1) / nt;
-            for a in &topo.angles[a_s..a_e] {
+            for &a in &items[1] {
+                let a = &topo.angles[a as usize];
                 let si = self.atom_slot[a.i];
                 let sj = self.atom_slot[a.j];
                 let sk = self.atom_slot[a.k];
@@ -5059,22 +5158,23 @@ impl ClusterSystemF32 {
                 )
                 .min_image(box_len);
                 let (fi, fj, fk, _) = eval_angle(u, v, a.theta0, a.ktheta);
+                for c in [ci, cj, ck] {
+                    touched.one(c);
+                }
                 out_fx[ci].0[li] += fi.x as f32; out_fy[ci].0[li] += fi.y as f32; out_fz[ci].0[li] += fi.z as f32;
                 out_fx[cj].0[lj] += fj.x as f32; out_fy[cj].0[lj] += fj.y as f32; out_fz[cj].0[lj] += fj.z as f32;
                 out_fx[ck].0[lk] += fk.x as f32; out_fy[ck].0[lk] += fk.y as f32; out_fz[ck].0[lk] += fk.z as f32;
             }
             if self.has_coulomb && !topo.exclusions.is_empty() {
-                let nex = topo.exclusions.len();
-                let ex_s = nex * tid / nt;
-                let ex_e = nex * (tid + 1) / nt;
-                let mut k = ex_s;
+                let ex_e = items[2].len();
+                let mut k = 0;
                 while k < ex_e {
                     let batch = if k + 8 <= ex_e { 8 } else { ex_e - k };
                     let mut dxa = [0.0f32; 8]; let mut dya = [0.0f32; 8]; let mut dza = [0.0f32; 8];
                     let mut qija = [0.0f32; 8];
                     let mut s_i = [0usize; 8]; let mut s_j = [0usize; 8];
                     for b in 0..batch {
-                        let (i, j) = topo.exclusions[k + b];
+                        let (i, j) = topo.exclusions[items[2][k + b] as usize];
                         let si = self.atom_slot[i]; let sj = self.atom_slot[j];
                         s_i[b] = si; s_j[b] = sj;
                         let (ci, li) = (si >> 3, si & 7); let (cj, lj) = (sj >> 3, sj & 7);
@@ -5094,6 +5194,8 @@ impl ClusterSystemF32 {
                     for b in 0..batch {
                         let (ci, li) = (s_i[b] >> 3, s_i[b] & 7);
                         let (cj, lj) = (s_j[b] >> 3, s_j[b] & 7);
+                        touched.one(ci);
+                        touched.one(cj);
                         out_fx[ci].0[li] += fxa[b]; out_fy[ci].0[li] += fya[b]; out_fz[ci].0[li] += fza[b];
                         out_fx[cj].0[lj] -= fxa[b]; out_fy[cj].0[lj] -= fya[b]; out_fz[cj].0[lj] -= fza[b];
                     }
@@ -5904,8 +6006,10 @@ impl ClusterSystemF32 {
         let sort_blocks: Vec<RwLock<ClustersF32>> = (0..nt).map(|_| RwLock::new(ClustersF32::default())).collect();
         // The largest displacements of each thread (see `two_largest`).
         let moves: Vec<RwLock<[f32; 4]>> = (0..nt).map(|_| RwLock::new([0.0; 4])).collect();
+        let bonded_of = BondedOf::new(self.topology.as_ref(), n_atoms);
         for _ in 0..nt {
             workers.push(RwLock::new(WorkerBufF32 {
+                touched: Touched::default(),
                 fx: vec![F32x8([0.0; 8]); init_nc],
                 fy: vec![F32x8([0.0; 8]); init_nc],
                 fz: vec![F32x8([0.0; 8]); init_nc],
@@ -5958,6 +6062,7 @@ impl ClusterSystemF32 {
                 let mut part = parts[tid].write().unwrap();
                 part.load(&sim, tid, nt);
                 part.find_molecules(&sim, &mol_of);
+                part.find_bonded(&sim, &bonded_of);
             }
 
             for sub in 1..=n_sub {
@@ -6116,6 +6221,7 @@ impl ClusterSystemF32 {
                             let mut part = parts[tid].write().unwrap();
                             part.load(&sim, tid, nt);
                             part.find_molecules(&sim, &mol_of);
+                            part.find_bonded(&sim, &bonded_of);
                         }
                         let ncx = reb_ncx.load(Ordering::Relaxed);
                         let ncy = reb_ncy.load(Ordering::Relaxed);
@@ -6161,18 +6267,12 @@ impl ClusterSystemF32 {
                     {
                         let mut w_guard = workers[tid].write().unwrap();
                         let w: &mut WorkerBufF32 = &mut *w_guard;
-                        if w.fx.len() != nc {
-                            w.fx.resize(nc, F32x8([0.0; 8]));
-                            w.fy.resize(nc, F32x8([0.0; 8]));
-                            w.fz.resize(nc, F32x8([0.0; 8]));
-                        }
-                        w.fx.fill(F32x8([0.0; 8]));
-                        w.fy.fill(F32x8([0.0; 8]));
-                        w.fz.fill(F32x8([0.0; 8]));
+                        w.touched.clear(nc, F32x8([0.0; 8]), [&mut w.fx, &mut w.fy, &mut w.fz]);
 
                         // Phase 1a: Evaluate pairs in each cluster.
                         let mut chunk_k = 0usize;
                         while let Some((s, e)) = next_self.next(det, &mut chunk_k, tid, nc, 16) {
+                            w.touched.range(s, e);
                             if has_coul && water_lj {
                                 sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             } else if has_coul {
@@ -6191,6 +6291,7 @@ impl ClusterSystemF32 {
                             let n_slabs = sim.inner_slabs.len();
                             let mut chunk_k = 0usize;
                             while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
+                                w.touched.lists(&sim.inner_slabs[s..e], &sim.inner_j, 2);
                                 if has_coul && water_lj {
                                     sim.kernel_inter_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else if has_coul {
@@ -6226,6 +6327,8 @@ impl ClusterSystemF32 {
                                     }
                                 }
                             }
+                            // The other clusters of the outer list are not nearer than the cutoff.
+                            w.touched.lists(&w.inner_slabs, &w.inner_j, 2);
                         }
 
                         // Phase 1c: Tiles with exclusion pairs.
@@ -6233,12 +6336,16 @@ impl ClusterSystemF32 {
                         if n_et > 0 {
                             let mut chunk_k = 0usize;
                             while let Some((s, e)) = next_excl.next(det, &mut chunk_k, tid, n_et, 32) {
+                                for &(ci, _, jc, _) in &sim.excl_tiles[s..e] {
+                                    w.touched.one(ci as usize / 2);
+                                    w.touched.one(jc as usize);
+                                }
                                 sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             }
                         }
 
                         // Phase 1d: Bonded forces and PME exclusions.
-                        sim.eval_bonded_exclusions_slice_into(tid, nt, &mut w.fx, &mut w.fy, &mut w.fz);
+                        sim.eval_bonded_exclusions_into(&parts[tid].read().unwrap().bonded, &mut w.touched, &mut w.fx, &mut w.fy, &mut w.fz);
                     }
 
                     // Phase 1e: Parallel PME charge spread into active X-slabs.
@@ -6371,6 +6478,7 @@ impl ClusterSystemF32 {
                             let w: &mut WorkerBufF32 = &mut *w_guard;
                             let mut chunk_k = 0usize;
                             while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
+                                w.touched.range(s, e);
                                 for jc in s..e {
                                     pme.gather_cluster_from_slabs(
                                         &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc],
@@ -6389,19 +6497,19 @@ impl ClusterSystemF32 {
                     let w_reads: Vec<_> = workers.iter().map(|wk| wk.read().unwrap()).collect();
                     let mut part_guard = parts[tid].write().unwrap();
                     let part: &mut PartF32 = &mut *part_guard;
-                    for i in 0..part.hi - part.lo {
-                        let jc = part.lo + i;
-                        let mut fx = V8::from_array(w_reads[0].fx[jc].0);
-                        let mut fy = V8::from_array(w_reads[0].fy[jc].0);
-                        let mut fz = V8::from_array(w_reads[0].fz[jc].0);
-                        for t in 1..nt {
-                            fx = fx.add(V8::from_array(w_reads[t].fx[jc].0));
-                            fy = fy.add(V8::from_array(w_reads[t].fy[jc].0));
-                            fz = fz.add(V8::from_array(w_reads[t].fz[jc].0));
+                    let (lo, hi) = (part.lo, part.hi);
+                    for f in [&mut part.fx, &mut part.fy, &mut part.fz] {
+                        f.fill(F32x8([0.0; 8]));
+                    }
+                    for b in lo / TOUCH..hi.div_ceil(TOUCH) {
+                        let clusters = (b * TOUCH).max(lo)..((b + 1) * TOUCH).min(hi);
+                        for w in w_reads.iter().filter(|w| w.touched.blocks[b]) {
+                            for (to, from) in [(&mut part.fx, &w.fx), (&mut part.fy, &w.fy), (&mut part.fz, &w.fz)] {
+                                for (a, f) in to[clusters.start - lo..clusters.end - lo].iter_mut().zip(&from[clusters.clone()]) {
+                                    *a = F32x8(V8::from_array(a.0).add(V8::from_array(f.0)).to_array());
+                                }
+                            }
                         }
-                        part.fx[i] = F32x8(fx.to_array());
-                        part.fy[i] = F32x8(fy.to_array());
-                        part.fz[i] = F32x8(fz.to_array());
                     }
                 }
 

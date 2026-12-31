@@ -96,6 +96,21 @@ Shortest time of three runs in µs for each step, before → after:
 
 With 24 threads and 24 000 water atoms, the sort uses 24 µs for each step, and before it used 88 µs. For the small systems with 24 threads, the runs do not show a gain: 3000 water atoms are 2 % slower and 4000 LJ atoms are 6 % slower.
 
+### The sum of the forces
+
+Each thread of `cluster-f32` has a force array for all atoms, but it has forces only for the atoms near its part of the box. Now each thread records the blocks of 64 slots that it uses. It clears only these blocks, and the sum of the forces reads only these blocks. The bonds, the angles and the PME exclusions are now also divided by the part of the box.
+
+| System | 8 threads | 24 threads |
+|---|---:|---:|
+| SPC/E water, 24 000 atoms | 1481 → 1502 | 1140 → 1143 |
+| SPC/E water, 3000 atoms | 230 → 232 | 254 → 237 |
+| LJ, 32 000 atoms | 331 → 327 | 312 → 271 |
+| LJ, 4000 atoms | 57.1 → 57.1 | 80.2 → 70.1 |
+
+LJ has the same bits as before. Water has a different sequence of the sum, thus its last bits are different.
+
+**Tests without a gain.** Three changes of the pair kernel for water did not decrease the time by more than the noise (3 %): one division for each row in place of two, a simpler test of the cutoff, and a loop with one row at a time. Smaller or larger pair-list buffers give 3 % or less.
+
 ### The same for `cluster-f64`
 
 `cluster-f64` now also divides the box between the threads. All 20 comparisons with `--deterministic yes` give the same bits, for LJ, LJ/spline, rigid and flexible water, and salt water, with 1 to 3 threads.
@@ -166,6 +181,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_sort.txt`](results/285_sort.txt): the same measurements for the sort with all threads.
 - [`results/285_f64.txt`](results/285_f64.txt): the same measurements for `cluster-f64`.
 - [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
+- [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
 - Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
 - The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).
