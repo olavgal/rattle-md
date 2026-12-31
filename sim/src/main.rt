@@ -216,8 +216,8 @@ fn usage() {
     eprintln!("  --pme-grid K      Override PME grid size K or Kx,Ky,Kz (rounded to smooth even; water default:");
     eprintln!("                    the grid spacing is 0.12 nm or less, as GROMACS fourierspacing)");
     eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
-    eprintln!("  --threads N       Worker threads for cluster engines (default: 0 = all available CPUs, as GROMACS)");
-    eprintln!("  --pin auto|on|off Keep each thread on one CPU (default: auto, only if the threads use all CPUs)");
+    eprintln!("  --threads N       Worker threads for cluster engines (default: 0 = all CPUs that no other program uses)");
+    eprintln!("  --pin auto|on|off Keep each thread on one CPU (default: auto, only if the threads use all CPUs and there is no other program)");
     eprintln!("  --integrator NAME NVE integrator: vv | two-stage (default: vv; two-stage only with cluster-f32)");
     eprintln!("                    two-stage: two force calculations in each step of length --dt");
     eprintln!("  --lambda L        Parameter of two-stage, 0 < L < 0.5 (default: 0.1931833275, minimum error;");
@@ -432,10 +432,17 @@ fn parse_args() -> Result<Config, String> {
             return Err(format!("--lambda must be between 0 and 0.5: {}", cfg.lambda));
         }
     }
+    // If a different simulation uses the CPU of one thread, all other threads must wait for it at each barrier. A step is then 100
+    // times slower. Thus the default number of threads does not include the CPUs that are in use.
+    let busy = cpus_in_use();
     if cfg.threads == 0 {
-        cfg.threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // With `taskset` or a queue system, `md_sim` gets some of the CPUs. Other simulations then use different CPUs.
+        let busy = if all == cpus_online() { busy } else { 0 };
+        cfg.threads = all.saturating_sub(busy).max(1);
+        if busy > 0 {
+            eprintln!("note: other programs use {busy} CPUs, thus md_sim uses {} threads (--threads N changes this)", cfg.threads);
+        }
     }
     // The cluster barrier spins. More threads than CPUs makes each step much slower.
     if let Ok(n) = std::thread::available_parallelism()
@@ -447,10 +454,10 @@ fn parse_args() -> Result<Config, String> {
             n.get()
         );
     }
-    // If two threads are on one CPU, all other threads must wait for them. If some CPUs have no thread, a different simulation
-    // possibly uses the same CPUs. Then the system selects the CPUs.
+    // With a thread for each CPU, the system possibly puts two threads on one CPU. `pin_threads` prevents this. But if there are other
+    // simulations, or CPUs without a thread, the system must select the CPUs.
     let all = std::thread::available_parallelism().is_ok_and(|n| n.get() == cfg.threads);
-    md::shared::pin_threads(cfg.pin.unwrap_or(all && cfg.threads > 1));
+    md::shared::pin_threads(cfg.pin.unwrap_or(all && busy == 0 && cfg.threads > 1));
     if cfg.print_every == 0 {
         cfg.print_every = 1;
     }
@@ -556,6 +563,44 @@ fn write_xyz_frame(file: &mut File, system: &System, step: usize, m: StepMetrics
     Ok(())
 }
 
+/// The number of all CPUs, from a value such as `0-15` or `0-3,8-11`.
+fn cpus_online() -> usize {
+    let text = fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    let count = |part: &str| -> Option<usize> {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        Some(last.trim().parse::<usize>().ok()?.checked_sub(first.trim().parse().ok()?)?.saturating_add(1))
+    };
+    text.split(',').filter_map(count).sum()
+}
+
+/// The number of threads that operate at the start of `md_sim`, from `/proc/loadavg`. It is the smallest value in 10 ms.
+fn cpus_in_use() -> usize {
+    let now = || -> Option<usize> {
+        let text = fs::read_to_string("/proc/loadavg").ok()?;
+        let (running, _) = text.split_whitespace().nth(3)?.split_once('/')?;
+        // The value includes this thread.
+        Some(running.parse::<usize>().ok()?.saturating_sub(1))
+    };
+    let mut least = usize::MAX;
+    for _ in 0..5 {
+        least = least.min(now().unwrap_or(0));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    least
+}
+
+/// Stops the simulation if the energy is not a number, or if the temperature is more than `1e7`. No usual simulation has this
+/// temperature, in LJ units or in K.
+fn stop_if_unstable(step: usize, m: StepMetrics) {
+    if !m.total_energy.is_finite() || m.temperature > 1.0e7 {
+        eprintln!(
+            "step {step}: the simulation is not stable (energy {}). Use a smaller --dt, or a start state without atoms that touch",
+            m.total_energy
+        );
+        std::process::exit(1);
+    }
+}
+
 /// `t_full` is the temperature from the velocities at the full step. The values of `m` come from the two adjacent half steps, as in GROMACS `md`.
 fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t_full: f64, extra: &[f64]) {
     print!(
@@ -571,6 +616,7 @@ fn print_row(phase: &str, step: usize, time: f64, m: StepMetrics, p_norm: f64, t
         print!(" {x:>13.6}");
     }
     println!();
+    stop_if_unstable(step, m);
 }
 
 /// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.

@@ -127,7 +127,9 @@ Small systems were slower with 24 threads than with 8. SETTLE for 3000 atoms had
 
 The results have the same bits as before with `--deterministic yes`. The test also showed that one barrier for each step was necessary only for water with four sites.
 
-Then some runs were still 1.5 to 2 times slower than others, because the system sometimes put two threads on one CPU. Now each thread stays on one CPU if the threads use all CPUs of the program. `--pin on` and `--pin off` change this. GROMACS has the same rule.
+Then some runs were still 1.5 to 2 times slower than others, because the system sometimes put two threads on one CPU. Now each thread stays on one CPU if there is a thread for each CPU and no other program operates at the start. `--pin on` and `--pin off` change this.
+
+**On a computer with other programs, a thread must not stay on one CPU.** With six other busy threads on 16 logical CPUs, 8 threads that stayed on their CPUs needed 2700 to 3500 µs for a step of 864 LJ atoms. Without this, they needed 12 to 49 µs. With 16 threads, a step needed approximately 12 000 µs in the two conditions. The default number of threads thus now leaves out the CPUs that other programs use.
 
 Median in µs for each step:
 

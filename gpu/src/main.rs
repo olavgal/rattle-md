@@ -346,6 +346,18 @@ fn parse_args() -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// Stops the simulation if the energy is not a number, or if the temperature is more than `1e7`. No usual simulation has this
+/// temperature, in LJ units or in K.
+fn stop_if_unstable(step: usize, m: StepMetrics) {
+    if !m.total_energy.is_finite() || m.temperature > 1.0e7 {
+        eprintln!(
+            "step {step}: the simulation is not stable (energy {}). Use a smaller --dt, or a start state without atoms that touch",
+            m.total_energy
+        );
+        std::process::exit(1);
+    }
+}
+
 /// `t_full` is the temperature from the velocities at the full step. The values of `m` come from the two adjacent half steps, as in GROMACS `md`.
 fn print_row(
     phase: &str,
@@ -369,6 +381,7 @@ fn print_row(
         print!(" {x:>13.6}");
     }
     println!();
+    stop_if_unstable(step, m);
 }
 
 /// `pair_params` gives the parameters for `--potential` and, for Lennard-Jones atoms, for `--cutoff`.
