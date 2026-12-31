@@ -12,8 +12,8 @@ import sys
 MARKS = [
     ('                // Thread 0 changes this value only at the end of the step.', "wait_end"),
     ('                if has_settle {\n                    barrier.wait();\n                    {\n                        // SETTLE reads', "kick_drift"),
-    ('                {\n                    let sim = sim_lock.read().unwrap();\n                    largest_move', "settle_pos"),
-    ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write().unwrap();\n                    let sim: &mut Self = &mut *sim_guard;\n                    let mut action', "moves"),
+    ('                {\n                    let sim = sim_lock.read();\n                    largest_move', "settle_pos"),
+    ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write();\n                    let sim: &mut Self = &mut *sim_guard;\n                    let mut action', "moves"),
     ('                    for q in [&next_self', "publish"),
     ('                        let b: Vec<_> = sort_blocks.iter()', "sort"),
     ('                        // The clusters are new, thus each', "sort_join"),

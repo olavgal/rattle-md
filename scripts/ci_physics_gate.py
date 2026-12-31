@@ -35,6 +35,9 @@ def limits(case: str, engine: str, rule: str) -> tuple[float, float]:
     water, exact = case != "lj-spline", engine in F64
     if rule == "step":
         return 3.4, 4.5
+    if rule in ("rotation", "ions"):
+        # The standard error is approximately 0.01.
+        return (-0.05, 0.05) if rule == "rotation" else (-0.08, 0.08)
     if rule == "reverse":
         return 0.0, 1.0e-8
     if rule == "alpha":
@@ -73,7 +76,12 @@ def main() -> None:
     # A test without a result is also an error.
     for case, rules in RULES.items():
         for engine in ENGINES if gpu else ENGINES[:-1]:
-            for rule in rules | ({"reverse"} if engine in F64 else set()):
+            more = {"reverse"} if engine in F64 else set()
+            if case == "spce" and engine == "cluster-f64":
+                more |= {"rotation"}
+            if case == "tip4p2005-nacl" and engine in ("cluster-f32", "md_gpu"):
+                more |= {"rotation", "ions"}
+            for rule in rules | more:
                 skipped = engine == "nlist" and rule == "step" and case != "lj-spline"
                 if not skipped and (case, engine, rule) not in found:
                     failed = True

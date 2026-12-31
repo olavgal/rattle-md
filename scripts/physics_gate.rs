@@ -11,10 +11,12 @@
 //! - `sum`: the sum of all forces is zero.
 //! - `reverse`: with opposite velocities, the atoms go back to the start.
 //! - `step`: with half the time step, the changes of the total energy are four times smaller.
+//! - `rotation` and `ions`: with a thermostat, the rotation of the water molecules and the ions have the temperature of the movement of
+//!   the molecules. The value is the relative difference.
 
 use md::topology::WaterModel;
 use md::units::{Energy, Length, Mass, Time};
-use md::{ClusterSystemF32, ClusterSystemF64, PmeParams, SimParams, System, Vec3};
+use md::{ClusterSystemF32, ClusterSystemF64, Csvr, PmeParams, SimParams, System, Vec3};
 
 /// The atoms and all data to make a `System` again.
 #[derive(Clone)]
@@ -183,6 +185,71 @@ impl Case {
                     .collect()
             }
         }
+    }
+}
+
+impl Case {
+    /// The temperatures of the movement of the molecules, of their rotation, and of the ions, relative to the first one, minus 1.
+    ///
+    /// The velocities come from the displacements in one step. These are the velocities at half steps, for which each type of
+    /// movement has the same temperature up to the fourth order of the time step.
+    fn temperatures(&self, engine: Engine, samples: usize, every: usize) -> (f64, f64) {
+        let s = self.system();
+        let (a, b) = self.skins();
+        let dt = self.params.dt;
+        let kick = 0.5 * dt;
+        let bath = Csvr::for_system(&s, 300.0, 0.2, 10, 100, 3).with_half_steps(kick);
+        let mut state: Box<dyn FnMut(usize) -> Vec<Vec3>> = match engine {
+            #[cfg(gpu)]
+            Engine::Gpu => {
+                let mut c = self.gpu(&s);
+                c.set_thermostat(bath).expect("the GPU engine has no thermostat");
+                c.set_comm_every(100);
+                Box::new(move |n| {
+                    if n > 0 {
+                        c.advance(n, false).expect("the GPU engine stopped");
+                    }
+                    c.positions()
+                })
+            }
+            Engine::F64 => {
+                let mut c = ClusterSystemF64::from_system(&s, a, b);
+                c.set_thermostat(bath);
+                c.set_comm_every(100);
+                Box::new(move |n| {
+                    c.advance(n, 1);
+                    c.positions_by_original_id()
+                })
+            }
+            _ => {
+                let mut c = ClusterSystemF32::from_system(&s, a, b);
+                c.set_thermostat(bath);
+                c.set_comm_every(100);
+                Box::new(move |n| {
+                    c.advance(n, 1);
+                    c.positions_by_original_id()
+                })
+            }
+        };
+        let (_, m, pairs, _) = self.water.expect("only for water");
+        let (sites, l) = (self.sites(), self.params.box_len);
+        let (mut center, mut rotation, mut ions) = (0.0, 0.0, 0.0);
+        let _ = state(2000);
+        for _ in 0..samples {
+            let old = state(every);
+            let new = state(1);
+            let v: Vec<Vec3> = new.iter().zip(&old).map(|(p, q)| (*p - *q).min_image(l) * (1.0 / dt)).collect();
+            for k in 0..m {
+                let atoms = sites * k..sites * k + 3;
+                let mass: f64 = atoms.clone().map(|i| s.mass_of(i)).sum();
+                let c = atoms.clone().fold(Vec3::new(0.0, 0.0, 0.0), |sum, i| sum + v[i] * (s.mass_of(i) / mass));
+                center += mass * c.norm_sq();
+                rotation += atoms.map(|i| s.mass_of(i) * (v[i] - c).norm_sq()).sum::<f64>();
+            }
+            ions += (sites * m..v.len()).map(|i| s.mass_of(i) * v[i].norm_sq()).sum::<f64>();
+        }
+        let first = center / m as f64;
+        (rotation / m as f64 / first - 1.0, if pairs > 0 { ions / (2 * pairs) as f64 / first - 1.0 } else { 0.0 })
     }
 }
 
@@ -358,6 +425,16 @@ fn examine(case: Case, engines: &[(&str, Engine)]) {
             "reverse",
             pos.iter().zip(&case.pos).map(|(a, b)| far(a, b)).fold(0.0, f64::max) / moved,
         );
+    }
+
+    if case.water.is_some_and(|w| w.0.spec().rigid) {
+        for &(name, engine) in engines.iter().filter(|e| if case.name == "spce" { e.1 == Engine::F64 } else { e.1 != Engine::Nlist && e.1 != Engine::Mixed && e.1 != Engine::F64 }) {
+            let (rotation, ions) = case.temperatures(engine, 250, 24);
+            show(name, "rotation", rotation);
+            if case.water.is_some_and(|w| w.2 > 0) {
+                show(name, "ions", ions);
+            }
+        }
     }
 
     // The standard deviation of the total energy, with the step and with half the step, for the same time. For water, `cluster-f64`
