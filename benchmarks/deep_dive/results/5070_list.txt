@@ -1,0 +1,12 @@
+# New pair list for LJ on the GeForce RTX 5070: us for each list (16384, 32000 and 108000 atoms)
+usual shader                      42 65 206
+one more scan of the candidates   58 86 248
+one more scan with the write      62 101 375
+hits in shared memory, one scan   45 71 211
+the same, write in sequence       46 73 217
+only cells in the list distance   41 65 205
+# The full step (us): LJ with 4000, 16384, 32000, 62500 and 108000 atoms, SPC/E with 52728 atoms
+32-bit list                       21.9 37.4 55.2 95.7 155.9 293.5
+16-bit list, relative to the atom 22.0 39.4 58.1 95.3 146.8 298.6
+# Parts of the step with 108000 LJ atoms (us)
+pair forces 57.0  new list 68.8  position sync 12.2  cell list and sort 7.4

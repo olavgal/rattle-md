@@ -224,6 +224,21 @@ A polynomial of degree 10 is 1 % faster, but its error is 6 times that of the ra
 
 These tests also found an error. The functions for the Ewald force are correct only for $\alpha r_c \le 4$. For larger values, the GPU engine gave incorrect forces without a message. It now stops with an error. The usual value is 3.1, and the CPU engines were correct.
 
+### The new pair list of large LJ systems
+
+For 108 000 LJ atoms, the new lists have 45 % of the time of a step, and the pair forces have 37 %. The shader examines all candidates two times: first to count the neighbors, then to write them. We tested if one scan is faster. It is not:
+
+| Change | 32 000 atoms (µs for each list) | 108 000 atoms |
+|---|---:|---:|
+| Usual shader | 65 | 206 |
+| Keep the neighbors in shared memory, one scan | 71 | 211 |
+| The same, and adjacent atoms write adjacent values | 73 | 217 |
+| Do not examine cells that are too far away | 65 | 205 |
+
+To find the cause, we did each part one more time. For 108 000 atoms, one more scan needs 42 µs, but one more scan with the write needs 169 µs. The write is thus the largest part. This list has approximately 41 MB, which is more than the caches of the GPU can hold, and the pair forces read it in each step.
+
+A list with 16-bit numbers relative to the atom has half the size. A step with 108 000 atoms is then 6 % faster, but with 32 000 atoms it is 5 % slower, and with 52 728 water atoms 2 % slower. We did not keep these changes. A list of clusters, as in GROMACS, is much smaller, and it is the next test.
+
 ## 4. Analysis during the simulation
 
 Simulations of droplets, bubbles and slabs have a sample every 100 steps, with the profiles, the center at three times and the surface waves. The CPU now does this analysis in `f64` while the GPU continues, and its algorithms are faster. The results are the same. The table gives the time for each step (µs) for one simulation on the full machine, and for 8 simulations at the same time.
@@ -248,6 +263,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_f64.txt`](results/285_f64.txt): the same measurements for `cluster-f64`.
 - [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
 - [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
+- [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
 - Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
