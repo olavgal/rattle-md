@@ -1,4 +1,4 @@
-//! The `md` crate is a 3D molecular dynamics library in Rattle with AnTT proofs.
+//! The `md` crate is a molecular dynamics library in Rattle with AnTT proofs.
 //!
 //! Physics modules use `#![dialect(Rust)]` to prevent `NaN` proof checks on IEEE float
 //! operators. All modules keep Rattle and AnTT validation:

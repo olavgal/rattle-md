@@ -1,4 +1,4 @@
-//! The `md_sim` binary is the CLI runner for the Rattle 3D molecular dynamics simulator.
+//! The `md_sim` binary is the CLI runner for the Rattle molecular dynamics simulator.
 //!
 //! The runner operates optional Berendsen NVT equilibration and NVE integration (velocity Verlet,
 //! or the two-stage integrator for `cluster-f32`). The runner writes system metrics, reads and
@@ -886,7 +886,7 @@ fn main() {
         };
         let mode = if topo.has_settle() { "SETTLE" } else { "flex" };
         println!(
-            "# Rattle 3D Water MD ({}, {}) | N={} ({} H2O) L={} nm rc={:.6} nm dt={:.6} ps | {} | {}",
+            "# Rattle Water MD ({}, {}) | N={} ({} H2O) L={} nm rc={:.6} nm dt={:.6} ps | {} | {}",
             topo.model_name,
             mode,
             system.len(),
@@ -903,7 +903,7 @@ fn main() {
         );
     } else {
         println!(
-            "# Rattle 3D Lennard-Jones MD | N={} L={} rc={:.6} dt*={:.6} | {}",
+            "# Rattle Lennard-Jones MD | N={} L={} rc={:.6} dt*={:.6} | {}",
             system.len(),
             box_label(p.box_len),
             p.cutoff,

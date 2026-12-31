@@ -1,4 +1,4 @@
-//! The `params` module validates simulation parameters for a 3D Lennard-Jones fluid with periodic boundaries.
+//! The `params` module validates simulation parameters for a Lennard-Jones fluid with periodic boundaries.
 
 #![dialect(Rust)]
 

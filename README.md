@@ -1,8 +1,8 @@
-# Rattle Simulator for 3D Molecular Dynamics
+# Rattle Simulator for Molecular Dynamics
 
 > **LLM information**: `LLM` systems wrote the code, scripts, and `Markdown` files in this project with direction from persons. Tests, `AnTT` proofs (where noted), and tests that compare with `LAMMPS` and `GROMACS` examine the output.
 
-The simulator for 3D molecular dynamics uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle Is Not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
+The molecular dynamics simulator uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle Is Not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
 
 ## Rattle Is Not Rust
 

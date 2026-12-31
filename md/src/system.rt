@@ -41,7 +41,7 @@ pub struct StepMetrics {
     pub virial: f64,
 }
 
-/// `System` holds the full state of a 3D molecular dynamics system with `N` particles.
+/// `System` holds the full state of a molecular dynamics system with `N` particles.
 ///
 /// The `ghost` fields state that all atom arrays have one length. Each proved operation keeps
 /// this length invariant.
