@@ -1838,6 +1838,24 @@ Time per step in µs, best of 3, Core Ultra 9 285 and RTX 5070. "Fixed" is a pai
 
 On the CPU, rattle `f32` is 1.14× and 1.16× faster than GROMACS with its default buffer and one rank on 4 and 8 threads. We did not measure [more ranks](#gromacs-with-more-than-one-rank). On 1 thread, GROMACS is 1.07× faster. In `f64`, the two programs have the same speed on 1 thread, and rattle is 1.03× and 1.06× faster on 4 and 8 threads. On the GPU, rattle is 1.65× and 1.56× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
 
+#### OpenMM CUDA on TIP4P/2005 and salt water (RTX 5070)
+
+Time per step in µs (best of 3) and peak GPU memory on the RTX 5070 (`Core Ultra 9 285`, one host thread), with the same start states, cutoff (`0.9 nm`), Ewald parameter, and PME grids (`32³`, `64³`, `36³`, and `72³`). Tool: [`tools/openmm_water4_nacl.py`](tools/openmm_water4_nacl.py). Data: [`gpu/285_openmm_water4.jsonl`](gpu/285_openmm_water4.jsonl).
+
+<div align="center">
+
+| System | rattle `md_gpu` (µs) | OpenMM single (µs) | OpenMM mixed (µs) | OpenMM single / rattle | GPU memory: rattle / OpenMM single (MiB) |
+|---|---:|---:|---:|---:|---|
+| TIP4P/2005, 1000 molecules (4000 sites) | **33.0** | 107.0 | 121.7 | 3.24 | 22 / 186 |
+| TIP4P/2005, 8000 molecules (32 000 sites) | **144.0** | 217.2 | 242.7 | 1.51 | 42 / 192 |
+| 2 M NaCl, 5054 sites (Madrid-2019 + TIP4P/2005) | **48.9** | 130.4 | 145.9 | 2.66 | 24 / 310 |
+| 2 M NaCl, 40 432 sites (Madrid-2019 + TIP4P/2005) | **257.1** | 317.1 | 350.6 | 1.23 | 52 / 206 |
+
+</div>
+
+- OpenMM uses `ThreeParticleAverageSite` for the virtual site `M`, `CustomNonbondedForce` for the Madrid-2019 pair table, and `VerletIntegrator` at 2 fs.
+- On the RTX 5070, rattle `md_gpu` is 1.23 to 3.24 times faster than OpenMM single and 1.36 to 3.68 times faster than OpenMM mixed, with 4 to 13 times less GPU memory.
+
 Drift: NVE at 2 fs, mean temperature 295 to 300 K, slope in 1e-7 kJ/mol/ps per atom with mass. The error is the larger of the scatter of the runs and the random walk of the energy.
 
 <div align="center">
