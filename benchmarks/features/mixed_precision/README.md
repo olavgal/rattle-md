@@ -2,20 +2,20 @@
 
 `--precision mixed` keeps the positions in `f64` and the forces in `f32`.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `d0f13ab`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
 
 ## LJ, 4000 atoms
 
 | Engine | Without (µs) | With (µs) | Change |
 |---|---:|---:|---:|
-| `cluster-f32`, 1 thread | 239.4 | 244.1 | +2.0 % |
-| `cluster-f32`, 4 threads | 94.3 | 94.2 | −0.1 % |
+| `cluster-f32`, 1 thread | 239.3 | 246.5 | +3.0 % |
+| `cluster-f32`, 4 threads | 93.8 | 95.8 | +2.2 % |
 
 ## SPC/E, 3000 atoms
 
 | Engine | Without (µs) | With (µs) | Change |
 |---|---:|---:|---:|
-| `cluster-f32`, 1 thread | 1199 | 1217 | +1.5 % |
-| `cluster-f32`, 4 threads | 399.6 | 414.0 | +3.6 % |
+| `cluster-f32`, 1 thread | 1186 | 1204 | +1.5 % |
+| `cluster-f32`, 4 threads | 401.0 | 408.5 | +1.9 % |
 
 Cases: [`feature.json`](feature.json). Results: [`results/285.json`](results/285.json).

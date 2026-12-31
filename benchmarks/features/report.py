@@ -76,7 +76,7 @@ Each folder has one feature, its cases, its results and a table. The table below
 """ + "\n".join(index) + """
 
 - **Method**: the runs with and without the feature alternate, and each time is the best of 5 runs. All other options have their default values.
-- **Analysis**: the features with samples use one sample every 100 steps. `md_gpu` calculates the samples on the CPU, here with 4 threads. For other intervals, use the time of one sample in the README of the feature.
+- **Analysis**: the features with samples use one sample every 100 steps. `md_gpu` calculates the samples on the CPU, here with 4 threads, while the GPU continues with the subsequent steps. Thus the time for each step increases only by a part of the time of one sample.\n- **Stops**: `md_gpu` stops for each sample and each frame, to copy the state. This takes approximately 0.3 ms, or 3 µs for each step here.
 - **Reproduction**: `run.py CONFIG.json NAME` measures, and `report.py NAME` writes all README files here.
 """
     with open(os.path.join(HERE, "README.md"), "w", encoding="utf-8") as fh:

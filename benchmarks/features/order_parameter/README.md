@@ -2,26 +2,26 @@
 
 `--order-param` with a sample every 100 steps.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `d0f13ab`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
 
 ## Largest cluster, droplet
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 122.0 | 140.0 | +15 % | 1805 |
-| `cluster-f32`, 4 threads | 56.8 | 75.5 | +33 % | 1824 |
-| `cluster-f64`, 4 threads | 96.7 | 111.8 | +16 % | 1828 |
-| `md_gpu`, 1 CPU thread | 21.8 | 40.5 | +86 % | 1847 |
-| `md_gpu`, 4 CPU threads | 22.1 | 40.7 | +84 % | 1824 |
+| `cluster-f32`, 1 thread | 123.6 | 140.8 | +14 % | 1714 |
+| `cluster-f32`, 4 threads | 55.8 | 69.8 | +25 % | 1215 |
+| `cluster-f64`, 4 threads | 97.9 | 112.3 | +15 % | 1195 |
+| `md_gpu`, 1 CPU thread | 17.4 | 20.6 | +18 % | 1918 |
+| `md_gpu`, 4 CPU threads | 17.5 | 20.8 | +19 % | 1173 |
 
 ## Largest cavity, droplet
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 121.1 | 240.3 | +98 % | 11182 |
-| `cluster-f32`, 4 threads | 56.0 | 173.8 | +210 % | 11276 |
-| `cluster-f64`, 4 threads | 99.3 | 211.8 | +113 % | 11410 |
-| `md_gpu`, 1 CPU thread | 21.8 | 137.5 | +531 % | 11173 |
-| `md_gpu`, 4 CPU threads | 22.4 | 138.8 | +521 % | 11209 |
+| `cluster-f32`, 1 thread | 122.8 | 249.9 | +104 % | 11996 |
+| `cluster-f32`, 4 threads | 56.0 | 172.0 | +207 % | 11139 |
+| `cluster-f64`, 4 threads | 98.5 | 212.2 | +115 % | 11132 |
+| `md_gpu`, 1 CPU thread | 17.4 | 122.9 | +605 % | 11565 |
+| `md_gpu`, 4 CPU threads | 17.5 | 116.5 | +567 % | 11284 |
 
 Cases: [`feature.json`](feature.json). Results: [`results/285.json`](results/285.json).

@@ -2,36 +2,36 @@
 
 The three geometries, with a sample every 100 steps.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `d0f13ab`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
 
 ## Slab, 4000 atoms
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 154.6 | 202.2 | +31 % | 4613 |
-| `cluster-f32`, 4 threads | 63.9 | 80.7 | +26 % | 1590 |
-| `cluster-f64`, 4 threads | 103.5 | 118.3 | +14 % | 1731 |
-| `md_gpu`, 1 CPU thread | 22.2 | 70.4 | +216 % | 4712 |
-| `md_gpu`, 4 CPU threads | 22.4 | 40.7 | +82 % | 1786 |
+| `cluster-f32`, 1 thread | 155.5 | 199.6 | +28 % | 4233 |
+| `cluster-f32`, 4 threads | 63.4 | 80.3 | +27 % | 1514 |
+| `cluster-f64`, 4 threads | 104.0 | 120.1 | +16 % | 1738 |
+| `md_gpu`, 1 CPU thread | 17.9 | 21.6 | +20 % | 1944 |
+| `md_gpu`, 4 CPU threads | 17.9 | 20.9 | +17 % | 1066 |
 
 ## Droplet, 4000 atoms
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 121.4 | 194.6 | +60 % | 6978 |
-| `cluster-f32`, 4 threads | 56.2 | 94.6 | +68 % | 3710 |
-| `cluster-f64`, 4 threads | 96.9 | 134.8 | +39 % | 3716 |
-| `md_gpu`, 1 CPU thread | 21.9 | 94.5 | +332 % | 7069 |
-| `md_gpu`, 4 CPU threads | 22.5 | 61.0 | +172 % | 3826 |
+| `cluster-f32`, 1 thread | 122.0 | 193.7 | +59 % | 6720 |
+| `cluster-f32`, 4 threads | 55.9 | 84.0 | +50 % | 2732 |
+| `cluster-f64`, 4 threads | 97.8 | 127.9 | +31 % | 2867 |
+| `md_gpu`, 1 CPU thread | 17.5 | 50.9 | +191 % | 4701 |
+| `md_gpu`, 4 CPU threads | 17.5 | 23.6 | +35 % | 2346 |
 
 ## Cylinder, 4000 atoms
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 145.8 | 215.6 | +48 % | 6738 |
-| `cluster-f32`, 4 threads | 65.5 | 99.0 | +51 % | 3242 |
-| `cluster-f64`, 4 threads | 104.5 | 140.8 | +35 % | 3310 |
-| `md_gpu`, 1 CPU thread | 22.2 | 92.1 | +315 % | 6836 |
-| `md_gpu`, 4 CPU threads | 22.9 | 56.0 | +145 % | 3308 |
+| `cluster-f32`, 1 thread | 145.2 | 211.3 | +46 % | 6340 |
+| `cluster-f32`, 4 threads | 64.4 | 90.8 | +41 % | 2453 |
+| `cluster-f64`, 4 threads | 108.2 | 130.6 | +21 % | 2538 |
+| `md_gpu`, 1 CPU thread | 17.9 | 45.1 | +152 % | 4140 |
+| `md_gpu`, 4 CPU threads | 17.9 | 21.1 | +18 % | 2078 |
 
 Cases: [`feature.json`](feature.json). Results: [`results/285.json`](results/285.json).

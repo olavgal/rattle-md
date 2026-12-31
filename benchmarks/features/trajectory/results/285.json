@@ -1,33 +1,33 @@
 {
  "hardware": "Core Ultra 9 285, RTX 5070",
- "commit": "d0f13ab",
+ "commit": "464b6e5",
  "cases": [
   {
    "name": "LJ, 4000 atoms",
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 238.94,
-     "feature_us": 239.26,
-     "median_ratio": 0.9982
+     "base_us": 239.26,
+     "feature_us": 241.29,
+     "median_ratio": 1.0064
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 92.04,
-     "feature_us": 93.75,
-     "median_ratio": 1.0142
+     "base_us": 94.68,
+     "feature_us": 94.78,
+     "median_ratio": 1.0178
     },
     {
      "engine": "cluster-f64@4",
-     "base_us": 154.17,
-     "feature_us": 158.73,
-     "median_ratio": 1.0296
+     "base_us": 155.01,
+     "feature_us": 160.99,
+     "median_ratio": 1.0263
     },
     {
      "engine": "gpu",
-     "base_us": 29.45,
-     "feature_us": 30.2,
-     "median_ratio": 1.0257
+     "base_us": 24.56,
+     "feature_us": 27.47,
+     "median_ratio": 1.1199
     }
    ]
   },
@@ -36,27 +36,27 @@
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 238.49,
-     "feature_us": 240.03,
-     "median_ratio": 1.0
+     "base_us": 239.07,
+     "feature_us": 241.69,
+     "median_ratio": 1.0136
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 93.68,
-     "feature_us": 94.94,
-     "median_ratio": 1.0163
+     "base_us": 94.41,
+     "feature_us": 96.11,
+     "median_ratio": 1.0385
     },
     {
      "engine": "cluster-f64@4",
-     "base_us": 153.01,
-     "feature_us": 155.21,
-     "median_ratio": 1.0123
+     "base_us": 155.02,
+     "feature_us": 155.8,
+     "median_ratio": 1.0051
     },
     {
      "engine": "gpu",
-     "base_us": 29.38,
-     "feature_us": 30.29,
-     "median_ratio": 1.0308
+     "base_us": 24.56,
+     "feature_us": 27.71,
+     "median_ratio": 1.1291
     }
    ]
   }

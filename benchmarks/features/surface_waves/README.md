@@ -2,36 +2,36 @@
 
 The spectrum of the waves, with a sample every 100 steps. The time without the feature includes the profiles.
 
-Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `d0f13ab`).
+Time for each step on Core Ultra 9 285, RTX 5070, best of 5 runs (commit `464b6e5`).
 
 ## Slab, columns
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 201.8 | 203.8 | +0.9 % | 4760 |
-| `cluster-f32`, 4 threads | 79.9 | 81.9 | +2.5 % | 1773 |
-| `cluster-f64`, 4 threads | 118.3 | 121.7 | +2.9 % | 2020 |
-| `md_gpu`, 1 CPU thread | 70.6 | 71.9 | +1.8 % | 4876 |
-| `md_gpu`, 4 CPU threads | 41.1 | 42.5 | +3.4 % | 1973 |
+| `cluster-f32`, 1 thread | 198.5 | 201.0 | +1.2 % | 4355 |
+| `cluster-f32`, 4 threads | 79.6 | 81.6 | +2.5 % | 1663 |
+| `cluster-f64`, 4 threads | 118.6 | 121.4 | +2.4 % | 1952 |
+| `md_gpu`, 1 CPU thread | 21.6 | 23.2 | +7.2 % | 2031 |
+| `md_gpu`, 4 CPU threads | 20.9 | 20.9 | +0.2 % | 1200 |
 
 ## Slab, smooth density
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 201.5 | 331.9 | +65 % | 16538 |
-| `cluster-f32`, 4 threads | 79.5 | 217.9 | +174 % | 14593 |
-| `cluster-f64`, 4 threads | 119.1 | 252.6 | +112 % | 14483 |
-| `md_gpu`, 1 CPU thread | 70.5 | 197.5 | +180 % | 16687 |
-| `md_gpu`, 4 CPU threads | 41.2 | 171.9 | +317 % | 14223 |
+| `cluster-f32`, 1 thread | 199.3 | 287.7 | +44 % | 12424 |
+| `cluster-f32`, 4 threads | 80.0 | 106.2 | +33 % | 4045 |
+| `cluster-f64`, 4 threads | 120.1 | 143.8 | +20 % | 4002 |
+| `md_gpu`, 1 CPU thread | 21.8 | 107.4 | +393 % | 10143 |
+| `md_gpu`, 4 CPU threads | 20.8 | 37.9 | +82 % | 3739 |
 
 ## Droplet, spherical harmonics
 
 | Engine | Without (µs) | With (µs) | Change | One sample (µs) |
 |---|---:|---:|---:|---:|
-| `cluster-f32`, 1 thread | 194.1 | 426.1 | +120 % | 27793 |
-| `cluster-f32`, 4 threads | 94.3 | 328.4 | +248 % | 25230 |
-| `cluster-f64`, 4 threads | 134.5 | 374.1 | +178 % | 25650 |
-| `md_gpu`, 1 CPU thread | 94.3 | 323.9 | +243 % | 27980 |
-| `md_gpu`, 4 CPU threads | 60.3 | 300.4 | +398 % | 25583 |
+| `cluster-f32`, 1 thread | 192.2 | 334.0 | +74 % | 19572 |
+| `cluster-f32`, 4 threads | 84.6 | 129.0 | +52 % | 6941 |
+| `cluster-f64`, 4 threads | 128.5 | 170.9 | +33 % | 6936 |
+| `md_gpu`, 1 CPU thread | 51.0 | 188.9 | +271 % | 17703 |
+| `md_gpu`, 4 CPU threads | 23.4 | 65.3 | +179 % | 6405 |
 
 Cases: [`feature.json`](feature.json). Results: [`results/285.json`](results/285.json).

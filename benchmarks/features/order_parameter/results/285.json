@@ -1,44 +1,44 @@
 {
  "hardware": "Core Ultra 9 285, RTX 5070",
- "commit": "d0f13ab",
+ "commit": "464b6e5",
  "cases": [
   {
    "name": "Largest cluster, droplet",
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 122.0,
-     "feature_us": 140.0,
-     "median_ratio": 1.1396,
-     "sample_us": 1804.9
+     "base_us": 123.61,
+     "feature_us": 140.77,
+     "median_ratio": 1.1418,
+     "sample_us": 1714.2
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 56.83,
-     "feature_us": 75.53,
-     "median_ratio": 1.2506,
-     "sample_us": 1824.3
+     "base_us": 55.77,
+     "feature_us": 69.75,
+     "median_ratio": 1.0028,
+     "sample_us": 1214.9
     },
     {
      "engine": "cluster-f64@4",
-     "base_us": 96.74,
-     "feature_us": 111.84,
-     "median_ratio": 1.1143,
-     "sample_us": 1828.0
+     "base_us": 97.92,
+     "feature_us": 112.3,
+     "median_ratio": 1.1401,
+     "sample_us": 1194.6
     },
     {
      "engine": "gpu",
-     "base_us": 21.84,
-     "feature_us": 40.53,
-     "median_ratio": 1.8561,
-     "sample_us": 1847.0
+     "base_us": 17.44,
+     "feature_us": 20.62,
+     "median_ratio": 1.186,
+     "sample_us": 1918.0
     },
     {
      "engine": "gpu@4",
-     "base_us": 22.08,
-     "feature_us": 40.73,
-     "median_ratio": 1.8172,
-     "sample_us": 1824.0
+     "base_us": 17.48,
+     "feature_us": 20.83,
+     "median_ratio": 1.1928,
+     "sample_us": 1172.7
     }
    ]
   },
@@ -47,38 +47,38 @@
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 121.14,
-     "feature_us": 240.33,
-     "median_ratio": 1.9473,
-     "sample_us": 11181.9
+     "base_us": 122.79,
+     "feature_us": 249.95,
+     "median_ratio": 2.0269,
+     "sample_us": 11996.1
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 55.98,
-     "feature_us": 173.77,
-     "median_ratio": 3.1025,
-     "sample_us": 11276.2
+     "base_us": 56.05,
+     "feature_us": 171.97,
+     "median_ratio": 3.0732,
+     "sample_us": 11138.7
     },
     {
      "engine": "cluster-f64@4",
-     "base_us": 99.28,
-     "feature_us": 211.75,
-     "median_ratio": 2.118,
-     "sample_us": 11410.5
+     "base_us": 98.5,
+     "feature_us": 212.16,
+     "median_ratio": 2.154,
+     "sample_us": 11132.2
     },
     {
      "engine": "gpu",
-     "base_us": 21.8,
-     "feature_us": 137.46,
-     "median_ratio": 6.306,
-     "sample_us": 11172.8
+     "base_us": 17.44,
+     "feature_us": 122.87,
+     "median_ratio": 7.0517,
+     "sample_us": 11564.7
     },
     {
      "engine": "gpu@4",
-     "base_us": 22.35,
-     "feature_us": 138.83,
-     "median_ratio": 6.1795,
-     "sample_us": 11208.8
+     "base_us": 17.47,
+     "feature_us": 116.48,
+     "median_ratio": 6.6766,
+     "sample_us": 11283.7
     }
    ]
   }

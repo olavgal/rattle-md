@@ -1,21 +1,21 @@
 {
  "hardware": "Core Ultra 9 285, RTX 5070",
- "commit": "d0f13ab",
+ "commit": "464b6e5",
  "cases": [
   {
    "name": "LJ, 4000 atoms",
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 239.08,
-     "feature_us": 393.74,
-     "median_ratio": 1.6581
+     "base_us": 239.5,
+     "feature_us": 396.18,
+     "median_ratio": 1.6521
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 93.22,
-     "feature_us": 156.14,
-     "median_ratio": 1.6686
+     "base_us": 93.61,
+     "feature_us": 154.87,
+     "median_ratio": 1.6585
     }
    ]
   },
@@ -24,15 +24,15 @@
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 1189.27,
-     "feature_us": 2188.64,
-     "median_ratio": 1.8396
+     "base_us": 1184.47,
+     "feature_us": 2195.93,
+     "median_ratio": 1.8535
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 399.47,
-     "feature_us": 728.54,
-     "median_ratio": 1.8221
+     "base_us": 400.02,
+     "feature_us": 728.29,
+     "median_ratio": 1.828
     }
    ]
   }

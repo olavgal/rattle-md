@@ -1,33 +1,33 @@
 {
  "hardware": "Core Ultra 9 285, RTX 5070",
- "commit": "d0f13ab",
+ "commit": "464b6e5",
  "cases": [
   {
    "name": "SPC/E, 3000 atoms, slab",
    "rows": [
     {
      "engine": "cluster-f32@1",
-     "base_us": 1193.49,
-     "feature_us": 1178.15,
-     "median_ratio": 0.9875
+     "base_us": 1192.92,
+     "feature_us": 1190.49,
+     "median_ratio": 0.9987
     },
     {
      "engine": "cluster-f32@4",
-     "base_us": 401.56,
-     "feature_us": 407.5,
-     "median_ratio": 1.0222
+     "base_us": 400.4,
+     "feature_us": 404.34,
+     "median_ratio": 1.0104
     },
     {
      "engine": "cluster-f64@4",
-     "base_us": 778.94,
-     "feature_us": 787.41,
-     "median_ratio": 1.0109
+     "base_us": 791.7,
+     "feature_us": 791.64,
+     "median_ratio": 0.9993
     },
     {
      "engine": "gpu",
-     "base_us": 56.9,
-     "feature_us": 67.49,
-     "median_ratio": 1.1835
+     "base_us": 50.29,
+     "feature_us": 59.93,
+     "median_ratio": 1.1922
     }
    ]
   }

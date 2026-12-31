@@ -72,11 +72,31 @@ Time in µs for each step of the liquid. "Equal buffer" is GROMACS with a list r
 GROMACS uses its default buffer here. With the equal buffer it is slower than rattle, but this buffer is not a good choice for its lists on a GPU.
 
 - **Parts of rattle for 24 000 atoms**: the pair forces are 39 % of the step in the liquid and 29 % in the slab. The FFT is 19 % and 39 %.
-- **Removal of the total momentum**: `md_gpu` does this on the CPU, thus it copies the velocities every 100 steps. For 3000 atoms, the time increases from 50.2 to 57 µs for each step. A shader for this work can remove most of this time.
+- **Removal of the total momentum**: before `464b6e5`, `md_gpu` did this on the CPU every 100 steps, thus the GPU had to wait. Now a shader does it. The table below gives the time for each step (µs) with the default options.
+
+| System | Before (`5c06476`) | After (`464b6e5`) | Change |
+|---|---:|---:|---:|
+| SPC/E, liquid, 3000 atoms | 57.6 | 50.3 | −13 % |
+| SPC/E, slab, 3000 atoms | 68.7 | 60.2 | −12 % |
+| SPC/E, liquid, 24 000 atoms | 201 | 178 | −11 % |
+| SPC/E, slab, 24 000 atoms | 271 | 242 | −11 % |
+| LJ, 4000 atoms | 29.2 | 24.3 | −17 % |
+| LJ, 32 000 atoms | 65.2 | 55.7 | −15 % |
+
+## 4. Analysis during the simulation
+
+Simulations of droplets, bubbles and slabs have a sample every 100 steps, with the profiles, the center at three times and the surface waves. The CPU now does this analysis in `f64` while the GPU continues, and its algorithms are faster. The results are the same. The table gives the time for each step (µs) for one simulation on the full machine, and for 8 simulations at the same time.
+
+| System | One simulation, before | After | 8 simulations, before | After | Without analysis, one simulation |
+|---|---:|---:|---:|---:|---:|
+| Droplet, 2285 atoms | 128 | 22.4 | 224 | 110 | 18.3 |
+| Slab, 6136 atoms | 90 | 23.9 | 237 | 130 | 20.5 |
+| Bubble, 25 206 atoms | 586 | 155 | 819 | 251 | 32.3 |
+
+With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f32`. One simulation of the bubble is then 5 % faster, but the droplet and the slab are slower, because the GPU must wait for the center.
 
 ## Possible next steps
 
-- On the GPU, remove the total momentum in a shader (up to 12 % for 3000 atoms).
 - On the CPU, do the displacements, the sort and the kick on all threads (up to approximately 15 % for 24 000 atoms with 8 threads).
 - A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
 
@@ -84,4 +104,5 @@ GROMACS uses its default buffer here. With the equal buffer it is slower than ra
 
 - `timers.py SRC` puts the timers in a copy of the source, and `run.py CONFIG.json OUT.json` measures the parts. Results: [`results/285_parts.json`](results/285_parts.json).
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
+- Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
 - The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).
