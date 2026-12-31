@@ -1,0 +1,415 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// This pass moves the water molecules, and it also does the parts of the step that use only the data of one molecule:
+// - the PME forces (`pme_gather.comp`),
+// - SETTLE with the integration (`settle.comp`),
+// - the positions for the pair list (`water_pack.comp`),
+// - the charges on the PME grid (`pme_spread.comp`).
+// After each pass, the GPU waits for the end of all work. This time is up to 2 us. Thus one pass is faster than three.
+// Each workgroup has 32 molecules with 4 threads each. One thread for each site does the PME parts, which use most of the time. Thread 0
+// does SETTLE, and thread 3 writes the positions for the list. The threads use shared memory between these parts.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Values from the host, for all pipelines: `SITES` is the number of sites in each molecule.
+// `VSITE_A` gives the position of the virtual site of 4-site water: `M = O + VSITE_A (d1 + d2)`.
+layout(constant_id = 0) const uint SITES = 3u;
+layout(constant_id = 1) const float VSITE_A = 0.0;
+// The items of the pair list are the `N_WATER` water molecules, then the `N_IONS` ions. An ion has one site.
+layout(constant_id = 3) const uint N_WATER = 0u;
+layout(constant_id = 4) const uint N_IONS = 0u;
+bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
+uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
+
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+// The number of PME grid points along each axis.
+layout(constant_id = 15) const uint KX = 32u;
+layout(constant_id = 16) const uint KY = 32u;
+layout(constant_id = 17) const uint KZ = 32u;
+
+layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ForcePe { vec4 force_pe[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
+layout(std430, set = 0, binding = 4) readonly buffer AtomMeta { uvec4 atom_meta[]; };
+layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
+layout(std430, set = 0, binding = 12) buffer PmeQI32 { int pme_q_i32[]; };
+layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { vec2 pme_fft_a[]; };
+layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
+layout(std430, set = 0, binding = 17) readonly buffer ListRef { vec4 list_ref[]; };
+
+layout(push_constant) uniform PC {
+    uint n_items;
+    // Mode `0`: half-step velocity integration, drift and SETTLE positions.
+    // Mode `2`: Mode `1` of `settle.comp` for the step before with the PME forces, then Mode `0`. One pass does the two parts, because the result for a molecule is not related to the other molecules.
+    uint mode;
+    uint compute_vir; // Value `1` on output steps.
+    float dt;         // The time step of the drift. SETTLE uses the same value.
+    float inv_mo;
+    float inv_mh;
+    float d_oh2; // The square of the oxygen-hydrogen distance.
+    float d_hh2; // The square of the hydrogen-hydrogen distance.
+    float center_w;
+    float steps_check;
+    float move_max;
+    float q_fixed_scale;
+} pc;
+
+// The constraints of rigid water, in `f32`. The unknown values are the three constraint forces along the bonds.
+// - All values in the equations are bond vectors or their small changes. Thus the rounding does not give an energy drift.
+// - The formulas do not use the center of mass. With `f32` masses, its rounding gives an energy drift.
+// - The two forces of a constraint are opposite. Thus the total momentum stays the same.
+// - The new positions are always `r + dt v`, with the new velocities.
+
+// The bond vectors of a molecule at the start of the step: `H1 - O`, `H2 - O`, and `H2 - H1`.
+struct Bonds {
+    vec3 a;
+    vec3 b;
+    vec3 c;
+};
+
+vec3 min_image(vec3 d) {
+    vec3 hl = 0.5 * BOX;
+    return d - BOX * (vec3(greaterThan(d, hl)) - vec3(lessThan(d, -hl)));
+}
+
+// The effect of the three constraint forces `l` along the bonds `q`: `da` is added to `H1 - O`, and `db` to `H2 - O`.
+void bond_change(Bonds q, vec3 l, out vec3 da, out vec3 db) {
+    vec3 o = pc.inv_mo * (l.x * q.a + l.y * q.b);
+    vec3 h = (pc.inv_mh * l.z) * q.c;
+    da = o + (pc.inv_mh * l.x) * q.a - h;
+    db = o + (pc.inv_mh * l.y) * q.b + h;
+}
+
+// Uses the Newton method one time. The result is the correction of the three forces for the errors `f` of the constraints.
+// `n` has the bonds with their new direction.
+vec3 newton(Bonds q, Bonds n, vec3 f) {
+    float s = pc.inv_mo + pc.inv_mh;
+    vec3 r0 = vec3(s * dot(n.a, q.a), pc.inv_mo * dot(n.a, q.b), -pc.inv_mh * dot(n.a, q.c));
+    vec3 r1 = vec3(pc.inv_mo * dot(n.b, q.a), s * dot(n.b, q.b), pc.inv_mh * dot(n.b, q.c));
+    vec3 r2 = vec3(-pc.inv_mh * dot(n.c, q.a), pc.inv_mh * dot(n.c, q.b), 2.0 * pc.inv_mh * dot(n.c, q.c));
+    vec3 c0 = cross(r1, r2);
+    return -(f.x * c0 + f.y * cross(r2, r0) + f.z * cross(r0, r1)) / dot(r0, c0);
+}
+
+// The change of the velocities from the three values `l`. The total momentum of the change is zero.
+void add_constraint(Bonds q, vec3 l, inout vec3 dv[3]) {
+    dv[0] -= pc.inv_mo * (l.x * q.a + l.y * q.b);
+    dv[1] += pc.inv_mh * (l.x * q.a - l.z * q.c);
+    dv[2] += pc.inv_mh * (l.y * q.b + l.z * q.c);
+}
+
+// For each site of the molecules: the force, then the new position with the charge.
+shared vec4 s_site[128];
+
+void bspline4_wd(float f, out float w[4], out float dw[4]) {
+    float om = 1.0 - f;
+    float f2 = f * f;
+    float om2 = om * om;
+    const float inv6 = 1.0 / 6.0;
+    w[0] = inv6 * om2 * om;
+    w[1] = inv6 * (3.0 * f2 * f - 6.0 * f2 + 4.0);
+    w[2] = inv6 * (-3.0 * f2 * f + 3.0 * f2 + 3.0 * f + 1.0);
+    w[3] = inv6 * f2 * f;
+    dw[0] = -0.5 * om2;
+    dw[1] = 1.5 * f2 - 2.0 * f;
+    dw[2] = -1.5 * f2 + f + 0.5;
+    dw[3] = 0.5 * f2;
+}
+
+// The PME force on a charge.
+vec3 pme_force(vec4 pq) {
+    float q = pq.w;
+    if (q == 0.0) return vec3(0.0);
+    const vec3 kf = vec3(KX, KY, KZ);
+    vec3 s = pq.xyz * INV_BOX;
+    vec3 u = (s - floor(s)) * kf;
+    vec3 i0f = min(floor(u), kf - 1.0);
+    vec3 f = u - i0f;
+
+    uint ix0 = uint(i0f.x);
+    uint iy0 = uint(i0f.y);
+    uint iz0 = uint(i0f.z);
+
+    float wx[4], wy[4], wz[4];
+    float dwx[4], dwy[4], dwz[4];
+    bspline4_wd(f.x, wx, dwx);
+    bspline4_wd(f.y, wy, dwy);
+    bspline4_wd(f.z, wz, dwz);
+
+    uint iz_idx[4];
+    for (uint c = 0u; c < 4u; c++) {
+        uint iz = iz0 + c;
+        iz_idx[c] = (iz < KZ) ? iz : (iz - KZ);
+    }
+
+    vec4 wzv = vec4(wz[0], wz[1], wz[2], wz[3]);
+    vec4 dwzv = vec4(dwz[0], dwz[1], dwz[2], dwz[3]);
+
+    vec4 fxv = vec4(0.0);
+    vec4 fyv = vec4(0.0);
+    vec4 fzv = vec4(0.0);
+
+    for (uint a = 0u; a < 4u; a++) {
+        uint ix = ix0 + a;
+        if (ix >= KX) ix -= KX;
+        uint ox = ix * KY;
+        vec4 s_a = vec4(0.0);
+        vec4 d_a = vec4(0.0);
+        for (uint b = 0u; b < 4u; b++) {
+            uint iy = iy0 + b;
+            if (iy >= KY) iy -= KY;
+            uint oxy = (ox + iy) * KZ;
+            vec4 pv = vec4(
+                pme_fft_a[oxy + iz_idx[0]].x,
+                pme_fft_a[oxy + iz_idx[1]].x,
+                pme_fft_a[oxy + iz_idx[2]].x,
+                pme_fft_a[oxy + iz_idx[3]].x
+            );
+            s_a += wy[b] * pv;
+            d_a += dwy[b] * pv;
+        }
+        fxv += dwx[a] * s_a;
+        fyv += wx[a] * d_a;
+        fzv += wx[a] * s_a;
+    }
+
+    // `kf * INV_BOX` is the number of grid points for one unit of length.
+    vec3 fac = -q * (kf * INV_BOX);
+    vec3 df = vec3(dot(fxv, wzv), dot(fyv, wzv), dot(fzv, dwzv)) * fac;
+    return df;
+}
+
+// Adds a charge to the PME grid.
+void pme_add(vec4 pq) {
+    float q = pq.w;
+    if (q == 0.0) return;
+    const vec3 kf = vec3(KX, KY, KZ);
+    vec3 s = pq.xyz * INV_BOX;
+    vec3 u = (s - floor(s)) * kf;
+    vec3 i0f = min(floor(u), kf - 1.0);
+    vec3 f = u - i0f;
+
+    uint ix0 = uint(i0f.x);
+    uint iy0 = uint(i0f.y);
+    uint iz0 = uint(i0f.z);
+
+    float wx[4], wy[4], wz[4];
+    float dw[4];
+    bspline4_wd(f.x, wx, dw);
+    bspline4_wd(f.y, wy, dw);
+    bspline4_wd(f.z, wz, dw);
+
+    uint iz_idx[4];
+    for (uint c = 0u; c < 4u; c++) {
+        uint iz = iz0 + c;
+        iz_idx[c] = (iz < KZ) ? iz : (iz - KZ);
+    }
+
+    float qscale = q * pc.q_fixed_scale;
+    for (uint a = 0u; a < 4u; a++) {
+        uint ix = ix0 + a;
+        if (ix >= KX) ix -= KX;
+        uint ox = ix * KY;
+        float qx = qscale * wx[a];
+        for (uint b = 0u; b < 4u; b++) {
+            uint iy = iy0 + b;
+            if (iy >= KY) iy -= KY;
+            uint oxy = (ox + iy) * KZ;
+            float qxy = qx * wy[b];
+            for (uint c = 0u; c < 4u; c++) {
+                int val = int(round(qxy * wz[c]));
+                if (val != 0) {
+                    atomicAdd(pme_q_i32[oxy + iz_idx[c]], val);
+                }
+            }
+        }
+    }
+}
+
+// Keeps the largest value of each part of `v`:
+// - `x`: the displacement above `move_max` (an error).
+// - `y`: the displacement above `move_max` before the subsequent list check.
+// - `z`: the square of the last step. `w`: the square of the distance from an atom to the list center.
+void write_max(vec4 v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) {
+        // For positive values, the bits of an `f32` have the same sequence as the values.
+        uvec4 u = floatBitsToUint(v);
+        atomicMax(ls[24], u.x);
+        atomicMax(ls[25], u.y);
+        atomicMax(ls[26], u.z);
+        atomicMax(ls[27], u.w);
+    }
+}
+
+float move2(vec3 a, vec3 b) {
+    vec3 d = a - b;
+    d -= BOX * round(d * INV_BOX);
+    return dot(d, d);
+}
+
+// The displacement of an item from its position `ref` in the list, against the largest permitted value `move_max`.
+vec4 check(vec3 now, vec3 last, vec3 ref, float site2) {
+    float d = sqrt(move2(now, ref));
+    float step2 = move2(now, last);
+    // The displacement until the subsequent list check. The speed of an item can also increase during these steps.
+    float next = pc.steps_check * (1.1 * sqrt(step2) + 0.2 * uintBitsToFloat(ls[28]));
+    return vec4(max(d - pc.move_max, 0.0), max(d + next - pc.move_max, 0.0), step2, site2);
+}
+
+// Writes the item `orig_m` at the position `dst_m` of the list, and gives its displacement (see `check`).
+vec4 pack_item(uint orig_m, uint dst_m, uint lx) {
+    uint io = first_atom(orig_m);
+    bool ion = is_ion(orig_m);
+    vec4 po = s_site[lx];
+    // All the values of an ion have the position of the ion. Its hydrogen charges are zero.
+    vec4 p1 = ion ? vec4(po.xyz, 0.0) : s_site[lx + 32u];
+    vec4 p2 = ion ? vec4(po.xyz, 0.0) : s_site[lx + 64u];
+    // The first charge is the negative charge of a water molecule, or the charge of an ion.
+    float qn = (SITES == 4u && !ion) ? s_site[lx + 96u].w : po.w;
+
+    // Wrap oxygen into `[0, L)` and keep `H1` and `H2` in the same periodic image as oxygen.
+    vec3 f = po.xyz * INV_BOX;
+    vec3 ow = (f - floor(f)) * BOX;
+    vec3 d1 = p1.xyz - po.xyz;
+    d1 -= BOX * round(d1 * INV_BOX);
+    vec3 d2 = p2.xyz - po.xyz;
+    d2 -= BOX * round(d2 * INV_BOX);
+    vec3 dc = pc.center_w * (d1 + d2);
+    vec3 c = ow + dc;
+
+    uint b = 4u * dst_m;
+    float site2 = max(dot(dc, dc), max(dot(d1 - dc, d1 - dc), dot(d2 - dc, d2 - dc)));
+    vec4 m = check(c, sorted_pos_q[b + 3u].xyz, list_ref[dst_m].xyz, site2);
+    sorted_pos_q[b] = vec4(ow, qn);
+    sorted_pos_q[b + 1u] = vec4(ow + d1, p1.w);
+    sorted_pos_q[b + 2u] = vec4(ow + d2, p2.w);
+    sorted_pos_q[b + 3u] = vec4(c, ion ? float(atom_meta[io].x) : 0.0); // `w`: the LJ type (oxygen: 0).
+    return m;
+}
+
+void move_water(uint io, uint lx) {
+    vec3 v[3];
+    vec3 r[3];
+    vec3 kick[3];
+    vec3 f_site = vec3(0.0);
+    if (SITES == 4u) f_site = s_site[lx + 96u].xyz;
+    for (uint k = 0u; k < 3u; k++) {
+        vec4 vm = vel_im[io + k];
+        v[k] = vm.xyz;
+        r[k] = pos_q[io + k].xyz;
+        vec3 f = s_site[lx + 32u * k].xyz;
+        // Move the PME force on the virtual site `M` to the three atoms.
+        if (SITES == 4u) f += ((k == 0u) ? 1.0 - 2.0 * VSITE_A : VSITE_A) * f_site;
+        kick[k] = f * (0.5 * pc.dt * vm.w);
+    }
+    Bonds q;
+    q.a = min_image(r[1] - r[0]);
+    q.b = min_image(r[2] - r[0]);
+    q.c = q.b - q.a;
+
+    if (pc.mode != 0u) {
+        // Half-step velocity integration. Then the constraint forces remove the relative velocity along each bond.
+        vec3 dv[3] = kick;
+        vec3 wa = (v[1] - v[0]) + (dv[1] - dv[0]);
+        vec3 wb = (v[2] - v[0]) + (dv[2] - dv[0]);
+        vec3 l = newton(q, q, vec3(dot(q.a, wa), dot(q.b, wb), dot(q.c, wb - wa)));
+        add_constraint(q, l, dv);
+        for (uint k = 0u; k < 3u; k++) v[k] += dv[k];
+
+        // Put the molecule back into the box when the oxygen atom is not in `[0, L)`.
+        // The atoms move by the same lattice vector. Thus the atoms of the molecule stay together.
+        vec3 wsh = BOX * (vec3(greaterThanEqual(r[0], BOX)) - vec3(lessThan(r[0], vec3(0.0))));
+        for (uint k = 0u; k < 3u; k++) r[k] -= wsh;
+    }
+
+    // Half-step velocity integration, then the drift with constraints. The equations use the displacements from the bonds at the start of the step.
+    // These displacements are small, thus their `f32` errors are much smaller than the rounding of the positions.
+    vec3 dv[3] = kick;
+    vec3 ua = pc.dt * ((v[1] - v[0]) + (dv[1] - dv[0]));
+    vec3 ub = pc.dt * ((v[2] - v[0]) + (dv[2] - dv[0]));
+    vec3 e0 = 0.5 * vec3(dot(q.a, q.a) - pc.d_oh2, dot(q.b, q.b) - pc.d_oh2, dot(q.c, q.c) - pc.d_hh2);
+    vec3 l = vec3(0.0);
+    for (uint it = 0u; it < 4u; it++) {
+        vec3 da;
+        vec3 db;
+        bond_change(q, l, da, db);
+        da += ua;
+        db += ub;
+        vec3 dc = db - da;
+        Bonds n = Bonds(q.a + da, q.b + db, q.c + dc);
+        vec3 f = e0 + vec3(dot(q.a, da), dot(q.b, db), dot(q.c, dc)) + 0.5 * vec3(dot(da, da), dot(db, db), dot(dc, dc));
+        l += newton(q, n, f);
+    }
+    add_constraint(q, l / pc.dt, dv);
+    for (uint k = 0u; k < 3u; k++) {
+        v[k] += dv[k];
+        r[k] += pc.dt * v[k];
+        vel_im[io + k].xyz = v[k];
+        pos_q[io + k].xyz = r[k];
+        s_site[lx + 32u * k] = vec4(r[k], pos_q[io + k].w);
+        // This pass is the first pass of the step. The subsequent passes add to the virial. The host adds the constraint virial.
+        if (pc.compute_vir != 0u) old_pos_vir[io + k].w = 0.0;
+    }
+    if (SITES == 4u) {
+        // The PME passes read this position.
+        vec3 rm = r[0] + VSITE_A * (min_image(r[1] - r[0]) + min_image(r[2] - r[0]));
+        pos_q[io + 3u].xyz = rm;
+        s_site[lx + 96u] = vec4(rm, pos_q[io + 3u].w);
+    }
+}
+
+// The same for an ion, which has no constraints.
+void move_ion(uint i, uint lx) {
+    float kick = (pc.mode == 2u) ? pc.dt : 0.5 * pc.dt;
+    vec3 f = s_site[lx].xyz;
+    vec3 v = vel_im[i].xyz + f * (kick * vel_im[i].w);
+    vel_im[i].xyz = v;
+    vec3 l = BOX;
+    vec3 p = pos_q[i].xyz;
+    p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, l)));
+    pos_q[i].xyz = p + v * pc.dt;
+    s_site[lx] = vec4(p + v * pc.dt, pos_q[i].w);
+    if (pc.compute_vir != 0u) old_pos_vir[i].w = 0.0;
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint lx = id & 31u;
+    uint site = id >> 5u;
+    uint dst = gl_WorkGroupID.x * 32u + lx;
+    bool valid = dst < pc.n_items;
+    uint item = valid ? sorted_meta[dst].x : 0u;
+    uint io = first_atom(item);
+    bool ion = is_ion(item);
+    // An ion has only site 0.
+    bool has_site = valid && site < (ion ? 1u : SITES);
+
+    if (has_site) {
+        vec3 f = force_pe[io + site].xyz;
+        if (pc.mode == 2u) f += pme_force(pos_q[io + site]);
+        s_site[id] = vec4(f, 0.0);
+    }
+    barrier();
+    if (valid && site == 0u) {
+        if (ion) {
+            move_ion(io, lx);
+        } else {
+            move_water(io, lx);
+        }
+    }
+    barrier();
+    if (has_site) pme_add(s_site[id]);
+    vec4 m = vec4(0.0);
+    if (valid && site == 3u) m = pack_item(item, dst, lx);
+    write_max(m);
+}

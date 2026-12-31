@@ -847,7 +847,7 @@ def check_vulkan_shader_abi() -> list[str]:
             glsl_fields.append((glsl_to_rust[gtype], gname))
 
         if stem == "sync_sorted_pos":
-            rust_name = "PcCellScatter"
+            rust_name = "PcSyncPos"
         else:
             rust_name = "Pc" + "".join(part.capitalize() for part in stem.split("_"))
 

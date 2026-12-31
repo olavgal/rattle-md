@@ -12,7 +12,9 @@ layout(constant_id = 10) const float INV_Y = 1.0;
 layout(constant_id = 11) const float INV_Z = 1.0;
 const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
 
-layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
 
@@ -23,6 +25,9 @@ layout(push_constant) uniform PC {
     uint n_atoms;
     float steps_check;
     float move_max;
+    // With `drift_dt > 0`, this pass first does the work of `vv_step.comp` for the atom. Then the GPU waits one time less for each step.
+    float kick_dt;
+    float drift_dt;
 } pc;
 
 // Keeps the largest value of each part of `v`:
@@ -62,6 +67,13 @@ void main() {
     if (s < pc.n_atoms) {
         uint orig = sorted_meta[s].x;
         vec4 pq = pos_q[orig];
+        if (pc.drift_dt > 0.0) {
+            vec4 vi = vel_im[orig];
+            vec3 vn = vi.xyz + force_pe[orig].xyz * (pc.kick_dt * vi.w);
+            vel_im[orig].xyz = vn;
+            pq.xyz = (pq.xyz - BOX * floor(pq.xyz * INV_BOX)) + vn * pc.drift_dt;
+            pos_q[orig].xyz = pq.xyz;
+        }
         vec3 f = pq.xyz * INV_BOX;
         vec3 w = (f - floor(f)) * BOX;
         m = check(w, sorted_pos_q[s].xyz, list_ref[s].xyz, 0.0);

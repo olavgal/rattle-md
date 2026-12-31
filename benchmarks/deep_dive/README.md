@@ -158,6 +158,26 @@ GROMACS uses its default buffer here. With the equal buffer it is slower than ra
 | LJ, 4000 atoms | 29.2 | 24.3 | −17 % |
 | LJ, 32 000 atoms | 65.2 | 55.7 | −15 % |
 
+### The GPU waits after each pass
+
+On the RTX 5070, a pass with a barrier after it has a time of approximately 2.3, 4.4, 6.4, 8.5 or 10.5 µs, thus the times are different by steps of 2.05 µs. A pass with almost no work needs 0.24 µs without a barrier, and 2.35 µs with it. Other types of barriers and the compute queue give the same times, and events are slower. Two barriers together are as fast as one. A step with a smaller number of passes is thus faster.
+
+Now one shader (`water_step.comp`) does the PME gather, SETTLE with the integration, the positions for the pair list and the PME spread. Before, these were three passes with a barrier after each. Each molecule has four threads that use shared memory, because one thread for each molecule was slower than the three passes. For LJ with 20 000 atoms or less, one pass moves the atoms and writes the positions for the pair list.
+
+| System | Before (µs) | After (µs) | Change |
+|---|---:|---:|---:|
+| SPC/E, liquid, 1536 atoms | 44.9 | 40.2 | −10 % |
+| SPC/E, liquid, 3000 atoms | 50.3 | 44.3 | −12 % |
+| SPC/E, liquid, 24 000 atoms | 178.6 | 173.7 | −3 % |
+| SPC/E, liquid, 52 728 atoms | 364 | 342 | −6 % |
+| SPC/E, slab, 3000 atoms | 50.8 | 46.7 | −8 % |
+| SPC/E, slab, 24 000 atoms | 208.8 | 202.0 | −3 % |
+| LJ, 864 atoms | 21.4 | 19.4 | −9 % |
+| LJ, 4000 atoms | 23.6 | 21.4 | −9 % |
+| LJ, 16 384 atoms | 39.6 | 37.6 | −5 % |
+
+The pair forces in two parts, at the same time as the first two passes of the FFT, did not give a gain.
+
 ## 4. Analysis during the simulation
 
 Simulations of droplets, bubbles and slabs have a sample every 100 steps, with the profiles, the center at three times and the surface waves. The CPU now does this analysis in `f64` while the GPU continues, and its algorithms are faster. The results are the same. The table gives the time for each step (µs) for one simulation on the full machine, and for 8 simulations at the same time.
@@ -182,6 +202,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_f64.txt`](results/285_f64.txt): the same measurements for `cluster-f64`.
 - [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
 - [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
+- [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
 - Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
 - The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).

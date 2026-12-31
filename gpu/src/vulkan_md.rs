@@ -158,6 +158,32 @@ struct PcCellScatter {
     move_max: f32,
 }
 
+/// For atoms without charges, `sync_sorted_pos.comp` moves the atoms if there are not more atoms than this. It reads the atoms in the
+/// sequence of the pair list. For more atoms, one more pass is faster.
+const MERGE_ATOMS_MAX: usize = 20_000;
+
+/// The parts of a step that are in the same pass as the movement of the atoms. After each pass, the GPU waits for the end of all work.
+/// This time is up to 2 us. Thus a step with a smaller number of passes is faster.
+#[derive(Clone, Copy, Default)]
+struct Merged {
+    /// `sync_sorted_pos.comp` moves the atoms with these time steps of the velocities and of the positions.
+    step: Option<(f32, f32)>,
+    /// `water_step.comp` wrote the positions for the pair list and the charges on the PME grid.
+    packed: bool,
+    /// `water_step.comp` of the next step calculates the PME forces from the grid.
+    gather_later: bool,
+}
+
+/// Push constants of `sync_sorted_pos.comp`. With `drift_dt = 0`, the atoms do not move.
+#[repr(C)]
+struct PcSyncPos {
+    n_atoms: u32,
+    steps_check: f32,
+    move_max: f32,
+    kick_dt: f32,
+    drift_dt: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcWaterPack {
@@ -383,6 +409,23 @@ struct PcSettle {
     d_hh2: f32,
 }
 
+/// Push constants of `water_step.comp`: those of `settle.comp`, and those of the other parts of this pass.
+#[repr(C)]
+struct PcWaterStep {
+    n_items: u32,
+    mode: u32,
+    compute_vir: u32,
+    dt: f32,
+    inv_mo: f32,
+    inv_mh: f32,
+    d_oh2: f32,
+    d_hh2: f32,
+    center_w: f32,
+    steps_check: f32,
+    move_max: f32,
+    q_fixed_scale: f32,
+}
+
 pub struct VulkanMdSystem {
     // Core Vulkan handles.
     instance: VkInstance,
@@ -413,6 +456,7 @@ pub struct VulkanMdSystem {
     p_cell_prefix: ComputePipe,
     p_cell_scatter: ComputePipe,
     p_sync_pos: ComputePipe,
+    p_water_step: ComputePipe,
     p_water_pack: ComputePipe,
     p_nlist_build: ComputePipe,
     p_list_state: ComputePipe,
@@ -1413,10 +1457,8 @@ impl VulkanMdSystem {
                 load_pipe("cell_prefix", std::mem::size_of::<PcCellPrefix>() as u32)?;
             let p_cell_scatter =
                 load_pipe("cell_scatter", std::mem::size_of::<PcCellScatter>() as u32)?;
-            let p_sync_pos = load_pipe(
-                "sync_sorted_pos",
-                std::mem::size_of::<PcCellScatter>() as u32,
-            )?;
+            let p_sync_pos = load_pipe("sync_sorted_pos", std::mem::size_of::<PcSyncPos>() as u32)?;
+            let p_water_step = load_pipe("water_step", std::mem::size_of::<PcWaterStep>() as u32)?;
             let p_water_pack = load_pipe("water_pack", std::mem::size_of::<PcWaterPack>() as u32)?;
             let p_nlist_build =
                 load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
@@ -1499,6 +1541,7 @@ impl VulkanMdSystem {
                 p_cell_prefix,
                 p_cell_scatter,
                 p_sync_pos,
+                p_water_step,
                 p_water_pack,
                 p_nlist_build,
                 p_list_state,
@@ -2063,7 +2106,15 @@ impl VulkanMdSystem {
     /// - `Some(true)`: make a new list first.
     /// - `Some(false)`: examine the displacements of this step, and make a new list if it is necessary.
     /// - `None`: no list check.
-    unsafe fn record_forces(&self, list: Option<bool>, compute_energy: bool, add_vir: bool) {
+    ///
+    /// `merged` gives the parts that are in the same pass as the movement of the atoms.
+    unsafe fn record_forces(
+        &self,
+        list: Option<bool>,
+        compute_energy: bool,
+        add_vir: bool,
+        merged: Merged,
+    ) {
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let wg_mol = ((self.n_mol + 127) / 128) as u32;
 
@@ -2074,7 +2125,7 @@ impl VulkanMdSystem {
                 self.list_next.set(0);
                 self.list_passes_until(LIST_PASSES, true);
             }
-            {
+            if !merged.packed {
                 if self.use_water_mol {
                     self.dispatch(
                         &self.p_water_pack,
@@ -2090,10 +2141,12 @@ impl VulkanMdSystem {
                 } else {
                     self.dispatch(
                         &self.p_sync_pos,
-                        &PcCellScatter {
+                        &PcSyncPos {
                             n_atoms: self.n_atoms as u32,
                             steps_check: self.steps_check(),
                             move_max: self.move_max as f32,
+                            kick_dt: merged.step.map_or(0.0, |s| s.0),
+                            drift_dt: merged.step.map_or(0.0, |s| s.1),
                         },
                         wg_atoms,
                     );
@@ -2118,6 +2171,7 @@ impl VulkanMdSystem {
                     (true, true) => "water pack + PME spread",
                     (true, false) => "water pack",
                     (false, true) => "position sync + PME spread",
+                    (false, false) if merged.step.is_some() => "kick + drift + position sync",
                     (false, false) => "position sync",
                 });
                 self.barrier_compute();
@@ -2342,16 +2396,19 @@ impl VulkanMdSystem {
                     self.barrier_compute();
                 }
 
-                self.list_pass(false);
-                self.dispatch(
-                    &self.p_pme_gather,
-                    &PcPmeGather {
-                        n_atoms: self.n_atoms as u32,
-                    },
-                    wg_atoms,
-                );
-                self.mark("PME gather");
-                self.barrier_compute();
+                // The next `water_step.comp` can do this part.
+                if !merged.gather_later {
+                    self.list_pass(false);
+                    self.dispatch(
+                        &self.p_pme_gather,
+                        &PcPmeGather {
+                            n_atoms: self.n_atoms as u32,
+                        },
+                        wg_atoms,
+                    );
+                    self.mark("PME gather");
+                    self.barrier_compute();
+                }
             } else if run_bonded {
                 self.mark("bonds and exclusions");
                 self.barrier_compute();
@@ -2680,7 +2737,7 @@ impl VulkanMdSystem {
         self.state_valid.set(false);
         unsafe {
             self.begin_cmd()?;
-            self.record_forces(Some(true), true, add_vir);
+            self.record_forces(Some(true), true, add_vir, Merged::default());
             self.submit_and_wait()?;
         }
         Ok(self.read_metrics())
@@ -2982,19 +3039,55 @@ impl VulkanMdSystem {
                     if self.is_rigid {
                         // One pass for each molecule does SETTLE velocities of the step before, then the half-step velocity integration,
                         // the drift and SETTLE positions. The first step of `run_nve` does not do the SETTLE velocities part.
-                        self.dispatch(
-                            &self.p_settle,
-                            &self.settle_pc(if is_first { 0 } else { 2 }, with_energy, dt_f32),
-                            wg_items,
-                        );
-                        self.mark(if is_first {
-                            "kick, drift, SETTLE positions"
+                        let mode = if is_first { 0 } else { 2 };
+                        // For water with PME, this pass also does the PME gather, the list positions and the PME spread. The option
+                        // `split` of the profile uses one pass for each part.
+                        let merged = self.has_coul && self.use_water_mol && !self.profile_split();
+                        if merged {
+                            let s = self.settle_pc(mode, with_energy, dt_f32);
+                            self.dispatch(
+                                &self.p_water_step,
+                                &PcWaterStep {
+                                    n_items: s.n_items,
+                                    mode: s.mode,
+                                    compute_vir: s.compute_vir,
+                                    dt: s.dt,
+                                    inv_mo: s.inv_mo,
+                                    inv_mh: s.inv_mh,
+                                    d_oh2: s.d_oh2,
+                                    d_hh2: s.d_hh2,
+                                    center_w: self.center_w as f32,
+                                    steps_check: self.steps_check(),
+                                    move_max: self.move_max as f32,
+                                    q_fixed_scale: Q_FIXED_SCALE,
+                                },
+                                self.n_items.div_ceil(32) as u32,
+                            );
+                            self.mark("water step: PME gather, SETTLE, list positions, PME spread");
                         } else {
-                            "SETTLE, kick, drift"
-                        });
+                            self.dispatch(
+                                &self.p_settle,
+                                &self.settle_pc(mode, with_energy, dt_f32),
+                                wg_items,
+                            );
+                            self.mark(if is_first {
+                                "kick, drift, SETTLE positions"
+                            } else {
+                                "SETTLE, kick, drift"
+                            });
+                        }
                         self.barrier_compute();
 
-                        self.record_forces(check, with_energy, with_energy);
+                        self.record_forces(
+                            check,
+                            with_energy,
+                            with_energy,
+                            Merged {
+                                packed: merged,
+                                gather_later: merged && !full_step,
+                                ..Merged::default()
+                            },
+                        );
                         if is_last {
                             self.list_passes_until(LIST_PASSES, false);
                         }
@@ -3010,21 +3103,35 @@ impl VulkanMdSystem {
                         }
                     } else {
                         let kdt = if is_first { hdt_f32 } else { dt_f32 };
-                        self.dispatch(
-                            &self.p_vv_step,
-                            &PcVvStep {
-                                n_atoms: self.n_atoms as u32,
-                                mode: 0,
-                                save_old: 0,
-                                kick_dt: kdt,
-                                drift_dt: dt_f32,
-                            },
-                            wg_atoms,
-                        );
-                        self.mark("kick + drift");
-                        self.barrier_compute();
+                        // For atoms without charges, the first pass of the forces also moves the atoms.
+                        let merged = !self.has_coul
+                            && !self.use_water_mol
+                            && self.n_atoms <= MERGE_ATOMS_MAX;
+                        if !merged {
+                            self.dispatch(
+                                &self.p_vv_step,
+                                &PcVvStep {
+                                    n_atoms: self.n_atoms as u32,
+                                    mode: 0,
+                                    save_old: 0,
+                                    kick_dt: kdt,
+                                    drift_dt: dt_f32,
+                                },
+                                wg_atoms,
+                            );
+                            self.mark("kick + drift");
+                            self.barrier_compute();
+                        }
 
-                        self.record_forces(check, with_energy, false);
+                        self.record_forces(
+                            check,
+                            with_energy,
+                            false,
+                            Merged {
+                                step: merged.then_some((kdt, dt_f32)),
+                                ..Merged::default()
+                            },
+                        );
                         if is_last {
                             self.list_passes_until(LIST_PASSES, false);
                         }
@@ -3092,6 +3199,7 @@ impl Drop for VulkanMdSystem {
                 &self.p_cell_prefix,
                 &self.p_cell_scatter,
                 &self.p_sync_pos,
+                &self.p_water_step,
                 &self.p_water_pack,
                 &self.p_nlist_build,
                 &self.p_list_state,
