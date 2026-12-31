@@ -146,10 +146,11 @@ impl SplineV4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::{Energy, Length, Mass, Time};
 
     #[test]
     fn spline_is_smooth_and_the_force_is_the_derivative() {
-        let p = SimParams::lj_spline(0.005, Vec3::cube(10.0), 1.1, 0.7, 1.0).ok().unwrap();
+        let p = SimParams::lj_spline(Time(0.005), Vec3::cube(10.0), Length(1.1), Energy(0.7), Mass(1.0)).ok().unwrap();
         let sp = p.spline.unwrap();
         assert!((sp.r_c - 1.7370518549459817 * 1.1).abs() < 1.0e-14);
         let eval = |r: f64| lj_pair(Vec3::new(r, 0.0, 0.0), &p);

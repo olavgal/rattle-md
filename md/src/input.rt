@@ -6,6 +6,7 @@
 use crate::params::SimParams;
 use crate::system::System;
 use crate::vec3::Vec3;
+use crate::units::{Energy, Length, Mass, Time};
 
 /// `three` divides `a,b,c` into three parts.
 fn three(val: &str) -> Option<[&str; 3]> {
@@ -77,7 +78,7 @@ pub fn parse_state_header(header: &str, dt: Option<f64>) -> Result<(usize, SimPa
         Some(value) => value,
         None => v[k + 1],
     };
-    let params = SimParams::new(dt, box_len, v[k], v[k + 2], v[k + 3], v[k + 4]).map_err(|e| e.describe().to_string())?;
+    let params = SimParams::new(Time(dt), box_len, Length(v[k]), Length(v[k + 2]), Energy(v[k + 3]), Mass(v[k + 4])).map_err(|e| e.describe().to_string())?;
     Ok((n, params))
 }
 

@@ -117,7 +117,11 @@ quantity!(
     /// A surface tension, which is an energy for each unit of area.
     Tension,
     /// A number of atoms for each unit of volume.
-    Density
+    Density,
+    /// A mass.
+    Mass,
+    /// A time.
+    Time
 );
 
 product!(Area * Length = Volume, Pressure * Volume = Energy, Tension * Area = Energy, Pressure * Length = Tension, Density * Energy = Pressure);

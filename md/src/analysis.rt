@@ -1308,9 +1308,10 @@ fn insertions(cells: &Cells, params: &SimParams, fr: &Frame, n: usize, temp: f64
 
 /// The chemical potential of a part of the box: `T ln(sum N / sum(V W))`, with `W` the mean of `exp(-dU / T)` in each bin. Each row has the
 /// number of insertions, the sum of `exp(-dU / T)`, and the number of atoms. The `de Broglie` length of the atoms has the value 1.
-fn region_mu<'a>(rows: impl Iterator<Item = (&'a [f64], f64)>, temp: f64) -> f64 {
-    let (n, w) = rows.filter(|(b, _)| b[0] > 0.0).fold((0.0_f64, 0.0_f64), |(n, w), (b, vol)| (n + b[2], w + vol * b[1] / b[0]));
-    temp * (n / w).ln()
+fn region_mu<'a>(rows: impl Iterator<Item = (&'a [f64], Volume)>, temp: Energy) -> Energy {
+    let (n, w) = rows.filter(|(b, _)| b[0] > 0.0).fold((0.0_f64, Volume(0.0)), |(n, w), (b, vol)| (n + b[2], w + vol * b[1] / b[0]));
+    let rho: Density = n / w;
+    temp * rho.0.ln()
 }
 
 /// The density, the temperature, `P_N` and `P_T` of one bin. `b[0]` is the number of atoms. `b[1]` and `b[2]` are the sums of `m v^2`
@@ -2489,24 +2490,24 @@ impl Analysis {
     /// The mean of `exp(-dU / T)` and the chemical potential, for the full box, each bin along `Z` and each shell. At equilibrium, the
     /// chemical potential is the same at all positions, also in a surface (`Widom 1982`).
     pub fn widom_profile(&self) -> Vec<[(f64, f64); 2]> {
-        let (temp, l) = (self.cfg.widom_temp.unwrap_or(f64::NAN), self.params.box_len);
+        let (temp, l) = (Energy(self.cfg.widom_temp.unwrap_or(f64::NAN)), self.params.box_len);
         let v = self.widom.derived(|m| {
             m.chunks_exact(3)
                 .enumerate()
-                .flat_map(|(k, b)| [b[1] / b[0], region_mu(std::iter::once((b, self.widom_volume(k, l))), temp)])
+                .flat_map(|(k, b)| [b[1] / b[0], region_mu(std::iter::once((b, self.widom_volume(k, l))), temp).0])
                 .collect()
         });
         v.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
     }
 
     /// The volume of the row `k` of `widom`.
-    fn widom_volume(&self, k: usize, l: Vec3) -> f64 {
+    fn widom_volume(&self, k: usize, l: Vec3) -> Volume {
         if k == 0 {
-            self.params.volume()
+            Volume(self.params.volume())
         } else if k <= self.n_slab {
-            l.x * l.y * l.z / self.n_slab as f64
+            Length(l.x) * Length(l.y) * Length(l.z) / self.n_slab as f64
         } else {
-            shell_volume(k - 1 - self.n_slab, self.cfg.dr).0
+            shell_volume(k - 1 - self.n_slab, self.cfg.dr)
         }
     }
 
@@ -2514,26 +2515,26 @@ impl Analysis {
     /// The inner part goes from the center to half the distance to the surface. The outer part starts at half the distance between the
     /// surface and the edge, as for the densities in `film` and `equimolar`.
     pub fn widom_phases(&self) -> Vec<(f64, f64)> {
-        let (temp, l, dr) = (self.cfg.widom_temp.unwrap_or(f64::NAN), self.params.box_len, self.cfg.dr);
+        let (temp, l, dr) = (Energy(self.cfg.widom_temp.unwrap_or(f64::NAN)), self.params.box_len, self.cfg.dr);
         let (n_slab, n_shell) = (self.n_slab, self.n_shell);
         self.widom.derived(|m| {
             let mut out = Vec::new();
-            let bins: Vec<(&[f64], f64)> = m.chunks_exact(3).enumerate().map(|(k, b)| (b, self.widom_volume(k, l))).collect();
+            let bins: Vec<(&[f64], Volume)> = m.chunks_exact(3).enumerate().map(|(k, b)| (b, self.widom_volume(k, l))).collect();
             let (slab, shells) = bins[1..].split_at(n_slab);
             if n_slab > 0 {
                 let (width, half) = (l.z / n_slab as f64, 0.5 * l.z);
                 let count: Vec<f64> = slab.iter().map(|b| b.0[2]).collect();
                 let h = film(&count, width, l.x * l.y * width).0;
                 let far = |k: usize| ((k as f64 + 0.5) * width - half).abs();
-                out.push(region_mu(slab.iter().enumerate().filter(|(k, _)| far(*k) < 0.5 * h).map(|(_, b)| *b), temp));
-                out.push(region_mu(slab.iter().enumerate().filter(|(k, _)| far(*k) > 0.5 * (h + half)).map(|(_, b)| *b), temp));
+                out.push(region_mu(slab.iter().enumerate().filter(|(k, _)| far(*k) < 0.5 * h).map(|(_, b)| *b), temp).0);
+                out.push(region_mu(slab.iter().enumerate().filter(|(k, _)| far(*k) > 0.5 * (h + half)).map(|(_, b)| *b), temp).0);
             }
             if n_shell > 0 {
                 let count: Vec<f64> = shells.iter().map(|b| b.0[2]).collect();
                 let (r_e, r_max) = (equimolar(&count, dr).0, n_shell as f64 * dr);
                 let at = |k: usize| (k as f64 + 0.5) * dr;
-                out.push(region_mu(shells.iter().enumerate().filter(|(k, _)| at(*k) < 0.5 * r_e).map(|(_, b)| *b), temp));
-                out.push(region_mu(shells.iter().enumerate().filter(|(k, _)| at(*k) > 0.5 * (r_e + r_max)).map(|(_, b)| *b), temp));
+                out.push(region_mu(shells.iter().enumerate().filter(|(k, _)| at(*k) < 0.5 * r_e).map(|(_, b)| *b), temp).0);
+                out.push(region_mu(shells.iter().enumerate().filter(|(k, _)| at(*k) > 0.5 * (r_e + r_max)).map(|(_, b)| *b), temp).0);
             }
             out
         })
@@ -2871,6 +2872,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::{Mass, Time};
     use crate::topology::WaterModel;
 
     /// The Lennard-Jones/spline system after some steps: 864 atoms, in a box that is `f` times larger.
@@ -2878,7 +2880,7 @@ mod tests {
     fn liquid(f: Vec3) -> System {
         let start = System::fcc_lattice(6, 0.7, 2.0, 0.004, 5).ok().unwrap();
         let p = *start.params();
-        let params = SimParams::lj_spline(0.004, p.box_len, 1.0, 1.0, 1.0).ok().unwrap();
+        let params = SimParams::lj_spline(Time(0.004), p.box_len, Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
         assert!(start.velocities().len() == start.positions().len());
         let mut sys = System::from_state(start.positions().to_vec(), start.velocities().to_vec(), params);
         for _ in 0..150 {
@@ -2944,7 +2946,7 @@ mod tests {
         let (_, virial) = a.tensor_sums(sys.positions(), sys.velocities(), None);
         let energy = |e: Vec3| {
             let g = Vec3::new(e.x.exp(), e.y.exp(), e.z.exp());
-            let params = SimParams::lj_spline(0.004, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), 1.0, 1.0, 1.0).ok().unwrap();
+            let params = SimParams::lj_spline(Time(0.004), Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
             let pos: Vec<Vec3> = sys.positions().iter().map(|r| Vec3::new(r.x * g.x, r.y * g.y, r.z * g.z)).collect();
             let vel = vec![ZERO; pos.len()];
             let mut t = System::from_state(pos, vel, params);
@@ -3031,7 +3033,7 @@ mod tests {
                         *r = o + (*r - o).min_image(l) + shift;
                     }
                 }
-                let params = SimParams::new(par.dt, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), par.cutoff, par.sigma, par.epsilon, par.mass).ok().unwrap();
+                let params = SimParams::new(Time(par.dt), Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), Length(par.cutoff), Length(par.sigma), Energy(par.epsilon), Mass(par.mass)).ok().unwrap();
                 let vel = vec![ZERO; pos.len()];
                 with_pme(model, pos, vel, params, coulomb)
             };
@@ -3233,7 +3235,7 @@ mod tests {
     #[partial]
     fn insertions_agree_with_the_integral_for_random_atoms() {
         let (l, n, temp) = (Vec3::new(7.0, 8.0, 9.5), 12usize, 1.5);
-        let params = SimParams::lj_spline(0.004, l, 1.0, 1.0, 1.0).ok().unwrap();
+        let params = SimParams::lj_spline(Time(0.004), l, Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
         let dr = params.cutoff / 20000.0;
         let integral: f64 = (0..20000)
             .map(|k| {

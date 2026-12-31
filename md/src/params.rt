@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+use crate::units::{Energy, Length, Mass, Time};
 use crate::vec3::Vec3;
 
 #[derive(Clone, Copy)]
@@ -93,13 +94,15 @@ impl SimParams {
     /// `SimParams::new` validates the input values and makes a `SimParams` struct.
     #[total]
     pub fn new(
-        dt: f64,
+        dt: Time,
         box_len: Vec3,
-        cutoff: f64,
-        sigma: f64,
-        epsilon: f64,
-        mass: f64,
+        cutoff: Length,
+        sigma: Length,
+        epsilon: Energy,
+        mass: Mass,
     ) -> Result<SimParams, ParamsError> {
+        // The force loops use the numbers without the types.
+        let (dt, cutoff, sigma, epsilon, mass) = (dt.0, cutoff.0, sigma.0, epsilon.0, mass.0);
         if !(dt.is_finite() && dt > 0.0) {
             return Err(ParamsError::InvalidTimestep);
         }
@@ -145,9 +148,9 @@ impl SimParams {
     /// `SimParams::lj_spline` makes `SimParams` for the Lennard-Jones/spline potential. The potential
     /// sets the cutoff `r_c = 1.737 * sigma`, and `energy_shift` is zero.
     #[total]
-    pub fn lj_spline(dt: f64, box_len: Vec3, sigma: f64, epsilon: f64, mass: f64) -> Result<SimParams, ParamsError> {
-        let spline = LjSpline::new(sigma, epsilon);
-        let mut params = SimParams::new(dt, box_len, spline.r_c, sigma, epsilon, mass)?;
+    pub fn lj_spline(dt: Time, box_len: Vec3, sigma: Length, epsilon: Energy, mass: Mass) -> Result<SimParams, ParamsError> {
+        let spline = LjSpline::new(sigma.0, epsilon.0);
+        let mut params = SimParams::new(dt, box_len, Length(spline.r_c), sigma, epsilon, mass)?;
         params.energy_shift = 0.0;
         params.spline = Some(spline);
         Ok(params)
@@ -156,13 +159,13 @@ impl SimParams {
     /// `SimParams::lj_reduced` makes `SimParams` in dimensionless Lennard-Jones units (`sigma = 1`,
     /// `epsilon = 1`, `mass = 1`) with cutoff `min(2.5, 0.49 * length)`, where `length` is the smallest side.
     #[total]
-    pub fn lj_reduced(box_len: Vec3, dt: f64) -> Result<SimParams, ParamsError> {
+    pub fn lj_reduced(box_len: Vec3, dt: Time) -> Result<SimParams, ParamsError> {
         if !(positive(box_len.x) && positive(box_len.y) && positive(box_len.z)) {
             return Err(ParamsError::InvalidBoxLength);
         }
         let half_box_safe = 0.49 * box_len.smallest();
         let cutoff = if 2.5 < half_box_safe { 2.5 } else { half_box_safe };
-        SimParams::new(dt, box_len, cutoff, 1.0, 1.0, 1.0)
+        SimParams::new(dt, box_len, Length(cutoff), Length(1.0), Energy(1.0), Mass(1.0))
     }
 
     #[inline]

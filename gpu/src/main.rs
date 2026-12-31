@@ -1,5 +1,6 @@
 //! The `md_gpu` CLI executable operates the molecular dynamics engine on a Vulkan GPU.
 
+use md::units::{Energy, Length, Mass, Time};
 use md::{
     AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PairWork,
     PmeParams, Prepared, Recorder, SimParams, StepMetrics, System, Vec3, WaterModel,
@@ -366,9 +367,22 @@ fn print_row(
 /// It gives `None` when the system has the correct parameters.
 fn pair_params(cfg: &Config, p: &SimParams) -> Result<Option<SimParams>, String> {
     let params = if cfg.lj_spline {
-        SimParams::lj_spline(p.dt, p.box_len, p.sigma, p.epsilon, p.mass)
+        SimParams::lj_spline(
+            Time(p.dt),
+            p.box_len,
+            Length(p.sigma),
+            Energy(p.epsilon),
+            Mass(p.mass),
+        )
     } else if cfg.water.is_none() && cfg.cutoff_set {
-        SimParams::new(p.dt, p.box_len, cfg.cutoff, p.sigma, p.epsilon, p.mass)
+        SimParams::new(
+            Time(p.dt),
+            p.box_len,
+            Length(cfg.cutoff),
+            Length(p.sigma),
+            Energy(p.epsilon),
+            Mass(p.mass),
+        )
     } else {
         return Ok(None);
     };

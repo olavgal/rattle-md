@@ -10082,6 +10082,7 @@ impl ClusterSystemF64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::{Energy, Length, Mass, Time};
 
     #[test]
     #[partial]
@@ -10142,7 +10143,7 @@ mod tests {
     #[partial]
     fn spline_potential_is_equal_in_all_engines() {
         let start = System::fcc_lattice(7, 0.7, 2.0, 0.002, 5).ok().unwrap();
-        let params = SimParams::lj_spline(0.002, start.params().box_len, 1.0, 1.0, 1.0).ok().unwrap();
+        let params = SimParams::lj_spline(Time(0.002), start.params().box_len, Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
         let from = |pos: &[Vec3]| {
             assert!(start.velocities().len() == pos.len());
             let mut all = System::from_state_without_forces(pos.to_vec(), start.velocities().to_vec(), params);
@@ -10284,7 +10285,7 @@ mod tests {
     fn cluster_f64_matches_all_pairs_with_a_long_cutoff() {
         // The cutoff is 6 columns. Thus more than 121 columns are near each column, which was the limit before.
         let start = System::fcc_lattice(11, 1.0, 2.0, 0.001, 19).ok().unwrap();
-        let params = SimParams::new(0.001, start.params().box_len, 8.6, 1.0, 1.0, 1.0).ok().unwrap();
+        let params = SimParams::new(Time(0.001), start.params().box_len, Length(8.6), Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
         let mut ref_sys = System::from_state_without_forces(start.positions().to_vec(), start.velocities().to_vec(), params);
         ref_sys.set_neighbor_list(None);
         let (pe_ref, vir_ref) = ref_sys.compute_forces();
@@ -10396,7 +10397,7 @@ mod tests {
                     let o = m[0];
                     for r in m.iter_mut() { *r = o + (*r - o).min_image(l) + shift; }
                 }
-                let big = SimParams::new(par.dt, l * scale, par.cutoff, par.sigma, par.epsilon, par.mass).ok().unwrap();
+                let big = SimParams::new(Time(par.dt), l * scale, Length(par.cutoff), Length(par.sigma), Energy(par.epsilon), Mass(par.mass)).ok().unwrap();
                 let vel = vec![ZERO; pos.len()];
                 let mut s = System::from_state_without_forces(pos, vel, big);
                 let (topo, q) = model.build_topology(sys.len() / ns, par.cutoff);
@@ -11109,9 +11110,9 @@ mod tests {
         let l = p.box_len * LENGTH;
         let (dt, sigma, epsilon, mass) = (p.dt * TIME, p.sigma * LENGTH, p.epsilon * ENERGY, p.mass * MASS);
         let q = if p.spline.is_some() {
-            SimParams::lj_spline(dt, l, sigma, epsilon, mass)
+            SimParams::lj_spline(Time(dt), l, Length(sigma), Energy(epsilon), Mass(mass))
         } else {
-            SimParams::new(dt, l, p.cutoff * LENGTH, sigma, epsilon, mass)
+            SimParams::new(Time(dt), l, Length(p.cutoff * LENGTH), Length(sigma), Energy(epsilon), Mass(mass))
         };
         let pos: Vec<Vec3> = sys.positions().iter().map(|r| *r * LENGTH).collect();
         let vel: Vec<Vec3> = sys.velocities().iter().map(|v| *v * VELOCITY).collect();
@@ -11150,7 +11151,7 @@ mod tests {
     #[partial]
     fn systems_for_units() -> Vec<(&'static str, System)> {
         let lj = System::fcc_lattice(6, 0.7, 2.0, 0.005, 19).ok().unwrap();
-        let p = SimParams::lj_spline(0.0025, lj.params().box_len, 1.0, 1.0, 1.0).ok().unwrap();
+        let p = SimParams::lj_spline(Time(0.0025), lj.params().box_len, Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
         let spline = System::from_state_without_forces(lj.positions().to_vec(), lj.velocities().to_vec(), p);
         let water = |m: &str, pairs: usize, dt: f64| System::solution_box(crate::topology::WaterModel::from_name(m).unwrap(), 6, pairs, 0.997, 300.0, dt, 0.85, 5).ok().unwrap();
         let mut nacl = water("tip4p2005", 4, 0.002);

@@ -3597,6 +3597,7 @@ pub struct PmeWorkerScratchF32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::{Energy, Length, Mass, Time};
     use crate::rng::Rng;
     use crate::vec3::ZERO;
 
@@ -3711,7 +3712,7 @@ mod tests {
         ke: f64,
     ) -> (f64, f64, Vec<Vec3>) {
         let n = positions.len();
-        let params = SimParams::new(0.005, box_len, cutoff, 1.0, 1.0, 1.0).ok().unwrap();
+        let params = SimParams::new(Time(0.005), box_len, Length(cutoff), Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
         let pme = PmeParams::new(alpha, [16; 3], ke);
         let mut forces = vec![ZERO; n];
         let mut e_real = 0.0;
@@ -3803,7 +3804,7 @@ mod tests {
         let alpha = 0.9;
         let ke = 1.0;
         let pme = PmeParams::new(alpha, grid_n, ke);
-        let params = SimParams::new(0.005, box_len, cutoff, 1.0, 1.0, 1.0).ok().unwrap();
+        let params = SimParams::new(Time(0.005), box_len, Length(cutoff), Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
 
         let (e_ref, w_ref, f_ref) = direct_ewald(&positions, &charges, box_len, cutoff, alpha, kmax, ke);
 
