@@ -1,0 +1,808 @@
+{
+ "b3k": {
+  "rattle": {
+   "1": {
+    "kick_drift": 1.416,
+    "settle_positions": 25.42,
+    "displacements_and_sort": 15.278,
+    "outer_list": 62.357,
+    "wait_1": 0.0,
+    "pair_forces": 903.722,
+    "spread": 35.138,
+    "wait_2": 0.037,
+    "fft_1": 34.658,
+    "fft_2": 22.166,
+    "fft_3": 29.151,
+    "gather": 35.256,
+    "wait_3": 0.036,
+    "force_sum": 1.02,
+    "copy_and_lists": 2.727,
+    "settle_velocities": 15.605
+   },
+   "4": {
+    "kick_drift": 4.47,
+    "settle_positions": 12.492,
+    "displacements_and_sort": 23.199,
+    "outer_list": 19.296,
+    "wait_1": 0.0,
+    "pair_forces": 248.12,
+    "spread": 13.118,
+    "wait_2": 0.969,
+    "fft_1": 18.458,
+    "fft_2": 11.394,
+    "fft_3": 14.043,
+    "gather": 14.877,
+    "wait_3": 0.845,
+    "force_sum": 2.409,
+    "copy_and_lists": 5.877,
+    "settle_velocities": 14.513
+   },
+   "8": {
+    "kick_drift": 5.227,
+    "settle_positions": 12.875,
+    "displacements_and_sort": 25.059,
+    "outer_list": 12.244,
+    "wait_1": 0.0,
+    "pair_forces": 130.424,
+    "spread": 9.27,
+    "wait_2": 3.305,
+    "fft_1": 16.203,
+    "fft_2": 10.203,
+    "fft_3": 11.831,
+    "gather": 10.048,
+    "wait_3": 2.409,
+    "force_sum": 7.185,
+    "copy_and_lists": 6.693,
+    "settle_velocities": 17.252
+   }
+  },
+  "gromacs": {
+   "1": {
+    "us": 1166.5,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 14.0,
+     "Neighbor search": 184.0,
+     "Force": 802.0,
+     "PME mesh": 146.0,
+     "NB X/F buffer ops.": 4.0,
+     "Update": 2.0,
+     "Constraints": 14.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 47.0,
+     "PME gather": 34.0,
+     "PME 3D-FFT": 54.0,
+     "PME solve Elec": 12.0,
+     "Rest": 2.0
+    },
+    "pairs_per_step": 1538717
+   },
+   "4": {
+    "us": 533.8,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 18.0,
+     "Neighbor search": 60.0,
+     "Force": 262.0,
+     "PME mesh": 150.0,
+     "NB X/F buffer ops.": 23.0,
+     "Update": 16.0,
+     "Constraints": 19.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 47.0,
+     "PME gather": 40.0,
+     "PME 3D-FFT": 57.0,
+     "PME solve Elec": 3.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 1542018
+   },
+   "8": {
+    "us": 342.3,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 17.0,
+     "Neighbor search": 33.0,
+     "Force": 137.0,
+     "PME mesh": 111.0,
+     "NB X/F buffer ops.": 23.0,
+     "Update": 13.0,
+     "Constraints": 15.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 40.0,
+     "PME gather": 34.0,
+     "PME 3D-FFT": 32.0,
+     "PME solve Elec": 2.0,
+     "Rest": 7.0
+    },
+    "pairs_per_step": 1541512
+   }
+  },
+  "gromacs, default buffer": {
+   "1": {
+    "us": 894.2,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 15.0,
+     "Neighbor search": 145.0,
+     "Force": 570.0,
+     "PME mesh": 145.0,
+     "NB X/F buffer ops.": 4.0,
+     "Update": 2.0,
+     "Constraints": 14.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 47.0,
+     "PME gather": 33.0,
+     "PME 3D-FFT": 54.0,
+     "PME solve Elec": 11.0,
+     "Rest": 2.0
+    },
+    "pairs_per_step": 1080803
+   },
+   "4": {
+    "us": 425.2,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 15.0,
+     "Neighbor search": 45.0,
+     "Force": 187.0,
+     "PME mesh": 125.0,
+     "NB X/F buffer ops.": 20.0,
+     "Update": 12.0,
+     "Constraints": 16.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 39.0,
+     "PME gather": 35.0,
+     "PME 3D-FFT": 47.0,
+     "PME solve Elec": 3.0,
+     "Rest": 6.0
+    },
+    "pairs_per_step": 1080474
+   },
+   "8": {
+    "us": 297.0,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 15.0,
+     "Neighbor search": 25.0,
+     "Force": 102.0,
+     "PME mesh": 107.0,
+     "NB X/F buffer ops.": 21.0,
+     "Update": 13.0,
+     "Constraints": 14.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 39.0,
+     "PME gather": 32.0,
+     "PME 3D-FFT": 31.0,
+     "PME solve Elec": 2.0,
+     "Rest": 7.0
+    },
+    "pairs_per_step": 1081968
+   }
+  },
+  "rattle GPU": {
+   "us": 66.9,
+   "parts": {
+    "kick, drift, SETTLE positions": 0.0,
+    "water pack": 4.09,
+    "PME spread": 8.18,
+    "pair forces": 16.4,
+    "FFT pass 0": 4.08,
+    "bonds and exclusions": 4.12,
+    "FFT passes 1, 2, 3": 12.26,
+    "FFT pass 4": 4.09,
+    "PME gather": 4.11,
+    "SETTLE, kick, drift": 6.12,
+    "cell sort": 1.23,
+    "neighbor list build": 1.99,
+    "SETTLE velocities": 0.0
+   }
+  }
+ },
+ "s3k": {
+  "rattle": {
+   "1": {
+    "kick_drift": 1.569,
+    "settle_positions": 25.576,
+    "displacements_and_sort": 15.62,
+    "outer_list": 54.164,
+    "wait_1": 0.0,
+    "pair_forces": 756.29,
+    "spread": 39.424,
+    "wait_2": 0.037,
+    "fft_1": 97.425,
+    "fft_2": 56.542,
+    "fft_3": 79.324,
+    "gather": 35.369,
+    "wait_3": 0.036,
+    "force_sum": 1.085,
+    "copy_and_lists": 3.043,
+    "settle_velocities": 15.905
+   },
+   "4": {
+    "kick_drift": 4.752,
+    "settle_positions": 11.826,
+    "displacements_and_sort": 23.131,
+    "outer_list": 16.352,
+    "wait_1": 0.0,
+    "pair_forces": 208.229,
+    "spread": 17.444,
+    "wait_2": 2.159,
+    "fft_1": 37.691,
+    "fft_2": 20.964,
+    "fft_3": 28.238,
+    "gather": 15.775,
+    "wait_3": 0.65,
+    "force_sum": 2.355,
+    "copy_and_lists": 5.112,
+    "settle_velocities": 15.739
+   },
+   "8": {
+    "kick_drift": 4.44,
+    "settle_positions": 10.613,
+    "displacements_and_sort": 23.759,
+    "outer_list": 13.042,
+    "wait_1": 0.0,
+    "pair_forces": 115.097,
+    "spread": 11.225,
+    "wait_2": 2.905,
+    "fft_1": 25.64,
+    "fft_2": 14.871,
+    "fft_3": 18.49,
+    "gather": 11.194,
+    "wait_3": 1.37,
+    "force_sum": 5.801,
+    "copy_and_lists": 5.623,
+    "settle_velocities": 15.983
+   }
+  },
+  "gromacs": {
+   "1": {
+    "us": 1183.4,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 16.0,
+     "Neighbor search": 106.0,
+     "Force": 742.0,
+     "PME mesh": 299.0,
+     "NB X/F buffer ops.": 4.0,
+     "Update": 2.0,
+     "Constraints": 14.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 58.0,
+     "PME gather": 40.0,
+     "PME 3D-FFT": 166.0,
+     "PME solve Elec": 35.0,
+     "Rest": 2.0
+    },
+    "pairs_per_step": 1438148
+   },
+   "4": {
+    "us": 606.5,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 17.0,
+     "Neighbor search": 35.0,
+     "Force": 242.0,
+     "PME mesh": 265.0,
+     "NB X/F buffer ops.": 22.0,
+     "Update": 11.0,
+     "Constraints": 15.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 87.0,
+     "PME gather": 53.0,
+     "PME 3D-FFT": 113.0,
+     "PME solve Elec": 9.0,
+     "Rest": 6.0
+    },
+    "pairs_per_step": 1434889
+   },
+   "8": {
+    "us": 419.5,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 16.0,
+     "Neighbor search": 21.0,
+     "Force": 133.0,
+     "PME mesh": 187.0,
+     "NB X/F buffer ops.": 25.0,
+     "Update": 14.0,
+     "Constraints": 16.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 57.0,
+     "PME gather": 43.0,
+     "PME 3D-FFT": 80.0,
+     "PME solve Elec": 4.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 1450686
+   }
+  },
+  "gromacs, default buffer": {
+   "1": {
+    "us": 955.8,
+    "note": "nstlist 10, rlist 0.900 nm",
+    "parts": {
+     "Domain decomp.": 16.0,
+     "Neighbor search": 95.0,
+     "Force": 528.0,
+     "PME mesh": 301.0,
+     "NB X/F buffer ops.": 4.0,
+     "Update": 2.0,
+     "Constraints": 14.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 58.0,
+     "PME gather": 42.0,
+     "PME 3D-FFT": 165.0,
+     "PME solve Elec": 36.0,
+     "Rest": 2.0
+    },
+    "pairs_per_step": 1008281
+   },
+   "4": {
+    "us": 547.2,
+    "note": "nstlist 10, rlist 0.900 nm",
+    "parts": {
+     "Domain decomp.": 16.0,
+     "Neighbor search": 32.0,
+     "Force": 214.0,
+     "PME mesh": 257.0,
+     "NB X/F buffer ops.": 20.0,
+     "Update": 11.0,
+     "Constraints": 14.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 78.0,
+     "PME gather": 52.0,
+     "PME 3D-FFT": 113.0,
+     "PME solve Elec": 12.0,
+     "Rest": 6.0
+    },
+    "pairs_per_step": 999634
+   },
+   "8": {
+    "us": 380.1,
+    "note": "nstlist 10, rlist 0.900 nm",
+    "parts": {
+     "Domain decomp.": 16.0,
+     "Neighbor search": 19.0,
+     "Force": 99.0,
+     "PME mesh": 187.0,
+     "NB X/F buffer ops.": 25.0,
+     "Update": 14.0,
+     "Constraints": 16.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 57.0,
+     "PME gather": 43.0,
+     "PME 3D-FFT": 79.0,
+     "PME solve Elec": 4.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 991169
+   }
+  },
+  "rattle GPU": {
+   "us": 76.5,
+   "parts": {
+    "kick, drift, SETTLE positions": 0.0,
+    "water pack": 4.09,
+    "PME spread": 8.18,
+    "pair forces": 14.41,
+    "FFT pass 0": 6.14,
+    "bonds and exclusions": 4.11,
+    "FFT passes 1, 2, 3": 16.5,
+    "FFT pass 4": 6.13,
+    "PME gather": 4.11,
+    "SETTLE, kick, drift": 6.09,
+    "cell list": 3.62,
+    "cell sort": 1.16,
+    "list passes": 0.12,
+    "neighbor list build": 1.61,
+    "SETTLE velocities": 0.0
+   }
+  }
+ },
+ "b24k": {
+  "rattle": {
+   "1": {
+    "kick_drift": 16.265,
+    "settle_positions": 212.317,
+    "displacements_and_sort": 144.318,
+    "outer_list": 620.295,
+    "wait_1": 0.0,
+    "pair_forces": 6924.892,
+    "spread": 287.15,
+    "wait_2": 0.044,
+    "fft_1": 287.352,
+    "fft_2": 222.024,
+    "fft_3": 245.627,
+    "gather": 280.404,
+    "wait_3": 0.041,
+    "force_sum": 9.29,
+    "copy_and_lists": 41.288,
+    "settle_velocities": 139.746
+   },
+   "4": {
+    "kick_drift": 48.818,
+    "settle_positions": 71.453,
+    "displacements_and_sort": 170.258,
+    "outer_list": 180.246,
+    "wait_1": 0.0,
+    "pair_forces": 1874.279,
+    "spread": 87.039,
+    "wait_2": 3.602,
+    "fft_1": 92.678,
+    "fft_2": 69.599,
+    "fft_3": 78.856,
+    "gather": 98.793,
+    "wait_3": 0.898,
+    "force_sum": 8.31,
+    "copy_and_lists": 48.703,
+    "settle_velocities": 88.248
+   },
+   "8": {
+    "kick_drift": 50.312,
+    "settle_positions": 45.911,
+    "displacements_and_sort": 179.984,
+    "outer_list": 100.422,
+    "wait_1": 0.0,
+    "pair_forces": 953.916,
+    "spread": 51.369,
+    "wait_2": 6.814,
+    "fft_1": 55.607,
+    "fft_2": 40.118,
+    "fft_3": 44.786,
+    "gather": 53.186,
+    "wait_3": 1.098,
+    "force_sum": 12.695,
+    "copy_and_lists": 54.076,
+    "settle_velocities": 75.226
+   }
+  },
+  "gromacs": {
+   "1": {
+    "us": 9054.2,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 112.0,
+     "Neighbor search": 1376.0,
+     "Force": 6248.0,
+     "PME mesh": 1256.0,
+     "NB X/F buffer ops.": 32.0,
+     "Update": 24.0,
+     "Constraints": 112.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 400.0,
+     "PME gather": 280.0,
+     "PME 3D-FFT": 496.0,
+     "PME solve Elec": 80.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 11982601
+   },
+   "4": {
+    "us": 2897.2,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 64.0,
+     "Neighbor search": 400.0,
+     "Force": 1720.0,
+     "PME mesh": 624.0,
+     "NB X/F buffer ops.": 48.0,
+     "Update": 32.0,
+     "Constraints": 48.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 168.0,
+     "PME gather": 136.0,
+     "PME 3D-FFT": 288.0,
+     "PME solve Elec": 24.0,
+     "Rest": 16.0
+    },
+    "pairs_per_step": 11982601
+   },
+   "8": {
+    "us": 1706.9,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 56.0,
+     "Neighbor search": 208.0,
+     "Force": 888.0,
+     "PME mesh": 448.0,
+     "NB X/F buffer ops.": 48.0,
+     "Update": 32.0,
+     "Constraints": 40.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 128.0,
+     "PME gather": 96.0,
+     "PME 3D-FFT": 200.0,
+     "PME solve Elec": 8.0,
+     "Rest": 16.0
+    },
+    "pairs_per_step": 11982363
+   }
+  },
+  "gromacs, default buffer": {
+   "1": {
+    "us": 6952.0,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 112.0,
+     "Neighbor search": 1072.0,
+     "Force": 4440.0,
+     "PME mesh": 1248.0,
+     "NB X/F buffer ops.": 32.0,
+     "Update": 24.0,
+     "Constraints": 112.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 400.0,
+     "PME gather": 272.0,
+     "PME 3D-FFT": 496.0,
+     "PME solve Elec": 80.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 8411411
+   },
+   "4": {
+    "us": 2311.1,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 64.0,
+     "Neighbor search": 312.0,
+     "Force": 1256.0,
+     "PME mesh": 608.0,
+     "NB X/F buffer ops.": 40.0,
+     "Update": 32.0,
+     "Constraints": 48.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 160.0,
+     "PME gather": 128.0,
+     "PME 3D-FFT": 288.0,
+     "PME solve Elec": 24.0,
+     "Rest": 16.0
+    },
+    "pairs_per_step": 8411440
+   },
+   "8": {
+    "us": 1411.1,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 56.0,
+     "Neighbor search": 168.0,
+     "Force": 632.0,
+     "PME mesh": 448.0,
+     "NB X/F buffer ops.": 48.0,
+     "Update": 32.0,
+     "Constraints": 40.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 136.0,
+     "PME gather": 96.0,
+     "PME 3D-FFT": 200.0,
+     "PME solve Elec": 8.0,
+     "Rest": 16.0
+    },
+    "pairs_per_step": 8411424
+   }
+  },
+  "rattle GPU": {
+   "us": 201.6,
+   "parts": {
+    "kick, drift, SETTLE positions": 0.0,
+    "water pack": 4.09,
+    "PME spread": 30.5,
+    "pair forces": 77.87,
+    "FFT pass 0": 10.23,
+    "cell list": 9.37,
+    "bonds and exclusions": 4.07,
+    "FFT passes 1, 2, 3": 20.47,
+    "FFT pass 4": 8.22,
+    "PME gather": 12.27,
+    "list passes": 0.46,
+    "cell sort": 2.06,
+    "neighbor list build": 13.33,
+    "SETTLE, kick, drift": 6.34,
+    "SETTLE velocities": 0.0
+   }
+  }
+ },
+ "s24k": {
+  "rattle": {
+   "1": {
+    "kick_drift": 16.555,
+    "settle_positions": 212.612,
+    "displacements_and_sort": 144.277,
+    "outer_list": 514.903,
+    "wait_1": 0.0,
+    "pair_forces": 6121.462,
+    "spread": 348.378,
+    "wait_2": 0.062,
+    "fft_1": 860.314,
+    "fft_2": 606.088,
+    "fft_3": 780.424,
+    "gather": 294.403,
+    "wait_3": 0.063,
+    "force_sum": 8.249,
+    "copy_and_lists": 38.314,
+    "settle_velocities": 141.39
+   },
+   "4": {
+    "kick_drift": 51.276,
+    "settle_positions": 72.168,
+    "displacements_and_sort": 176.33,
+    "outer_list": 159.013,
+    "wait_1": 0.0,
+    "pair_forces": 1671.315,
+    "spread": 133.058,
+    "wait_2": 5.998,
+    "fft_1": 276.244,
+    "fft_2": 193.062,
+    "fft_3": 219.44,
+    "gather": 110.494,
+    "wait_3": 1.069,
+    "force_sum": 8.352,
+    "copy_and_lists": 56.899,
+    "settle_velocities": 92.13
+   },
+   "8": {
+    "kick_drift": 58.255,
+    "settle_positions": 47.427,
+    "displacements_and_sort": 189.768,
+    "outer_list": 92.936,
+    "wait_1": 0.0,
+    "pair_forces": 858.349,
+    "spread": 103.792,
+    "wait_2": 13.667,
+    "fft_1": 186.51,
+    "fft_2": 107.808,
+    "fft_3": 115.735,
+    "gather": 59.693,
+    "wait_3": 1.299,
+    "force_sum": 13.82,
+    "copy_and_lists": 69.024,
+    "settle_velocities": 81.217
+   }
+  },
+  "gromacs": {
+   "1": {
+    "us": 10461.3,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 128.0,
+     "Neighbor search": 912.0,
+     "Force": 6472.0,
+     "PME mesh": 2864.0,
+     "NB X/F buffer ops.": 32.0,
+     "Update": 24.0,
+     "Constraints": 112.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 560.0,
+     "PME gather": 392.0,
+     "PME 3D-FFT": 1672.0,
+     "PME solve Elec": 224.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 12499714
+   },
+   "4": {
+    "us": 4000.6,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 64.0,
+     "Neighbor search": 272.0,
+     "Force": 1832.0,
+     "PME mesh": 1704.0,
+     "NB X/F buffer ops.": 48.0,
+     "Update": 40.0,
+     "Constraints": 48.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 368.0,
+     "PME gather": 256.0,
+     "PME 3D-FFT": 1008.0,
+     "PME solve Elec": 64.0,
+     "Rest": 16.0
+    },
+    "pairs_per_step": 12499685
+   },
+   "8": {
+    "us": 2212.4,
+    "note": "nstlist 10, rlist 1.050 nm",
+    "parts": {
+     "Domain decomp.": 56.0,
+     "Neighbor search": 144.0,
+     "Force": 952.0,
+     "PME mesh": 1064.0,
+     "NB X/F buffer ops.": 80.0,
+     "Update": 40.0,
+     "Constraints": 56.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 256.0,
+     "PME gather": 176.0,
+     "PME 3D-FFT": 592.0,
+     "PME solve Elec": 32.0,
+     "Rest": 24.0
+    },
+    "pairs_per_step": 12499696
+   }
+  },
+  "gromacs, default buffer": {
+   "1": {
+    "us": 8368.8,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 120.0,
+     "Neighbor search": 808.0,
+     "Force": 4480.0,
+     "PME mesh": 2848.0,
+     "NB X/F buffer ops.": 32.0,
+     "Update": 24.0,
+     "Constraints": 112.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 568.0,
+     "PME gather": 400.0,
+     "PME 3D-FFT": 1648.0,
+     "PME solve Elec": 232.0,
+     "Rest": 8.0
+    },
+    "pairs_per_step": 8593031
+   },
+   "4": {
+    "us": 3378.7,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 72.0,
+     "Neighbor search": 240.0,
+     "Force": 1240.0,
+     "PME mesh": 1680.0,
+     "NB X/F buffer ops.": 48.0,
+     "Update": 40.0,
+     "Constraints": 56.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 360.0,
+     "PME gather": 264.0,
+     "PME 3D-FFT": 1000.0,
+     "PME solve Elec": 64.0,
+     "Rest": 24.0
+    },
+    "pairs_per_step": 8593140
+   },
+   "8": {
+    "us": 1885.1,
+    "note": "nstlist 10, rlist 0.901 nm",
+    "parts": {
+     "Domain decomp.": 56.0,
+     "Neighbor search": 128.0,
+     "Force": 664.0,
+     "PME mesh": 992.0,
+     "NB X/F buffer ops.": 56.0,
+     "Update": 32.0,
+     "Constraints": 48.0,
+     "Kinetic energy": 0.0,
+     "PME spread": 232.0,
+     "PME gather": 176.0,
+     "PME 3D-FFT": 544.0,
+     "PME solve Elec": 32.0,
+     "Rest": 24.0
+    },
+    "pairs_per_step": 8593089
+   }
+  },
+  "rattle GPU": {
+   "us": 258.7,
+   "parts": {
+    "kick, drift, SETTLE positions": 0.0,
+    "water pack": 4.1,
+    "PME spread": 32.7,
+    "pair forces": 74.67,
+    "FFT pass 0": 28.64,
+    "cell list": 9.2,
+    "bonds and exclusions": 4.08,
+    "FFT passes 1, 2, 3": 47.29,
+    "FFT pass 4": 24.58,
+    "PME gather": 12.27,
+    "list passes": 0.49,
+    "cell sort": 2.05,
+    "neighbor list build": 9.96,
+    "SETTLE, kick, drift": 6.38,
+    "SETTLE velocities": 0.0
+   }
+  }
+ }
+}

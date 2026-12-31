@@ -1,0 +1,30 @@
+{
+ "title": "Trajectory",
+ "text": "`--traj` writes the positions every 100 steps.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "state": "lj",
+   "base": "",
+   "feature": "--traj t.bin --traj-every 100",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ]
+  },
+  {
+   "name": "LJ, 4000 atoms, with velocities in f64",
+   "state": "lj",
+   "base": "",
+   "feature": "--traj t.bin --traj-every 100 --traj-format f64",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "title": "LJ/spline potential",
+ "text": "`--potential lj-spline` replaces the usual potential with a cut-off of 2.5 sigma. Its cut-off is only 1.74 sigma, thus it has fewer pairs.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "state": "lj",
+   "base": "",
+   "feature": "",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ],
+   "feature_state": "ljs"
+  }
+ ]
+}

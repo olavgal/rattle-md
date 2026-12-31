@@ -1,0 +1,32 @@
+{
+ "title": "Chemical potential from test insertions",
+ "text": "`--widom 2000`, with a sample every 100 steps.",
+ "cases": [
+  {
+   "name": "Slab, 4000 atoms",
+   "state": "slab",
+   "base": "",
+   "feature": "--sample-every 100 --widom 2000 --widom-temp 0.7",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "Droplet, with a profile",
+   "state": "droplet",
+   "base": "--sample-every 100 --analyze-sphere droplet --dr 0.25",
+   "feature": "--sample-every 100 --analyze-sphere droplet --dr 0.25 --widom 2000 --widom-temp 0.7",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  }
+ ]
+}

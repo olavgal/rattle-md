@@ -1,0 +1,30 @@
+{
+ "title": "Thermostat csvr",
+ "text": "`--thermostat csvr` scales the velocities every 10 steps.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "state": "lj",
+   "base": "",
+   "feature": "--thermostat csvr --temp 2.0 --tau-t 0.5",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms",
+   "state": "spce",
+   "base": "",
+   "feature": "--thermostat csvr --temp 300 --tau-t 0.5",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,30 @@
+{
+ "title": "Reproducible parallel runs",
+ "text": "`--deterministic yes` gives the same bits in each run with the same number of threads.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "state": "lj",
+   "base": "",
+   "feature": "--deterministic yes",
+   "engines": [
+    "cluster-f32@4",
+    "cluster-f32@8",
+    "cluster-f64@4",
+    "cluster-f64@8"
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms",
+   "state": "spce",
+   "base": "",
+   "feature": "--deterministic yes",
+   "engines": [
+    "cluster-f32@4",
+    "cluster-f32@8",
+    "cluster-f64@4",
+    "cluster-f64@8"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,38 @@
+{
+ "lj": {
+  "make": "--thermostat csvr --tau-t 0.5 --cells 10 --density 0.7 --temp 2.0 --equil 100 --steps 5000",
+  "run": ""
+ },
+ "ljs": {
+  "make": "--potential lj-spline --thermostat csvr --tau-t 0.5 --cells 10 --density 0.7 --temp 2.0 --equil 100 --steps 5000",
+  "run": "--potential lj-spline"
+ },
+ "slab": {
+  "make": "--potential lj-spline --cells 10 --density 0.75 --box 0,0,52.4 --temp 0.7 --thermostat csvr --tau-t 0.5 --equil 100 --steps 40000",
+  "run": "--potential lj-spline"
+ },
+ "droplet": {
+  "make": "--potential lj-spline --cells 10 --density 0.75 --box 34,34,34 --temp 0.7 --thermostat csvr --tau-t 0.5 --equil 100 --steps 40000",
+  "run": "--potential lj-spline"
+ },
+ "cylinder": {
+  "make": "--potential lj-spline --cells 10 --density 0.75 --box 34,34,0 --temp 0.7 --thermostat csvr --tau-t 0.5 --equil 100 --steps 40000",
+  "run": "--potential lj-spline"
+ },
+ "spce": {
+  "make": "--water spce --thermostat csvr --temp 300 --tau-t 0.1 --molecules-side 10 --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,32 --equil 100 --steps 5000",
+  "run": "--water spce --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,32"
+ },
+ "tip4p": {
+  "make": "--water tip4p2005 --thermostat csvr --temp 300 --tau-t 0.1 --molecules-side 10 --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,32 --equil 100 --steps 5000",
+  "run": "--water tip4p2005 --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,32"
+ },
+ "spcfw": {
+  "make": "--water spcfw --thermostat csvr --temp 300 --tau-t 0.1 --molecules-side 10 --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,32 --equil 100 --steps 10000",
+  "run": "--water spcfw --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,32"
+ },
+ "water_slab": {
+  "make": "--water spce --thermostat csvr --temp 300 --tau-t 0.1 --molecules-side 10 --box 0,0,9.33 --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,96 --equil 100 --steps 5000",
+  "run": "--water spce --cutoff 0.9 --pme-alpha 3.470459193712083 --pme-grid 32,32,96"
+ }
+}

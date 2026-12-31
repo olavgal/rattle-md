@@ -1,0 +1,19 @@
+{
+ "title": "Box with three different sides",
+ "text": "The same liquid with vacuum along `Z`: the box is three times longer.",
+ "cases": [
+  {
+   "name": "SPC/E, 3000 atoms, slab",
+   "state": "spce",
+   "base": "",
+   "feature": "",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ],
+   "feature_state": "water_slab"
+  }
+ ]
+}

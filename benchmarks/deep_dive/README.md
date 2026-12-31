@@ -1,0 +1,87 @@
+# Where the time goes: rattle against GROMACS
+
+Rattle is not the fastest engine for each system. This folder measures the parts of a step in rattle and in GROMACS 2026.3, and gives the reasons. The systems are SPC/E water with 3000 and 24 000 atoms, as a liquid and as a slab between vapor (box of 1 × 1 × 3), on a Core Ultra 9 285 and an RTX 5070.
+
+## Summary
+
+1. **A defect in rattle, now corrected.** With the default options, the CPU engines calculated the energy on one thread each time they removed the total momentum (every 100 steps) and for each row of the log. With 8 threads, the correction decreases the time of a water simulation by 27 to 31 %.
+2. **GROMACS calculates fewer pairs.** Its default buffer is almost zero, and it accepts a small error from pairs that are not in the list. The lists of rattle contain all pairs. For 24 000 atoms, this is the largest part of the remaining difference on the CPU.
+3. **Work on one thread.** With 8 threads and 24 000 atoms, rattle uses 29 % of the step for the pair list, the sort and the constraints, and a part of this work uses only one thread.
+4. **GPU.** GROMACS `md` is 1.2 to 1.5 times faster for rigid water. OpenMM is also faster for 24 000 atoms (1.1 and 1.3 times), but slower for 3000 atoms. The pair forces and the FFT are the largest parts of the step of rattle. The timers of GROMACS stop with an error on this GPU, thus a comparison of the parts is not available.
+
+## 1. The energy on one thread
+
+The table gives the time for each step (µs) before (`65586e1`) and after the correction (`d0f13ab`). The runs use the default options with a row of the log every 100 steps, and the values are medians of 3 runs.
+
+| System | Threads | `cluster-f32`, before | After | Change | `cluster-f64`, before | After | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SPC/E, 3000 atoms | 1 | 1283 | 1283 | 0 % | 2407 | 2411 | 0 % |
+| SPC/E, 3000 atoms | 4 | 539 | 446 | −17 % | 912 | 839 | −8 % |
+| SPC/E, 3000 atoms | 8 | 401 | 293 | −27 % | 606 | 513 | −15 % |
+| SPC/E, 24 000 atoms | 1 | 10234 | 10215 | 0 % | 19547 | 19453 | 0 % |
+| SPC/E, 24 000 atoms | 4 | 4006 | 3242 | −19 % | 7110 | 6412 | −10 % |
+| SPC/E, 24 000 atoms | 8 | 2809 | 1933 | −31 % | 4598 | 3790 | −18 % |
+| LJ, 4000 atoms | 1 | 246 | 245 | 0 % | 369 | 366 | −1 % |
+| LJ, 4000 atoms | 4 | 108.4 | 98.1 | −10 % | 172.8 | 163.0 | −6 % |
+| LJ, 4000 atoms | 8 | 81.5 | 71.4 | −12 % | 126.0 | 114.5 | −9 % |
+| LJ, 32 000 atoms | 1 | 1848 | 1844 | 0 % | 2919 | 2915 | 0 % |
+| LJ, 32 000 atoms | 4 | 808 | 694 | −14 % | 1349 | 1245 | −8 % |
+| LJ, 32 000 atoms | 8 | 571 | 477 | −16 % | 966 | 895 | −7 % |
+
+The time of one row of the log (µs), from runs with many and with few rows:
+
+| System | `cluster-f32`, 8 threads, before | After | `cluster-f64`, 8 threads, before | After |
+|---|---:|---:|---:|---:|
+| SPC/E, 3000 atoms | 13494 | 2750 | 11952 | 1981 |
+| SPC/E, 24 000 atoms | 106298 | 18425 | 101077 | 20208 |
+| LJ, 4000 atoms | 1543 | 630 | 466 | < 300 |
+| LJ, 32 000 atoms | 12225 | 4044 | 12876 | 6183 |
+
+The value "< 300" is too small for this test.
+
+- **Correction**: the engines calculate the energy only for the rows of the log, and on all threads. The removal of the total momentum is now a part of the step.
+- **Results**: `cluster-f64` gives the same rows as before in all printed digits, and all engines give the same bits with 1 thread. In `f32`, the energies of runs with more threads agree to 1e-7, because the sum has a different sequence.
+- **Benchmarks**: the earlier CPU values of rattle for 24 000 atoms came from 250 steps, thus one energy calculation added approximately 430 µs to each step. [Water slabs](../master/README.md#water-slabs) has the new values.
+
+## 2. Parts of the step on the CPU
+
+Time in µs for each step of the liquid. "Equal buffer" is GROMACS with a list radius of 1.05 nm, and "default" is its own buffer (0.901 nm for a cut-off of 0.9 nm). The timers of rattle are on one thread. These values are for `65586e1` with `--comm-every 0`, thus they do not contain the defect.
+
+| Part | 3000 atoms, 4 threads: rattle | GROMACS, equal buffer | GROMACS, default | 24 000 atoms, 8 threads: rattle | GROMACS, equal buffer | GROMACS, default |
+|---|---:|---:|---:|---:|---:|---:|
+| Pair forces | 248 | 262 | 187 | 954 | 888 | 632 |
+| PME | 72 | 150 | 125 | 245 | 448 | 448 |
+| Pair list and sort | 48 | 78 | 60 | 334 | 264 | 224 |
+| Update and constraints | 31 | 35 | 28 | 171 | 72 | 72 |
+| Other parts and waits | 4 | 9 | 25 | 21 | 35 | 35 |
+| **Total** | 404 | 534 | 425 | 1726 | 1707 | 1411 |
+
+- **Pairs**: for 24 000 atoms, GROMACS calculates 12.0 million pairs in each step with the equal buffer and 8.4 million with its default buffer.
+- **PME**: rattle is faster in PME for all systems with 4 and 8 threads, by 1.4 to 2.3 times. This is the reason for its higher speed for 3000 atoms and for slabs.
+- **Pair list and update**: rattle needs more time for these parts with 24 000 atoms. One part of this work uses only one thread: the kick (50 µs), the displacements and the sort (180 µs), the copy of the positions (54 µs) and the sum of the forces (13 µs).
+
+## 3. GPU
+
+| System | rattle | GROMACS `md` | GROMACS `md-vv` | OpenMM single |
+|---|---:|---:|---:|---:|
+| Liquid, 3000 atoms | 50.2 | 40.6 | 123.5 | 78.2 |
+| Slab, 3000 atoms | 60.0 | 42.4 | 120.0 | 85.1 |
+| Liquid, 24 000 atoms | 177.8 | 148.2 | 410 | 164.7 |
+| Slab, 24 000 atoms | 241 | 163.1 | 432 | 180.9 |
+
+GROMACS uses its default buffer here. With the equal buffer it is slower than rattle, but this buffer is not a good choice for its lists on a GPU.
+
+- **Parts of rattle for 24 000 atoms**: the pair forces are 39 % of the step in the liquid and 29 % in the slab. The FFT is 19 % and 39 %.
+- **Removal of the total momentum**: `md_gpu` does this on the CPU, thus it copies the velocities every 100 steps. For 3000 atoms, the time increases from 50.2 to 57 µs for each step. A shader for this work can remove most of this time.
+
+## Possible next steps
+
+- On the GPU, remove the total momentum in a shader (up to 12 % for 3000 atoms).
+- On the CPU, do the displacements, the sort and the kick on all threads (up to approximately 15 % for 24 000 atoms with 8 threads).
+- A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
+
+## Files
+
+- `timers.py SRC` puts the timers in a copy of the source, and `run.py CONFIG.json OUT.json` measures the parts. Results: [`results/285_parts.json`](results/285_parts.json).
+- `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
+- The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).

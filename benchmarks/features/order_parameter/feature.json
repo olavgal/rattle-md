@@ -1,0 +1,32 @@
+{
+ "title": "Largest cluster and largest cavity",
+ "text": "`--order-param` with a sample every 100 steps.",
+ "cases": [
+  {
+   "name": "Largest cluster, droplet",
+   "state": "droplet",
+   "base": "",
+   "feature": "--sample-every 100 --order-param stillinger",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "Largest cavity, droplet",
+   "state": "droplet",
+   "base": "",
+   "feature": "--sample-every 100 --order-param cavity",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  }
+ ]
+}

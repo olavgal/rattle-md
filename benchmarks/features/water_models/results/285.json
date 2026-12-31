@@ -1,0 +1,64 @@
+{
+ "hardware": "Core Ultra 9 285, RTX 5070",
+ "commit": "d0f13ab",
+ "cases": [
+  {
+   "name": "SPC/Fw, flexible",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1189.16,
+     "feature_us": 1055.9,
+     "median_ratio": 0.8911
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 400.11,
+     "feature_us": 329.71,
+     "median_ratio": 0.8219
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 782.97,
+     "feature_us": 649.73,
+     "median_ratio": 0.8326
+    },
+    {
+     "engine": "gpu",
+     "base_us": 57.07,
+     "feature_us": 53.84,
+     "median_ratio": 0.9475
+    }
+   ]
+  },
+  {
+   "name": "TIP4P/2005, 4 sites",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1192.78,
+     "feature_us": 1333.96,
+     "median_ratio": 1.1172
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 399.88,
+     "feature_us": 455.18,
+     "median_ratio": 1.1412
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 780.27,
+     "feature_us": 864.28,
+     "median_ratio": 1.1088
+    },
+    {
+     "engine": "gpu",
+     "base_us": 56.92,
+     "feature_us": 59.43,
+     "median_ratio": 1.0442
+    }
+   ]
+  }
+ ]
+}

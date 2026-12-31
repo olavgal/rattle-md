@@ -1,0 +1,64 @@
+{
+ "hardware": "Core Ultra 9 285, RTX 5070",
+ "commit": "d0f13ab",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 238.6,
+     "feature_us": 241.51,
+     "median_ratio": 1.0103
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 93.35,
+     "feature_us": 95.65,
+     "median_ratio": 1.0241
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 152.94,
+     "feature_us": 153.89,
+     "median_ratio": 1.025
+    },
+    {
+     "engine": "gpu",
+     "base_us": 29.51,
+     "feature_us": 30.95,
+     "median_ratio": 1.0482
+    }
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1191.68,
+     "feature_us": 1202.46,
+     "median_ratio": 1.0101
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 401.54,
+     "feature_us": 409.96,
+     "median_ratio": 1.0261
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 779.74,
+     "feature_us": 791.46,
+     "median_ratio": 1.0224
+    },
+    {
+     "engine": "gpu",
+     "base_us": 57.17,
+     "feature_us": 58.41,
+     "median_ratio": 1.0313
+    }
+   ]
+  }
+ ]
+}

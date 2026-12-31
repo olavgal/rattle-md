@@ -1,0 +1,86 @@
+{
+ "hardware": "Core Ultra 9 285, RTX 5070",
+ "commit": "d0f13ab",
+ "cases": [
+  {
+   "name": "Largest cluster, droplet",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 122.0,
+     "feature_us": 140.0,
+     "median_ratio": 1.1396,
+     "sample_us": 1804.9
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 56.83,
+     "feature_us": 75.53,
+     "median_ratio": 1.2506,
+     "sample_us": 1824.3
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 96.74,
+     "feature_us": 111.84,
+     "median_ratio": 1.1143,
+     "sample_us": 1828.0
+    },
+    {
+     "engine": "gpu",
+     "base_us": 21.84,
+     "feature_us": 40.53,
+     "median_ratio": 1.8561,
+     "sample_us": 1847.0
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 22.08,
+     "feature_us": 40.73,
+     "median_ratio": 1.8172,
+     "sample_us": 1824.0
+    }
+   ]
+  },
+  {
+   "name": "Largest cavity, droplet",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 121.14,
+     "feature_us": 240.33,
+     "median_ratio": 1.9473,
+     "sample_us": 11181.9
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 55.98,
+     "feature_us": 173.77,
+     "median_ratio": 3.1025,
+     "sample_us": 11276.2
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 99.28,
+     "feature_us": 211.75,
+     "median_ratio": 2.118,
+     "sample_us": 11410.5
+    },
+    {
+     "engine": "gpu",
+     "base_us": 21.8,
+     "feature_us": 137.46,
+     "median_ratio": 6.306,
+     "sample_us": 11172.8
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 22.35,
+     "feature_us": 138.83,
+     "median_ratio": 6.1795,
+     "sample_us": 11208.8
+    }
+   ]
+  }
+ ]
+}

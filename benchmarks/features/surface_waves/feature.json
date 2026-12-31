@@ -1,0 +1,45 @@
+{
+ "title": "Surface waves",
+ "text": "The spectrum of the waves, with a sample every 100 steps. The time without the feature includes the profiles.",
+ "cases": [
+  {
+   "name": "Slab, columns",
+   "state": "slab",
+   "base": "--sample-every 100 --analyze-slab --dz 0.2",
+   "feature": "--sample-every 100 --analyze-slab --dz 0.2 --cw-grid 16,16",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "Slab, smooth density",
+   "state": "slab",
+   "base": "--sample-every 100 --analyze-slab --dz 0.2",
+   "feature": "--sample-every 100 --analyze-slab --dz 0.2 --cw-slab",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "Droplet, spherical harmonics",
+   "state": "droplet",
+   "base": "--sample-every 100 --analyze-sphere droplet --dr 0.25",
+   "feature": "--sample-every 100 --analyze-sphere droplet --dr 0.25 --cw-sphere",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  }
+ ]
+}

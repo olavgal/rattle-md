@@ -1,0 +1,32 @@
+{
+ "title": "Water models",
+ "text": "The time of SPC/E against a flexible model and a model with 4 sites, for 1000 molecules.",
+ "cases": [
+  {
+   "name": "SPC/Fw, flexible",
+   "state": "spce",
+   "base": "",
+   "feature": "",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ],
+   "feature_state": "spcfw"
+  },
+  {
+   "name": "TIP4P/2005, 4 sites",
+   "state": "spce",
+   "base": "",
+   "feature": "",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu"
+   ],
+   "feature_state": "tip4p"
+  }
+ ]
+}

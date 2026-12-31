@@ -1,0 +1,26 @@
+{
+ "title": "Two-stage integrator",
+ "text": "`--integrator two-stage` calculates the forces two times in each step. Thus its step can be longer.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "state": "lj",
+   "base": "",
+   "feature": "--integrator two-stage",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4"
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms",
+   "state": "spce",
+   "base": "",
+   "feature": "--integrator two-stage",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,86 @@
+{
+ "hardware": "Core Ultra 9 285, RTX 5070",
+ "commit": "d0f13ab",
+ "cases": [
+  {
+   "name": "Slab, 4000 atoms",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 154.56,
+     "feature_us": 201.67,
+     "median_ratio": 1.304,
+     "sample_us": 4591.0
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 63.5,
+     "feature_us": 80.57,
+     "median_ratio": 1.2578,
+     "sample_us": 1524.7
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 104.39,
+     "feature_us": 121.16,
+     "median_ratio": 1.1723,
+     "sample_us": 1673.1
+    },
+    {
+     "engine": "gpu",
+     "base_us": 22.35,
+     "feature_us": 69.54,
+     "median_ratio": 3.1101,
+     "sample_us": 4677.3
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 22.48,
+     "feature_us": 39.27,
+     "median_ratio": 1.6652,
+     "sample_us": 1679.3
+    }
+   ]
+  },
+  {
+   "name": "Droplet, with a profile",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 194.31,
+     "feature_us": 208.46,
+     "median_ratio": 1.0729,
+     "sample_us": 8290.7
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 94.37,
+     "feature_us": 99.9,
+     "median_ratio": 1.0421,
+     "sample_us": 4239.1
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 134.84,
+     "feature_us": 140.47,
+     "median_ratio": 1.0324,
+     "sample_us": 4217.5
+    },
+    {
+     "engine": "gpu",
+     "base_us": 94.63,
+     "feature_us": 107.92,
+     "median_ratio": 1.1378,
+     "sample_us": 8380.6
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 61.08,
+     "feature_us": 65.88,
+     "median_ratio": 1.0843,
+     "sample_us": 4321.9
+    }
+   ]
+  }
+ ]
+}

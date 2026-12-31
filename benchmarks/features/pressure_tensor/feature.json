@@ -1,0 +1,32 @@
+{
+ "title": "Pressure tensor",
+ "text": "`--pressure-tensor` with a sample every 100 steps.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms",
+   "state": "lj",
+   "base": "",
+   "feature": "--sample-every 100 --pressure-tensor",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms",
+   "state": "spce",
+   "base": "",
+   "feature": "--sample-every 100 --pressure-tensor",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,126 @@
+{
+ "hardware": "Core Ultra 9 285, RTX 5070",
+ "commit": "d0f13ab",
+ "cases": [
+  {
+   "name": "Slab, columns",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 201.85,
+     "feature_us": 203.76,
+     "median_ratio": 1.0081,
+     "sample_us": 4760.4
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 79.91,
+     "feature_us": 81.94,
+     "median_ratio": 1.0233,
+     "sample_us": 1772.6
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 118.3,
+     "feature_us": 121.74,
+     "median_ratio": 1.0249,
+     "sample_us": 2020.3
+    },
+    {
+     "engine": "gpu",
+     "base_us": 70.58,
+     "feature_us": 71.86,
+     "median_ratio": 1.0144,
+     "sample_us": 4876.4
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 41.06,
+     "feature_us": 42.46,
+     "median_ratio": 1.0449,
+     "sample_us": 1973.0
+    }
+   ]
+  },
+  {
+   "name": "Slab, smooth density",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 201.52,
+     "feature_us": 331.88,
+     "median_ratio": 1.6415,
+     "sample_us": 16538.1
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 79.49,
+     "feature_us": 217.87,
+     "median_ratio": 2.7296,
+     "sample_us": 14592.6
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 119.14,
+     "feature_us": 252.55,
+     "median_ratio": 2.1243,
+     "sample_us": 14483.2
+    },
+    {
+     "engine": "gpu",
+     "base_us": 70.55,
+     "feature_us": 197.54,
+     "median_ratio": 2.7974,
+     "sample_us": 16686.8
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 41.22,
+     "feature_us": 171.9,
+     "median_ratio": 4.167,
+     "sample_us": 14223.4
+    }
+   ]
+  },
+  {
+   "name": "Droplet, spherical harmonics",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 194.1,
+     "feature_us": 426.08,
+     "median_ratio": 2.1947,
+     "sample_us": 27792.9
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 94.32,
+     "feature_us": 328.38,
+     "median_ratio": 3.4816,
+     "sample_us": 25230.3
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 134.52,
+     "feature_us": 374.15,
+     "median_ratio": 2.7567,
+     "sample_us": 25650.5
+    },
+    {
+     "engine": "gpu",
+     "base_us": 94.31,
+     "feature_us": 323.9,
+     "median_ratio": 3.433,
+     "sample_us": 27980.2
+    },
+    {
+     "engine": "gpu@4",
+     "base_us": 60.28,
+     "feature_us": 300.44,
+     "median_ratio": 4.8968,
+     "sample_us": 25583.0
+    }
+   ]
+  }
+ ]
+}

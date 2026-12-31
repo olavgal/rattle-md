@@ -1970,17 +1970,17 @@ No slope is different from zero by more than 1.3 errors. Thus the lower thermal 
 
 ### Water slabs
 
-SPC/E liquid between two layers of vapor, 300 K, in a box of 1 × 1 × 3: 3000 atoms (3.107 × 3.107 × 9.322 nm, PME 32 × 32 × 96) and 24 000 atoms (6.215 × 6.215 × 18.644 nm, PME 64 × 64 × 192). Script: [`tools/stress/slab.py`](tools/stress/slab.py). Time per step in µs, best of 3, MD loop only.
+SPC/E liquid between two layers of vapor, 300 K, in a box of 1 × 1 × 3: 3000 atoms (3.107 × 3.107 × 9.322 nm, PME 32 × 32 × 96) and 24 000 atoms (6.215 × 6.215 × 18.644 nm, PME 64 × 64 × 192). The tables also give the liquid without a surface, with the same number of atoms in a cube. Script: [`tools/stress/slab.py`](tools/stress/slab.py). Time per step in µs, best of 3, MD loop only, for commit `d0f13ab`. [`deep_dive`](../deep_dive/) gives the reasons for the differences between rattle and GROMACS.
 
 <div align="center">
 
-| RTX 5070, 1 host thread | 3000 atoms | 24 000 atoms |
-|---|---:|---:|
-| rattle Vulkan | 60.5 | 241 |
-| GROMACS md (leap-frog) | 42.6 | 164 |
-| GROMACS md-vv | 120 | 426 |
-| OpenMM single | 85.2 | 181 |
-| OpenMM mixed | 97.7 | 198 |
+| RTX 5070, 1 host thread | Slab, 3000 atoms | Slab, 24 000 atoms | Liquid, 3000 atoms | Liquid, 24 000 atoms |
+|---|---:|---:|---:|---:|
+| rattle Vulkan | 60.0 | 241 | 50.2 | 178 |
+| GROMACS md (leap-frog) | 42.4 | 163 | 40.6 | 148 |
+| GROMACS md-vv | 120 | 432 | 123 | 410 |
+| OpenMM single | 85.1 | 181 | 78.2 | 165 |
+| OpenMM mixed | 97.8 | 198 | 90.7 | 183 |
 
 </div>
 
@@ -1988,22 +1988,23 @@ The two GROMACS rows use the default buffer.
 
 <div align="center">
 
-| Core Ultra 9 285, 1 / 4 / 8 threads | 3000 atoms | 24 000 atoms |
-|---|---:|---:|
-| rattle cluster-f32 | 1171 / 418 / 286 | 10 480 / 3676 / 2455 |
-| rattle cluster-f32 mixed | 1189 / 427 / 318 | 10 565 / 3798 / 2554 |
-| rattle cluster-f64 | 2358 / 808 / 596 | 21 422 / 7669 / 5000 |
-| GROMACS mixed | 1206 / 597 / 419 | 10 470 / 4069 / 2411 |
-| GROMACS mixed, default buffer | 960 / 571 / 385 | 8417 / 3413 / 1906 |
-| GROMACS double | 2314 / 958 / 583 | 21 415 / 7601 / 4288 |
-| OpenMM CPU | 4982 / 2085 / 1229 | 41 452 / 14 747 / 8973 |
+| Core Ultra 9 285, 1 / 4 / 8 threads | Slab, 3000 atoms | Slab, 24 000 atoms | Liquid, 3000 atoms | Liquid, 24 000 atoms |
+|---|---:|---:|---:|---:|
+| rattle cluster-f32 | 1162 / 413 / 276 | 10 114 / 3265 / 2003 | 1167 / 402 / 264 | 9315 / 2944 / 1741 |
+| rattle cluster-f32 mixed | 1178 / 424 / 289 | 10 303 / 3383 / 2134 | 1190 / 416 / 279 | 9577 / 3058 / 1847 |
+| rattle cluster-f64 | 2360 / 793 / 523 | 20 999 / 7236 / 4469 | 2298 / 785 / 521 | 18 612 / 6125 / 3580 |
+| GROMACS mixed | 1193 / 616 / 424 | 10 442 / 3993 / 2232 | 1181 / 540 / 337 | 9079 / 2889 / 1703 |
+| GROMACS mixed, default buffer | 957 / 548 / 383 | 8366 / 3301 / 1887 | 902 / 422 / 299 | 6980 / 2306 / 1384 |
+| GROMACS double | 2299 / 952 / 589 | 21 187 / 7585 / 4247 | 2406 / 891 / 532 | 18 985 / 5693 / 3107 |
+| OpenMM CPU | 4978 / 2050 / 1239 | 41 210 / 14 812 / 8905 | 5184 / 2106 / 1215 | 37 693 / 12 780 / 7078 |
 
 </div>
 
-- **GPU**: GROMACS `md` is the fastest, 1.4 times faster than rattle for 3000 atoms and 1.5 times for 24 000 atoms. OpenMM (single) is slower than rattle for 3000 atoms, but 1.3 times faster for 24 000 atoms.
-- **CPU, `f32`**: rattle is the fastest with 4 and 8 threads for 3000 atoms. For 24 000 atoms, GROMACS with its default buffer is faster with 1, 4 and 8 threads (1.08 times with 4 threads, 1.29 times with 8).
-- **CPU, `f64`**: rattle and GROMACS double have almost the same speed with 1 thread. With 4 threads, rattle is 1.2 times faster for 3000 atoms, and the two are equal for 24 000 atoms. With 8 threads, GROMACS is 1.2 times faster for 24 000 atoms.
-- **Threads**: with 4 threads, `cluster-f32` is 2.8 times faster than with 1 thread, and with 8 threads 4.1 times (3000 atoms) and 4.3 times (24 000 atoms). The liquid without a surface with 3000 atoms also gives 2.8 times with 4 threads. Thus the vapor does not decrease the scaling.
+- **GPU**: GROMACS `md` is the fastest, 1.4 times faster than rattle for the slab with 3000 atoms and 1.5 times for 24 000 atoms. For the liquid, it is 1.2 times faster. OpenMM (single) is slower than rattle for 3000 atoms. For 24 000 atoms, it is faster: 1.3 times for the slab and 1.1 times for the liquid.
+- **CPU, `f32`**: rattle is the fastest with 4 and 8 threads for 3000 atoms. For the slab with 24 000 atoms, rattle and GROMACS with its default buffer have the same speed with 4 threads, and GROMACS is 1.06 times faster with 8. For the liquid with 24 000 atoms, GROMACS with its default buffer is 1.3 times faster with 1, 4 and 8 threads, and with the equal buffer the two have almost the same speed (2 % difference). With 1 thread, GROMACS with its default buffer is the fastest for all systems.
+- **CPU, `f64`**: rattle and GROMACS double have almost the same speed with 1 thread. With 4 threads, rattle is 1.2 times faster for the slab with 3000 atoms and 1.05 times for 24 000 atoms. With 8 threads, rattle is 1.1 times faster for 3000 atoms, and GROMACS is 1.05 times faster for 24 000 atoms. For the liquid with 24 000 atoms, GROMACS is 1.1 times faster with 4 threads and 1.2 times with 8.
+- **Earlier values**: an earlier version of this table gave 13 to 23 % more time for `cluster-f32` with 4 and 8 threads for the slab with 24 000 atoms. Those runs had only 250 steps, thus the energy calculation at the end was a large part of the time. That energy calculation used one thread, and now it uses all threads.
+- **Threads**: with 4 threads, `cluster-f32` is 2.8 times faster than with 1 thread, and with 8 threads 4.2 times (slab, 3000 atoms). For the slab with 24 000 atoms, the values are 3.1 and 5.0 times. The liquid gives 2.9 and 4.4 times (3000 atoms), and 3.2 and 5.4 times (24 000 atoms). Thus the vapor does not decrease the scaling.
 - **Pair list on the GPU**: a new list every 14.3 steps for 3000 atoms (15.0 in the liquid without a surface), and every 8.4 steps for 24 000 atoms, which has a smaller buffer (0.080 and not 0.112 nm). No list was too small. In 200 examined steps of each slab, the list had 0 missed and 0 double pairs.
 
 **The FFT is the largest part of the step, and the empty cells are only a small part.** In one configuration, 55 % (3000 atoms) and 65 % (24 000 atoms) of the cells of the GPU cell grid contain no molecule. `--profile-split` gives the parts of a step. Its barriers add some time:
@@ -2012,11 +2013,11 @@ The two GROMACS rows use the default buffer.
 
 | Part of the step (µs) | 3000 atoms | 24 000 atoms |
 |---|---:|---:|
-| FFT, 5 passes | 28.8 (38 %) | 100.6 (39 %) |
-| Pair forces | 14.4 (19 %) | 74.5 (29 %) |
-| PME spread and gather | 12.3 (16 %) | 45.0 (17 %) |
-| Pair list, with all cells | 6.6 (9 %) | 22.3 (9 %) |
-| Other parts | 14.3 (19 %) | 15.4 (6 %) |
+| FFT, 5 passes | 28.8 (38 %) | 100.4 (39 %) |
+| Pair forces | 14.4 (19 %) | 74.4 (29 %) |
+| PME spread and gather | 12.3 (16 %) | 44.9 (17 %) |
+| Pair list, with all cells | 6.5 (8 %) | 22.7 (9 %) |
+| Other parts | 14.6 (19 %) | 16.9 (7 %) |
 
 </div>
 

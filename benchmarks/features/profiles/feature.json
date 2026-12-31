@@ -1,0 +1,45 @@
+{
+ "title": "Profiles of density, temperature and pressure",
+ "text": "The three geometries, with a sample every 100 steps.",
+ "cases": [
+  {
+   "name": "Slab, 4000 atoms",
+   "state": "slab",
+   "base": "",
+   "feature": "--sample-every 100 --analyze-slab --dz 0.2",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "Droplet, 4000 atoms",
+   "state": "droplet",
+   "base": "",
+   "feature": "--sample-every 100 --analyze-sphere droplet --dr 0.25",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  },
+  {
+   "name": "Cylinder, 4000 atoms",
+   "state": "cylinder",
+   "base": "",
+   "feature": "--sample-every 100 --analyze-cylinder liquid --dr 0.25",
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4",
+    "gpu",
+    "gpu@4"
+   ]
+  }
+ ]
+}
