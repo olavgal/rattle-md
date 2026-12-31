@@ -54,7 +54,7 @@ The benchmark suite measured all times on an Intel `Core Ultra 7 258V` (Lunar La
 
 ### 1. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
-> **Correction**: GROMACS uses one rank (`-ntmpi 1`) in this table. This is not its fastest configuration. With one rank for each core, GROMACS is faster than Rattle for LJ and water on 4 and 8 cores of a `Core Ultra 9 285`. For 1,000 SPC/E molecules on 8 cores, one step uses `169` microseconds in GROMACS and `264` microseconds in Rattle. The [results with more ranks](benchmarks/master/README.md#gromacs-with-more-than-one-rank) are in a different table. LAMMPS also uses one rank.
+> **Correction**: GROMACS uses one rank (`-ntmpi 1`) in this table. GROMACS can operate faster than this. With one rank for each core, GROMACS is faster than Rattle for LJ and water on 4 and 8 cores of a `Core Ultra 9 285`. For 1,000 SPC/E molecules on 8 cores, one step uses `169` microseconds in GROMACS and `264` microseconds in Rattle. The [results with more ranks](benchmarks/master/README.md#gromacs-with-more-than-one-rank) are in a different table. LAMMPS also uses one rank.
 
 The [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) script measures 1 `P-core` (`taskset -c 0`), 4 `P-cores` (`taskset -c 0-3`), and all 8 hybrid `P+E` cores (`taskset -c 0-7`):
 
