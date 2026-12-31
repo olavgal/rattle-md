@@ -32,6 +32,9 @@ use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::shared::{run_thread, Pinned, Shared};
 
+/// The largest `n` of `x^n` in the polynomial of the Ewald force.
+const EWALD_DEGREE: usize = 12;
+
 /// Gives the start of the next chunk of work of thread `tid`. With `det == false`, the threads get chunks from the
 /// shared counter. Then the sequence of chunks of a thread is different in each simulation. With `det == true`,
 /// thread `tid` gets the chunks `tid`, `tid + nt`, `tid + 2 nt` and the subsequent chunks. Then the chunks and the sums are the same
@@ -219,6 +222,7 @@ impl BondedOf {
     }
 }
 
+#[derive(Default)]
 struct WorkerBufF32 {
     touched: Touched,
     fx: Vec<F32x8>,
@@ -1066,6 +1070,9 @@ pub struct ClusterSystemF32 {
     coul_ke: f32,
     alpha2_div16: f32,
     alpha3: f32,
+    /// The polynomial of `ewald.rt`, multiplied by `-alpha^3`, for `x = ewald_scale * r^2 - 1`. `None` if it is not sufficiently accurate.
+    ewald_c: Option<[F32x8; EWALD_DEGREE + 1]>,
+    ewald_scale: f32,
     pme_params: Option<PmeParams>,
     pme_grid: Option<PmeGridF32>,
     topology: Option<Topology>,
@@ -1323,6 +1330,18 @@ impl ClusterSystemF32 {
             ),
             None => (0.0, 0.0, 0.0, None),
         };
+        let mut ewald_c = None;
+        let mut ewald_scale = 0.0;
+        if let Some(pme) = pme_params
+            && let Some(c) = crate::ewald::fit(pme.alpha, params.cutoff, EWALD_DEGREE)
+        {
+            let mut v = [F32x8([0.0; 8]); EWALD_DEGREE + 1];
+            for k in 0..c.len().min(EWALD_DEGREE + 1) {
+                v[k] = F32x8([-alpha3 * c[k]; 8]);
+            }
+            ewald_c = Some(v);
+            ewald_scale = (2.0 / (params.cutoff * params.cutoff)) as f32;
+        }
         let mut atoms = AtomsF32::default();
         for i in 0..n {
             // Put the start position into `[0, L)` in `f64` before the engine makes the `f32` value.
@@ -1387,6 +1406,8 @@ impl ClusterSystemF32 {
             coul_ke,
             alpha2_div16,
             alpha3,
+            ewald_c,
+            ewald_scale,
             pme_params,
             pme_grid,
             topology,
@@ -2687,7 +2708,7 @@ impl ClusterSystemF32 {
         }
     }
 
-    /// Does a fused prune-and-force pass across `outer_slabs` without exclusions.
+    /// Makes the inner list from the outer list and calculates the forces of its clusters, with one thread.
     fn kernel_fused_prune_and_force<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self, compact_outer: bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
@@ -2698,192 +2719,29 @@ impl ClusterSystemF32 {
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
 
-        self.inner_slabs.clear();
-        self.inner_j.clear();
-        if compact_outer {
-            self.outer_slabs_tmp.clear();
-            self.outer_j_tmp.clear();
+        let mut w = WorkerBufF32::default();
+        w.inner_slabs = core::mem::take(&mut self.inner_slabs);
+        w.inner_j = core::mem::take(&mut self.inner_j);
+        w.outer_slabs_tmp = core::mem::take(&mut self.outer_slabs_tmp);
+        w.outer_j_tmp = core::mem::take(&mut self.outer_j_tmp);
+        w.fx = core::mem::take(&mut self.fx);
+        w.fy = core::mem::take(&mut self.fy);
+        w.fz = core::mem::take(&mut self.fz);
+        w.inner_slabs.clear();
+        w.inner_j.clear();
+        w.outer_slabs_tmp.clear();
+        w.outer_j_tmp.clear();
+        let n_slabs = self.outer_slabs.len();
+        for c in 0..n_slabs.div_ceil(8) {
+            self.kernel_prune_range_into::<COUL, WATER_LJ, SPLINE>(8 * c, (8 * c + 8).min(n_slabs), compact_outer, &mut w);
         }
-
-        let r_inner = (self.params.cutoff + self.skin_inner) as f32;
-        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
-        let rc2_v = V8::splat(self.rc2);
-        let r_in2_v = V8::splat(r_inner * r_inner);
-        let r_out2_v = V8::splat(r_outer * r_outer);
-        let c6_v = V8::splat(self.c6);
-        let c12_v = V8::splat(self.c12);
-        let spline = SplineV8::new(self.params.spline);
-        let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
-        let a2_16_v = V8::splat(self.alpha2_div16);
-        let a3_v = V8::splat(self.alpha3);
-
-        for s_idx in 0..self.outer_slabs.len() {
-            let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
-            let ci = ci_u as usize;
-            let jc_i = ci >> 1;
-            let off = (ci & 1) << 2;
-            let sx = self.shift_x[sh_u as usize];
-            let sy = self.shift_y[sh_u as usize];
-            let sz = self.shift_z[sh_u as usize];
-
-            let xi0 = self.x[jc_i].0[off + 0] + sx;
-            let xi1 = self.x[jc_i].0[off + 1] + sx;
-            let xi2 = self.x[jc_i].0[off + 2] + sx;
-            let xi3 = self.x[jc_i].0[off + 3] + sx;
-            let yi0 = self.y[jc_i].0[off + 0] + sy;
-            let yi1 = self.y[jc_i].0[off + 1] + sy;
-            let yi2 = self.y[jc_i].0[off + 2] + sy;
-            let yi3 = self.y[jc_i].0[off + 3] + sy;
-            let zi0 = self.z[jc_i].0[off + 0] + sz;
-            let zi1 = self.z[jc_i].0[off + 1] + sz;
-            let zi2 = self.z[jc_i].0[off + 2] + sz;
-            let zi3 = self.z[jc_i].0[off + 3] + sz;
-            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
-            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
-            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
-            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
-
-            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
-            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
-            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
-            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
-
-            let in_start = self.inner_j.len() as u32;
-            let out_start = self.outer_j_tmp.len() as u32;
-
-            macro_rules! finish_lj_p {
-                ($q:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $qj:expr, $c6j:expr, $c12j:expr, $fxi:ident, $fyi:ident, $fzi:ident, $fxj:ident, $fyj:ident, $fzj:ident) => {
-                    let mask = $r2.lt(rc2_v);
-                    let fs = if COUL && $q {
-                        let inv_r = $r2.rsqrt();
-                        let v = $r2.mul(a2_16_v).min(one_v);
-                        if !WATER_LJ || $do_lj {
-                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                            let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
-                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                            let fs_lj = inv_r6.mul($c12j.fmsub(inv_r6, $c6j)).mul(inv_r2);
-                            fs_lj.add(fs_coul)
-                        } else {
-                            let inv_r2 = inv_r.mul(inv_r);
-                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                            mask.mask_zero($qi.mul($qj).mul(fc))
-                        }
-                    } else {
-                        let inv_r2 = mask.mask_zero($r2.rcp());
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul($c12j.fmsub(inv_r6, $c6j)).mul(inv_r2);
-                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
-                    };
-                    $fxi = $dx.fmadd(fs, $fxi);
-                    $fyi = $dy.fmadd(fs, $fyi);
-                    $fzi = $dz.fmadd(fs, $fzi);
-                    $fxj = $dx.fnmadd(fs, $fxj);
-                    $fyj = $dy.fnmadd(fs, $fyj);
-                    $fzj = $dz.fnmadd(fs, $fzj);
-                };
-            }
-
-            let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
-            macro_rules! run_prune_slab {
-                ($n_lj:expr, $rows:expr, $q:expr) => {
-                    for p in (js as usize)..(je as usize) {
-                        let jc_u = self.outer_j[p];
-                        let jc = jc_u as usize;
-                        let xj = V8::from_array(self.x[jc].0);
-                        let yj = V8::from_array(self.y[jc].0);
-                        let zj = V8::from_array(self.z[jc].0);
-
-                        let dx0 = V8::splat(xi0).sub(xj);
-                        let dy0 = V8::splat(yi0).sub(yj);
-                        let dz0 = V8::splat(zi0).sub(zj);
-                        let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
-
-                        let dx1 = V8::splat(xi1).sub(xj);
-                        let dy1 = V8::splat(yi1).sub(yj);
-                        let dz1 = V8::splat(zi1).sub(zj);
-                        let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
-
-                        let dx2 = V8::splat(xi2).sub(xj);
-                        let dy2 = V8::splat(yi2).sub(yj);
-                        let dz2 = V8::splat(zi2).sub(zj);
-                        let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
-
-                        let dx3 = V8::splat(xi3).sub(xj);
-                        let dy3 = V8::splat(yi3).sub(yj);
-                        let dz3 = V8::splat(zi3).sub(zj);
-                        let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
-
-                        let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
-                        if compact_outer {
-                            if min_r2.lt(r_out2_v).any() {
-                                self.outer_j_tmp.push(jc_u);
-                            } else {
-                                continue;
-                            }
-                        }
-                        if min_r2.lt(r_in2_v).any() {
-                            self.inner_j.push(jc_u);
-                            if min_r2.lt(rc2_v).any() {
-                                let qj = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
-                                let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
-                                let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-                                let mut fxj = V8::from_array(self.fx[jc].0);
-                                let mut fyj = V8::from_array(self.fy[jc].0);
-                                let mut fzj = V8::from_array(self.fz[jc].0);
-
-                                let (c6_0, c12_0) = if $rows { self.lj_row(jc, ti[0]) } else { (c6j, c12j) };
-                                finish_lj_p!($q, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, qj, c6_0, c12_0, fxi0, fyi0, fzi0, fxj, fyj, fzj);
-                                let (c6_1, c12_1) = if $rows { self.lj_row(jc, ti[1]) } else { (c6j, c12j) };
-                                finish_lj_p!($q, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, qj, c6_1, c12_1, fxi1, fyi1, fzi1, fxj, fyj, fzj);
-                                let (c6_2, c12_2) = if $rows { self.lj_row(jc, ti[2]) } else { (c6j, c12j) };
-                                finish_lj_p!($q, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, qj, c6_2, c12_2, fxi2, fyi2, fzi2, fxj, fyj, fzj);
-                                let (c6_3, c12_3) = if $rows { self.lj_row(jc, ti[3]) } else { (c6j, c12j) };
-                                finish_lj_p!($q, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, qj, c6_3, c12_3, fxi3, fyi3, fzi3, fxj, fyj, fzj);
-
-                                self.fx[jc] = F32x8(fxj.to_array());
-                                self.fy[jc] = F32x8(fyj.to_array());
-                                self.fz[jc] = F32x8(fzj.to_array());
-                            }
-                        }
-                    }
-                };
-            }
-
-            if WATER_LJ {
-                match self.i_n_lj[ci] {
-                    0 => { run_prune_slab!(0, false, true); }
-                    1 => { run_prune_slab!(1, false, true); }
-                    2 => { run_prune_slab!(2, false, true); }
-                    3 => { run_prune_slab!(3, false, true); }
-                    5 => { run_prune_slab!(4, true, true); }
-                    6 => { run_prune_slab!(4, false, false); }
-                    _ => { run_prune_slab!(4, false, true); }
-                }
-            } else {
-                run_prune_slab!(4, false, true);
-            }
-
-            let in_end = self.inner_j.len() as u32;
-            if in_end > in_start {
-                self.inner_slabs.push((ci_u, sh_u, in_start, in_end));
-                let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
-                let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
-                let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
-                for a in 0..4 {
-                    self.fx[jc_i].0[off + a] += sx4[a];
-                    self.fy[jc_i].0[off + a] += sy4[a];
-                    self.fz[jc_i].0[off + a] += sz4[a];
-                }
-            }
-            if compact_outer {
-                let out_end = self.outer_j_tmp.len() as u32;
-                if out_end > out_start {
-                    self.outer_slabs_tmp.push((ci_u, sh_u, out_start, out_end));
-                }
-            }
-        }
+        self.fx = w.fx;
+        self.fy = w.fy;
+        self.fz = w.fz;
+        self.inner_slabs = w.inner_slabs;
+        self.inner_j = w.inner_j;
+        self.outer_slabs_tmp = w.outer_slabs_tmp;
+        self.outer_j_tmp = w.outer_j_tmp;
 
         if compact_outer {
             core::mem::swap(&mut self.outer_slabs, &mut self.outer_slabs_tmp);
@@ -2894,214 +2752,20 @@ impl ClusterSystemF32 {
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
-    /// The kernel evaluates the SIMD force kernel for `4x8` clusters on pruned `inner_slabs` without exclusions.
-    /// When `WATER_LJ = true`, oxygen atoms pack into lanes `0..n_lj` of each `i`-cluster.
-    /// Branchless inner loops then do not calculate Lennard-Jones forces on hydrogen atoms.
+    /// Calculates the forces between the clusters of the inner list, with one thread.
     fn kernel_inter_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
-        let rc2_v = V8::splat(self.rc2);
-        let c6_v = V8::splat(self.c6);
-        let c12_v = V8::splat(self.c12);
-        let spline = SplineV8::new(self.params.spline);
-        let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
-        let a2_16_v = V8::splat(self.alpha2_div16);
-        let a3_v = V8::splat(self.alpha3);
-
-        for s_idx in 0..self.inner_slabs.len() {
-            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
-            let ci = ci_u as usize;
-            let jc_i = ci >> 1;
-            let off = (ci & 1) << 2;
-            let sx = self.shift_x[sh_u as usize];
-            let sy = self.shift_y[sh_u as usize];
-            let sz = self.shift_z[sh_u as usize];
-
-            let xi0 = self.x[jc_i].0[off + 0] + sx;
-            let xi1 = self.x[jc_i].0[off + 1] + sx;
-            let xi2 = self.x[jc_i].0[off + 2] + sx;
-            let xi3 = self.x[jc_i].0[off + 3] + sx;
-            let yi0 = self.y[jc_i].0[off + 0] + sy;
-            let yi1 = self.y[jc_i].0[off + 1] + sy;
-            let yi2 = self.y[jc_i].0[off + 2] + sy;
-            let yi3 = self.y[jc_i].0[off + 3] + sy;
-            let zi0 = self.z[jc_i].0[off + 0] + sz;
-            let zi1 = self.z[jc_i].0[off + 1] + sz;
-            let zi2 = self.z[jc_i].0[off + 2] + sz;
-            let zi3 = self.z[jc_i].0[off + 3] + sz;
-            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
-            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
-            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
-            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
-
-            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
-            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
-            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
-            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
-
-            macro_rules! step_i_bf {
-                ($xi:expr, $yi:expr, $zi:expr, $qi:expr, $do_lj:expr, $xj:expr, $yj:expr, $zj:expr, $qj:expr, $c6j:expr, $c12j:expr, $fxi:ident, $fyi:ident, $fzi:ident, $fxj:ident, $fyj:ident, $fzj:ident) => {
-                    let dx = V8::splat($xi).sub($xj);
-                    let dy = V8::splat($yi).sub($yj);
-                    let dz = V8::splat($zi).sub($zj);
-                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                    let mask = r2.lt(rc2_v);
-                    let fs = if COUL {
-                        let inv_r = r2.rsqrt();
-                        let v = r2.mul(a2_16_v).min(one_v);
-                        if !WATER_LJ || $do_lj {
-                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                            let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
-                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                            let fs_lj = inv_r6.mul($c12j.fmsub(inv_r6, $c6j)).mul(inv_r2);
-                            fs_lj.add(fs_coul)
-                        } else {
-                            let inv_r2 = inv_r.mul(inv_r);
-                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                            mask.mask_zero($qi.mul($qj).mul(fc))
-                        }
-                    } else {
-                        let inv_r2 = mask.mask_zero(r2.rcp());
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2);
-                        if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
-                    };
-                    $fxi = dx.fmadd(fs, $fxi);
-                    $fyi = dy.fmadd(fs, $fyi);
-                    $fzi = dz.fmadd(fs, $fzi);
-                    $fxj = dx.fnmadd(fs, $fxj);
-                    $fyj = dy.fnmadd(fs, $fyj);
-                    $fzj = dz.fnmadd(fs, $fzj);
-                };
-            }
-
-            let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
-            macro_rules! finish_coul_i {
-                ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                    let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
-                    let mask = $r2.lt(rc2_v);
-                    let inv_r = $r2.rsqrt();
-                    let v = $r2.mul(a2_16_v).min(one_v);
-                    let fs = if !$q {
-                        let inv_r2 = mask.mask_zero($r2.rcp());
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
-                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
-                    } else if !WATER_LJ || $do_lj {
-                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                        let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
-                        fs_lj.add(fs_coul)
-                    } else {
-                        let inv_r2 = inv_r.mul(inv_r);
-                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                        mask.mask_zero($qi.mul($qj).mul(fc))
-                    };
-                    $fxi = $dx.fmadd(fs, $fxi);
-                    $fyi = $dy.fmadd(fs, $fyi);
-                    $fzi = $dz.fmadd(fs, $fzi);
-                    $fxj = $dx.fnmadd(fs, $fxj);
-                    $fyj = $dy.fnmadd(fs, $fyj);
-                    $fzj = $dz.fnmadd(fs, $fzj);
-                };
-            }
-            macro_rules! run_inter_slab {
-                ($n_lj:expr, $rows:expr, $q:expr) => {
-                    for p in (js as usize)..(je as usize) {
-                        let jc = self.inner_j[p] as usize;
-                        let xj = V8::from_array(self.x[jc].0);
-                        let yj = V8::from_array(self.y[jc].0);
-                        let zj = V8::from_array(self.z[jc].0);
-
-                        if COUL {
-                            let dx0 = V8::splat(xi0).sub(xj);
-                            let dy0 = V8::splat(yi0).sub(yj);
-                            let dz0 = V8::splat(zi0).sub(zj);
-                            let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
-
-                            let dx1 = V8::splat(xi1).sub(xj);
-                            let dy1 = V8::splat(yi1).sub(yj);
-                            let dz1 = V8::splat(zi1).sub(zj);
-                            let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
-
-                            let dx2 = V8::splat(xi2).sub(xj);
-                            let dy2 = V8::splat(yi2).sub(yj);
-                            let dz2 = V8::splat(zi2).sub(zj);
-                            let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
-
-                            let dx3 = V8::splat(xi3).sub(xj);
-                            let dy3 = V8::splat(yi3).sub(yj);
-                            let dz3 = V8::splat(zi3).sub(zj);
-                            let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
-
-                            let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
-                            if !min_r2.lt(rc2_v).any() {
-                                continue;
-                            }
-
-                            let qj = V8::from_array(self.q[jc].0);
-                            let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
-                            let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-                            let mut fxj = V8::from_array(self.fx[jc].0);
-                            let mut fyj = V8::from_array(self.fy[jc].0);
-                            let mut fzj = V8::from_array(self.fz[jc].0);
-
-                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
-                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
-                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
-                            finish_coul_i!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
-
-                            self.fx[jc] = F32x8(fxj.to_array());
-                            self.fy[jc] = F32x8(fyj.to_array());
-                            self.fz[jc] = F32x8(fzj.to_array());
-                        } else {
-                            let mut fxj = V8::from_array(self.fx[jc].0);
-                            let mut fyj = V8::from_array(self.fy[jc].0);
-                            let mut fzj = V8::from_array(self.fz[jc].0);
-
-                            step_i_bf!(xi0, yi0, zi0, qi0, true, xj, yj, zj, zero_v, c6_v, c12_v, fxi0, fyi0, fzi0, fxj, fyj, fzj);
-                            step_i_bf!(xi1, yi1, zi1, qi1, true, xj, yj, zj, zero_v, c6_v, c12_v, fxi1, fyi1, fzi1, fxj, fyj, fzj);
-                            step_i_bf!(xi2, yi2, zi2, qi2, true, xj, yj, zj, zero_v, c6_v, c12_v, fxi2, fyi2, fzi2, fxj, fyj, fzj);
-                            step_i_bf!(xi3, yi3, zi3, qi3, true, xj, yj, zj, zero_v, c6_v, c12_v, fxi3, fyi3, fzi3, fxj, fyj, fzj);
-
-                            self.fx[jc] = F32x8(fxj.to_array());
-                            self.fy[jc] = F32x8(fyj.to_array());
-                            self.fz[jc] = F32x8(fzj.to_array());
-                        }
-                    }
-                };
-            }
-
-            if WATER_LJ {
-                match self.i_n_lj[ci] {
-                    0 => { run_inter_slab!(0, false, true); }
-                    1 => { run_inter_slab!(1, false, true); }
-                    2 => { run_inter_slab!(2, false, true); }
-                    3 => { run_inter_slab!(3, false, true); }
-                    5 => { run_inter_slab!(4, true, true); }
-                    6 => { run_inter_slab!(4, false, false); }
-                    _ => { run_inter_slab!(4, false, true); }
-                }
-            } else {
-                run_inter_slab!(4, false, true);
-            }
-
-            let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
-            let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
-            let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
-            for a in 0..4 {
-                self.fx[jc_i].0[off + a] += sx4[a];
-                self.fy[jc_i].0[off + a] += sy4[a];
-                self.fz[jc_i].0[off + a] += sz4[a];
-            }
-        }
+        let mut fx = core::mem::take(&mut self.fx);
+        let mut fy = core::mem::take(&mut self.fy);
+        let mut fz = core::mem::take(&mut self.fz);
+        self.kernel_inter_range_into::<COUL, WATER_LJ, SPLINE>(&self.inner_slabs, &self.inner_j, &mut fx, &mut fy, &mut fz);
+        self.fx = fx;
+        self.fy = fy;
+        self.fz = fz;
     }
 
     /// Evaluates the small list of tiles between clusters that contain one or more exclusion pairs.
@@ -4673,14 +4337,36 @@ impl ClusterSystemF32 {
         }
     }
 
+    /// The forces between the clusters of `slabs`. Each slab has the interval of its clusters in `inner_j`.
+    /// When `WATER_LJ = true`, oxygen atoms pack into lanes `0..n_lj` of each `i`-cluster. The kernel then does not calculate
+    /// Lennard-Jones forces on hydrogen atoms.
     fn kernel_inter_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
-        s_start: usize,
-        s_end: usize,
+        slabs: &[(u32, u8, u32, u32)],
+        inner_j: &[u32],
         out_fx: &mut [F32x8],
         out_fy: &mut [F32x8],
         out_fz: &mut [F32x8],
     ) {
+        if COUL && self.ewald_c.is_some() {
+            self.inter_forces::<COUL, WATER_LJ, SPLINE, true>(slabs, inner_j, out_fx, out_fy, out_fz);
+        } else {
+            self.inter_forces::<COUL, WATER_LJ, SPLINE, false>(slabs, inner_j, out_fx, out_fy, out_fz);
+        }
+    }
+
+    /// `POLY`: the Ewald force is the polynomial `ewald_c`. Without it, the function is `P5 / Q5`.
+    fn inter_forces<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool, const POLY: bool>(
+        &self,
+        slabs: &[(u32, u8, u32, u32)],
+        inner_j: &[u32],
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        let ewald_c = self.ewald_c.unwrap_or([F32x8([0.0; 8]); EWALD_DEGREE + 1]).map(|c| V8::from_array(c.0));
+        let scale_v = V8::splat(self.ewald_scale);
+        let minus_v = V8::splat(-1.0_f32);
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
@@ -4690,8 +4376,7 @@ impl ClusterSystemF32 {
         let a2_16_v = V8::splat(self.alpha2_div16);
         let a3_v = V8::splat(self.alpha3);
 
-        for s_idx in s_start..s_end {
-            let (ci_u, sh_u, js, je) = self.inner_slabs[s_idx];
+        for &(ci_u, sh_u, js, je) in slabs {
             let ci = ci_u as usize;
             let jc_i = ci >> 1;
             let off = (ci & 1) << 2;
@@ -4727,19 +4412,35 @@ impl ClusterSystemF32 {
                     let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
                     let mask = $r2.lt(rc2_v);
                     let inv_r = $r2.rsqrt();
-                    let v = $r2.mul(a2_16_v).min(one_v);
-                    let fs = if !$q {
+                    let fs = if POLY && $q {
+                        // One sum starts with `x^0` and `x^2`, and the other starts with `x^1` and `x^3`. The CPU calculates the two at the same time.
+                        let x = $r2.fmadd(scale_v, minus_v);
+                        let x2 = x.mul(x);
+                        let even = ewald_c[12].fmadd(x2, ewald_c[10]).fmadd(x2, ewald_c[8]).fmadd(x2, ewald_c[6]).fmadd(x2, ewald_c[4]).fmadd(x2, ewald_c[2]).fmadd(x2, ewald_c[0]);
+                        let odd = ewald_c[11].fmadd(x2, ewald_c[9]).fmadd(x2, ewald_c[7]).fmadd(x2, ewald_c[5]).fmadd(x2, ewald_c[3]).fmadd(x2, ewald_c[1]);
+                        let inv_r2 = inv_r.mul(inv_r);
+                        let fc = inv_r.fmadd(inv_r2, odd.fmadd(x, even));
+                        let fs_coul = $qi.mul($qj).mul(fc);
+                        mask.mask_zero(if !WATER_LJ || $do_lj {
+                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                            inv_r6.mul(inv_r2).fmadd(c12j.fmsub(inv_r6, c6j), fs_coul)
+                        } else {
+                            fs_coul
+                        })
+                    } else if !$q {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                         let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
                         if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     } else if !WATER_LJ || $do_lj {
+                        let v = $r2.mul(a2_16_v).min(one_v);
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                         let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                         inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
                     } else {
+                        let v = $r2.mul(a2_16_v).min(one_v);
                         let inv_r2 = inv_r.mul(inv_r);
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                         mask.mask_zero($qi.mul($qj).mul(fc))
@@ -4774,7 +4475,7 @@ impl ClusterSystemF32 {
             macro_rules! run_mt_slab {
                 ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
-                        let jc = self.inner_j[p] as usize;
+                        let jc = inner_j[p] as usize;
                         let xj = V8::from_array(self.x[jc].0);
                         let yj = V8::from_array(self.y[jc].0);
                         let zj = V8::from_array(self.z[jc].0);
@@ -4796,9 +4497,7 @@ impl ClusterSystemF32 {
                             let dy3 = V8::splat(yi3).sub(yj);
                             let dz3 = V8::splat(zi3).sub(zj);
                             let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
-                            if !r2_0.min(r2_1).min(r2_2.min(r2_3)).lt(rc2_v).any() {
-                                continue;
-                            }
+                            // Most clusters of the inner list have pairs in the cutoff. A test for the other clusters makes the loop slower.
                             let qj = V8::from_array(self.q[jc].0);
                             let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
                             let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
@@ -4854,6 +4553,8 @@ impl ClusterSystemF32 {
         }
     }
 
+    /// Makes the inner list from the clusters of the outer list, and calculates their forces. With `compact_outer`, it also makes a
+    /// new outer list with the clusters that are near.
     fn kernel_prune_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         s_start: usize,
@@ -4863,174 +4564,59 @@ impl ClusterSystemF32 {
     ) {
         let r_inner = (self.params.cutoff + self.skin_inner) as f32;
         let r_outer = (self.params.cutoff + self.skin_outer) as f32;
-        let rc2_v = V8::splat(self.rc2);
         let r_in2_v = V8::splat(r_inner * r_inner);
         let r_out2_v = V8::splat(r_outer * r_outer);
-        let c6_v = V8::splat(self.c6);
-        let c12_v = V8::splat(self.c12);
-        let spline = SplineV8::new(self.params.spline);
-        let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
-        let a2_16_v = V8::splat(self.alpha2_div16);
-        let a3_v = V8::splat(self.alpha3);
+        let first = w.inner_slabs.len();
 
-        for s_idx in s_start..s_end {
-            let (ci_u, sh_u, js, je) = self.outer_slabs[s_idx];
-            let ci = ci_u as usize;
-            let jc_i = ci >> 1;
-            let off = (ci & 1) << 2;
-            let sx = self.shift_x[sh_u as usize];
-            let sy = self.shift_y[sh_u as usize];
-            let sz = self.shift_z[sh_u as usize];
+        for &(ci_u, sh_u, js, je) in &self.outer_slabs[s_start..s_end] {
+            let jc_i = ci_u as usize >> 1;
+            let off = (ci_u as usize & 1) << 2;
+            let (x, y, z) = (&self.x[jc_i].0, &self.y[jc_i].0, &self.z[jc_i].0);
+            let s = sh_u as usize;
+            let xi = [0, 1, 2, 3].map(|a| V8::splat(x[off + a] + self.shift_x[s]));
+            let yi = [0, 1, 2, 3].map(|a| V8::splat(y[off + a] + self.shift_y[s]));
+            let zi = [0, 1, 2, 3].map(|a| V8::splat(z[off + a] + self.shift_z[s]));
+            let list = &self.outer_j[js as usize..je as usize];
 
-            let xi0 = self.x[jc_i].0[off + 0] + sx;
-            let xi1 = self.x[jc_i].0[off + 1] + sx;
-            let xi2 = self.x[jc_i].0[off + 2] + sx;
-            let xi3 = self.x[jc_i].0[off + 3] + sx;
-            let yi0 = self.y[jc_i].0[off + 0] + sy;
-            let yi1 = self.y[jc_i].0[off + 1] + sy;
-            let yi2 = self.y[jc_i].0[off + 2] + sy;
-            let yi3 = self.y[jc_i].0[off + 3] + sy;
-            let zi0 = self.z[jc_i].0[off + 0] + sz;
-            let zi1 = self.z[jc_i].0[off + 1] + sz;
-            let zi2 = self.z[jc_i].0[off + 2] + sz;
-            let zi3 = self.z[jc_i].0[off + 3] + sz;
-            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
-            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
-            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
-            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
-
-            let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
-            let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
-            let mut fxi2 = zero_v; let mut fyi2 = zero_v; let mut fzi2 = zero_v;
-            let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
-
-            let in_start = w.inner_j.len() as u32;
-            let out_start = w.outer_j_tmp.len() as u32;
-
-            let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
-            macro_rules! fin_p {
-                ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                    let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
-                    let mask = $r2.lt(rc2_v);
-                    let fs = if COUL && $q {
-                        let inv_r = $r2.rsqrt();
-                        let v = $r2.mul(a2_16_v).min(one_v);
-                        if !WATER_LJ || $do_lj {
-                            let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                            let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
-                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                        } else {
-                            let inv_r2 = inv_r.mul(inv_r);
-                            let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                            mask.mask_zero($qi.mul($qj).mul(fc))
-                        }
-                    } else {
-                        let inv_r2 = mask.mask_zero($r2.rcp());
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
-                        if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
-                    };
-                    $fxi = $dx.fmadd(fs, $fxi);
-                    $fyi = $dy.fmadd(fs, $fyi);
-                    $fzi = $dz.fmadd(fs, $fzi);
-                    $fxj = $dx.fnmadd(fs, $fxj);
-                    $fyj = $dy.fnmadd(fs, $fyj);
-                    $fzj = $dz.fnmadd(fs, $fzj);
-                };
+            // Each cluster goes to the end of the list, and the length increases only if the cluster is near. Thus the loop does not
+            // contain an `if` with a different result for each cluster, which is slow.
+            let (in_start, out_start) = (w.inner_j.len(), w.outer_j_tmp.len());
+            w.inner_j.resize(in_start + list.len(), 0);
+            if compact_outer {
+                w.outer_j_tmp.resize(out_start + list.len(), 0);
             }
-            macro_rules! run_mt_prune {
-                ($n_lj:expr, $rows:expr, $q:expr) => {
-                    for p in (js as usize)..(je as usize) {
-                        let jc_u = self.outer_j[p];
-                        let jc = jc_u as usize;
-                        let xj = V8::from_array(self.x[jc].0);
-                        let yj = V8::from_array(self.y[jc].0);
-                        let zj = V8::from_array(self.z[jc].0);
-
-                        let dx0 = V8::splat(xi0).sub(xj);
-                        let dy0 = V8::splat(yi0).sub(yj);
-                        let dz0 = V8::splat(zi0).sub(zj);
-                        let r2_0 = dz0.fmadd(dz0, dy0.fmadd(dy0, dx0.mul(dx0)));
-                        let dx1 = V8::splat(xi1).sub(xj);
-                        let dy1 = V8::splat(yi1).sub(yj);
-                        let dz1 = V8::splat(zi1).sub(zj);
-                        let r2_1 = dz1.fmadd(dz1, dy1.fmadd(dy1, dx1.mul(dx1)));
-                        let dx2 = V8::splat(xi2).sub(xj);
-                        let dy2 = V8::splat(yi2).sub(yj);
-                        let dz2 = V8::splat(zi2).sub(zj);
-                        let r2_2 = dz2.fmadd(dz2, dy2.fmadd(dy2, dx2.mul(dx2)));
-                        let dx3 = V8::splat(xi3).sub(xj);
-                        let dy3 = V8::splat(yi3).sub(yj);
-                        let dz3 = V8::splat(zi3).sub(zj);
-                        let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
-
-                        let min_r2 = r2_0.min(r2_1).min(r2_2.min(r2_3));
-                        if compact_outer {
-                            if min_r2.lt(r_out2_v).any() {
-                                w.outer_j_tmp.push(jc_u);
-                            } else {
-                                continue;
-                            }
-                        }
-                        if min_r2.lt(r_in2_v).any() {
-                            w.inner_j.push(jc_u);
-                            if min_r2.lt(rc2_v).any() {
-                                let qj = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
-                                let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
-                                let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-                                let mut fxj = V8::from_array(w.fx[jc].0);
-                                let mut fyj = V8::from_array(w.fy[jc].0);
-                                let mut fzj = V8::from_array(w.fz[jc].0);
-
-                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, $n_lj > 0, fxi0, fyi0, fzi0);
-                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
-                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
-                                fin_p!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
-                                w.fx[jc] = F32x8(fxj.to_array());
-                                w.fy[jc] = F32x8(fyj.to_array());
-                                w.fz[jc] = F32x8(fzj.to_array());
-                            }
-                        }
-                    }
-                };
-            }
-
-            if WATER_LJ {
-                match self.i_n_lj[ci] {
-                    0 => { run_mt_prune!(0, false, true); }
-                    1 => { run_mt_prune!(1, false, true); }
-                    2 => { run_mt_prune!(2, false, true); }
-                    3 => { run_mt_prune!(3, false, true); }
-                    5 => { run_mt_prune!(4, true, true); }
-                    6 => { run_mt_prune!(4, false, false); }
-                    _ => { run_mt_prune!(4, false, true); }
+            let (mut n_in, mut n_out) = (0, 0);
+            for &jc_u in list {
+                let jc = jc_u as usize;
+                let xj = V8::from_array(self.x[jc].0);
+                let yj = V8::from_array(self.y[jc].0);
+                let zj = V8::from_array(self.z[jc].0);
+                macro_rules! r2 {
+                    ($a:expr) => {{
+                        let (dx, dy, dz) = (xi[$a].sub(xj), yi[$a].sub(yj), zi[$a].sub(zj));
+                        dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)))
+                    }};
                 }
-            } else {
-                run_mt_prune!(4, false, true);
-            }
-
-            let in_end = w.inner_j.len() as u32;
-            if in_end > in_start {
-                w.inner_slabs.push((ci_u, sh_u, in_start, in_end));
-                let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
-                let sy4 = V8::reduce4(fyi0, fyi1, fyi2, fyi3);
-                let sz4 = V8::reduce4(fzi0, fzi1, fzi2, fzi3);
-                for a in 0..4 {
-                    w.fx[jc_i].0[off + a] += sx4[a];
-                    w.fy[jc_i].0[off + a] += sy4[a];
-                    w.fz[jc_i].0[off + a] += sz4[a];
+                let min_r2 = r2!(0).min(r2!(1)).min(r2!(2).min(r2!(3)));
+                w.inner_j[in_start + n_in] = jc_u;
+                n_in += min_r2.lt(r_in2_v).any() as usize;
+                if compact_outer {
+                    w.outer_j_tmp[out_start + n_out] = jc_u;
+                    n_out += min_r2.lt(r_out2_v).any() as usize;
                 }
+            }
+            w.inner_j.truncate(in_start + n_in);
+            if n_in > 0 {
+                w.inner_slabs.push((ci_u, sh_u, in_start as u32, (in_start + n_in) as u32));
             }
             if compact_outer {
-                let out_end = w.outer_j_tmp.len() as u32;
-                if out_end > out_start {
-                    w.outer_slabs_tmp.push((ci_u, sh_u, out_start, out_end));
+                w.outer_j_tmp.truncate(out_start + n_out);
+                if n_out > 0 {
+                    w.outer_slabs_tmp.push((ci_u, sh_u, out_start as u32, (out_start + n_out) as u32));
                 }
             }
         }
+        self.kernel_inter_range_into::<COUL, WATER_LJ, SPLINE>(&w.inner_slabs[first..], &w.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
     }
 
     fn kernel_excl_tiles_range_into(
@@ -6310,14 +5896,14 @@ impl ClusterSystemF32 {
                             while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
                                 w.touched.lists(&sim.inner_slabs[s..e], &sim.inner_j, 2);
                                 if has_coul && water_lj {
-                                    sim.kernel_inter_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    sim.kernel_inter_range_into::<true, true, false>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else if has_coul {
-                                    sim.kernel_inter_range_into::<true, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    sim.kernel_inter_range_into::<true, false, false>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else {
                                     if sim.params.spline.is_some() {
-                                        sim.kernel_inter_range_into::<false, false, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                        sim.kernel_inter_range_into::<false, false, true>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                     } else {
-                                        sim.kernel_inter_range_into::<false, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                                        sim.kernel_inter_range_into::<false, false, false>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                     }
                                 }
                             }

@@ -458,6 +458,9 @@ struct PcWaterStep {
     q_fixed_scale: f32,
 }
 
+/// The largest `n` of `x^n` in the polynomial of the shaders for the Ewald force.
+const EWALD_MAX_DEGREE: usize = 14;
+
 pub struct VulkanMdSystem {
     // Core Vulkan handles.
     instance: VkInstance,
@@ -1402,7 +1405,7 @@ impl VulkanMdSystem {
             };
             let n_water = if use_water_mol { n_mol as u32 } else { 0 };
             // The Ewald force: `EWALD_DEG`, `EWALD_SCALE` (from `v` to `x`), and the coefficients.
-            let ewald_fit = pme_opt.and_then(|p| crate::ewald::fit(p.alpha, cutoff));
+            let ewald_fit = pme_opt.and_then(|p| md::ewald::fit(p.alpha, cutoff, EWALD_MAX_DEGREE));
             let ewald_deg = ewald_fit.as_ref().map_or(0, |c| c.len() as u32 - 1);
             let ewald_scale = pme_opt.map_or(1.0, |p| 32.0 / (p.alpha * cutoff).powi(2)) as f32;
             let ewald_c = |k: usize| {

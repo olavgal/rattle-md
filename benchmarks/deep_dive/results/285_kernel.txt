@@ -1,0 +1,77 @@
+# Core Ultra 9 285, SPC/E, 24000 atoms: the time (us) of the parts of the step on different CPUs (0-7: fast, 8-23: slow, 4 slow CPUs have one L2 cache). TIMERS: timers.py. gromacs: the wall time of its parts, GROMACS 2026.3 with one rank for each CPU and no PME ranks
+gromacs 1 ranks on 0: Neighbor=1040.0 Force=4450.0 PME=1290.0 Total=7070.0 
+gromacs 1 ranks on 8: Neighbor=1350.0 Force=8283.3 PME=1916.7 Total=11933.3 
+rattle 4 threads on 8-11: TIMERS wait_end=2.8 kick_drift=7.2 settle_pos=169.2 moves=7.8 publish=5.6 sort=24.8 sort_join=8.4 outer_list=183.4 pairs=3153.1 spread=107.7 wait_pairs=4.5 fft1=104.6 fft2=92.7 fft3=94.4 gather=105.1 wait_gather=0.2 reduce=10.8 vsites=0.1 lists=33.0 settle_vel=84.3
+rattle 4 threads on 8-11: TIMERS wait_end=2.8 kick_drift=7.0 settle_pos=149.2 moves=7.4 publish=5.5 sort=25.0 sort_join=8.5 outer_list=182.1 pairs=3155.7 spread=108.5 wait_pairs=7.1 fft1=104.0 fft2=92.9 fft3=92.6 gather=105.1 wait_gather=0.2 reduce=10.8 vsites=0.1 lists=32.7 settle_vel=99.4
+gromacs 4 ranks on 8-11: Neighbor=335.0 Force=2120.0 Wait=10.0 PME=690.0 Total=3295.0 
+rattle 4 threads on 8,12,16,20: TIMERS wait_end=3.0 kick_drift=4.8 settle_pos=168.9 moves=5.6 publish=13.0 sort=25.2 sort_join=8.8 outer_list=178.9 pairs=3143.4 spread=97.5 wait_pairs=20.3 fft1=115.5 fft2=87.9 fft3=93.8 gather=115.3 wait_gather=0.5 reduce=7.3 vsites=0.0 lists=32.0 settle_vel=83.8
+rattle 4 threads on 8,12,16,20: TIMERS wait_end=3.5 kick_drift=4.8 settle_pos=158.4 moves=6.6 publish=13.0 sort=25.2 sort_join=8.8 outer_list=178.9 pairs=3140.2 spread=94.2 wait_pairs=1.4 fft1=116.0 fft2=87.2 fft3=94.1 gather=114.7 wait_gather=0.6 reduce=7.3 vsites=0.0 lists=32.3 settle_vel=83.1
+gromacs 4 ranks on 8,12,16,20: Neighbor=335.0 Force=2110.0 Wait=5.0 PME=620.0 Total=3195.0 
+rattle 4 threads on 0-3: TIMERS wait_end=1.5 kick_drift=3.5 settle_pos=124.6 moves=5.3 publish=12.5 sort=18.5 sort_join=8.3 outer_list=141.3 pairs=1879.3 spread=76.0 wait_pairs=2.8 fft1=83.2 fft2=68.5 fft3=72.3 gather=73.9 wait_gather=0.9 reduce=5.3 vsites=0.1 lists=28.5 settle_vel=61.3
+rattle 4 threads on 0-3: TIMERS wait_end=2.6 kick_drift=4.0 settle_pos=125.4 moves=5.0 publish=12.1 sort=18.6 sort_join=7.8 outer_list=141.2 pairs=1938.3 spread=76.7 wait_pairs=2.8 fft1=82.6 fft2=69.2 fft3=73.4 gather=74.3 wait_gather=1.7 reduce=5.4 vsites=0.1 lists=28.6 settle_vel=60.1
+gromacs 4 ranks on 0-3: Total=664649112.5 Neighbor=272.5 Force=1240.0 Wait=5.0 PME=497.5 Total=2115.0 
+rattle 8 threads on 0-7: TIMERS wait_end=2.1 kick_drift=1.9 settle_pos=62.8 moves=3.0 publish=17.8 sort=10.6 sort_join=8.4 outer_list=78.3 pairs=947.8 spread=40.4 wait_pairs=3.1 fft1=49.0 fft2=38.2 fft3=40.0 gather=39.2 wait_gather=0.8 reduce=4.6 vsites=0.0 lists=28.9 settle_vel=35.3
+rattle 8 threads on 0-7: TIMERS wait_end=2.3 kick_drift=1.9 settle_pos=62.8 moves=3.2 publish=17.5 sort=10.8 sort_join=8.4 outer_list=79.3 pairs=967.1 spread=41.0 wait_pairs=3.7 fft1=48.9 fft2=37.8 fft3=40.5 gather=39.3 wait_gather=1.0 reduce=4.7 vsites=0.0 lists=28.7 settle_vel=34.8
+gromacs 8 ranks on 0-7: Total=683439308.3 Neighbor=136.7 Force=626.7 Wait=6.7 PME=266.7 Total=1100.0 
+rattle 8 threads on 8,10,12,14,16,18,20,22: TIMERS wait_end=3.4 kick_drift=2.8 settle_pos=86.8 moves=3.8 publish=13.6 sort=14.5 sort_join=9.3 outer_list=104.4 pairs=1591.2 spread=51.2 wait_pairs=4.6 fft1=62.5 fft2=47.2 fft3=49.9 gather=57.9 wait_gather=1.7 reduce=5.4 vsites=0.0 lists=32.7 settle_vel=48.0
+rattle 8 threads on 8,10,12,14,16,18,20,22: TIMERS wait_end=3.0 kick_drift=2.9 settle_pos=86.2 moves=3.6 publish=13.2 sort=14.5 sort_join=9.4 outer_list=103.1 pairs=1590.9 spread=51.5 wait_pairs=9.5 fft1=62.8 fft2=48.2 fft3=50.6 gather=57.6 wait_gather=1.6 reduce=5.4 vsites=0.0 lists=32.7 settle_vel=47.7
+gromacs 8 ranks on 8,10,12,14,16,18,20,22: Total=684412422.5 Neighbor=170.0 Force=1135.0 Wait=7.5 PME=357.5 Total=1752.5 
+rattle 16 threads on 8-23: TIMERS wait_end=2.3 kick_drift=1.8 settle_pos=47.2 moves=2.1 publish=14.3 sort=8.1 sort_join=9.3 outer_list=63.9 pairs=810.0 spread=37.1 wait_pairs=8.0 fft1=45.9 fft2=25.6 fft3=27.2 gather=30.5 wait_gather=1.5 reduce=5.5 vsites=0.0 lists=42.6 settle_vel=39.8
+rattle 16 threads on 8-23: TIMERS wait_end=3.4 kick_drift=1.8 settle_pos=48.3 moves=2.2 publish=14.6 sort=8.1 sort_join=9.1 outer_list=62.7 pairs=812.0 spread=33.4 wait_pairs=4.8 fft1=43.4 fft2=25.8 fft3=27.4 gather=30.3 wait_gather=1.7 reduce=5.5 vsites=0.1 lists=36.3 settle_vel=32.7
+gromacs 16 ranks on 8-23: Neighbor=90.0 Force=560.0 Wait=2340.0 PME=23315.0 Total=30675.0 
+rattle 24 threads on 0-23: TIMERS wait_end=8.5 kick_drift=1.1 settle_pos=39.0 moves=3.5 publish=16.2 sort=8.6 sort_join=9.9 outer_list=54.6 pairs=522.1 spread=33.2 wait_pairs=12.0 fft1=66.5 fft2=30.8 fft3=34.7 gather=23.3 wait_gather=3.1 reduce=4.5 vsites=0.1 lists=34.7 settle_vel=35.4
+rattle 24 threads on 0-23: TIMERS wait_end=11.0 kick_drift=1.0 settle_pos=38.2 moves=7.0 publish=16.0 sort=11.5 sort_join=9.9 outer_list=57.2 pairs=525.9 spread=33.0 wait_pairs=14.5 fft1=66.5 fft2=31.3 fft3=35.1 gather=23.3 wait_gather=6.6 reduce=4.4 vsites=0.1 lists=36.1 settle_vel=44.9
+gromacs 24 ranks on 0-23: Total=710057431.1 Neighbor=64.4 Force=386.7 Wait=8.9 PME=267.8 Total=775.6 
+
+# The pair kernel alone, for the list of one step (299721 cluster pairs), on a fast CPU (0) and a slow CPU (8)
+core 0
+separate, skip       6.12 ms, 20.4 ns/pair, rms diff 0.0e0
+separate, no skip    5.09 ms, 17.0 ns/pair, rms diff 0.0e0
+poly 12              4.93 ms, 16.4 ns/pair, rms diff 1.1e-6
+poly 12, xj - xi     4.90 ms, 16.4 ns/pair, rms diff 1.1e-6
+poly 12, 2 chains    4.65 ms, 15.5 ns/pair, rms diff 1.2e-6
+poly 12, Estrin      4.76 ms, 15.9 ns/pair, rms diff 1.1e-6
+poly 11, 2 chains    4.53 ms, 15.1 ns/pair, rms diff 5.8e-6
+poly 11, Estrin      4.63 ms, 15.5 ns/pair, rms diff 5.7e-6
+poly 10, 2 chains    4.40 ms, 14.7 ns/pair, rms diff 3.3e-5
+poly 10, Estrin      4.55 ms, 15.2 ns/pair, rms diff 3.3e-5
+poly 10, xj - xi     4.57 ms, 15.2 ns/pair, rms diff 3.3e-5
+core 8
+separate, skip       11.56 ms, 38.6 ns/pair, rms diff 0.0e0
+separate, no skip    10.71 ms, 35.7 ns/pair, rms diff 0.0e0
+poly 12              11.19 ms, 37.3 ns/pair, rms diff 1.1e-6
+poly 12, xj - xi     11.17 ms, 37.3 ns/pair, rms diff 1.1e-6
+poly 12, 2 chains    9.72 ms, 32.4 ns/pair, rms diff 1.2e-6
+poly 12, Estrin      9.92 ms, 33.1 ns/pair, rms diff 1.1e-6
+poly 11, 2 chains    9.27 ms, 30.9 ns/pair, rms diff 5.8e-6
+poly 11, Estrin      9.58 ms, 32.0 ns/pair, rms diff 5.7e-6
+poly 10, 2 chains    9.08 ms, 30.3 ns/pair, rms diff 3.3e-5
+poly 10, Estrin      9.27 ms, 30.9 ns/pair, rms diff 3.3e-5
+poly 10, xj - xi     10.33 ms, 34.5 ns/pair, rms diff 3.3e-5
+
+# Time for each step (us), the shortest of 4 runs. c1: before. p3: new list and polynomial. p4: also with one thread, as in the present code
+PAIR b24k   cpus 0     c1   9863.1 ( +0.0 %) p3   9861.7 ( -0.0 %) p4   9171.5 ( -7.0 %)
+PAIR b24k   cpus 8     c1  17021.6 ( +0.0 %) p3  17005.3 ( -0.1 %) p4  16730.0 ( -1.7 %)
+PAIR b24k   cpus 0-7   c1   1437.4 ( +0.0 %) p3   1341.1 ( -6.7 %) p4   1364.4 ( -5.1 %)
+PAIR b24k   cpus 0-23  c1    973.5 ( +0.0 %) p3    924.3 ( -5.1 %) p4    919.7 ( -5.5 %)
+PAIR b3k    cpus 0     c1   1118.3 ( +0.0 %) p3   1110.7 ( -0.7 %) p4   1011.8 ( -9.5 %)
+PAIR b3k    cpus 8     c1   1980.3 ( +0.0 %) p3   1982.0 ( +0.1 %) p4   1948.0 ( -1.6 %)
+PAIR b3k    cpus 0-7   c1    206.0 ( +0.0 %) p3    192.5 ( -6.6 %) p4    200.3 ( -2.8 %)
+PAIR b3k    cpus 0-23  c1    149.6 ( +0.0 %) p3    143.9 ( -3.8 %) p4    145.4 ( -2.8 %)
+PAIR s24k   cpus 0     c1  10554.7 ( +0.0 %) p3  10549.1 ( -0.1 %) p4   9936.5 ( -5.9 %)
+PAIR s24k   cpus 8     c1  17544.6 ( +0.0 %) p3  17554.4 ( +0.1 %) p4  17232.3 ( -1.8 %)
+PAIR s24k   cpus 0-7   c1   1666.6 ( +0.0 %) p3   1572.3 ( -5.7 %) p4   1585.8 ( -4.8 %)
+PAIR s24k   cpus 0-23  c1   1392.5 ( +0.0 %) p3   1392.0 ( -0.0 %) p4   1356.6 ( -2.6 %)
+PAIR lj32k  cpus 0     c1   1773.3 ( +0.0 %) p3   1774.8 ( +0.1 %) p4   1541.5 (-13.1 %)
+PAIR lj32k  cpus 8     c1   3243.1 ( +0.0 %) p3   3239.8 ( -0.1 %) p4   3349.2 ( +3.3 %)
+PAIR lj32k  cpus 0-7   c1    331.2 ( +0.0 %) p3    308.4 ( -6.9 %) p4    308.9 ( -6.7 %)
+PAIR lj32k  cpus 0-23  c1    249.3 ( +0.0 %) p3    239.2 ( -4.0 %) p4    240.5 ( -3.5 %)
+PAIR lj4k   cpus 0     c1    213.3 ( +0.0 %) p3    214.2 ( +0.5 %) p4    183.6 (-13.9 %)
+PAIR lj4k   cpus 8     c1    405.7 ( +0.0 %) p3    405.8 ( +0.0 %) p4    410.4 ( +1.2 %)
+PAIR lj4k   cpus 0-7   c1     51.8 ( +0.0 %) p3     46.7 ( -9.9 %) p4     47.1 ( -9.1 %)
+PAIR lj4k   cpus 0-23  c1     45.5 ( +0.0 %) p3     44.4 ( -2.5 %) p4     44.3 ( -2.7 %)
+PAIR salt   cpus 0     c1   1771.3 ( +0.0 %) p3   1775.9 ( +0.3 %) p4   1584.5 (-10.5 %)
+PAIR salt   cpus 8     c1   3120.4 ( +0.0 %) p3   3116.9 ( -0.1 %) p4   3011.9 ( -3.5 %)
+PAIR salt   cpus 0-7   c1    324.9 ( +0.0 %) p3    291.9 (-10.2 %) p4    300.3 ( -7.6 %)
+PAIR salt   cpus 0-23  c1    228.9 ( +0.0 %) p3    217.8 ( -4.8 %) p4    217.6 ( -4.9 %)
+PAIR2DONE

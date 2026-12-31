@@ -6,7 +6,7 @@ Rattle is not the fastest engine for each system. This folder measures the parts
 
 ## Summary
 
-1. **GROMACS calculates fewer pairs.** Its default buffer is almost zero, and it accepts a small error from pairs that are not in the list. The lists of rattle contain all pairs. For 24 000 atoms, this is the largest part of the remaining difference on the CPU.
+1. **The pair forces.** GROMACS calculates fewer pairs than rattle with its default lists, because it accepts a small error from pairs that are not in the list. Before the changes in [The pair kernel](#the-pair-kernel), rattle also needed more time for each pair. The core time of its pair forces was 1.4 to 1.5 times that of GROMACS.
 2. **Work on one thread.** In the initial breakdown of Section 1, with 8 threads and 24 000 atoms, rattle uses 29 % of the step for the pair list, the sort and the constraints, and a part of this work uses only one thread. Later subsections of Section 1 move most of this work to all threads.
 3. **GPU.** In the initial breakdown of Section 2, GROMACS `md` is 1.2 to 1.5 times faster for rigid water, and OpenMM is faster for 24 000 atoms (1.1 and 1.3 times) but slower for 3000 atoms. After the GPU changes in Section 2, see [`../gromacs`](../gromacs/README.md). The pair forces and the FFT are the largest parts of the step of rattle. The timers of GROMACS stop with an error on this GPU, thus a comparison of the parts is not available.
 
@@ -160,6 +160,42 @@ After this measurement, `cluster-f64` also got the sort with all threads. The 20
 | LJ, 32 000 atoms | 651 → 630 | 579 → 541 |
 | LJ, 4000 atoms | 99 → 93 | 113 → 112 |
 
+### The pair kernel
+
+The pair forces are more than half of the step. The table gives their core time (time × number of CPUs, in ms for each step) for SPC/E with 24 000 atoms, before the changes of this section. For GROMACS, it is the part "Force" with one rank for each CPU.
+
+| CPUs | rattle | GROMACS | rattle / GROMACS |
+|---|---:|---:|---:|
+| 4 fast | 7.6 | 5.0 | 1.5 |
+| 8 fast | 7.7 | 5.0 | 1.5 |
+| 4 slow, one L2 cache | 12.6 | 8.5 | 1.5 |
+| 4 slow, different L2 caches | 12.6 | 8.4 | 1.5 |
+| 16 slow | 13.0 | 9.0 | 1.4 |
+| all 24 | 12.6 | 9.3 | 1.4 |
+
+- **The caches are not the cause**: the time is the same with one or more L2 caches, and it does not increase with the number of CPUs of one type. The slow CPUs need 1.7 times as much time in both programs.
+- **The number of pairs is not the cause**: GROMACS calculates 293 000 pairs of clusters (4 × 8 atoms) for each step. The list of rattle with `--list-move 3` has at most 300 000. Thus rattle needed more time for each pair.
+- **Two causes**: a step that makes a new inner list needed approximately 2.4 times the time of a usual step (Core i5-12600K). And the kernel used 330 instructions for each pair of clusters. We estimate that the calculation needs only 190.
+
+Three changes:
+
+1. A step with a new inner list first makes the list, in a loop without an `if` for each cluster. Then it uses the usual force kernel. The bits of the results are the same as before.
+2. The Ewald force is the polynomial of [Section 2](#a-polynomial-for-the-ewald-force), with the same maximum error (2.5e-7). One long sum (Horner) is slower on some slow CPUs, because each multiplication must wait for the one before it. Two sums, for the even and the odd powers, decrease this wait. The kernel also has no test for clusters without a pair in the cutoff, because it was wrong too frequently.
+3. One thread uses the same kernels as more threads. Before, it had a copy of them (350 lines).
+
+For the kernel alone, the time for a pair of clusters decreases from 20.4 to 15.5 ns on a fast CPU, and from 38.6 to 32.4 ns on a slow CPU. Time for each step in µs, before → after:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 9863 → 9172 (−7 %) | 17022 → 16730 (−2 %) | 1437 → 1364 (−5 %) | 974 → 920 (−6 %) |
+| SPC/E, 3000 atoms | 1118 → 1012 (−10 %) | 1980 → 1948 (−2 %) | 206 → 200 (−3 %) | 150 → 145 (−3 %) |
+| Slab, SPC/E, 24 000 atoms | 10555 → 9936 (−6 %) | 17545 → 17232 (−2 %) | 1667 → 1586 (−5 %) | 1392 → 1357 (−3 %) |
+| LJ, 32 000 atoms | 1773 → 1542 (−13 %) | 3243 → 3349 (+3 %) | 331 → 309 (−7 %) | 249 → 240 (−4 %) |
+| LJ, 4000 atoms | 213 → 184 (−14 %) | 406 → 410 (+1 %) | 51.8 → 47.1 (−9 %) | 45.5 → 44.3 (−3 %) |
+| Salt water, 5054 sites | 1771 → 1584 (−11 %) | 3120 → 3012 (−3 %) | 325 → 300 (−8 %) | 229 → 218 (−5 %) |
+
+For LJ, the bits are the same as before. On one slow CPU, LJ is 1 to 3 % slower: the new list needs a second calculation of the distances, and the polynomial has no effect there. Data: [`results/285_kernel.txt`](results/285_kernel.txt).
+
 ## 2. GPU
 
 | System | rattle | GROMACS `md` | GROMACS `md-vv` | OpenMM single |
@@ -292,6 +328,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
 - [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
 - [`results/285_locks.txt`](results/285_locks.txt): the runs with and without locks.
+- [`results/285_kernel.txt`](results/285_kernel.txt): the parts of the step on different CPUs, the pair kernel alone, and the time for each step before and after its changes.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
