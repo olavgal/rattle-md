@@ -699,6 +699,25 @@ RTX 3060 Ti:
 
 Drift of GROMACS on the GPU: md-vv, `-nb gpu -pme gpu`, SPC/E, 2 fs, 199 ps, the `.mdp` file of the CPU runs, RTX 5070. The slope is −3.9e-5 ± 1.6e-5 kJ/mol/ps per atom, with D = 0.39 (kJ/mol)²/ps. GROMACS mixed on the CPU gives −3.99e-5 ± 0.02e-5 (Figure 14). Thus GROMACS on the GPU has the same drift as GROMACS on the CPU.
 
+### gamdpy CUDA on LJ/cut and LJ/spline (RTX 5070)
+
+Time per step in µs (best of 3) and peak GPU memory on the RTX 5070 (`Core Ultra 9 285`, one host thread), from the same equilibrated states ($\rho^{\ast} = 0.7$, $T^{\ast} = 2.0$, $\Delta t^{\ast} = 0.005$, NVE). Step-0 potential energies agree to `< 1e-7` relative across all six systems. Tool: [`tools/gamdpy_lj.py`](tools/gamdpy_lj.py). Data: [`gpu/285_gamdpy_lj.jsonl`](gpu/285_gamdpy_lj.jsonl).
+
+<div align="center">
+
+| System | rattle `md_gpu` (µs) | `gamdpy` CUDA (µs) | `gamdpy` / rattle | GPU memory: rattle / `gamdpy` (MiB) |
+|---|---:|---:|---:|---|
+| LJ/cut ($r_c = 2.5$), 4 000 atoms | **22.7** | 53.3 | 2.35 | 22 / 218 |
+| LJ/cut ($r_c = 2.5$), 32 000 atoms | **56.8** | 190.9 | 3.36 | 55 / 546 |
+| LJ/cut ($r_c = 2.5$), 108 000 atoms | **157.5** | 512.8 | 3.26 | 139 / 1438 |
+| LJ/spline, 4 000 atoms | **17.2** | 43.1 | 2.50 | 21 / 182 |
+| LJ/spline, 32 000 atoms | **37.7** | 135.6 | 3.59 | 47 / 270 |
+| LJ/spline, 108 000 atoms | **83.2** | 272.0 | 3.27 | 103 / 514 |
+
+</div>
+
+- On the RTX 5070, rattle `md_gpu` (Vulkan) is 2.35 to 3.59 times faster than `gamdpy` (Numba-CUDA) and uses 5.0 to 10.3 times less GPU memory (and 2.0 to 3.6 times less host RAM).
+
 ### GROMACS SYCL on the Arc 140V
 
 Core Ultra 7 258V, one host thread, `tools/gpu_bench.py` with the same settings as above. GROMACS 2026.3, SYCL build: oneAPI 2026.3, MKL FFT, `GMX_GPU_NB_CLUSTER_SIZE=8` and `GMX_GPU_NB_NUM_CLUSTER_PER_CELL_X=1` (the values of the GROMACS manual for this GPU), Intel compute-runtime 26.44.40734.8. Forces at step 0 or 200 against the GROMACS CPU build: relative RMS difference 1.6e-6 to 3.1e-6.
