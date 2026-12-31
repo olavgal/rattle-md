@@ -1,0 +1,222 @@
+#version 450
+// The pair sums of one analysis sample: the virial and the profiles of the pressure tensor. The contour is the
+// straight line between two atoms (`Irving and Kirkwood 1950`). `md/src/analysis.rt` has the same equations in `f64`.
+// Each sum is a 64-bit integer. Thus the result is the same for each sequence of the pairs.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 5) const uint LJ_SPLINE = 0u;
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
+layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 10) readonly buffer NlistCount { uint nlist_count[]; };
+layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint nlist_idx[]; };
+// Two parts for each sum. First the virial along `X`, `Y` and `Z`, then 2 sums for each slab bin and each shell, and 3 for each ring.
+layout(std430, set = 0, binding = 20) buffer Sums { uint sums[]; };
+
+layout(push_constant) uniform PC {
+    uint n_atoms;
+    uint n_pad;
+    uint n_slab;
+    uint n_shell;
+    uint n_ring;
+    float rc2;
+    float c6;
+    float c12;
+    float spline_rs2;
+    float spline_rc;
+    float spline_a;
+    float spline_b;
+    float dr;
+    float shift_z;
+    float center_x;
+    float center_y;
+    float center_z;
+} pc;
+
+// The unit of the integer sums is `2^-20`.
+const float SCALE = 1048576.0;
+
+void add(uint k, float x) {
+    float y = x * SCALE;
+    uint lo;
+    int hi;
+    if (abs(y) < 2.0e9) {
+        int q = int(round(y));
+        lo = uint(q);
+        hi = q >> 31;
+    } else {
+        // Such a large `f32` value is an integer. The two parts have no rounding error.
+        float h = floor(y / 4294967296.0);
+        hi = int(h);
+        lo = uint(y - h * 4294967296.0);
+    }
+    uint old = atomicAdd(sums[2u * k], lo);
+    uint up = uint(hi) + ((old + lo < old) ? 1u : 0u);
+    if (up != 0u) atomicAdd(sums[2u * k + 1u], up);
+}
+
+// `atan(y / x)` for `y >= 0`, with an error of approximately `1e-7`. The error of `atan` in Vulkan can be large.
+float angle(float y, float x) {
+    bool swap = y > abs(x);
+    float t = swap ? x / y : y / x;
+    float a = abs(t);
+    float base = 0.0;
+    if (a > 0.41421356) {
+        a = (a - 1.0) / (a + 1.0);
+        base = 0.78539816;
+    }
+    float z = a * a;
+    float s = base + (((8.05374449538e-2 * z - 1.38776856032e-1) * z + 1.99777106478e-1) * z - 3.33329491539e-1) * z * a + a;
+    if (t < 0.0) s = -s;
+    if (swap) return 1.57079633 - s;
+    return x < 0.0 ? s + 3.14159265 : s;
+}
+
+void planar(float z, float dz, float across, float along) {
+    float w = BOX_Z / float(pc.n_slab);
+    float lo = min(z, z + dz);
+    float hi = max(z, z + dz);
+    int first = int(floor(lo / w));
+    int last = int(floor(hi / w));
+    int n = int(pc.n_slab);
+    float inv = hi > lo ? 1.0 / (hi - lo) : 1.0;
+    for (int k = first; k <= last; k++) {
+        float part = first == last ? 1.0 : (min(hi, float(k + 1) * w) - max(lo, float(k) * w)) * inv;
+        // `%` can give an incorrect result for negative values. Thus add two boxes.
+        uint b = 3u + 2u * (uint(k + 2 * n) % uint(n));
+        add(b, part * across);
+        add(b + 1u, part * along);
+    }
+}
+
+void shells(vec3 a, vec3 d, float len, float force) {
+    vec3 u = d / len;
+    float l1 = dot(a, u);
+    float l2 = l1 + len;
+    float p = length(cross(a, u));
+    float p2 = p * p;
+    uint start = 3u + 2u * pc.n_slab;
+    // The distance from the center increases along each half of the line.
+    for (int half_line = 0; half_line < 2; half_line++) {
+        float s = half_line == 0 ? max(-l2, 0.0) : max(l1, 0.0);
+        float s2 = half_line == 0 ? -l1 : l2;
+        if (s2 <= s) continue;
+        uint k = uint(sqrt(s * s + p2) / pc.dr);
+        while (k < pc.n_shell && s < s2) {
+            float edge = float(k + 1u) * pc.dr;
+            float cut2 = (edge - p) * (edge + p);
+            float e = cut2 > 0.0 ? clamp(sqrt(cut2), s, s2) : s;
+            float t = p * angle(p * (e - s), p2 + e * s);
+            add(start + 2u * k, force * t);
+            add(start + 2u * k + 1u, force * ((e - s) - t));
+            s = e;
+            k++;
+        }
+    }
+}
+
+void rings(vec2 a, vec2 d, float in_plane, float along) {
+    uint start = 3u + 2u * (pc.n_slab + pc.n_shell);
+    float len = length(d);
+    if (len < 1.0e-6) {
+        uint k = uint(length(a) / pc.dr);
+        if (k < pc.n_ring) {
+            add(start + 3u * k, 0.5 * in_plane);
+            add(start + 3u * k + 1u, 0.5 * in_plane);
+            add(start + 3u * k + 2u, along);
+        }
+        return;
+    }
+    float inv = 1.0 / len;
+    float l1 = dot(a, d) * inv;
+    float l2 = l1 + len;
+    float p = abs(a.x * d.y - a.y * d.x) * inv;
+    float p2 = p * p;
+    for (int half_line = 0; half_line < 2; half_line++) {
+        float s = half_line == 0 ? max(-l2, 0.0) : max(l1, 0.0);
+        float s2 = half_line == 0 ? -l1 : l2;
+        if (s2 <= s) continue;
+        uint k = uint(sqrt(s * s + p2) / pc.dr);
+        while (k < pc.n_ring && s < s2) {
+            float edge = float(k + 1u) * pc.dr;
+            float cut2 = (edge - p) * (edge + p);
+            float e = cut2 > 0.0 ? clamp(sqrt(cut2), s, s2) : s;
+            float t = p * angle(p * (e - s), p2 + e * s);
+            add(start + 3u * k, in_plane * (e - s - t) * inv);
+            add(start + 3u * k + 1u, in_plane * t * inv);
+            add(start + 3u * k + 2u, along * (e - s) * inv);
+            s = e;
+            k++;
+        }
+    }
+}
+
+vec3 near(vec3 d) {
+    return d - BOX * round(d * INV_BOX);
+}
+
+// The other image of a contour that goes out of the box, or zero.
+float other(float x, float len) {
+    return x > 0.5 * len ? -len : (x < -0.5 * len ? len : 0.0);
+}
+
+void main() {
+    uint s = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;
+    if (s >= pc.n_atoms) return;
+    vec3 pi = sorted_pos_q[s].xyz;
+    vec3 center = vec3(pc.center_x, pc.center_y, pc.center_z);
+    float r_max = float(max(pc.n_shell, pc.n_ring)) * pc.dr;
+    uint cnt = nlist_count[s];
+    vec3 virial = vec3(0.0);
+    for (uint k = gl_LocalInvocationID.y; k < cnt; k += 4u) {
+        uint j = nlist_idx[k * pc.n_pad + s];
+        // The list contains each pair two times.
+        if (j <= s) continue;
+        vec3 pj = sorted_pos_q[j].xyz;
+        vec3 d = near(pi - pj);
+        float r2 = dot(d, d);
+        if (r2 >= pc.rc2) continue;
+        float inv_r2 = 1.0 / r2;
+        float inv_r6 = inv_r2 * inv_r2 * inv_r2;
+        float w = inv_r6 * fma(pc.c12, inv_r6, -pc.c6);
+        if (LJ_SPLINE == 1u && r2 >= pc.spline_rs2) {
+            float r = sqrt(r2);
+            float x = r - pc.spline_rc;
+            w = -r * x * fma(3.0 * pc.spline_b, x, 2.0 * pc.spline_a);
+        }
+        vec3 v = d * d * (w * inv_r2);
+        virial += v;
+        if (pc.n_slab > 0u) planar(pj.z + pc.shift_z, d.z, v.x + v.y, v.z);
+        if (pc.n_shell + pc.n_ring == 0u) continue;
+        vec3 a = near(pj - center);
+        vec3 b = a + d;
+        vec3 o = vec3(other(b.x, BOX_X), other(b.y, BOX_Y), other(b.z, BOX_Z));
+        if (pc.n_shell > 0u) {
+            float len = sqrt(r2);
+            for (uint image = 0u; image < 8u; image++) {
+                bvec3 use = bvec3((image & 1u) != 0u, (image & 2u) != 0u, (image & 4u) != 0u);
+                if ((use.x && o.x == 0.0) || (use.y && o.y == 0.0) || (use.z && o.z == 0.0)) continue;
+                vec3 a1 = a + mix(vec3(0.0), o, use);
+                if (length(a1 + 0.5 * d) - 0.5 * len < r_max) shells(a1, d, len, w / len);
+            }
+        }
+        if (pc.n_ring > 0u) {
+            for (uint image = 0u; image < 4u; image++) {
+                bvec2 use = bvec2((image & 1u) != 0u, (image & 2u) != 0u);
+                if ((use.x && o.x == 0.0) || (use.y && o.y == 0.0)) continue;
+                vec2 a1 = a.xy + mix(vec2(0.0), o.xy, use);
+                if (length(a1 + 0.5 * d.xy) - 0.5 * length(d.xy) < r_max) rings(a1, d.xy, v.x + v.y, v.z);
+            }
+        }
+    }
+    for (uint k = 0u; k < 3u; k++) {
+        if (virial[k] != 0.0) add(k, virial[k]);
+    }
+}

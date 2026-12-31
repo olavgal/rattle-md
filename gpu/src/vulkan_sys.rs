@@ -93,6 +93,7 @@ pub const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: VkFlags = 0x0000_0002;
 pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
 pub const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
+pub const VK_PIPELINE_STAGE_HOST_BIT: VkFlags = 0x0000_4000;
 
 // Timestamp queries (GPU profile of `md_gpu --profile`).
 pub const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
@@ -104,6 +105,7 @@ pub const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 pub const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 pub const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
 pub const VK_ACCESS_TRANSFER_WRITE_BIT: VkFlags = 0x0000_1000;
+pub const VK_ACCESS_HOST_READ_BIT: VkFlags = 0x0000_2000;
 
 #[repr(C)]
 pub struct VkApplicationInfo {

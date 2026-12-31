@@ -1,14 +1,16 @@
 //! The `md_gpu` CLI executable operates the molecular dynamics engine on a Vulkan GPU.
 
 use md::{
-    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PmeParams,
-    Recorder, SimParams, StepMetrics, System, Vec3, WaterModel, alternating_charges, box_label,
-    next_stop, parse_box, parse_grid, parse_state_header, select_water_charges, state_file,
+    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PairWork,
+    PmeParams, Prepared, Recorder, SimParams, StepMetrics, System, Vec3, WaterModel,
+    alternating_charges, box_label, next_stop, parse_box, parse_grid, parse_state_header,
+    select_water_charges, state_file,
 };
 use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 struct Config {
@@ -55,6 +57,8 @@ struct Config {
     comm_every: usize,
     csvr: bool,
     analysis: AnalysisConfig,
+    // The pair sums of the analysis in the GPU, in `f32`.
+    analysis_gpu: bool,
     reverse_velocities: bool,
     tau_t: Option<f64>,
     tcouple_every: usize,
@@ -105,6 +109,7 @@ impl Config {
             comm_every: 100,
             csvr: false,
             analysis: AnalysisConfig::new(),
+            analysis_gpu: false,
             reverse_velocities: false,
             tau_t: None,
             tcouple_every: 10,
@@ -256,6 +261,13 @@ fn parse_args() -> Result<Config, String> {
             }
             "--load-state" => cfg.load_state = Some(val.to_string()),
             "--spv-dir" => cfg.spv_dir = PathBuf::from(val),
+            "--analysis-pairs" => {
+                cfg.analysis_gpu = match val {
+                    "gpu" => true,
+                    "cpu" => false,
+                    other => return Err(format!("unknown --analysis-pairs: {other}")),
+                }
+            }
             "--skin" => {
                 cfg.skin = val.parse().map_err(|_| "bad --skin")?;
                 cfg.skin_set = true;
@@ -381,19 +393,66 @@ fn or_exit<T>(r: Result<T, String>) -> T {
     })
 }
 
-/// Does the work of the step `done`: a sample or a frame of the trajectory. `state` gives the positions and the
-/// velocities. The result is `true` if the simulation must stop.
-fn record<F: FnOnce() -> (Vec<Vec3>, Vec<Vec3>)>(
-    rec: &mut Recorder,
+/// A copy of the state at the step `done`, for a sample or a frame of the trajectory.
+struct Shot {
     done: usize,
-    state: F,
-) -> bool {
-    let [sample, frame] = rec.due(done);
+    pos: Vec<Vec3>,
+    vel: Vec<Vec3>,
+    // The forces, and possibly the pair sums from the GPU.
+    work: Option<PairWork>,
+    // The first part of the sample, if the GPU calculated the pairs.
+    first: Option<Prepared>,
+}
+
+/// Copies the state of the step `done`, if there is work. With `on_gpu`, the GPU also calculates the pair sums of a sample.
+/// `every` has the intervals of the samples and of the frames. It does not use the lock, which the analysis can have at this time.
+fn take_shot(
+    rec: &Mutex<Recorder>,
+    every: [usize; 2],
+    done: usize,
+    gpu: &VulkanMdSystem,
+    on_gpu: bool,
+) -> Option<Shot> {
+    let [sample, frame] = every.map(|n| n > 0 && done % n == 0);
+    let frame = frame && done > 0;
     if !sample && !frame {
-        return false;
+        return None;
     }
     let start = Instant::now();
-    let (pos, vel) = state();
+    let (pos, vel) = (gpu.positions(), gpu.velocities());
+    let mut shot = Shot {
+        done,
+        pos,
+        vel,
+        work: None,
+        first: None,
+    };
+    if sample && on_gpu {
+        let mut rec = rec.lock().unwrap();
+        shot.first = rec.prepare(&shot.pos, &shot.vel);
+        let frame = shot.first.as_ref().and_then(|p| p.frame());
+        shot.work = frame.map(|fr| or_exit(gpu.analysis_pairs(fr)));
+        rec.add_seconds(start.elapsed().as_secs_f64());
+    } else if sample {
+        shot.work = Some(PairWork {
+            sums: None,
+            forces: gpu.forces(),
+        });
+    }
+    Some(shot)
+}
+
+/// Writes the frame and calculates the sample. The result is `true` if the simulation must stop.
+fn record(rec: &mut Recorder, shot: Shot) -> bool {
+    let start = Instant::now();
+    let Shot {
+        done,
+        pos,
+        vel,
+        work,
+        first,
+    } = shot;
+    let [sample, frame] = rec.due(done);
     if let (true, Some(path)) = (frame, rec.traj()) {
         let bytes = rec.frame(&pos, &vel);
         let file = fs::OpenOptions::new().append(true).open(path);
@@ -402,9 +461,22 @@ fn record<F: FnOnce() -> (Vec<Vec3>, Vec<Vec3>)>(
                 .map_err(|e| format!("--traj '{path}': {e}")),
         );
     }
-    let stop = sample && rec.sample(done, &pos, &vel);
+    let mut stop = false;
+    if let (true, Some(first)) = (sample, first.or_else(|| rec.prepare(&pos, &vel))) {
+        stop = rec.complete(done, &pos, &vel, first, work);
+    }
     rec.add_seconds(start.elapsed().as_secs_f64());
     stop
+}
+
+/// The diagonal of the pressure tensor for a row of the log.
+fn log_tensor(rec: &Mutex<Recorder>, gpu: &VulkanMdSystem, on_gpu: bool) -> Option<[f64; 3]> {
+    let mut rec = rec.lock().unwrap();
+    let work = rec
+        .tensor_frame()
+        .filter(|_| on_gpu)
+        .map(|fr| or_exit(gpu.analysis_pairs(&fr)));
+    rec.log_tensor_with(&gpu.positions(), &gpu.velocities(), work)
 }
 
 /// Makes the `Recorder` and an empty trajectory.
@@ -625,6 +697,10 @@ fn main() {
         };
     }
 
+    let rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
+    let sums = rec
+        .bins()
+        .map_or(0, |fr| VulkanMdSystem::analysis_sums(&fr));
     let mut gpu = VulkanMdSystem::from_system_on_device(
         &system,
         &cfg.spv_dir,
@@ -632,6 +708,7 @@ fn main() {
         cfg.nstlist,
         cfg.batch_steps,
         cfg.gpu_index,
+        sums,
     )
     .unwrap_or_else(|e| {
         eprintln!("Vulkan GPU init failed: {e}");
@@ -690,6 +767,20 @@ fn main() {
         return;
     }
 
+    if cfg.validate {
+        // The pair sums of the analysis in `f32` from the GPU, against those in `f64`.
+        let pos = gpu.positions();
+        if let Some(first) = rec.prepare(&pos, &gpu.velocities())
+            && let Some(fr) = first.frame()
+            && let Some(sums) = or_exit(gpu.analysis_pairs(fr)).sums
+            && let Some((error, largest)) = rec.compare_pairs(&pos, fr, &sums)
+        {
+            println!(
+                "# VALIDATE analysis pairs, GPU vs CPU f64: largest error of a sum={error:.3e}, largest sum={largest:.3e}"
+            );
+        }
+    }
+
     // The kinetic energy is the mean of the two adjacent half steps.
     let kick = if cfg.analysis.half_step {
         0.5 * p.dt
@@ -718,8 +809,9 @@ fn main() {
             std::process::exit(1);
         });
     }
-    let mut rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
     let [sample_every, traj_every] = rec.intervals();
+    gpu.set_comm_every(cfg.comm_every);
+    let rec = Mutex::new(rec);
     let half = |m: StepMetrics, gpu: &VulkanMdSystem| {
         system.half_step_metrics(m, kick, &gpu.positions(), &gpu.velocities(), &gpu.forces())
     };
@@ -733,7 +825,7 @@ fn main() {
         &extra_columns(
             m0.total_energy,
             cfg.csvr.then_some(0.0),
-            rec.log_tensor(&gpu.positions(), &gpu.velocities()),
+            log_tensor(&rec, &gpu, cfg.analysis_gpu),
         ),
     );
     let e0 = m0.total_energy;
@@ -750,62 +842,92 @@ fn main() {
     let mut sums = [0.0_f64; 5];
     let mut n_samples = 0_usize;
     let mut last = cfg.prod_steps;
-    if record(&mut rec, 0, || (gpu.positions(), gpu.velocities())) {
-        last = 0;
-    }
-    while done < last {
-        // Stop at the next log row, the next removal of the center-of-mass velocity, the next sample, or the last step.
-        let next = next_stop(
-            done,
-            last,
-            &[cfg.print_every, cfg.comm_every, sample_every, traj_every],
-        );
-        let m_last = gpu.run_nve(next - done).unwrap_or_else(|e| {
-            eprintln!("Vulkan GPU run_nve failed: {e}");
-            std::process::exit(1);
-        });
-        done = next;
-        if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
-            gpu.remove_com_velocity().unwrap_or_else(|e| {
-                eprintln!("Vulkan GPU remove_com_velocity failed: {e}");
-                std::process::exit(1);
+    // The GPU continues with the subsequent steps while a different thread does the analysis of a copy of the state. If this thread is
+    // slower, the GPU waits for it. With `--stop-lambda`, each sample can stop the simulation, thus there is no other thread.
+    let wait = cfg.analysis.stop_lambda.is_some();
+    std::thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel::<Shot>(1);
+        if !wait {
+            let rec = &rec;
+            scope.spawn(move || {
+                for shot in receive {
+                    record(&mut rec.lock().unwrap(), shot);
+                }
             });
         }
-        if record(&mut rec, done, || (gpu.positions(), gpu.velocities())) {
-            last = done;
+        let give = |shot: Option<Shot>| match shot {
+            Some(s) if wait => record(&mut rec.lock().unwrap(), s),
+            Some(s) => {
+                or_exit(send.send(s).map_err(|e| format!("analysis: {e}")));
+                false
+            }
+            None => false,
+        };
+        if give(take_shot(
+            &rec,
+            [sample_every, traj_every],
+            0,
+            &gpu,
+            cfg.analysis_gpu,
+        )) {
+            last = 0;
         }
-        if done % cfg.print_every != 0 && done != last {
-            continue;
+        while done < last {
+            // Stop at the next log row, the next sample, or the last step.
+            let next = next_stop(done, last, &[cfg.print_every, sample_every, traj_every]);
+            let row = next % cfg.print_every == 0 || next == last;
+            gpu.advance(next - done, row).unwrap_or_else(|e| {
+                eprintln!("Vulkan GPU advance failed: {e}");
+                std::process::exit(1);
+            });
+            done = next;
+            if give(take_shot(
+                &rec,
+                [sample_every, traj_every],
+                done,
+                &gpu,
+                cfg.analysis_gpu,
+            )) {
+                last = done;
+            }
+            if !row && done != last {
+                continue;
+            }
+            if !row {
+                // `--stop-lambda` stopped the simulation at a step without a row. Its energy is not available.
+                or_exit(gpu.evaluate_forces_and_metrics(false));
+            }
+            let m_last = gpu.metrics();
+            let t_full = m_last.temperature;
+            let m_last = half(m_last, &gpu);
+            sums[0] += m_last.kinetic_energy;
+            sums[1] += m_last.potential_energy;
+            sums[2] += m_last.temperature;
+            sums[3] += m_last.pressure;
+            sums[4] += t_full;
+            n_samples += 1;
+            let q = cfg.csvr.then(|| gpu.bath_energy());
+            let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
+            if de > max_abs_de {
+                max_abs_de = de;
+            }
+            print_row(
+                "NVE",
+                done,
+                (done as f64) * p.dt,
+                m_last,
+                gpu.total_momentum().norm(),
+                t_full,
+                &extra_columns(
+                    m_last.total_energy,
+                    q,
+                    log_tensor(&rec, &gpu, cfg.analysis_gpu),
+                ),
+            );
         }
-        let t_full = m_last.temperature;
-        let m_last = half(m_last, &gpu);
-        sums[0] += m_last.kinetic_energy;
-        sums[1] += m_last.potential_energy;
-        sums[2] += m_last.temperature;
-        sums[3] += m_last.pressure;
-        sums[4] += t_full;
-        n_samples += 1;
-        let q = cfg.csvr.then(|| gpu.bath_energy());
-        let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
-        if de > max_abs_de {
-            max_abs_de = de;
-        }
-        print_row(
-            "NVE",
-            done,
-            (done as f64) * p.dt,
-            m_last,
-            gpu.total_momentum().norm(),
-            t_full,
-            &extra_columns(
-                m_last.total_energy,
-                q,
-                rec.log_tensor(&gpu.positions(), &gpu.velocities()),
-            ),
-        );
-    }
+    });
     let elapsed_s = t_start.elapsed().as_secs_f64();
-    finish_recorder(&rec);
+    finish_recorder(&rec.lock().unwrap());
     if let Some(path) = &cfg.dump_final {
         system.set_positions_and_velocities(gpu.positions(), gpu.velocities());
         or_exit(
@@ -880,6 +1002,7 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
         cfg.nstlist,
         cfg.batch_steps,
         cfg.gpu_index,
+        0,
     )?;
     let m_gpu = gpu.run_nve(STEPS)?;
     let v0 = system.velocities().to_vec();

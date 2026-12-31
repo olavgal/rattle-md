@@ -396,6 +396,9 @@ impl Cells {
         let near = |c: usize, n: usize| -> Vec<usize> {
             if n == 1 { vec![0] } else { vec![(c + n - 1) % n, c, (c + 1) % n] }
         };
+        let one_image = self.n.iter().all(|&n| n > 1);
+        // The change of `r_i - r_j` for the nearest image of the adjacent cell `o` of the cell `c`.
+        let image = |c: usize, o: usize, n: usize, l: f64| if c == 0 && o + 1 == n { l } else if o == 0 && c + 1 == n { -l } else { 0.0 };
         for c in first..last {
             let (cx, cy, cz) = (c / (self.n[1] * self.n[2]), c / self.n[2] % self.n[1], c % self.n[2]);
             for &ox in &near(cx, self.n[0]) {
@@ -405,10 +408,13 @@ impl Cells {
                         if o < c {
                             continue;
                         }
+                        // With 3 cells or more along each axis, all pairs of two cells have the same image.
+                        let shift = Vec3 { x: image(cx, ox, self.n[0], self.box_len.x), y: image(cy, oy, self.n[1], self.box_len.y), z: image(cz, oz, self.n[2], self.box_len.z) };
                         for i in self.start[c]..self.start[c + 1] {
                             let j0 = if o == c { i + 1 } else { self.start[o] };
                             for j in j0..self.start[o + 1] {
-                                let d = (self.r[i] - self.r[j]).min_image(self.box_len);
+                                let d = self.r[i] - self.r[j];
+                                let d = if one_image { d + shift } else { d.min_image(self.box_len) };
                                 if d.norm_sq() < self.r2_max {
                                     f(i, j, d);
                                 }
@@ -439,41 +445,103 @@ pub fn circular_mean(r: impl Iterator<Item = Vec3>, box_len: Vec3) -> Vec3 {
 /// The largest cluster. An atom is in a cluster only if it has `n_min` or more neighbors nearer than `r_bond`. Two such
 /// atoms with a distance less than `r_bond` are in the same cluster. The result contains the numbers of the atoms.
 pub fn largest_cluster(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> Vec<usize> {
-    let cells = Cells::new(pos, box_len, r_bond);
-    let n = pos.len();
-    let mut n_near = vec![0usize; n];
-    let mut bonds: Vec<(usize, usize)> = Vec::with_capacity(8 * n);
-    cells.pairs(0, cells.len(), |i, j, _| {
-        n_near[i] += 1;
-        n_near[j] += 1;
-        bonds.push((i, j));
-    });
-    let mut parent: Vec<usize> = (0..n).collect();
-    for (i, j) in bonds {
-        if n_near[i] >= n_min && n_near[j] >= n_min {
-            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
-            parent[a.max(b)] = a.min(b);
-        }
+    Bonds::new(pos, &[], box_len, r_bond, 0.0, 1).largest_cluster(0.0, n_min)
+}
+
+/// The pairs that are possibly nearer than `r_bond` at the times from `-dt` to `dt`. The atoms move with constant velocities. One list
+/// thus gives the center at three times.
+struct Bonds {
+    // The numbers of the atoms in the sequence of the cells.
+    id: Vec<usize>,
+    // The two atoms in this sequence, their distance vector, and the velocity of this vector.
+    pairs: Vec<(usize, usize, Vec3, Vec3)>,
+    r2: f64,
+}
+
+impl Bonds {
+    /// Without velocities, `vel` is empty and `dt` is zero.
+    fn new(pos: &[Vec3], vel: &[Vec3], box_len: Vec3, r_bond: f64, dt: f64, n_threads: usize) -> Bonds {
+        let v2 = vel.iter().map(|v| v.norm_sq()).fold(0.0_f64, f64::max);
+        let cells = Cells::new(pos, box_len, r_bond + 2.001 * dt * v2.sqrt());
+        let part = |first: usize, last: usize| {
+            let mut pairs = Vec::with_capacity(8 * (cells.start[last] - cells.start[first]));
+            cells.pairs(first, last, |i, j, d| {
+                let u = if vel.is_empty() { ZERO } else { vel[cells.id[i]] - vel[cells.id[j]] };
+                pairs.push((i, j, d, u));
+            });
+            pairs
+        };
+        let nt = n_threads.max(1).min(cells.len());
+        let pairs = if nt < 2 {
+            part(0, cells.len())
+        } else {
+            // Each thread gets approximately the same number of atoms. The pairs have the same sequence for each number of threads.
+            let bound = |t: usize| cells.start.partition_point(|s| s * nt < t * cells.r.len()).min(cells.len());
+            let part = &part;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..nt)
+                    .map(|t| {
+                        let (first, last) = (if t == 0 { 0 } else { bound(t) }, if t + 1 == nt { cells.len() } else { bound(t + 1) });
+                        scope.spawn(move || part(first, last))
+                    })
+                    .collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        };
+        Bonds { id: cells.id, pairs, r2: r_bond * r_bond }
     }
-    let mut size = vec![0usize; n];
-    for i in 0..n {
-        if n_near[i] >= n_min {
-            size[root(&mut parent, i)] += 1;
+
+    /// The bonds at the time `t`, and the number of neighbors of each atom.
+    fn at(&self, t: f64) -> (Vec<(usize, usize)>, Vec<usize>) {
+        let mut n_near = vec![0usize; self.id.len()];
+        let mut bonds = Vec::with_capacity(self.pairs.len());
+        for &(i, j, d, u) in &self.pairs {
+            if (d + u * t).norm_sq() < self.r2 {
+                n_near[i] += 1;
+                n_near[j] += 1;
+                bonds.push((i, j));
+            }
         }
+        (bonds, n_near)
     }
-    let mut best = 0;
-    for i in 1..n {
-        if size[i] > size[best] {
-            best = i;
+
+    /// The numbers of the atoms with `n_min` neighbors or more at the time `t`.
+    fn liquid(&self, t: f64, n_min: usize) -> Vec<usize> {
+        let n_near = self.at(t).1;
+        (0..n_near.len()).filter(|&i| n_near[i] >= n_min).map(|i| self.id[i]).collect()
+    }
+
+    /// The numbers of the atoms in the largest cluster at the time `t`.
+    fn largest_cluster(&self, t: f64, n_min: usize) -> Vec<usize> {
+        let (bonds, n_near) = self.at(t);
+        let n = n_near.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        for (i, j) in bonds {
+            if n_near[i] >= n_min && n_near[j] >= n_min {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a.max(b)] = a.min(b);
+            }
         }
-    }
-    let mut out = Vec::new();
-    for i in 0..n {
-        if n_near[i] >= n_min && root(&mut parent, i) == best {
-            out.push(cells.id[i]);
+        let mut size = vec![0usize; n];
+        for i in 0..n {
+            if n_near[i] >= n_min {
+                size[root(&mut parent, i)] += 1;
+            }
         }
+        let mut best = 0;
+        for i in 1..n {
+            if size[i] > size[best] {
+                best = i;
+            }
+        }
+        let mut out = Vec::new();
+        for i in 0..n {
+            if n_near[i] >= n_min && root(&mut parent, i) == best {
+                out.push(self.id[i]);
+            }
+        }
+        out
     }
-    out
 }
 
 fn root(parent: &mut [usize], i: usize) -> usize {
@@ -492,13 +560,7 @@ pub fn liquid_atoms(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> V
 
 /// The numbers of the atoms in `liquid_atoms`.
 fn liquid_numbers(pos: &[Vec3], box_len: Vec3, r_bond: f64, n_min: usize) -> Vec<usize> {
-    let cells = Cells::new(pos, box_len, r_bond);
-    let mut n_near = vec![0usize; pos.len()];
-    cells.pairs(0, cells.len(), |i, j, _| {
-        n_near[i] += 1;
-        n_near[j] += 1;
-    });
-    (0..pos.len()).filter(|&i| n_near[i] >= n_min).map(|i| cells.id[i]).collect()
+    Bonds::new(pos, &[], box_len, r_bond, 0.0, 1).liquid(0.0, n_min)
 }
 
 /// The velocity of `circular_mean` for points at `r` with the velocities `v`. It is a mean with the weights `cos(2 pi (r - c) / L)`.
@@ -516,55 +578,118 @@ fn circular_velocity(atoms: impl Iterator<Item = (Vec3, Vec3)>, c: Vec3, box_len
 /// The largest cavity: its volume and its center. A grid point is empty if no atom is nearer than `r_void`. Two empty points
 /// are in the same cavity if they are adjacent along one axis. For a bubble, use the result of `liquid_atoms`.
 pub fn largest_cavity(pos: &[Vec3], box_len: Vec3, spacing: f64, r_void: f64) -> (f64, Vec3) {
+    cavity_with(pos, box_len, spacing, r_void, 1)
+}
+
+/// `largest_cavity` with `n_threads` threads. The result is the same for each number of threads.
+fn cavity_with(pos: &[Vec3], box_len: Vec3, spacing: f64, r_void: f64, n_threads: usize) -> (f64, Vec3) {
     let count = |l: f64| ((l / spacing).ceil() as usize).max(1);
     let n = [count(box_len.x), count(box_len.y), count(box_len.z)];
     let h = Vec3 { x: box_len.x / n[0] as f64, y: box_len.y / n[1] as f64, z: box_len.z / n[2] as f64 };
-    let mut full = vec![false; n[0] * n[1] * n[2]];
     let r2 = r_void * r_void;
-    // The grid points near `x` along one axis, with the square of the distance. For a small box, a point can come two times.
-    let near = |x: f64, h: f64, n: usize| -> Vec<(usize, f64)> {
-        let (lo, hi) = (((x - r_void) / h).ceil() as isize, ((x + r_void) / h).floor() as isize);
-        (lo..=hi).map(|k| (k.rem_euclid(n as isize) as usize, (k as f64 * h - x) * (k as f64 * h - x))).collect()
-    };
-    for p in pos {
-        let q = p.wrap_box(box_len);
-        let (nx, ny, nz) = (near(q.x, h.x, n[0]), near(q.y, h.y, n[1]), near(q.z, h.z, n[2]));
-        for &(ix, dx) in &nx {
-            for &(iy, dy) in &ny {
-                for &(iz, dz) in &nz {
-                    if dx + dy + dz < r2 {
-                        full[(ix * n[1] + iy) * n[2] + iz] = true;
-                    }
-                }
-            }
+    // Each group of 64 grid points along `Z` is one number, and a bit is `1` for a point that is not empty.
+    let words = n[2].div_ceil(64);
+    let mut rows = vec![0u64; n[0] * n[1] * words];
+    // The bits after the last point of a row are not points.
+    if n[2] % 64 > 0 {
+        for row in rows.chunks_exact_mut(words) {
+            row[words - 1] = !0u64 << (n[2] % 64);
         }
     }
-    let mut best: Vec<usize> = Vec::new();
-    for s in 0..full.len() {
-        if full[s] {
-            continue;
+    // The grid points near `x` along one axis, with the square of the distance. For a small box, a point can come two times.
+    let near = |x: f64, h: f64, n: usize, out: &mut Vec<(usize, f64)>| {
+        out.clear();
+        let (lo, hi) = (((x - r_void) / h).ceil() as isize, ((x + r_void) / h).floor() as isize);
+        for k in lo..=hi {
+            out.push((k.rem_euclid(n as isize) as usize, (k as f64 * h - x) * (k as f64 * h - x)));
         }
-        full[s] = true;
-        let mut found = vec![s];
-        let mut k = 0;
-        while k < found.len() {
-            let g = found[k];
-            k += 1;
-            let c = [g / (n[1] * n[2]), g / n[2] % n[1], g % n[2]];
-            for d in 0..3 {
-                for step in [1, n[d] - 1] {
-                    let mut o = c;
-                    o[d] = (c[d] + step) % n[d];
-                    let t = (o[0] * n[1] + o[1]) * n[2] + o[2];
-                    if !full[t] {
-                        full[t] = true;
-                        found.push(t);
+    };
+    let (inv_h, nz) = (1.0 / h.z, n[2] as isize);
+    let plane = n[1] * words;
+    // Fills the planes across `X` from `first`.
+    let fill = |first: usize, rows: &mut [u64]| {
+        let planes = first..first + rows.len() / plane;
+        let (mut nx, mut ny) = (Vec::new(), Vec::new());
+        // An atom has at most this number of rows along `Y`.
+        let mut ends = vec![(0.0_f64, 0.0_f64); (2.0 * r_void / h.y) as usize + 2];
+        for p in pos {
+            let q = p.wrap_box(box_len);
+            near(q.x, h.x, n[0], &mut nx);
+            nx.retain(|x| planes.contains(&x.0));
+            if nx.is_empty() {
+                continue;
+            }
+            near(q.y, h.y, n[1], &mut ny);
+            for &(ix, dx) in &nx {
+                let ix = ix - first;
+                // The first and the last point of the interval in each row. This loop has no conditions, thus it uses SIMD.
+                for ((_, dy), e) in ny.iter().zip(ends.iter_mut()) {
+                    let rest = r2 - dx - dy;
+                    let s = rest.max(0.0).sqrt();
+                    let (lo, hi) = (((q.z - s) * inv_h).ceil(), ((q.z + s) * inv_h).floor());
+                    *e = if rest > 0.0 { (lo, hi) } else { (1.0, 0.0) };
+                }
+                for (&(iy, _), &(lo, hi)) in ny.iter().zip(&ends) {
+                    if lo > hi {
+                        continue;
+                    }
+                    let (lo, hi) = (lo as isize, hi as isize);
+                    let row = (ix * n[1] + iy) * words;
+                    if lo >= 0 && hi < nz && lo / 64 == hi / 64 {
+                        // One number contains the full interval.
+                        let count = (hi - lo + 1) as u32;
+                        let bits = if count == 64 { !0u64 } else { (1u64 << count) - 1 };
+                        rows[row + lo as usize / 64] |= bits << (lo % 64);
+                    } else {
+                        for k in lo..=hi {
+                            let z = k.rem_euclid(nz) as usize;
+                            rows[row + z / 64] |= 1 << (z % 64);
+                        }
                     }
                 }
             }
         }
-        if found.len() > best.len() {
-            best = found;
+    };
+    let nt = n_threads.max(1).min(n[0]);
+    if nt < 2 {
+        fill(0, &mut rows);
+    } else {
+        let count = n[0].div_ceil(nt);
+        let fill = &fill;
+        std::thread::scope(|scope| {
+            for (k, part) in rows.chunks_mut(count * plane).enumerate() {
+                scope.spawn(move || fill(k * count, part));
+            }
+        });
+    }
+    let mut best: Vec<usize> = Vec::new();
+    for w in 0..rows.len() {
+        // Each empty point that is not in a cavity of the list.
+        while rows[w] != !0u64 {
+            let z = w % words * 64 + rows[w].trailing_ones() as usize;
+            let s = w / words * n[2] + z;
+            rows[w] |= 1 << (z % 64);
+            let mut found = vec![s];
+            let mut k = 0;
+            while k < found.len() {
+                let g = found[k];
+                k += 1;
+                let c = [g / (n[1] * n[2]), g / n[2] % n[1], g % n[2]];
+                for d in 0..3 {
+                    for step in [1, n[d] - 1] {
+                        let mut o = c;
+                        o[d] = (c[d] + step) % n[d];
+                        let (row, bit) = ((o[0] * n[1] + o[1]) * words + o[2] / 64, 1u64 << (o[2] % 64));
+                        if rows[row] & bit == 0 {
+                            rows[row] |= bit;
+                            found.push((o[0] * n[1] + o[1]) * n[2] + o[2]);
+                        }
+                    }
+                }
+            }
+            if found.len() > best.len() {
+                best = found;
+            }
         }
     }
     let point = |g: &usize| Vec3 { x: (g / (n[1] * n[2])) as f64 * h.x, y: (g / n[2] % n[1]) as f64 * h.y, z: (g % n[2]) as f64 * h.z };
@@ -665,19 +790,27 @@ fn split_rings<F: FnMut(usize, f64, f64, f64)>(a: Vec3, d: Vec3, dr: f64, n: usi
 }
 
 /// The sums of one sample, or of the part of one thread.
-struct Sums {
-    // Sums of `r_a F_a` for all pairs.
-    virial: [f64; 3],
-    // For each bin along `Z`: number of atoms, `m (vx^2 + vy^2)`, `m vz^2`, and the sums of the pairs along `X Y` and `Z`.
-    slab: Vec<[f64; 5]>,
-    // For each shell: number of atoms, `m v_t^2`, `m v_r^2`, and the sums of the pairs: `2 P_T` and `P_N`.
-    shells: Vec<[f64; 5]>,
-    // For each ring: number of atoms, `m v^2` along `r`, `phi` and `Z`, and the sums of the pairs along the same directions.
-    rings: Vec<[f64; 7]>,
+#[derive(Clone)]
+pub struct Sums {
+    /// Sums of `r_a F_a` for all pairs.
+    pub virial: [f64; 3],
+    /// For each bin along `Z`: number of atoms, `m (vx^2 + vy^2)`, `m vz^2`, and the sums of the pairs along `X Y` and `Z`.
+    pub slab: Vec<[f64; 5]>,
+    /// For each shell: number of atoms, `m v_t^2`, `m v_r^2`, and the sums of the pairs: `2 P_T` and `P_N`.
+    pub shells: Vec<[f64; 5]>,
+    /// For each ring: number of atoms, `m v^2` along `r`, `phi` and `Z`, and the sums of the pairs along the same directions.
+    pub rings: Vec<[f64; 7]>,
+}
+
+/// The parts of a sample that an engine calculated. `forces` has the force on each atom, in the sequence of the atoms. Without `sums`,
+/// the analysis calculates the sums of the pairs in `f64`.
+pub struct PairWork {
+    pub sums: Option<Sums>,
+    pub forces: Vec<Vec3>,
 }
 
 impl Sums {
-    fn new(fr: &Frame) -> Sums {
+    pub fn new(fr: &Frame) -> Sums {
         Sums { virial: [0.0; 3], slab: vec![[0.0; 5]; fr.n_slab], shells: vec![[0.0; 5]; fr.n_shell], rings: vec![[0.0; 7]; fr.n_ring] }
     }
 
@@ -700,17 +833,31 @@ impl Sums {
 
 /// The geometry of the profiles of one sample.
 #[derive(Clone, Copy)]
-struct Frame {
-    // The position of the center of the slab goes to `Lz / 2`.
-    shift_z: f64,
-    n_slab: usize,
-    // The center of the shells, or a point on the axis of the rings.
-    center: Vec3,
-    n_shell: usize,
-    n_ring: usize,
-    dr: f64,
-    // The velocity of `center`.
-    velocity: Vec3,
+pub struct Frame {
+    /// The position of the center of the slab goes to `Lz / 2`.
+    pub shift_z: f64,
+    pub n_slab: usize,
+    /// The center of the shells, or a point on the axis of the rings.
+    pub center: Vec3,
+    pub n_shell: usize,
+    pub n_ring: usize,
+    pub dr: f64,
+    /// The velocity of `center`.
+    pub velocity: Vec3,
+}
+
+/// The first part of a sample: the center, and the clusters or the cavity.
+pub struct Prepared {
+    cluster: Vec<usize>,
+    cavity: Option<(f64, Vec3)>,
+    frame: Option<Frame>,
+}
+
+impl Prepared {
+    /// The geometry of the profiles. The result is `None` for a sample without pairs.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref()
+    }
 }
 
 /// The pair sums of the cells `first..last`.
@@ -842,6 +989,15 @@ fn velocity_changes(cells: &Cells, params: &SimParams, kick: f64, n_threads: usi
 /// All pair sums and the kinetic sums of one sample, with `n_threads` threads. The kinetic parts are the means of the velocities at the
 /// times `-kick` and `+kick` from the sample: `v_a^2 + dv_a^2` for each direction (`Jung, Kobayashi and Sugita 2018`).
 fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, kick: f64, n_threads: usize) -> (Sums, [f64; 3]) {
+    let mut total = all_pairs(cells, params, fr, n_threads);
+    let changes = velocity_changes(cells, params, kick, n_threads);
+    let atoms = cells.r.iter().enumerate().map(|(i, r)| (*r, vel[cells.id[i]], changes.get(i).copied().unwrap_or(ZERO)));
+    let kin = kinetic_sums(&mut total, atoms, cells.box_len, params, fr);
+    (total, kin)
+}
+
+/// The sums of all pairs, with `n_threads` threads.
+fn all_pairs(cells: &Cells, params: &SimParams, fr: &Frame, n_threads: usize) -> Sums {
     let nt = n_threads.max(1).min(cells.len());
     let mut total = Sums::new(fr);
     if nt == 1 {
@@ -874,12 +1030,14 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, kick: f
             total.add(p);
         }
     }
-    let l = cells.box_len;
-    let changes = velocity_changes(cells, params, kick, n_threads);
+    total
+}
+
+/// Adds the atoms to the profiles. Each item has the position in the box, the velocity `v`, and its change `dv` in half a step. The
+/// result has the kinetic sums along each axis.
+fn kinetic_sums(total: &mut Sums, atoms: impl Iterator<Item = (Vec3, Vec3, Vec3)>, l: Vec3, params: &SimParams, fr: &Frame) -> [f64; 3] {
     let mut kin = [0.0_f64; 3];
-    for (i, r) in cells.r.iter().enumerate() {
-        let v = vel[cells.id[i]];
-        let dv = changes.get(i).copied().unwrap_or(ZERO);
+    for (r, v, dv) in atoms {
         let mv = [v.x * v.x + dv.x * dv.x, v.y * v.y + dv.y * dv.y, v.z * v.z + dv.z * dv.z].map(|x| params.mass * x);
         for d in 0..3 {
             kin[d] += mv[d];
@@ -892,7 +1050,7 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, kick: f
             total.slab[b][2] += mv[2];
         }
         if fr.n_shell > 0 {
-            let a = (*r - fr.center).min_image(l);
+            let a = (r - fr.center).min_image(l);
             let dist = a.norm();
             let k = (dist / fr.dr) as usize;
             if k < fr.n_shell {
@@ -905,7 +1063,7 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, kick: f
             }
         }
         if fr.n_ring > 0 {
-            let a = (*r - fr.center).min_image(l);
+            let a = (r - fr.center).min_image(l);
             let dist = (a.x * a.x + a.y * a.y).sqrt();
             let k = (dist / fr.dr) as usize;
             if k < fr.n_ring {
@@ -920,7 +1078,7 @@ fn all_sums(cells: &Cells, vel: &[Vec3], params: &SimParams, fr: &Frame, kick: f
             }
         }
     }
-    (total, kin)
+    kin
 }
 
 /// The pressure tensor of molecules with charges. All forces and the virial are in `f64`, from the positions of an engine. The
@@ -1291,20 +1449,28 @@ impl SmoothDensity {
         let (l, n) = (self.cells.box_len, self.cells.n);
         let q = p.wrap_box(l);
         let r_max = 3.0 * self.xi;
-        let near = |x: f64, l: f64, n: usize| -> (usize, usize) {
+        // The first cell and the number of cells. If this is not the full axis, each cell has one image.
+        let near = |x: f64, l: f64, n: usize| -> (isize, usize) {
             let w = l / n as f64;
             let (lo, hi) = (((x - r_max) / w).floor() as isize, ((x + r_max) / w).floor() as isize);
-            if hi - lo + 1 >= n as isize { (0, n) } else { (lo.rem_euclid(n as isize) as usize, (hi - lo + 1) as usize) }
+            if hi - lo + 1 >= n as isize { (0, n) } else { (lo, (hi - lo + 1) as usize) }
         };
         let ((x0, nx), (y0, ny), (z0, nz)) = (near(q.x, l.x, n[0]), near(q.y, l.y, n[1]), near(q.z, l.z, n[2]));
+        let one_image = nx < n[0] && ny < n[1] && nz < n[2];
+        // The cell in the box, and the distance from this cell to its image.
+        let place = |k: isize, n: usize, l: f64| (k.rem_euclid(n as isize) as usize, k.div_euclid(n as isize) as f64 * l);
         let (r2_max, c) = (r_max * r_max, -0.5 / (self.xi * self.xi));
         let mut sum = 0.0_f64;
         for ix in 0..nx {
+            let (kx, sx) = place(x0 + ix as isize, n[0], l.x);
             for iy in 0..ny {
+                let (ky, sy) = place(y0 + iy as isize, n[1], l.y);
                 for iz in 0..nz {
-                    let k = ((x0 + ix) % n[0] * n[1] + (y0 + iy) % n[1]) * n[2] + (z0 + iz) % n[2];
+                    let (kz, sz) = place(z0 + iz as isize, n[2], l.z);
+                    let k = (kx * n[1] + ky) * n[2] + kz;
+                    let shift = Vec3 { x: sx - q.x, y: sy - q.y, z: sz - q.z };
                     for r in &self.cells.r[self.cells.start[k]..self.cells.start[k + 1]] {
-                        let r2 = (*r - q).min_image(l).norm_sq();
+                        let r2 = if one_image { (*r + shift).norm_sq() } else { (*r - q).min_image(l).norm_sq() };
                         if r2 < r2_max {
                             sum += (c * r2).exp();
                         }
@@ -1314,6 +1480,19 @@ impl SmoothDensity {
         }
         sum / (2.0 * PI * self.xi * self.xi).powf(1.5)
     }
+}
+
+/// The values `f(0)` to `f(n - 1)`, with `n_threads` threads.
+fn each<F: Fn(usize) -> Option<f64> + Sync>(n: usize, n_threads: usize, f: F) -> Vec<Option<f64>> {
+    let nt = n_threads.max(1).min(n);
+    if nt < 2 {
+        return (0..n).map(f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..nt).map(|t| scope.spawn(move || (t * n / nt..(t + 1) * n / nt).map(f).collect::<Vec<Option<f64>>>())).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
 }
 
 /// The first point after `start` where `f` changes from positive to negative. If `f` is not positive at `start`, the first
@@ -1706,24 +1885,63 @@ impl Analysis {
 
     /// The diagonal of the pressure tensor: `(sum m v_a^2 + sum r_a F_a) / V`. For molecules, the unit is `bar`.
     pub fn pressure_tensor(&mut self, pos: &[Vec3], vel: &[Vec3]) -> [f64; 3] {
-        let (kin, virial) = self.tensor_sums(pos, vel);
+        self.pressure_tensor_with(pos, vel, None)
+    }
+
+    /// `pressure_tensor` with the pairs from an engine, for `tensor_frame`.
+    pub fn pressure_tensor_with(&mut self, pos: &[Vec3], vel: &[Vec3], work: Option<PairWork>) -> [f64; 3] {
+        let (kin, virial) = self.tensor_sums(pos, vel, work);
         let w = self.scale / self.params.volume();
         [0, 1, 2].map(|d| (kin[d] + virial[d]) * w)
     }
 
     /// The kinetic sums and the virial along each axis.
-    fn tensor_sums(&mut self, pos: &[Vec3], vel: &[Vec3]) -> ([f64; 3], [f64; 3]) {
+    fn tensor_sums(&mut self, pos: &[Vec3], vel: &[Vec3], work: Option<PairWork>) -> ([f64; 3], [f64; 3]) {
         if let Some(m) = &mut self.molecules {
             let kick = if self.cfg.half_step { 0.5 * self.params.dt } else { 0.0 };
             return m.sums(pos, vel, &self.params, kick, self.threads);
         }
-        let (s, kin) = self.sums(pos, vel, &Frame { shift_z: 0.0, n_slab: 0, center: ZERO, n_shell: 0, n_ring: 0, dr: self.cfg.dr, velocity: ZERO });
+        let fr = Frame { shift_z: 0.0, n_slab: 0, center: ZERO, n_shell: 0, n_ring: 0, dr: self.cfg.dr, velocity: ZERO };
+        let (s, kin) = match work {
+            Some(w) => self.sums_with(pos, vel, &fr, w),
+            None => self.sums(pos, vel, &fr),
+        };
         (kin, s.virial)
+    }
+
+    /// The time between a sample and the adjacent half steps, or zero for `--kinetic full`.
+    fn kick(&self) -> f64 {
+        if self.cfg.half_step { 0.5 * self.params.dt } else { 0.0 }
+    }
+
+    /// The sums of a sample, with the pairs and the forces from an engine.
+    fn sums_with(&self, pos: &[Vec3], vel: &[Vec3], fr: &Frame, work: PairWork) -> (Sums, [f64; 3]) {
+        let (l, s) = (self.params.box_len, self.kick() / self.params.mass);
+        let mut total = match work.sums {
+            Some(sums) => sums,
+            None => all_pairs(&Cells::new(pos, l, self.params.cutoff), &self.params, fr, self.threads),
+        };
+        let atoms = pos.iter().zip(vel).zip(&work.forces).map(|((r, v), f)| (r.wrap_box(l), *v, *f * s));
+        let kin = kinetic_sums(&mut total, atoms, l, &self.params, fr);
+        (total, kin)
+    }
+
+    /// A geometry with the numbers of bins of this analysis. An engine can make its memory from it.
+    pub fn bins(&self) -> Frame {
+        Frame { shift_z: 0.0, n_slab: self.n_slab, center: ZERO, n_shell: self.n_shell, n_ring: self.n_ring, dr: self.cfg.dr, velocity: ZERO }
+    }
+
+    /// The geometry for the pressure tensor of the full box, without profiles. The result is `None` for molecules.
+    pub fn tensor_frame(&self) -> Option<Frame> {
+        if self.molecules.is_some() {
+            return None;
+        }
+        Some(Frame { shift_z: 0.0, n_slab: 0, center: ZERO, n_shell: 0, n_ring: 0, dr: self.cfg.dr, velocity: ZERO })
     }
 
     fn sums(&self, pos: &[Vec3], vel: &[Vec3], fr: &Frame) -> (Sums, [f64; 3]) {
         let cells = Cells::new(pos, self.params.box_len, self.params.cutoff);
-        all_sums(&cells, vel, &self.params, fr, if self.cfg.half_step { 0.5 * self.params.dt } else { 0.0 }, self.threads)
+        all_sums(&cells, vel, &self.params, fr, self.kick(), self.threads)
     }
 
     /// A point on the axis of the cylinder, and the velocity of the axis. The components along `Z` are zero.
@@ -1732,21 +1950,19 @@ impl Analysis {
         if cfg.center == Center::Box {
             return (l * 0.5, ZERO);
         }
-        let numbers = |r: &[Vec3]| {
-            let found = if cfg.center == Center::Atoms { liquid_numbers(r, l, cfg.r_bond, cfg.n_min) } else { Vec::new() };
-            if found.is_empty() { (0..r.len()).collect::<Vec<usize>>() } else { found }
+        let dt = if cfg.center_velocity == CenterVelocity::Difference { small_time(vel) } else { 0.0 };
+        let bonds = if cfg.center == Center::Atoms { Some(Bonds::new(pos, if dt > 0.0 { vel } else { &[] }, l, cfg.r_bond, dt, self.threads)) } else { None };
+        let numbers = |t: f64| {
+            let found = bonds.as_ref().map_or(Vec::new(), |b| b.liquid(t, cfg.n_min));
+            if found.is_empty() { (0..pos.len()).collect::<Vec<usize>>() } else { found }
         };
         let shift = if kind == Cylinder::Vapor { l * 0.5 } else { ZERO };
-        let atoms = numbers(pos);
+        let atoms = numbers(0.0);
         let center = circular_mean(atoms.iter().map(|&i| pos[i]), l);
         let velocity = match (cfg.center_velocity, cfg.center) {
             (CenterVelocity::Auto, Center::Atoms) => circular_velocity(atoms.iter().map(|&i| (pos[i], vel[i])), center, l),
             (CenterVelocity::Difference, _) => {
-                let dt = small_time(vel);
-                let at = |dt: f64| {
-                    let r: Vec<Vec3> = pos.iter().zip(vel).map(|(p, v)| *p + *v * dt).collect();
-                    circular_mean(numbers(&r).iter().map(|&i| r[i]), l)
-                };
+                let at = |t: f64| circular_mean(numbers(t).iter().map(|&i| pos[i] + vel[i] * t), l);
                 (at(dt) - at(-dt)).min_image(l) * (0.5 / dt)
             }
             _ => ZERO,
@@ -1757,18 +1973,55 @@ impl Analysis {
 
     /// Adds one sample. The result is `true` if the simulation must stop, because `lambda` is out of its limits.
     pub fn sample(&mut self, step: usize, pos: &[Vec3], vel: &[Vec3]) -> bool {
+        let first = self.prepare(pos, vel);
+        self.complete(step, pos, vel, first, None)
+    }
+
+    /// The first part of `sample`. An engine can then calculate the pairs for `Prepared::frame`.
+    pub fn prepare(&self, pos: &[Vec3], vel: &[Vec3]) -> Prepared {
         if self.molecules.is_some() {
-            let (kin, w) = self.tensor_sums(pos, vel);
-            self.tensor.add(&[kin[0], kin[1], kin[2], w[0], w[1], w[2]]);
-            return false;
+            return Prepared { cluster: Vec::new(), cavity: None, frame: None };
         }
         let l = self.params.box_len;
         let cfg = &self.cfg;
         let needs_cluster = cfg.order == Some(OrderParam::Stillinger) || cfg.sphere_center() == Center::Cluster;
-        let cluster = if needs_cluster { largest_cluster(pos, l, cfg.r_bond, cfg.n_min) } else { Vec::new() };
+        let needs_cavity = cfg.order == Some(OrderParam::Cavity) || cfg.sphere_center() == Center::Cavity;
+        let moving = cfg.center_velocity == CenterVelocity::Difference && (cfg.sphere_center() == Center::Cluster || cfg.sphere_center() == Center::Cavity);
+        let dt = if moving { small_time(vel) } else { 0.0 };
+        let bonds = if needs_cluster || needs_cavity { Some(Bonds::new(pos, if moving { vel } else { &[] }, l, cfg.r_bond, dt, self.threads)) } else { None };
         // The grid uses only the liquid atoms. With the vapor atoms in a bubble, the center is incorrect.
-        let cavity =
-            if cfg.order == Some(OrderParam::Cavity) || cfg.sphere_center() == Center::Cavity { Some(largest_cavity(&liquid_atoms(pos, l, cfg.r_bond, cfg.n_min), l, cfg.grid_spacing, cfg.r_void)) } else { None };
+        let empty = |b: &Bonds, dt: f64| {
+            let r: Vec<Vec3> = b.liquid(dt, cfg.n_min).into_iter().map(|i| if dt == 0.0 { pos[i] } else { pos[i] + vel[i] * dt }).collect();
+            cavity_with(&r, l, cfg.grid_spacing, cfg.r_void, if moving { self.threads / 3 } else { self.threads })
+        };
+        // The center at the time `dt` from the sample.
+        let at = |b: &Bonds, dt: f64| {
+            if cfg.sphere_center() == Center::Cavity {
+                empty(b, dt).1
+            } else {
+                circular_mean(b.largest_cluster(dt, cfg.n_min).iter().map(|&i| pos[i] + vel[i] * dt), l)
+            }
+        };
+        // Three threads can find the three centers at the same time.
+        let (cluster, cavity, ends) = match &bonds {
+            None => (Vec::new(), None, None),
+            Some(b) => {
+                let present = || (if needs_cluster { b.largest_cluster(0.0, cfg.n_min) } else { Vec::new() }, if needs_cavity { Some(empty(b, 0.0)) } else { None });
+                if !moving {
+                    let (cluster, cavity) = present();
+                    (cluster, cavity, None)
+                } else if self.threads < 2 {
+                    let (cluster, cavity) = present();
+                    (cluster, cavity, Some((at(b, dt), at(b, -dt))))
+                } else {
+                    std::thread::scope(|scope| {
+                        let (after, before) = (scope.spawn(|| at(b, dt)), scope.spawn(|| at(b, -dt)));
+                        let (cluster, cavity) = present();
+                        (cluster, cavity, Some((after.join().unwrap(), before.join().unwrap())))
+                    })
+                }
+            }
+        };
         let center = match (cfg.sphere_center(), cavity) {
             (Center::Box, _) => l * 0.5,
             (Center::Cavity, Some((v, c))) if v > 0.0 => c,
@@ -1784,18 +2037,7 @@ impl Analysis {
             (CenterVelocity::Auto, Center::Cluster) if !cluster.is_empty() => {
                 cluster.iter().fold(ZERO, |s, &i| s + vel[i]) * (1.0 / cluster.len() as f64)
             }
-            (CenterVelocity::Difference, c) if c == Center::Cluster || c == Center::Cavity => {
-                let at = |dt: f64| {
-                    let r: Vec<Vec3> = pos.iter().zip(vel).map(|(p, v)| *p + *v * dt).collect();
-                    if c == Center::Cavity {
-                        largest_cavity(&liquid_atoms(&r, l, cfg.r_bond, cfg.n_min), l, cfg.grid_spacing, cfg.r_void).1
-                    } else {
-                        circular_mean(largest_cluster(&r, l, cfg.r_bond, cfg.n_min).iter().map(|&i| r[i]), l)
-                    }
-                };
-                let dt = small_time(vel);
-                (at(dt) - at(-dt)).min_image(l) * (0.5 / dt)
-            }
+            (CenterVelocity::Difference, _) => ends.map_or(ZERO, |(after, before)| (after - before).min_image(l) * (0.5 / dt)),
             _ => ZERO,
         };
         let shift_z = if self.n_slab > 0 && cfg.center != Center::Box { 0.5 * l.z - circular_mean(pos.iter().copied(), l).z } else { 0.0 };
@@ -1803,9 +2045,26 @@ impl Analysis {
             Some(kind) => self.axis(kind, pos, vel),
             None => (center, velocity),
         };
-        if self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 || self.n_ring > 0 || self.cfg.widom > 0 {
-            let fr = Frame { shift_z, n_slab: self.n_slab, center, n_shell: self.n_shell, n_ring: self.n_ring, dr: self.cfg.dr, velocity };
-            let (s, kin) = self.sums(pos, vel, &fr);
+        let pairs = self.cfg.tensor || self.n_slab > 0 || self.n_shell > 0 || self.n_ring > 0 || self.cfg.widom > 0;
+        let fr = Frame { shift_z, n_slab: self.n_slab, center, n_shell: self.n_shell, n_ring: self.n_ring, dr: self.cfg.dr, velocity };
+        Prepared { cluster, cavity, frame: if pairs { Some(fr) } else { None } }
+    }
+
+    /// The last part of `sample`. With `work`, the pairs come from the engine.
+    pub fn complete(&mut self, step: usize, pos: &[Vec3], vel: &[Vec3], first: Prepared, work: Option<PairWork>) -> bool {
+        if self.molecules.is_some() {
+            let (kin, w) = self.tensor_sums(pos, vel, None);
+            self.tensor.add(&[kin[0], kin[1], kin[2], w[0], w[1], w[2]]);
+            return false;
+        }
+        let l = self.params.box_len;
+        let Prepared { cluster, cavity, frame } = first;
+        if let Some(fr) = frame {
+            let (center, shift_z) = (fr.center, fr.shift_z);
+            let (s, kin) = match work {
+                Some(w) => self.sums_with(pos, vel, &fr, w),
+                None => self.sums(pos, vel, &fr),
+            };
             if let (true, Some(temp)) = (self.cfg.widom > 0, self.cfg.widom_temp) {
                 let cells = Cells::new(pos, l, self.params.cutoff);
                 let w = insertions(&cells, &self.params, &fr, self.cfg.widom, temp, self.widom.n_samples(), self.threads);
@@ -1896,14 +2155,13 @@ impl Analysis {
         let mut out = vec![0.0_f64; nx * ny + 3];
         let mut missing = 0.0_f64;
         for side in [1.0, -1.0] {
-            let mut height = Vec::with_capacity(nx * ny);
-            for i in 0..nx * ny {
+            let found = each(nx * ny, self.threads, |i| {
                 let (x, y) = ((i / ny) as f64 / nx as f64 * l.x, (i % ny) as f64 / ny as f64 * l.y);
                 let f = |t: f64| smooth.at(Vec3 { x, y, z: 0.5 * l.z + side * t - shift_z }) - iso;
-                let found = first_zero(f, h - 4.0, 0.5 * l.z, 0.5 * self.cfg.cw_xi);
-                missing += if found.is_none() { 1.0 } else { 0.0 };
-                height.push(found.unwrap_or(h));
-            }
+                first_zero(f, h - 4.0, 0.5 * l.z, 0.5 * self.cfg.cw_xi)
+            });
+            missing += found.iter().filter(|f| f.is_none()).count() as f64;
+            let height: Vec<f64> = found.into_iter().map(|f| f.unwrap_or(h)).collect();
             for (o, v) in out.iter_mut().zip(power_2d(&height, nx, ny)) {
                 *o += 0.5 * v;
             }
@@ -1926,16 +2184,12 @@ impl Analysis {
         let r_e = equimolar(&now, dr).0;
         let sign = if self.cfg.sphere == Some(Sphere::Bubble) { -1.0 } else { 1.0 };
         let smooth = SmoothDensity::new(pos, l, self.cfg.cw_xi);
-        let mut missing = 0.0_f64;
-        let radius: Vec<f64> = harmonics
-            .direction
-            .iter()
-            .map(|d| {
-                let found = first_zero(|t| sign * (smooth.at(center + *d * t) - iso), r_e - 4.0, 0.5 * l.smallest(), 0.5 * self.cfg.cw_xi);
-                missing += if found.is_none() { 1.0 } else { 0.0 };
-                found.unwrap_or(r_e)
-            })
-            .collect();
+        let found = each(harmonics.direction.len(), self.threads, |i| {
+            let d = harmonics.direction[i];
+            first_zero(|t| sign * (smooth.at(center + d * t) - iso), r_e - 4.0, 0.5 * l.smallest(), 0.5 * self.cfg.cw_xi)
+        });
+        let missing = found.iter().filter(|f| f.is_none()).count() as f64;
+        let radius: Vec<f64> = found.into_iter().map(|f| f.unwrap_or(r_e)).collect();
         let a = harmonics.project(&radius);
         let mut out = vec![a[0], a[0] * a[0], iso, missing];
         out.extend(mode_power(&a).iter().skip(1));
@@ -2490,6 +2744,56 @@ impl Recorder {
         }
     }
 
+    /// The first part of `sample`, for an engine that calculates the pairs.
+    pub fn prepare(&self, pos: &[Vec3], vel: &[Vec3]) -> Option<Prepared> {
+        self.analysis.as_ref().map(|a| a.prepare(pos, vel))
+    }
+
+    /// The last part of `sample`, with the pairs from the engine.
+    pub fn complete(&mut self, done: usize, pos: &[Vec3], vel: &[Vec3], first: Prepared, work: Option<PairWork>) -> bool {
+        match &mut self.analysis {
+            Some(a) => a.complete(done, pos, vel, first, work),
+            None => false,
+        }
+    }
+
+    /// Compares pair sums from an engine with the sums in `f64`: the largest difference of one sum, and the largest sum.
+    pub fn compare_pairs(&self, pos: &[Vec3], fr: &Frame, sums: &Sums) -> Option<(f64, f64)> {
+        let a = self.analysis.as_ref()?;
+        let exact = all_pairs(&Cells::new(pos, a.params.box_len, a.params.cutoff), &a.params, fr, a.threads);
+        let (mut error, mut largest) = (0.0_f64, 0.0_f64);
+        let mut see = |x: f64, y: f64| {
+            error = error.max((x - y).abs());
+            largest = largest.max(y.abs());
+        };
+        for d in 0..3 {
+            see(sums.virial[d], exact.virial[d]);
+        }
+        for (x, y) in sums.slab.iter().zip(&exact.slab).chain(sums.shells.iter().zip(&exact.shells)) {
+            see(x[3], y[3]);
+            see(x[4], y[4]);
+        }
+        for (x, y) in sums.rings.iter().zip(&exact.rings) {
+            for d in 4..7 {
+                see(x[d], y[d]);
+            }
+        }
+        Some((error, largest))
+    }
+
+    /// `Analysis::bins`, or `None` without an analysis.
+    pub fn bins(&self) -> Option<Frame> {
+        self.analysis.as_ref().map(|a| a.bins())
+    }
+
+    /// The geometry for `log_tensor_with`. The result is `None` if the log has no tensor, or for molecules.
+    pub fn tensor_frame(&self) -> Option<Frame> {
+        match &self.analysis {
+            Some(a) if self.cfg.tensor => a.tensor_frame(),
+            _ => None,
+        }
+    }
+
     /// One frame of the trajectory: `x y z` of each atom as `f32` values, or `x y z vx vy vz` as `f64` values.
     pub fn frame(&self, pos: &[Vec3], vel: &[Vec3]) -> Vec<u8> {
         if self.cfg.traj_f64 {
@@ -2506,8 +2810,13 @@ impl Recorder {
 
     /// `P_xx`, `P_yy` and `P_zz` for a log row, with `--pressure-tensor`.
     pub fn log_tensor(&mut self, pos: &[Vec3], vel: &[Vec3]) -> Option<[f64; 3]> {
+        self.log_tensor_with(pos, vel, None)
+    }
+
+    /// `log_tensor` with the pairs from an engine, for `tensor_frame`.
+    pub fn log_tensor_with(&mut self, pos: &[Vec3], vel: &[Vec3], work: Option<PairWork>) -> Option<[f64; 3]> {
         match &mut self.analysis {
-            Some(a) if self.cfg.tensor => Some(a.pressure_tensor(pos, vel)),
+            Some(a) if self.cfg.tensor => Some(a.pressure_tensor_with(pos, vel, work)),
             _ => None,
         }
     }
@@ -2608,7 +2917,7 @@ mod tests {
         let sys = liquid(Vec3::new(1.0, 1.07, 3.0));
         let l = sys.params().box_len;
         let mut a = Analysis::new(&config(false, None), &sys, 1).ok().unwrap();
-        let (_, virial) = a.tensor_sums(sys.positions(), sys.velocities());
+        let (_, virial) = a.tensor_sums(sys.positions(), sys.velocities(), None);
         let energy = |e: Vec3| {
             let g = Vec3::new(e.x.exp(), e.y.exp(), e.z.exp());
             let params = SimParams::lj_spline(0.004, Vec3::new(l.x * g.x, l.y * g.y, l.z * g.z), 1.0, 1.0, 1.0).ok().unwrap();
@@ -2704,7 +3013,7 @@ mod tests {
             };
             let center = state(ZERO);
             let mut a = Analysis::new(&config(false, None), &center, 2).ok().unwrap();
-            let (_, w) = a.tensor_sums(center.positions(), center.velocities());
+            let (_, w) = a.tensor_sums(center.positions(), center.velocities(), None);
             for d in 0..3 {
                 let at = |h: f64| state(Vec3::new(if d == 0 { h } else { 0.0 }, if d == 1 { h } else { 0.0 }, if d == 2 { h } else { 0.0 })).compute_forces().0;
                 // No pair goes across the cutoff in this small change. There, the derivative of the energy has a step.

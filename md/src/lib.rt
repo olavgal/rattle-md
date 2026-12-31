@@ -30,7 +30,7 @@ pub use cluster::{
     ClusterStats, ClusterSystemF32, ClusterSystemF64, Integrator, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
     TWO_STAGE_MIN_ERROR_LAMBDA,
 };
-pub use analysis::{next_stop, Analysis, AnalysisConfig, Recorder};
+pub use analysis::{next_stop, Analysis, AnalysisConfig, Frame, PairWork, Prepared, Recorder, Sums};
 pub use csvr::{Csvr, CsvrDraw};
 pub use input::{box_label, grid_label, parse_box, parse_grid, parse_state_header, state_file, state_sides};
 pub use neighbor::{NeighborList, DEFAULT_SKIN};

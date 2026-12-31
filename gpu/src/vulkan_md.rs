@@ -12,8 +12,8 @@
 
 use crate::vulkan_sys::*;
 use md::{
-    Csvr, CsvrDraw, LjSpline, PmeParams, SettleParams, StepMetrics, System, Vec3,
-    rigid_water_constraint_virial,
+    Csvr, CsvrDraw, Frame, LjSpline, PairWork, PmeParams, SettleParams, StepMetrics, Sums, System,
+    Vec3, rigid_water_constraint_virial,
 };
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -24,6 +24,19 @@ use std::ptr;
 const Q_FIXED_SCALE: f32 = 4_194_304.0; // Fixed-point value `2^22` (`~2.4e-7 e` precision, safe from overflow).
 const INV_Q_FIXED_SCALE: f32 = 1.0 / Q_FIXED_SCALE;
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+
+/// The parts of the buffers in the host copy of the state: the buffer, the first byte and the number of bytes.
+fn state_parts(n_atoms: usize, ev_offset: usize, ev_count: usize) -> [(usize, usize, usize); 7] {
+    [
+        (0, 0, 16 * n_atoms),
+        (1, 0, 16 * n_atoms),
+        (2, 0, 16 * n_atoms),
+        (3, 0, 16 * n_atoms),
+        (14, 8 * ev_offset, 8 * ev_count),
+        (16, 0, 4 * LIST_STATE_LEN),
+        (19, 0, 8),
+    ]
+}
 
 fn vk_check(res: VkResult, what: &str) -> Result<(), String> {
     if res == VK_SUCCESS {
@@ -47,7 +60,9 @@ fn lanes_log2(n_items: usize) -> u32 {
 }
 
 /// The number of buffers and of the values in `list_state` (see `list_state.comp`).
-const N_BUFS: usize = 20;
+const N_BUFS: usize = 22;
+/// The unit of the integer sums of `analysis_pairs.comp`.
+const ANALYSIS_SCALE: f64 = 1_048_576.0;
 const LIST_PASSES: usize = 6;
 const LIST_STATE_LEN: usize = 40;
 
@@ -223,6 +238,28 @@ struct PcNbForces {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct PcAnalysisPairs {
+    n_atoms: u32,
+    n_pad: u32,
+    n_slab: u32,
+    n_shell: u32,
+    n_ring: u32,
+    rc2: f32,
+    c6: f32,
+    c12: f32,
+    spline_rs2: f32,
+    spline_rc: f32,
+    spline_a: f32,
+    spline_b: f32,
+    dr: f32,
+    shift_z: f32,
+    center_x: f32,
+    center_y: f32,
+    center_z: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct PcBondedExcl {
     n_mol: u32,
     flags: u32,
@@ -286,6 +323,14 @@ struct PcCsvr {
     g: f32,
     h: f32,
     half_step: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PcCom {
+    n_atoms: u32,
+    mode: u32,
+    inv_mass: f32,
 }
 
 #[repr(C)]
@@ -357,6 +402,10 @@ pub struct VulkanMdSystem {
     // The SSBO buffers and an optional host staging buffer for `DEVICE_LOCAL` VRAM on discrete GPUs.
     bufs: Vec<GpuBuffer>,
     staging: Option<GpuBuffer>,
+    // On a discrete GPU: the host copy of the state at the end of the last `advance`, and `true` if this copy is correct.
+    // `download_buf` reads from it. Thus the host does not wait for one more copy of each buffer.
+    state: Option<GpuBuffer>,
+    state_valid: Cell<bool>,
     is_discrete: bool,
 
     // The GPU shader pipelines.
@@ -377,6 +426,8 @@ pub struct VulkanMdSystem {
     p_vv_step: ComputePipe,
     p_settle: ComputePipe,
     p_csvr: ComputePipe,
+    p_analysis_pairs: ComputePipe,
+    p_com: ComputePipe,
 
     // Simulation parameters
     n_atoms: usize,
@@ -402,6 +453,9 @@ pub struct VulkanMdSystem {
     list_next: Cell<usize>,
     batch_steps: usize,
     step_counter: usize,
+    // The steps between two passes that remove the velocity of the center of mass, and the steps since the last one.
+    comm_every: usize,
+    comm_steps: usize,
     // The thermostat. The GPU keeps the energy from the heat bath.
     bath: Option<Csvr>,
     // Lanes for each item in `nlist_build` and `water_nb` (`1 << lanes_log2`).
@@ -489,7 +543,7 @@ impl VulkanMdSystem {
         nstlist: usize,
         batch_steps: usize,
     ) -> Result<VulkanMdSystem, String> {
-        Self::from_system_on_device(sys, spv_dir, skin, nstlist, batch_steps, None)
+        Self::from_system_on_device(sys, spv_dir, skin, nstlist, batch_steps, None, 0)
     }
 
     pub fn from_system_on_device(
@@ -499,6 +553,7 @@ impl VulkanMdSystem {
         nstlist: usize,
         batch_steps: usize,
         gpu_index: Option<usize>,
+        analysis_sums: usize,
     ) -> Result<VulkanMdSystem, String> {
         let n_atoms = sys.len();
         let n_pad = ((n_atoms + 127) / 128) * 128;
@@ -1050,6 +1105,8 @@ impl VulkanMdSystem {
                 n_items_pad * 16,   // 17: `list_ref`: the list center and the buffer of each item.
                 1024,               // 18: `lj_table`: 8 x 8 atom types.
                 (n_atoms.div_ceil(128) + 2) * 8, // 19: `csvr`: the heat, the multiplier and the sums of the groups.
+                analysis_sums * 8,               // 20: the pair sums of the analysis.
+                (n_atoms.div_ceil(128) + 1) * 24, // 21: `com`: the velocity of the center of mass, and the sums of the groups.
             ];
             let use_staging = is_discrete || std::env::var("RATTLE_GPU_FORCE_STAGING").is_ok();
             let mut bufs = Vec::with_capacity(N_BUFS);
@@ -1061,8 +1118,22 @@ impl VulkanMdSystem {
                     .max(n_items_pad * max_nbr * 4)
                     .max(k_half3 * 8)
                     .max(pme_ev_count * 8)
+                    .max(analysis_sums * 8)
                     .max(64);
                 Some(create_buf(stage_sz, false)?)
+            } else {
+                None
+            };
+            let state = if use_staging {
+                let sz = state_parts(
+                    n_atoms,
+                    pme_ev_offset,
+                    if has_coul { pme_ev_count } else { 0 },
+                )
+                .iter()
+                .map(|p| p.2)
+                .sum();
+                Some(create_buf(sz, false)?)
             } else {
                 None
             };
@@ -1362,6 +1433,11 @@ impl VulkanMdSystem {
             let p_vv_step = load_pipe("vv_step", std::mem::size_of::<PcVvStep>() as u32)?;
             let p_settle = load_pipe("settle", std::mem::size_of::<PcSettle>() as u32)?;
             let p_csvr = load_pipe("csvr", std::mem::size_of::<PcCsvr>() as u32)?;
+            let p_analysis_pairs = load_pipe(
+                "analysis_pairs",
+                std::mem::size_of::<PcAnalysisPairs>() as u32,
+            )?;
+            let p_com = load_pipe("com", std::mem::size_of::<PcCom>() as u32)?;
 
             let cp_ci = VkCommandPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1416,6 +1492,8 @@ impl VulkanMdSystem {
                 device_name: chosen_name,
                 bufs,
                 staging,
+                state,
+                state_valid: Cell::new(false),
                 is_discrete,
                 p_cell_count,
                 p_cell_prefix,
@@ -1434,6 +1512,8 @@ impl VulkanMdSystem {
                 p_vv_step,
                 p_settle,
                 p_csvr,
+                p_analysis_pairs,
+                p_com,
                 n_atoms,
                 n_pad,
                 n_mol,
@@ -1451,6 +1531,8 @@ impl VulkanMdSystem {
                 list_next: Cell::new(LIST_PASSES),
                 batch_steps: batch_steps.max(1),
                 step_counter: 0,
+                comm_every: 0,
+                comm_steps: 0,
                 bath: None,
                 lanes_log2: lanes_log2(n_items),
                 lanes_list: lanes_log2(8 * n_items),
@@ -2364,7 +2446,88 @@ impl VulkanMdSystem {
         }
     }
 
+    /// The parts of the state that `advance` copies to the host.
+    fn state_parts(&self) -> [(usize, usize, usize); 7] {
+        let count = if self.has_coul { self.pme_ev_count } else { 0 };
+        state_parts(self.n_atoms, self.pme_ev_offset, count)
+    }
+
+    /// Records the copy of the state to the host.
+    unsafe fn copy_state(&self) {
+        let Some(state) = &self.state else { return };
+        unsafe {
+            self.memory_barrier(
+                (
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT,
+                ),
+                (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+            );
+            let mut to = 0;
+            for (buf, from, len) in self.state_parts() {
+                if len > 0 {
+                    let region = VkBufferCopy {
+                        srcOffset: from as VkDeviceSize,
+                        dstOffset: to as VkDeviceSize,
+                        size: len as VkDeviceSize,
+                    };
+                    let src = self.bufs[buf].buffer;
+                    vkCmdCopyBuffer(self.cmd_buf, src, state.buffer, 1, &region);
+                }
+                to += len;
+            }
+            self.barrier_to_host();
+        }
+    }
+
+    /// The host reads the results of the copies before this barrier.
+    unsafe fn barrier_to_host(&self) {
+        unsafe {
+            self.memory_barrier(
+                (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+                (VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT),
+            );
+        }
+    }
+
+    unsafe fn memory_barrier(&self, src: (VkFlags, VkFlags), dst: (VkFlags, VkFlags)) {
+        let mb = VkMemoryBarrier {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: src.1,
+            dstAccessMask: dst.1,
+        };
+        unsafe {
+            vkCmdPipelineBarrier(
+                self.cmd_buf,
+                src.0,
+                dst.0,
+                0,
+                1,
+                &mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+    }
+
+    /// The host copy of these bytes of a buffer, if this copy is correct.
+    fn state_bytes(&self, buf: usize, from: usize, len: usize) -> Option<*const u8> {
+        let state = self.state.as_ref().filter(|_| self.state_valid.get())?;
+        let mut start = 0;
+        for (b, first, n) in self.state_parts() {
+            if b == buf && from >= first && from + len <= first + n {
+                return Some(unsafe { (state.mapped as *const u8).add(start + from - first) });
+            }
+            start += n;
+        }
+        None
+    }
+
     fn upload_buf<T: Copy>(&self, buf_idx: usize, data: &[T]) -> Result<(), String> {
+        self.state_valid.set(false);
         let byte_len = std::mem::size_of_val(data);
         if byte_len == 0 {
             return Ok(());
@@ -2409,6 +2572,10 @@ impl VulkanMdSystem {
         let elem_sz = std::mem::size_of::<T>();
         let byte_off = offset_elems * elem_sz;
         let byte_len = count * elem_sz;
+        if let Some(from) = self.state_bytes(buf_idx, byte_off, byte_len) {
+            unsafe { ptr::copy_nonoverlapping(from, out.as_mut_ptr() as *mut u8, byte_len) };
+            return Ok(out);
+        }
         unsafe {
             let src = &self.bufs[buf_idx];
             if !src.mapped.is_null() {
@@ -2426,7 +2593,15 @@ impl VulkanMdSystem {
                 dstOffset: 0,
                 size: byte_len as VkDeviceSize,
             };
+            self.memory_barrier(
+                (
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT,
+                ),
+                (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+            );
             vkCmdCopyBuffer(self.cmd_buf, src.buffer, stg.buffer, 1, &region);
+            self.barrier_to_host();
             self.submit_and_wait()?;
             ptr::copy_nonoverlapping(
                 stg.mapped as *const u8,
@@ -2502,6 +2677,7 @@ impl VulkanMdSystem {
     }
 
     pub fn evaluate_forces_and_metrics(&mut self, add_vir: bool) -> Result<StepMetrics, String> {
+        self.state_valid.set(false);
         unsafe {
             self.begin_cmd()?;
             self.record_forces(Some(true), true, add_vir);
@@ -2548,6 +2724,91 @@ impl VulkanMdSystem {
         Ok(out)
     }
 
+    /// The number of pair sums of `analysis_pairs` for the geometry `fr`.
+    pub fn analysis_sums(fr: &Frame) -> usize {
+        3 + 2 * (fr.n_slab + fr.n_shell) + 3 * fr.n_ring
+    }
+
+    /// The pair sums of one sample for the geometry `fr`, for Lennard-Jones atoms without charges. Use this function only between
+    /// two `advance` operations. The pair list then has all pairs, and the forces are for the same positions.
+    pub fn analysis_pairs(&self, fr: &Frame) -> Result<PairWork, String> {
+        let n_sums = Self::analysis_sums(fr);
+        if self.is_water || self.has_coul || (n_sums * 8) as u64 > self.bufs[20].size {
+            return Err("this analysis is not possible on the GPU".to_string());
+        }
+        let c = fr.center.wrap_box(self.box_len);
+        let pc = PcAnalysisPairs {
+            n_atoms: self.n_atoms as u32,
+            n_pad: self.n_pad as u32,
+            n_slab: fr.n_slab as u32,
+            n_shell: fr.n_shell as u32,
+            n_ring: fr.n_ring as u32,
+            rc2: (self.cutoff * self.cutoff) as f32,
+            c6: self.c6,
+            c12: self.c12,
+            spline_rs2: self.spline.map_or(0.0, |s| s.r_s_sq as f32),
+            spline_rc: self.spline.map_or(0.0, |s| s.r_c as f32),
+            spline_a: self.spline.map_or(0.0, |s| s.a as f32),
+            spline_b: self.spline.map_or(0.0, |s| s.b as f32),
+            dr: fr.dr as f32,
+            shift_z: fr.shift_z as f32,
+            center_x: c.x as f32,
+            center_y: c.y as f32,
+            center_z: c.z as f32,
+        };
+        unsafe {
+            self.begin_cmd()?;
+            vkCmdFillBuffer(self.cmd_buf, self.bufs[20].buffer, 0, self.bufs[20].size, 0);
+            self.barrier_transfer_to_compute();
+            self.dispatch(
+                &self.p_analysis_pairs,
+                &pc,
+                self.n_atoms.div_ceil(32) as u32,
+            );
+            // The copy of the result is in the same submission.
+            if let Some(stg) = &self.staging {
+                self.memory_barrier(
+                    (
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT,
+                    ),
+                    (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+                );
+                let region = VkBufferCopy {
+                    srcOffset: 0,
+                    dstOffset: 0,
+                    size: (8 * n_sums) as VkDeviceSize,
+                };
+                vkCmdCopyBuffer(self.cmd_buf, self.bufs[20].buffer, stg.buffer, 1, &region);
+                self.barrier_to_host();
+            }
+            self.submit_and_wait()?;
+        }
+        let mut raw = vec![[0u32; 2]; n_sums];
+        let from = self.staging.as_ref().unwrap_or(&self.bufs[20]).mapped;
+        unsafe { ptr::copy_nonoverlapping(from as *const [u32; 2], raw.as_mut_ptr(), n_sums) };
+        let at =
+            |k: usize| ((raw[k][1] as u64) << 32 | raw[k][0] as u64) as i64 as f64 / ANALYSIS_SCALE;
+        let mut sums = Sums::new(fr);
+        for d in 0..3 {
+            sums.virial[d] = at(d);
+        }
+        for (k, bin) in sums.slab.iter_mut().chain(&mut sums.shells).enumerate() {
+            bin[3] = at(3 + 2 * k);
+            bin[4] = at(4 + 2 * k);
+        }
+        let start = 3 + 2 * (fr.n_slab + fr.n_shell);
+        for (k, bin) in sums.rings.iter_mut().enumerate() {
+            for d in 0..3 {
+                bin[4 + d] = at(start + 3 * k + d);
+            }
+        }
+        Ok(PairWork {
+            sums: Some(sums),
+            forces: self.forces(),
+        })
+    }
+
     pub fn metrics(&self) -> StepMetrics {
         self.read_metrics()
     }
@@ -2566,31 +2827,6 @@ impl VulkanMdSystem {
             pz += m * (vel_im[i][2] as f64);
         }
         Vec3::new(px, py, pz)
-    }
-
-    /// Subtracts the velocity of the center of mass from all atoms (as GROMACS `comm-mode = Linear`).
-    /// The host calculates the sums in `f64`. Use this function only between two `run_nve` operations,
-    /// where the velocities are at a full step. The function gives the removed velocity.
-    pub fn remove_com_velocity(&mut self) -> Result<Vec3, String> {
-        let mut vel_im = self.download_buf::<[f32; 4]>(1, 0, self.n_atoms)?;
-        let mass: f64 = self.masses.iter().sum();
-        if mass == 0.0 {
-            return Ok(Vec3::new(0.0, 0.0, 0.0));
-        }
-        let mut p = [0.0_f64; 3];
-        for (i, v) in vel_im.iter().enumerate() {
-            for d in 0..3 {
-                p[d] += self.masses[i] * v[d] as f64;
-            }
-        }
-        let v_cm = Vec3::new(p[0] / mass, p[1] / mass, p[2] / mass);
-        for v in vel_im.iter_mut() {
-            v[0] = (v[0] as f64 - v_cm.x) as f32;
-            v[1] = (v[1] as f64 - v_cm.y) as f32;
-            v[2] = (v[2] as f64 - v_cm.z) as f32;
-        }
-        self.upload_buf(1, &vel_im)?;
-        Ok(v_cm)
     }
 
     pub fn positions(&self) -> Vec<Vec3> {
@@ -2670,11 +2906,41 @@ impl VulkanMdSystem {
         }
     }
 
-    /// Operates the Velocity-Verlet NVE loop for `steps` steps on the GPU, with `batch_steps` steps in each Vulkan submission.
-    pub fn run_nve(&mut self, steps: usize) -> Result<StepMetrics, String> {
-        if steps == 0 {
-            return Ok(self.read_metrics());
+    /// The GPU removes the velocity of the center of mass each `every` steps. With zero, it does not remove it.
+    pub fn set_comm_every(&mut self, every: usize) {
+        (self.comm_every, self.comm_steps) = (every, 0);
+    }
+
+    /// The three passes that remove the velocity of the center of mass. The velocities must be at a full step.
+    unsafe fn com_passes(&self, wg_atoms: u32) {
+        let mass: f64 = self.masses.iter().sum();
+        for (mode, groups) in [(0, wg_atoms), (1, 1), (2, wg_atoms)] {
+            let pc = PcCom {
+                n_atoms: self.n_atoms as u32,
+                mode,
+                inv_mass: if mass > 0.0 { (1.0 / mass) as f32 } else { 0.0 },
+            };
+            unsafe {
+                self.dispatch(&self.p_com, &pc, groups);
+                self.mark("center of mass");
+                self.barrier_compute();
+            }
         }
+    }
+
+    /// `advance` with the energy of the last step.
+    pub fn run_nve(&mut self, steps: usize) -> Result<StepMetrics, String> {
+        self.advance(steps, true)?;
+        Ok(self.read_metrics())
+    }
+
+    /// Operates the Velocity-Verlet NVE loop for `steps` steps on the GPU, with `batch_steps` steps in each Vulkan submission. Then
+    /// the positions, velocities and forces are for the same step. Without `energy`, `metrics` does not give correct values.
+    pub fn advance(&mut self, steps: usize, energy: bool) -> Result<(), String> {
+        if steps == 0 {
+            return Ok(());
+        }
+        self.state_valid.set(false);
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let wg_items = self.n_items.div_ceil(128) as u32;
         let dt_f32 = self.dt as f32;
@@ -2702,7 +2968,13 @@ impl VulkanMdSystem {
                     let is_first = full_step;
                     let is_last = s_global == steps;
                     let draw = self.bath.as_mut().and_then(|b| b.tick());
-                    full_step = is_last || draw.is_some();
+                    self.comm_steps += 1;
+                    let comm = self.comm_every > 0 && self.comm_steps == self.comm_every;
+                    if comm {
+                        self.comm_steps = 0;
+                    }
+                    full_step = is_last || draw.is_some() || comm;
+                    let with_energy = is_last && energy;
                     self.step_counter += 1;
                     let check = (self.step_counter % self.nstlist == 0).then_some(false);
 
@@ -2712,7 +2984,7 @@ impl VulkanMdSystem {
                         // the drift and SETTLE positions. The first step of `run_nve` does not do the SETTLE velocities part.
                         self.dispatch(
                             &self.p_settle,
-                            &self.settle_pc(if is_first { 0 } else { 2 }, is_last, dt_f32),
+                            &self.settle_pc(if is_first { 0 } else { 2 }, with_energy, dt_f32),
                             wg_items,
                         );
                         self.mark(if is_first {
@@ -2722,7 +2994,7 @@ impl VulkanMdSystem {
                         });
                         self.barrier_compute();
 
-                        self.record_forces(check, is_last, is_last);
+                        self.record_forces(check, with_energy, with_energy);
                         if is_last {
                             self.list_passes_until(LIST_PASSES, false);
                         }
@@ -2730,7 +3002,7 @@ impl VulkanMdSystem {
                         if full_step {
                             self.dispatch(
                                 &self.p_settle,
-                                &self.settle_pc(1, is_last, dt_f32),
+                                &self.settle_pc(1, with_energy, dt_f32),
                                 wg_items,
                             );
                             self.mark("SETTLE velocities");
@@ -2752,7 +3024,7 @@ impl VulkanMdSystem {
                         self.mark("kick + drift");
                         self.barrier_compute();
 
-                        self.record_forces(check, is_last, false);
+                        self.record_forces(check, with_energy, false);
                         if is_last {
                             self.list_passes_until(LIST_PASSES, false);
                         }
@@ -2776,8 +3048,14 @@ impl VulkanMdSystem {
                     if let Some(d) = draw {
                         self.thermostat_passes(d, wg_atoms);
                     }
+                    if comm {
+                        self.com_passes(wg_atoms);
+                    }
                 }
                 self.profile_end();
+                if done + batch == steps {
+                    self.copy_state();
+                }
                 self.submit()?;
             }
             in_flight[slot] = Some(batch);
@@ -2792,8 +3070,9 @@ impl VulkanMdSystem {
             }
         }
         (self.cmd_buf, self.fence) = self.slots[0];
+        self.state_valid.set(self.state.is_some());
         self.list_stats()?;
-        Ok(self.read_metrics())
+        Ok(())
     }
 }
 
@@ -2826,6 +3105,8 @@ impl Drop for VulkanMdSystem {
                 &self.p_vv_step,
                 &self.p_settle,
                 &self.p_csvr,
+                &self.p_analysis_pairs,
+                &self.p_com,
             ] {
                 vkDestroyPipeline(self.device, p.pipeline, ptr::null());
                 vkDestroyPipelineLayout(self.device, p.layout, ptr::null());
@@ -2840,7 +3121,7 @@ impl Drop for VulkanMdSystem {
                 vkDestroyBuffer(self.device, b.buffer, ptr::null());
                 vkFreeMemory(self.device, b.memory, ptr::null());
             }
-            if let Some(ref stg) = self.staging {
+            for stg in [&self.staging, &self.state].into_iter().flatten() {
                 if !stg.mapped.is_null() {
                     vkUnmapMemory(self.device, stg.memory);
                 }

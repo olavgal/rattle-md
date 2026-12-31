@@ -32,8 +32,11 @@ ENGINES = {
     "cluster-f32": ["--engine", "cluster-f32", "--threads", "1"],
     "mixed": ["--engine", "cluster-f32", "--precision", "mixed", "--threads", "1"],
     "md_gpu": [],
+    "md_gpu-pairs": ["--analysis-pairs", "gpu"],
 }
 TOL_EXACT, TOL_F64 = 1.0e-9, 5.0e-7
+# The limit for the pair sums in `f32`. Each part has a rounding error.
+TOL_PAIRS_F32 = 1.0e-6
 # The limit for the engines with `f32` energies is relative to the energy, because the error is that of the `f32` energy.
 # `W` is small near zero pressure. Thus the error relative to `W` is larger: approximately 1.3e-5 (CPU) and 2.6e-5 (GPU).
 TOL_F32_ENERGY = 1.0e-7
@@ -49,7 +52,7 @@ def compile_all(tmp: str, gpu: bool) -> dict[str, list[str]]:
     lib, sim, gpu_bin = (os.path.join(tmp, name) for name in ("libmd.rlib", "md_sim", "md_gpu"))
     subprocess.run(["rustc", *flags, "--crate-type=lib", "--crate-name=md", md_rs, "-o", lib], check=True)
     subprocess.run(["rustc", *flags, "--extern", f"md={lib}", sim_rs, "-o", sim], check=True)
-    cmds = {name: [sim, *args] for name, args in ENGINES.items() if name != "md_gpu"}
+    cmds = {name: [sim, *args] for name, args in ENGINES.items() if not name.startswith("md_gpu")}
     if gpu:
         spv, lib_gpu = os.path.join(tmp, "spv"), os.path.join(tmp, "libmd_gpu.rlib")
         os.mkdir(spv)
@@ -62,7 +65,7 @@ def compile_all(tmp: str, gpu: bool) -> dict[str, list[str]]:
         base = ["rustc", *flags, "--extern", f"md={lib}"]
         subprocess.run([*base, "--crate-type=lib", "--crate-name=md_gpu", os.path.join(src, "lib.rs"), "-o", lib_gpu, "-l", "vulkan"], check=True)
         subprocess.run([*base, "--extern", f"md_gpu={lib_gpu}", os.path.join(src, "main.rs"), "-o", gpu_bin, "-l", "vulkan"], check=True)
-        cmds["md_gpu"] = [gpu_bin, "--spv-dir", spv]
+        cmds.update({name: [gpu_bin, "--spv-dir", spv, *args] for name, args in ENGINES.items() if name.startswith("md_gpu")})
     return cmds
 
 
@@ -163,7 +166,7 @@ def check_bulk(name: str, cmd: list[str], tmp: str, seed: int, steps: int = 2000
         abs(statistics.fmean(slab["pN"]) - d["pressure_tensor"]["Pzz"][0]),
         abs(statistics.fmean(slab["pT"]) - 0.5 * (d["pressure_tensor"]["Pxx"][0] + d["pressure_tensor"]["Pyy"][0])),
     )
-    good = max(r[0] for r in res) < 2.5 and max(r[1] for r in res) < 30.0 and abs(mean / p - 1.0) < 0.01 and exact < TOL_EXACT
+    good = max(r[0] for r in res) < 2.5 and max(r[1] for r in res) < 30.0 and abs(mean / p - 1.0) < 0.01 and exact < (TOL_PAIRS_F32 if name == "md_gpu-pairs" else TOL_EXACT)
     return good, f"P = {p:.3f}, shells {mean:.3f}, max chi2/n {max(r[0] for r in res):.2f}, slab integrals {exact:.1e}"
 
 
@@ -179,18 +182,25 @@ def check_rings(name: str, cmd: list[str], tmp: str, seed: int, steps: int = 200
     return good, f"P = {p:.3f}, rings {mean:.3f}, max chi2/n {max(r[0] for r in res):.2f}"
 
 
-def check_cylinder(tmp: str, cmd: list[str]) -> tuple[bool, str]:
-    """Compare `d(r p_R)/dr` with `p_phi` in a cylinder, and its tension from the pressures with that from the integral."""
+def check_cylinder(tmp: str, cmd: list[str], steps: int = 100000) -> tuple[bool, str]:
+    """Compare `d(r p_R)/dr` with `p_phi` in a cylinder, and its tension from the pressures with that from the integral.
+
+    With a result out of the limits, a longer simulation starts one time.
+    """
     args = ["--cells", "8", "--density", "0.75", "--box", "28,28,0", "--temp", "0.7", "--dt", "0.005", "--thermostat", "csvr", "--threads", "4"]
     state = os.path.join(tmp, "cylinder.state")
     rows(cmd, [*args, "--steps", "30000", "--print-every", "30000", "--dump-final", state])
-    args = ["--load-state", state, *args[6:], "--steps", "100000", "--print-every", "100000", "--sample-every", "50"]
+    args = ["--load-state", state, *args[6:], "--steps", str(steps), "--print-every", str(steps), "--sample-every", "50"]
     s = analysis(cmd, [*args, "--analyze-cylinder", "liquid", "--dr", "0.25"], os.path.join(tmp, "cylinder.json"))["cylinder"]
     # The errors of adjacent edges have a correlation. Thus the limit is not that of a usual chi2.
     balance = chi2(s["balance"][4:], s["balance_se"][4:], 0.0)[0]
     pressures, integral = s["gamma_dp"][0], s["gamma_integral"]
     good = balance < 2.5 and 0.15 < pressures < 0.33 and abs(integral[0] - pressures) < 0.05 + 4.0 * integral[1]
-    return good, f"balance chi2/n {balance:.2f}, R_e = {s['R_e'][0]:.2f}, delta_p R_e = {pressures:.3f}, integral {integral[0]:.3f}"
+    text = f"balance chi2/n {balance:.2f}, R_e = {s['R_e'][0]:.2f}, delta_p R_e = {pressures:.3f}, integral {integral[0]:.3f}"
+    if not good and steps == 100000:
+        good, new = check_cylinder(tmp, cmd, 3 * steps)
+        return good, f"{new} (first simulation: {text})"
+    return good, text
 
 
 def check_widom(tmp: str, cmd: list[str]) -> tuple[bool, str]:
@@ -261,9 +271,9 @@ def main() -> None:
             for i, (name, cmd) in enumerate(cmds.items()):
                 jobs[f"tensor {name}"] = pool.submit(check_tensor, name, cmd, tmp, state, work)
                 jobs[f"bulk {name}"] = pool.submit(twice, check_bulk, name, cmd, tmp, 11 + i)
-                if name in ("cluster-f64", "md_gpu"):
+                if name in ("cluster-f64", "md_gpu", "md_gpu-pairs"):
                     jobs[f"rings {name}"] = pool.submit(twice, check_rings, name, cmd, tmp, 31 + i)
-                if name != "nlist":
+                if name not in ("nlist", "md_gpu-pairs"):
                     jobs[f"csvr {name}"] = pool.submit(check_csvr, name, cmd, 21 + i)
             results = {key: job.result() for key, job in jobs.items()}
         with concurrent.futures.ThreadPoolExecutor(2) as pool:

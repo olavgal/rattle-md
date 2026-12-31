@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Subtracts the velocity of the center of mass from all atoms (as GROMACS `comm-mode = Linear`). The velocities are at a full step.
+// Mode `0`: each group adds the momentum of 128 atoms. Mode `1`: one group adds these values and calculates the velocity.
+// Mode `2`: subtract this velocity. Each sum has two `f32` parts, because one `f32` value is not sufficient.
+
+layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
+// `com[0]` to `com[2]`: the velocity along `X`, `Y` and `Z`. The subsequent values are the sums of the groups.
+layout(std430, set = 0, binding = 21) buffer Com { vec2 com[]; };
+
+layout(push_constant) uniform PC {
+    uint n_atoms;
+    uint mode;
+    float inv_mass; // The inverse value of the total mass.
+} pc;
+
+shared vec3 part[128];
+
+// Adds `b` to the two-part sum `a`.
+vec2 add(vec2 a, vec2 b) {
+    precise float s = a.x + b.x;
+    precise float t = s - a.x;
+    precise float e = (a.x - (s - t)) + (b.x - t);
+    precise float low = e + a.y + b.y;
+    precise float hi = s + low;
+    precise float rest = low - (hi - s);
+    return vec2(hi, rest);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint k = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        // The inverse mass of a virtual site is zero.
+        part[k] = (i < pc.n_atoms && vel_im[i].w > 0.0) ? vel_im[i].xyz / vel_im[i].w : vec3(0.0);
+        barrier();
+        if (k < 3u) {
+            vec2 s = vec2(0.0);
+            for (uint j = 0u; j < 128u; j++) s = add(s, vec2(part[j][k], 0.0));
+            com[3u + 3u * gl_WorkGroupID.x + k] = s;
+        }
+    } else if (pc.mode == 1u) {
+        if (k < 3u) {
+            vec2 s = vec2(0.0);
+            uint n = (pc.n_atoms + 127u) / 128u;
+            for (uint j = 0u; j < n; j++) s = add(s, com[3u + 3u * j + k]);
+            com[k] = vec2(s.x * pc.inv_mass, 0.0);
+        }
+    } else if (i < pc.n_atoms) {
+        vel_im[i].xyz -= vec3(com[0].x, com[1].x, com[2].x);
+    }
+}
