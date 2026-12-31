@@ -2,6 +2,8 @@
 
 Rattle is not the fastest engine for each system. This folder measures the parts of a step in rattle and in GROMACS 2026.3, and gives the reasons. The systems are SPC/E water with 3000 and 24 000 atoms, as a liquid and as a slab between vapor (box of 1 × 1 × 3), on a Core Ultra 9 285 and an RTX 5070.
 
+> **GROMACS uses one rank with many threads in this document (`-ntmpi 1`).** With one rank for each core, it is much faster on 4 cores or more: see [the comparison](../master/README.md#gromacs-with-more-than-one-rank). For SPC/E with 24 000 atoms on 8 cores, the time is 1104 µs, against 1384 µs with one rank and 1741 µs for rattle. Thus item 3 below is more important than the tables of Section 2 show.
+
 ## Summary
 
 1. **A defect in rattle, now corrected.** With the default options, the CPU engines calculated the energy on one thread each time they removed the total momentum (every 100 steps) and for each row of the log. With 8 threads, the correction decreases the time of a water simulation by 27 to 31 %.
@@ -57,7 +59,7 @@ Time in µs for each step of the liquid. "Equal buffer" is GROMACS with a list r
 | **Total** | 404 | 534 | 425 | 1726 | 1707 | 1411 |
 
 - **Pairs**: for 24 000 atoms, GROMACS calculates 12.0 million pairs in each step with the equal buffer and 8.4 million with its default buffer.
-- **PME**: rattle is faster in PME for all systems with 4 and 8 threads, by 1.4 to 2.3 times. This is the reason for its higher speed for 3000 atoms and for slabs.
+- **PME**: rattle is faster in PME for all systems with 4 and 8 threads, by 1.4 to 2.3 times. This is for GROMACS with one rank.
 - **Pair list and update**: rattle needs more time for these parts with 24 000 atoms. One part of this work uses only one thread: the kick (50 µs), the displacements and the sort (180 µs), the copy of the positions (54 µs) and the sum of the forces (13 µs).
 
 ## 3. GPU
@@ -97,7 +99,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 
 ## Possible next steps
 
-- On the CPU, do the displacements, the sort and the kick on all threads (up to approximately 15 % for 24 000 atoms with 8 threads).
+- On the CPU, divide the box between the threads. Each thread then does all the work for its atoms. At this time, one thread uses 460 of 1360 µs with 24 threads and 24 000 atoms.
 - A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
 
 ## Files

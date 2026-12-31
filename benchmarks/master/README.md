@@ -58,6 +58,32 @@ Engine settings:
 
 Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/speed_bench.py) on each computer, the same start states, steps and settings. Time of the MD loop only (no set-up), best of 3. CPU engines: 1 and 4 threads, one thread on each P-core (ESPResSo: MPI ranks). The figures show the 4-thread time. GPU engines: one host thread. Bars longer than the axis have a cut and the time in the bar. rattle CPU rows: velocity Verlet, code of `9a4ce23` or later; `cluster-f64`: the step on all threads (see [cluster-f64 on all threads](#cluster-f64-on-all-threads)). rattle Vulkan rows: the GPU code of `897bb84` (RTX 5070: see [GPU engines on NVIDIA GPUs](#gpu-engines-on-nvidia-gpus-gromacs-openmm-and-lammps)). The times of `cluster-f32` for the same system are slightly different in different tables, because the tables are from different commits and runs, and the clock speed and the temperature of the CPU change between runs.
 
+### GROMACS with more than one rank
+
+**The CPU tables in this document use GROMACS with one rank and many threads (`-ntmpi 1`). This is not its fastest setup.** With one rank for each core, GROMACS divides the box between the ranks, and it is up to 1.7 times faster on 8 cores of the Core Ultra 9 285. Thus the results for 4 threads or more in the other sections show GROMACS too slow. The results for 1 thread and those for the GPU do not change. LAMMPS also uses one rank with threads in all tables. Its CPU build has no MPI, thus its best speed is not known here.
+
+The table gives the time for each step in µs: rattle / GROMACS with one rank / GROMACS with the best number of ranks. The GROMACS values are for the faster of the two pair-list buffers. Script: [`tools/stress/ranks.py`](tools/stress/ranks.py). Data: [`gromacs_ranks.json`](stress/285/gromacs_ranks.json).
+
+| System | 4 cores | 8 cores | 24 cores |
+|---|---:|---:|---:|
+| LJ, 4000 atoms | 92.1 / 135 / **86.8** | 66.1 / 88.2 / **51.8** | – / 167 / 42.2 |
+| LJ, 32 000 atoms | 648 / 649 / **585** | 438 / 386 / **303** | – / 345 / 345 |
+| SPC/E, 3000 atoms | 402 / 445 / **362** | 264 / 285 / **169** | 244 / 529 / **114** |
+| SPC/E, 24 000 atoms | 2944 / 2306 / **2306** (\*) | 1741 / 1363 / **1104** | 1393 / 1561 / **697** |
+| SPC/Fw, 3000 atoms | 330 / 436 / **315** | – / 282 / 168 | – / 478 / 109 |
+| Slab, SPC/E, 3000 atoms | **413** / 565 / 419 | **276** / 377 / 286 | – / 572 / 178 |
+| Slab, SPC/E, 24 000 atoms | 3265 / 3280 / **2832** | 2003 / 2120 / **1776** | – / 6424 / 1016 |
+| `f64`: SPC/E, 3000 atoms | 785 / 821 / **719** | 521 / 511 / **389** | – / 571 / 227 |
+| `f64`: SPC/E, 24 000 atoms | 6125 / 5632 / **5320** | 3580 / 3640 / **2768** | – / 6280 / 1496 |
+| `f64`: slab, 3000 atoms | **793** / 926 / 926 | **523** / 592 / 592 | – / 699 / 286 |
+| `f64`: slab, 24 000 atoms | 7236 / 7504 / **6416** | 4469 / 4856 / **4032** | – / 10824 / 2088 |
+
+- **`f32`**: GROMACS is the fastest for LJ and for the liquids, by 1.05 to 1.3 times on 4 cores, 1.3 to 1.6 times on 8 cores, and 2.0 to 2.1 times on 24 cores. For the slab with 3000 atoms, rattle and GROMACS have almost the same speed.
+- (\*) With this pair list, we measured only one rank on 4 cores.
+- **`f64`**: rattle is 1.1 to 1.2 times faster for the slab with 3000 atoms. GROMACS is faster for the other systems, by 1.1 to 1.3 times.
+- **Cause**: rattle has no division of the box. One thread sorts the atoms, sums the lists and changes the positions, and this work does not become faster with more threads (see the [deep dive](../deep_dive/)).
+- **Not measured with more ranks**: the other computers, cold water, hot LJ, 4-site water and salt water.
+
 ### Core Ultra 7 258V and Arc 140V
 
 <div align="center">
@@ -1806,7 +1832,7 @@ Time per step in µs, best of 3, Core Ultra 9 285 and RTX 5070. "Fixed" is a pai
 
 </div>
 
-On the CPU, rattle `f32` is 1.14× and 1.16× faster than GROMACS with its default buffer on 4 and 8 threads. On 1 thread, GROMACS is 1.07× faster. In `f64`, the two programs have the same speed on 1 thread, and rattle is 1.03× and 1.06× faster on 4 and 8 threads. On the GPU, rattle is 1.65× and 1.56× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
+On the CPU, rattle `f32` is 1.14× and 1.16× faster than GROMACS with its default buffer and one rank on 4 and 8 threads. We did not measure [more ranks](#gromacs-with-more-than-one-rank). On 1 thread, GROMACS is 1.07× faster. In `f64`, the two programs have the same speed on 1 thread, and rattle is 1.03× and 1.06× faster on 4 and 8 threads. On the GPU, rattle is 1.65× and 1.56× faster than GROMACS `md`. GROMACS uses `-nb gpu -pme gpu` and 1 CPU thread. It cannot use `-update gpu` with virtual sites.
 
 Drift: NVE at 2 fs, mean temperature 295 to 300 K, slope in 1e-7 kJ/mol/ps per atom with mass. The error is the larger of the scatter of the runs and the random walk of the energy.
 
@@ -2001,8 +2027,9 @@ The two GROMACS rows use the default buffer.
 </div>
 
 - **GPU**: GROMACS `md` is the fastest, 1.4 times faster than rattle for the slab with 3000 atoms and 1.5 times for 24 000 atoms. For the liquid, it is 1.2 times faster. OpenMM (single) is slower than rattle for 3000 atoms. For 24 000 atoms, it is faster: 1.3 times for the slab and 1.1 times for the liquid.
-- **CPU, `f32`**: rattle is the fastest with 4 and 8 threads for 3000 atoms. For the slab with 24 000 atoms, rattle and GROMACS with its default buffer have the same speed with 4 threads, and GROMACS is 1.06 times faster with 8. For the liquid with 24 000 atoms, GROMACS with its default buffer is 1.3 times faster with 1, 4 and 8 threads, and with the equal buffer the two have almost the same speed (2 % difference). With 1 thread, GROMACS with its default buffer is the fastest for all systems.
-- **CPU, `f64`**: rattle and GROMACS double have almost the same speed with 1 thread. With 4 threads, rattle is 1.2 times faster for the slab with 3000 atoms and 1.05 times for 24 000 atoms. With 8 threads, rattle is 1.1 times faster for 3000 atoms, and GROMACS is 1.05 times faster for 24 000 atoms. For the liquid with 24 000 atoms, GROMACS is 1.1 times faster with 4 threads and 1.2 times with 8.
+- **CPU**: GROMACS uses one rank here. With more ranks, it is faster than rattle, except for the small slab: see [GROMACS with more than one rank](#gromacs-with-more-than-one-rank).
+- **CPU, `f32`, one rank**: rattle is the fastest with 4 and 8 threads for 3000 atoms. For the slab with 24 000 atoms, rattle and GROMACS with its default buffer have the same speed with 4 threads, and GROMACS is 1.06 times faster with 8. For the liquid with 24 000 atoms, GROMACS with its default buffer is 1.3 times faster with 1, 4 and 8 threads, and with the equal buffer the two have almost the same speed (2 % difference). With 1 thread, GROMACS with its default buffer is the fastest for all systems.
+- **CPU, `f64`, one rank**: rattle and GROMACS double have almost the same speed with 1 thread. With 4 threads, rattle is 1.2 times faster for the slab with 3000 atoms and 1.05 times for 24 000 atoms. With 8 threads, rattle is 1.1 times faster for 3000 atoms, and GROMACS is 1.05 times faster for 24 000 atoms. For the liquid with 24 000 atoms, GROMACS is 1.1 times faster with 4 threads and 1.2 times with 8.
 - **Earlier values**: an earlier version of this table gave 13 to 23 % more time for `cluster-f32` with 4 and 8 threads for the slab with 24 000 atoms. Those runs had only 250 steps, thus the energy calculation at the end was a large part of the time. That energy calculation used one thread, and now it uses all threads.
 - **Threads**: with 4 threads, `cluster-f32` is 2.8 times faster than with 1 thread, and with 8 threads 4.2 times (slab, 3000 atoms). For the slab with 24 000 atoms, the values are 3.1 and 5.0 times. The liquid gives 2.9 and 4.4 times (3000 atoms), and 3.2 and 5.4 times (24 000 atoms). Thus the vapor does not decrease the scaling.
 - **Pair list on the GPU**: a new list every 14.3 steps for 3000 atoms (15.0 in the liquid without a surface), and every 8.4 steps for 24 000 atoms, which has a smaller buffer (0.080 and not 0.112 nm). No list was too small. In 200 examined steps of each slab, the list had 0 missed and 0 double pairs.
