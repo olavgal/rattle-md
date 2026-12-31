@@ -1534,6 +1534,26 @@ The kinetic part uses the mean of the two adjacent half steps (see [Thermostat `
 
 The Hamiltonian is that of the simulation: LJ with a potential shift at 0.9 nm, and PME. There is no correction for the tail.
 
+**Time step.** The table gives the mean pressure (bar) and temperature (K) of bulk water at 300 K for three time steps, with half-step velocities in all engines. Each value comes from 10 ns, after 0.2 ns without samples, with the thermostat `csvr` (`v-rescale` in GROMACS) and a time constant of 0.5 ps. The errors are standard errors from blocks.
+
+<div align="center">
+
+| System | Engine | 0.5 fs | 1 fs | 2 fs |
+|---|---|---:|---:|---:|
+| SPC/E, 1000 molecules, pressure | `md_gpu` | 260.2 ± 2.1 | 253.2 ± 2.7 | 251.9 ± 2.2 |
+| SPC/E, 1000 molecules, pressure | GROMACS `md` | 263.0 ± 2.4 | 258.2 ± 2.2 | 252.2 ± 2.2 |
+| TIP4P/2005, 1000 molecules, pressure | `md_gpu` | 339.8 ± 2.5 | 340.0 ± 3.7 | 335.9 ± 3.4 |
+| TIP4P/2005 with NaCl, pressure | `md_gpu` | 329.1 ± 3.2 | 320.5 ± 2.4 | 323.5 ± 2.6 |
+| SPC/E, 1000 molecules, temperature | `md_gpu` | 299.98 ± 0.06 | 299.93 ± 0.06 | 299.92 ± 0.06 |
+| SPC/E, 1000 molecules, temperature | GROMACS `md` | 300.08 ± 0.05 | 300.06 ± 0.06 | 300.13 ± 0.06 |
+| SPC/E, temperature of the full steps | `md_gpu` | 299.85 ± 0.06 | 299.38 ± 0.06 | 297.73 ± 0.06 |
+
+</div>
+
+- **Agreement**: the pressures of `md_gpu` and GROMACS agree at each time step. The mean difference is −2.7 ± 1.9 bar.
+- **Effect of the time step**: from 0.5 to 2 fs, the pressure of SPC/E decreases by 8 ± 3 bar in `md_gpu` and by 11 ± 3 bar in GROMACS. The pressures of TIP4P/2005, with and without salt, change by less than 1.5 standard errors.
+- **Full steps**: the temperature of the full steps is 2.2 K lower at 2 fs, and the difference is proportional to δt². Thus a thermostat for the full steps makes the liquid 2.2 K too warm.
+
 <div align="center">
 
 | Test | Result | Limit |
@@ -1575,7 +1595,7 @@ One configuration of a slab with 1000 SPC/E molecules (3.107 × 3.107 × 9.322 n
 </div>
 
 - The difference of γ is 1.3 standard errors.
-- The two simulations do not have exactly the same temperature. The thermostat of `md_gpu` sets the temperature of the full steps to 300 K, and that of GROMACS `md` sets the mean of the half steps. The mean of the half steps is 302.2 K in `md_gpu` and 300.0 K in GROMACS. The surface tension of water decreases with the temperature, thus a part of the difference can come from this.
+- This `md_gpu` simulation is from before the half steps became the default. Its thermostat sets the temperature of the full steps to 300 K, and that of GROMACS `md` sets the mean of the half steps. Thus the mean of the half steps is 302.2 K in `md_gpu` and 300.0 K in GROMACS. The surface tension of water decreases with the temperature, thus a part of the difference can come from this.
 - Raw data: [`stress/285/slab_gamma.json`](stress/285/slab_gamma.json).
 
 ## Correctness

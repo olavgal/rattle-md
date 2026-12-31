@@ -45,7 +45,8 @@ def load(name):
 
 
 def steps(kind, name):
-    n = STEPS[kind] // (1 if name.endswith("3k") else 8)
+    # rattle calculates the energy at the last step. This time must be a small part of the total time, also for 24000 atoms.
+    n = STEPS[kind] // (1 if name.endswith("3k") or kind == "rattle" else 8)
     return max(50, n // 20) if CFG.get("quick") else n
 
 
