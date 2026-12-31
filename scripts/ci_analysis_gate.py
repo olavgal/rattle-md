@@ -217,12 +217,16 @@ def check_widom(tmp: str, cmd: list[str]) -> tuple[bool, str]:
     return abs(got - want) < 4.0 * error + 2.0e-4 and error < 2.0e-3, f"-ln W = {got:.5f} +- {error:.5f}, virial equation {want:.5f}"
 
 
-def check_droplet(tmp: str, cmd: list[str]) -> tuple[bool, str]:
-    """Compare `dp_N/dr` with `2 (p_T - p_N) / r` in a droplet, and examine the pressure difference."""
+def check_droplet(tmp: str, cmd: list[str], steps: int = 100000) -> tuple[bool, str]:
+    """Compare `dp_N/dr` with `2 (p_T - p_N) / r` in a droplet, and examine the pressure difference.
+
+    The standard error of `delta_p R_e / 2` in one simulation is 0.03. Thus approximately 1 of 100 correct simulations is out of the
+    limits. With such a result, a longer simulation starts one time.
+    """
     args = ["--cells", "8", "--density", "0.75", "--box", "26,26,26", "--temp", "0.7", "--dt", "0.005", "--thermostat", "csvr", "--threads", "4"]
     state = os.path.join(tmp, "droplet.state")
     rows(cmd, [*args, "--steps", "30000", "--print-every", "30000", "--dump-final", state])
-    args = ["--load-state", state, *args[6:], "--steps", "100000", "--print-every", "100000", "--sample-every", "50"]
+    args = ["--load-state", state, *args[6:], "--steps", str(steps), "--print-every", str(steps), "--sample-every", "50"]
     s = analysis(cmd, [*args, "--analyze-sphere", "droplet", "--dr", "0.25"], os.path.join(tmp, "droplet.json"))["sphere"]
     r, n, t, en, et = (s[k] for k in ("r", "pN", "pT", "pN_se", "pT_se"))
     h, d = r[1] - r[0], []
@@ -231,7 +235,11 @@ def check_droplet(tmp: str, cmd: list[str]) -> tuple[bool, str]:
         d.append((((n[i + 1] - n[i - 1]) / (2 * h) - 2.0 / r[i] * (t[i] - n[i])) / error) ** 2)
     laplace = 0.5 * s["delta_p"][0] * s["R_e"][0]
     good = sum(d) / len(d) < 2.0 and 0.15 < laplace < 0.33
-    return good, f"balance chi2/n {sum(d) / len(d):.2f}, R_e = {s['R_e'][0]:.2f}, delta_p R_e / 2 = {laplace:.3f}"
+    text = f"balance chi2/n {sum(d) / len(d):.2f}, R_e = {s['R_e'][0]:.2f}, delta_p R_e / 2 = {laplace:.3f}"
+    if not good and steps == 100000:
+        good, new = check_droplet(tmp, cmd, 3 * steps)
+        return good, f"{new} (first simulation: {text})"
+    return good, text
 
 
 def check_csvr(name: str, cmd: list[str], seed: int) -> tuple[bool, str]:
