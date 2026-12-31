@@ -51,13 +51,49 @@ Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd
 
 ## Benchmarks
 
-The benchmark suite measured all times on an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
-
 > **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. With the same `simd_ops.rt`, the results are equal. All benchmark results here are from `rustc`, thus there is no proof of these binaries. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). The `rustc` procedure also replaces `md/src/shared.rt` with `md/shim/shared.rs`, which has no locks. Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C codegen-units=1 -C target-cpu=native`. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
 
-### 1. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
+### 1. Rattle and GROMACS 2026.3, Each with Its Fastest Options
 
-> **Correction**: GROMACS uses one rank (`-ntmpi 1`) in this table. GROMACS can operate faster than this. With one rank for each core, GROMACS is faster than Rattle for LJ and water on 4 and 8 cores of a `Core Ultra 9 285`. For 1,000 SPC/E molecules on 8 cores, one step uses `169` microseconds in GROMACS and `264` microseconds in Rattle. The [results with more ranks](benchmarks/master/README.md#gromacs-with-more-than-one-rank) are in a different table. LAMMPS also uses one rank.
+These tests use a `Core Ultra 9 285` (8 `P-cores` and 16 `E-cores`) and an `RTX 5070`. No other work used the CPUs or the GPU. The start states, cutoffs, time steps, and PME grids are the same. The tables give the time for each step in microseconds, the shortest of 3 tests. The [`gromacs`](benchmarks/gromacs/) files contain the script, the data, and all options.
+
+- **Rattle**: The default pair lists contain all pairs. With `--list-move`, Rattle makes a new list less frequently, and a small number of pairs near the cutoff is possibly not in the list. The default buffer of GROMACS also has this small error.
+- **GROMACS on the GPU**: `md` with `-update gpu`, the default buffer, and `GMX_CUDA_GRAPH=1` if this makes it faster.
+- **GROMACS on the CPU**: The best number of ranks, and the faster of two pair-list buffers.
+
+**GPU (`RTX 5070`)**
+
+| System | Rattle | Rattle, `--list-move` | GROMACS `md` | GROMACS / Rattle |
+|---|---:|---:|---:|---:|
+| LJ, 4,000 atoms | 22.4 | **20.8** | 25.1 | `1.12x` |
+| LJ, 32,000 atoms | 57.0 | **48.5** | 88.7 | `1.56x` |
+| LJ, 108,000 atoms | 158 | **133** | 256 | `1.62x` |
+| Water, 3,000 atoms | 33.1 | **32.1** | 40.9 | `1.24x` |
+| Water, 24,000 atoms | 136 | **124** | 144 | `1.06x` |
+| Water, 81,000 atoms | 389 | **363** | 453 | `1.17x` |
+| Water slab, 3,000 atoms | 34.0 | **32.7** | 42.5 | `1.25x` |
+| Water slab, 24,000 atoms | 154 | **145** | 160 | `1.04x` |
+
+**CPU (`Core Ultra 9 285`)**
+
+| System | Rattle, 8 threads | `--list-move`, 8 threads | GROMACS, 8 cores | Rattle, 24 threads | `--list-move`, 24 threads | GROMACS, 24 cores |
+|---|---:|---:|---:|---:|---:|---:|
+| LJ, 4,000 atoms | 55.1 | **49.4** | 51.9 | 47.5 | 43.9 | **42.0** |
+| LJ, 32,000 atoms | 357 | 308 | **302** | 260 | 232 | **216** |
+| Water, 3,000 atoms | 214 | 181 | **168** | 158 | 150 | **115** |
+| Water, 24,000 atoms | 1,473 | 1,259 | **1,100** | 1,025 | 895 | **707** |
+| Water slab, 3,000 atoms | 222 | **200** | 286 | 182 | **171** | 178 |
+| Water slab, 24,000 atoms | 1,697 | **1,487** | 1,753 | 1,433 | 1,365 | **1,016** |
+
+- **GPU**: Rattle is faster than GROMACS for all these systems, by `1.04x` to `1.62x`.
+- **CPU, liquids**: GROMACS is faster than Rattle with its default options, by `1.06x` to `1.34x` on 8 cores and `1.13x` to `1.45x` on 24 cores.
+- **CPU, water slabs**: On 8 cores, Rattle is `1.29x` faster for 3,000 atoms, and Rattle is `1.03x` faster for 24,000 atoms. On 24 cores, the two have almost the same speed for 3,000 atoms, and GROMACS is `1.41x` faster for 24,000 atoms.
+
+### 2. CPU Benchmarks Against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
+
+The tests in parts 2 and 3 used an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
+
+> **Correction**: GROMACS and LAMMPS use one rank (`-ntmpi 1`) in this table. These are not the fastest options of GROMACS on 4 cores or more. The tables in part 1 compare the two correctly.
 
 The [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) script measures 1 `P-core` (`taskset -c 0`), 4 `P-cores` (`taskset -c 0-3`), and all 8 hybrid `P+E` cores (`taskset -c 0-7`):
 
@@ -76,7 +112,7 @@ The [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) script meas
 | | OpenMM 8.6.1 CPU | 5251.6 | 2251.7 (`2.33x`) | 1798.7 (`2.92x`) | 24.0 ns/day |
 | | LAMMPS 2025 (`-sf omp`) | 6542.8 | 4673.3 (`1.40x`) | 4553.9 (`1.44x`) | 9.5 ns/day |
 
-### 2. Vulkan 1.1+ GPU (`Intel Arc 140V Xe2`) Against Multiple CPU Cores
+### 3. Vulkan 1.1+ GPU (`Intel Arc 140V Xe2`) Against Multiple CPU Cores
 
 The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) records these times:
 
@@ -93,7 +129,7 @@ The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) reco
 
 GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README.md#gromacs-sycl-on-the-arc-140v)). Rattle is faster for the three LJ systems (`1.1x` to `1.8x`) and for water with 3,000 atoms (`1.2x`). GROMACS `md` is faster for water with 24,000 atoms (`1.3x`) and 81,000 atoms (`1.1x`).
 
-### 3. Precision Validation
+### 4. Precision Validation
 
 - **Water validation** ([`benchmarks/bench_water.py`](benchmarks/bench_water.py)): Step-0 potential energies agree with GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025 to `1.9e-5`–`5.5e-5` relative. This parity holds for rigid `SPC/E` and flexible `SPC/Fw`, and `cluster-f64` agrees with `all-pairs` to `< 1e-11`.
 - **Vulkan GPU and CPU `f64` parity** ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)): The GPU solver agrees with the CPU `f64` solver across four workloads.
@@ -104,28 +140,28 @@ GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README
 - **Kinetic energy at half steps**: The temperature, the pressure and the thermostat use the mean kinetic energy of the two adjacent half steps (`Jung, Kobayashi and Sugita 2018`). This value is necessary for the virial theorem, and GROMACS `md` uses the same temperature. The last column `T_full` comes from the velocities at the full step. For rigid water at 2 fs, it is approximately 2.5 K lower. The column `E_tot` uses the kinetic energy at the full step, because the potential energy is from the same time. Thus `E_tot` is not `KE + PE`. `--kinetic full` gives the values at the full step. The two-stage integrator always uses them.
 - **Test suite**: The `md` crate includes 68 unit tests. Many of them are for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water. One test compares the 4-site water models with `all-pairs`, and the forces with the derivative of the energy. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread. One test makes sure that the cluster engines give the same bits when the scalar system does not calculate the start forces. One test makes sure that the state of a cluster engine, in the atom sequence of the start state, is the start state. One test makes sure that the charges of a water state file agree with the water model. Other tests examine the analysis, the thermostat, the units (`md/src/units.rt`), and salt water. `scripts/ci_physics_gate.py` examines the forces, the energies, and the time step of all engines.
 
-### 4. Stress Tests
+### 5. Stress Tests
 
-The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water at a low temperature (238 K) and LJ at a high temperature and density ($T^{\ast}=4$, $\rho^{\ast}=0.85$). The table gives the time for each step in microseconds, best of 3, on a `Core Ultra 9 285` (4 threads) and an `RTX 5070`:
+The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water at a low temperature (238 K) and LJ at a high temperature and density ($T^{\ast}=4$, $\rho^{\ast}=0.85$). The table gives the time for each step in microseconds, best of 3, on a `Core Ultra 9 285` (4 cores) and an `RTX 5070`. The options of GROMACS are the same as in part 1, and Rattle uses its default lists:
 
-| System | Rattle CPU `f32` | GROMACS CPU mixed, one rank (fixed / default buffer) | Rattle GPU | GROMACS GPU `md` / `md-vv` | OpenMM GPU single |
+| System | Rattle CPU `f32` | GROMACS CPU mixed | Rattle GPU | GROMACS GPU `md` | OpenMM GPU single |
 |---|---:|---:|---:|---:|---:|
-| SPC/E, 3,000 atoms, 238 K | **397** | 544 / 415 | 50.1 | **40.5** / 122 | 78.0 |
-| LJ, 4,000 atoms, $T^{\ast}=4$ | **117** | 135 / 128 | **31.4** | 32.4 / 67.8 | 62.5 |
-| LJ, 32,000 atoms, $T^{\ast}=4$ | 862 | 745 / **677** | **92.8** | 153 / 297 | 98.1 |
-| Slab, SPC/E, 3,000 atoms, $1\times1\times3$ box | **413** | 616 / 548 | 60.0 | **42.4** / 120 | 85.1 |
-| Slab, SPC/E, 24,000 atoms, $1\times1\times3$ box | **3265** | 3993 / 3301 | 241 | **163** / 432 | 181 |
-| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **625** | 889 / 710 | **70.7** | 117 / 206 | – |
+| SPC/E, 3,000 atoms, 238 K | 351 | **295** | **33.0** | 40.2 | 78.1 |
+| LJ, 4,000 atoms, $T^{\ast}=4$ | 109 | **84.2** | **28.9** | 32.4 | 62.5 |
+| LJ, 32,000 atoms, $T^{\ast}=4$ | 756 | **575** | **80.6** | 153 | 97.8 |
+| Slab, SPC/E, 3,000 atoms, $1\times1\times3$ box | **377** | 400 | **34.0** | 42.5 | 85.1 |
+| Slab, SPC/E, 24,000 atoms, $1\times1\times3$ box | 3,119 | **2,815** | **154** | 160 | 181 |
+| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | 581 | **547** | **48.4** | 116 | – |
 
-- **CPU times of GROMACS**: These times are for one rank. With 4 ranks, the times of the slabs are 419 and 2832. Thus Rattle and GROMACS have almost the same speed for the small slab, and GROMACS is `1.15x` faster for the large slab. We did not measure the other systems with more ranks.
-- **Rattle is faster**: On the GPU, Rattle is the fastest engine for the two hot LJ systems.
-- **4-site water on the CPU**: Oxygen atoms and charges are in different clusters. The pair list does not contain the pairs of clusters that have no forces between them. This makes TIP4P/2005 and salt water 15 to 26 % faster. On 4 threads, Rattle `f32` is `1.14x` faster than GROMACS with one rank for salt water, and `1.25x` faster for TIP4P/2005.
+- **GPU**: Rattle is the fastest engine for all these systems. It is faster than GROMACS by `1.04x` to `2.40x`.
+- **CPU**: Rattle is faster for the small slab (`1.06x`). GROMACS is faster for cold water (`1.19x`), 4,000 hot LJ atoms (`1.29x`), 32,000 hot LJ atoms (`1.32x`), the large slab (`1.11x`), and salt water (`1.06x`).
+- **4-site water on the CPU**: Oxygen atoms and charges are in different clusters. The pair list does not contain the pairs of clusters that have no forces between them. This makes TIP4P/2005 and salt water 15 to 26 % faster.
 - **Rigid water on the GPU**: The constraints of rigid water use `f32` only, and there is no energy drift. The time for each step is 6 to 25 % less than before.
-- **Virtual sites**: Rattle is `1.65x` faster than GROMACS on the GPU for salt water. GROMACS cannot use `-update gpu` with virtual sites.
+- **Virtual sites**: On the GPU, Rattle is `2.40x` faster than GROMACS for salt water. GROMACS cannot use `-update gpu` with virtual sites.
 - **Properties of salt water**: For the diffusion coefficients of water and ions, the difference from the known values of the model is 3 % or less. The [density and viscosity](benchmarks/master/README.md#density-diffusion-and-viscosity) also agree.
-- **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.62x` to `1.06x`. With `--skin 0.63`, the time decreases from 92.8 to 76.5, and the speed is `1.28x`.
-- **GROMACS is faster**: On 4 CPU cores or more with one rank for each core, GROMACS is faster for LJ and for most water systems. It is also faster for 32,000 hot LJ atoms on the CPU, and for hot LJ on 1 thread. It is also faster for 3-site water on the GPU (`md`), and on 1 thread with its default buffer. For 4-site water and salt water on 1 CPU thread, it is `1.07x` faster with its default buffer.
-- **Water slabs**: On the GPU, GROMACS `md` is the fastest for the two slabs. The largest part of the GPU time is the FFT (38 %). The surface tension agrees with GROMACS: 54.5 ± 0.2 and 55.0 ± 0.4 `mN/m`.
+- **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.58x` to `1.21x`.
+- **GROMACS is faster on the CPU**: The tables in part 1 and this table show this for most systems. In an earlier test on 1 thread, GROMACS with its default buffer was also faster for hot LJ and rigid 3-site water. For 4-site water and salt water, it was `1.07x` faster.
+- **Surface tension of the slabs**: Rattle and GROMACS agree: 54.5 ± 0.2 and 55.0 ± 0.4 `mN/m`.
 - **Cause of the differences**: The [`deep_dive`](benchmarks/deep_dive/) tests compare the parts of a step in Rattle and GROMACS. On the CPU, GROMACS is faster because it divides the box between its ranks. Its default list also does not contain all pairs, while the default lists of Rattle contain all pairs. With `--list-move`, the engine makes a new list less frequently.
 - **Time for each option**: The [`features`](benchmarks/features/) tests give the time of each option, for example the thermostat, the pressure tensor, and the test insertions.
 - **Pair lists**: The tests compared the lists with all pairs. They found 0 pairs that were not in the list and 0 double pairs, and no GPU list was too small.

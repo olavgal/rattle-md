@@ -1,0 +1,38 @@
+FAIR {"mode": "gpu", "system": "lj4k", "rattle": 22.4, "rattle_list_move": 20.8, "gromacs": 25.1, "gromacs_cuda_graph": true, "gromacs_no_graph": 26.9}
+FAIR {"mode": "gpu", "system": "lj32k", "rattle": 57.0, "rattle_list_move": 48.5, "gromacs": 88.7, "gromacs_cuda_graph": true, "gromacs_no_graph": 93.0}
+FAIR {"mode": "gpu", "system": "lj108k", "rattle": 158.3, "rattle_list_move": 133.3, "gromacs": 256.4, "gromacs_cuda_graph": true, "gromacs_no_graph": 259.2}
+FAIR {"mode": "gpu", "system": "hot4k", "rattle": 28.9, "rattle_list_move": 24.5, "gromacs": 32.4, "gromacs_cuda_graph": true, "gromacs_no_graph": null}
+FAIR {"mode": "gpu", "system": "hot32k", "rattle": 80.6, "rattle_list_move": 65.2, "gromacs": 153.0, "gromacs_cuda_graph": true, "gromacs_no_graph": null}
+FAIR {"mode": "gpu", "system": "b3k", "rattle": 33.1, "rattle_list_move": 32.1, "gromacs": 40.9, "gromacs_cuda_graph": true, "gromacs_no_graph": 58.9}
+FAIR {"mode": "gpu", "system": "b24k", "rattle": 135.7, "rattle_list_move": 124.3, "gromacs": 143.7, "gromacs_cuda_graph": true, "gromacs_no_graph": 151.0}
+FAIR {"mode": "gpu", "system": "b81k", "rattle": 388.8, "rattle_list_move": 363.0, "gromacs": 453.0, "gromacs_cuda_graph": false, "gromacs_no_graph": 453.0}
+FAIR {"mode": "gpu", "system": "cold", "rattle": 33.0, "rattle_list_move": 32.0, "gromacs": 40.2, "gromacs_cuda_graph": true, "gromacs_no_graph": null}
+FAIR {"mode": "gpu", "system": "salt", "rattle": 48.4, "rattle_list_move": 47.5, "gromacs": 116.1, "gromacs_cuda_graph": true, "gromacs_no_graph": null}
+FAIR {"mode": "gpu", "system": "s3k", "rattle": 34.0, "rattle_list_move": 32.7, "gromacs": 42.5, "gromacs_cuda_graph": true, "gromacs_no_graph": 60.4}
+FAIR {"mode": "gpu", "system": "s24k", "rattle": 154.5, "rattle_list_move": 145.3, "gromacs": 160.0, "gromacs_cuda_graph": true, "gromacs_no_graph": 160.8}
+FAIR {"mode": "cpu", "threads": 8, "system": "lj4k", "rattle": 55.1, "rattle_list_move": 49.4, "gromacs_best": 51.9, "ranks": "8x1,-1 fixed buffer", "gromacs_one_rank": 88.6}
+FAIR {"mode": "cpu", "threads": 24, "system": "lj4k", "rattle": 47.5, "rattle_list_move": 43.9, "gromacs_best": 42.0, "ranks": "24x1,-1 fixed buffer", "gromacs_one_rank": 217.1}
+FAIR {"mode": "cpu", "threads": 8, "system": "lj32k", "rattle": 356.7, "rattle_list_move": 307.9, "gromacs_best": 301.7, "ranks": "8x1,-1 fixed buffer", "gromacs_one_rank": 385.8}
+FAIR {"mode": "cpu", "threads": 24, "system": "lj32k", "rattle": 260.0, "rattle_list_move": 232.1, "gromacs_best": 215.6, "ranks": "24x1,-1 fixed buffer", "gromacs_one_rank": 371.1}
+FAIR {"mode": "cpu", "threads": 4, "system": "hot4k", "rattle": 108.7, "rattle_list_move": 92.1, "gromacs_best": 84.2, "ranks": "4x1,-1", "gromacs_one_rank": 129.0}
+FAIR {"mode": "cpu", "threads": 8, "system": "hot4k", "rattle": 68.8, "rattle_list_move": 59.2, "gromacs_best": 51.2, "ranks": "8x1,-1", "gromacs_one_rank": 87.8}
+FAIR {"mode": "cpu", "threads": 24, "system": "hot4k", "rattle": 55.8, "rattle_list_move": 50.0, "gromacs_best": 41.9, "ranks": "24x1,-1", "gromacs_one_rank": 227.8}
+FAIR {"mode": "cpu", "threads": 4, "system": "hot32k", "rattle": 756.3, "rattle_list_move": 644.4, "gromacs_best": 575.0, "ranks": "4x1,-1", "gromacs_one_rank": 650.0}
+FAIR {"mode": "cpu", "threads": 8, "system": "hot32k", "rattle": 434.0, "rattle_list_move": 373.5, "gromacs_best": 298.3, "ranks": "8x1,-1", "gromacs_one_rank": 382.5}
+FAIR {"mode": "cpu", "threads": 24, "system": "hot32k", "rattle": 312.0, "rattle_list_move": 278.7, "gromacs_best": 210.6, "ranks": "24x1,-1", "gromacs_one_rank": 398.3}
+FAIR {"mode": "cpu", "threads": 8, "system": "b3k", "rattle": 214.0, "rattle_list_move": 181.4, "gromacs_best": 168.4, "ranks": "8x1,2", "gromacs_one_rank": 292.0}
+FAIR {"mode": "cpu", "threads": 24, "system": "b3k", "rattle": 157.9, "rattle_list_move": 150.1, "gromacs_best": 115.1, "ranks": "24x1,6", "gromacs_one_rank": 531.7}
+FAIR {"mode": "cpu", "threads": 8, "system": "b24k", "rattle": 1473.4, "rattle_list_move": 1259.2, "gromacs_best": 1100.0, "ranks": "8x1,-1", "gromacs_one_rank": 1455.0}
+FAIR {"mode": "cpu", "threads": 24, "system": "b24k", "rattle": 1024.7, "rattle_list_move": 895.2, "gromacs_best": 706.7, "ranks": "24x1,6", "gromacs_one_rank": 1428.3}
+FAIR {"mode": "cpu", "threads": 4, "system": "cold", "rattle": 351.3, "rattle_list_move": 315.8, "gromacs_best": 295.2, "ranks": "4x1,-1", "gromacs_one_rank": 396.8}
+FAIR {"mode": "cpu", "threads": 8, "system": "cold", "rattle": 202.4, "rattle_list_move": 182.1, "gromacs_best": 160.4, "ranks": "8x1,2", "gromacs_one_rank": 282.4}
+FAIR {"mode": "cpu", "threads": 24, "system": "cold", "rattle": 153.7, "rattle_list_move": 143.4, "gromacs_best": 115.1, "ranks": "24x1,6", "gromacs_one_rank": 570.9}
+FAIR {"mode": "cpu", "threads": 4, "system": "salt", "rattle": 580.8, "rattle_list_move": 493.8, "gromacs_best": 546.7, "ranks": "4x1,-1", "gromacs_one_rank": 693.3}
+FAIR {"mode": "cpu", "threads": 8, "system": "salt", "rattle": 333.0, "rattle_list_move": 279.5, "gromacs_best": 319.3, "ranks": "8x1,-1", "gromacs_one_rank": 456.0}
+FAIR {"mode": "cpu", "threads": 24, "system": "salt", "rattle": 239.2, "rattle_list_move": 211.2, "gromacs_best": 207.6, "ranks": "24x1,6", "gromacs_one_rank": 723.1}
+FAIR {"mode": "cpu", "threads": 4, "system": "s3k", "rattle": 377.2, "rattle_list_move": 339.6, "gromacs_best": 400.0, "ranks": "4x1,1", "gromacs_one_rank": 552.8}
+FAIR {"mode": "cpu", "threads": 8, "system": "s3k", "rattle": 222.5, "rattle_list_move": 200.0, "gromacs_best": 286.4, "ranks": "8x1,-1", "gromacs_one_rank": 373.2}
+FAIR {"mode": "cpu", "threads": 24, "system": "s3k", "rattle": 182.5, "rattle_list_move": 170.6, "gromacs_best": 178.4, "ranks": "24x1,6", "gromacs_one_rank": 564.9}
+FAIR {"mode": "cpu", "threads": 4, "system": "s24k", "rattle": 3119.2, "rattle_list_move": 2793.5, "gromacs_best": 2815.0, "ranks": "4x1,-1", "gromacs_one_rank": 3235.0}
+FAIR {"mode": "cpu", "threads": 8, "system": "s24k", "rattle": 1697.0, "rattle_list_move": 1487.4, "gromacs_best": 1753.3, "ranks": "4x2,-1", "gromacs_one_rank": 2130.0}
+FAIR {"mode": "cpu", "threads": 24, "system": "s24k", "rattle": 1433.2, "rattle_list_move": 1365.2, "gromacs_best": 1015.6, "ranks": "24x1,0", "gromacs_one_rank": 4437.8}

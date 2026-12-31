@@ -60,6 +60,8 @@ Time per MD step in µs, lower is better. Tool: [`tools/speed_bench.py`](tools/s
 
 ### GROMACS with more than one rank
 
+> Newer results with a later version of rattle are in [`../gromacs`](../gromacs/README.md).
+
 **The CPU tables in this document use GROMACS with one rank and many threads (`-ntmpi 1`). This is not its fastest setup.** With one rank for each core, GROMACS divides the box between the ranks, and it is up to 1.7 times faster on 8 cores of the Core Ultra 9 285. Thus the results for 4 threads or more in the other sections show GROMACS too slow. The results for 1 thread and those for the GPU do not change. LAMMPS also uses one rank with threads in all tables. Its CPU build has no MPI, thus its best speed is not known here.
 
 The table gives the time for each step in µs: rattle / GROMACS with one rank / GROMACS with the best number of ranks. The GROMACS values are for the faster of the two pair-list buffers. Script: [`tools/stress/ranks.py`](tools/stress/ranks.py). Data: [`gromacs_ranks.json`](stress/285/gromacs_ranks.json).
@@ -540,6 +542,8 @@ Time per step in µs (not for each 1000 atoms):
 - rattle cluster-f64: the step on all threads (see [cluster-f64 on all threads](#cluster-f64-on-all-threads)), measured again with new start states from the same protocol. Control: cluster-f32 in the same series took 0.89 to 1.08 times the time in the table.
 
 ### GPU engines on NVIDIA GPUs: GROMACS, OpenMM and LAMMPS
+
+> The rattle times in this section are from an earlier version. A later version is 1.04 to 2.4 times faster than GROMACS `md` on the RTX 5070 for all systems that we measured: see [`../gromacs`](../gromacs/README.md).
 
 Tool: [`tools/gpu_bench.py`](tools/gpu_bench.py). All engines use the same start states (1×, 2× and 3× the box in each direction) and the same cut-offs: LJ 2.5 σ with potential shift; water 0.9 nm. PME grids are 32³, 64³ and 96³, with α = 3.4705 nm⁻¹. All runs are NVE, with one host thread on one P-core. The time is for the MD loop only, best of 3.
 
