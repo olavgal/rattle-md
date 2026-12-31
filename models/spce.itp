@@ -1,0 +1,26 @@
+; Standard SPC/E rigid 3-site water model (GROMACS units: nm, u, kJ/mol, e)
+; Reference: Berendsen, Grigera, and Straatsma, J. Phys. Chem. 91, 6269 (1987)
+
+[ atomtypes ]
+; name   mass      charge   ptype  sigma       epsilon
+OW       15.9994   0.0000   A      0.316557    0.650194
+HW        1.0080   0.0000   A      0.000000    0.000000
+
+[ moleculetype ]
+; name   nrexcl
+SOL      2
+
+[ atoms ]
+; nr  type  resnr  residue  atom  cgnr  charge    mass
+1     OW    1      SOL      OW    1    -0.8476    15.9994
+2     HW    1      SOL      HW1   1     0.4238     1.0080
+3     HW    1      SOL      HW2   1     0.4238     1.0080
+
+[ settles ]
+; ow  funct  doh      dhh
+1     1      0.1000   0.16330
+
+[ exclusions ]
+1 2 3
+2 1 3
+3 1 2

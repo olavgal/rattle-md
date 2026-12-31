@@ -1,0 +1,27 @@
+# Single-species Lennard-Jones/spline fluid (Hafskjold et al. 2019) in reduced units.
+units = "lj"
+
+[engine]
+backend = "auto"
+
+[forcefield]
+potential = "lj-spline"
+cutoff = 1.737059
+include = ["models/lj.itp"]
+
+[system]
+density = 0.7
+temperature = 1.0
+seed = 42
+
+[[system.components]]
+molecule = "LJ"
+count = 500
+
+[integrator]
+dt = 0.005
+equil_steps = 100
+steps = 1000
+
+[output]
+print_every = 100

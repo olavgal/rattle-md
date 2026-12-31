@@ -1,0 +1,12 @@
+; Dimensionless single-species Lennard-Jones fluid (reduced LJ units)
+
+[ atomtypes ]
+; name   mass   charge  ptype  sigma  epsilon
+LJ       1.0    0.0     A      1.0    1.0
+
+[ moleculetype ]
+; name   nrexcl
+LJ       1
+
+[ atoms ]
+1     LJ    1      LJ       LJ    1     0.0    1.0

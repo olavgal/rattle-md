@@ -229,6 +229,26 @@ impl System {
         }
     }
 
+    /// `set_topology` installs a molecular topology without PME electrostatics and evaluates
+    /// initial forces.
+    pub fn set_topology(&mut self, topo: Topology)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        self.install_topology(topo);
+        let _ = self.compute_forces();
+    }
+
+    /// `install_topology` installs a molecular topology without PME electrostatics. This function
+    /// does not evaluate forces and does not assemble the neighbor list.
+    pub fn install_topology(&mut self, topo: Topology)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        self.pme_grid = None;
+        self.pme = None;
+        self.topology = Some(topo);
+        self.place_virtual_sites();
+    }
+
     /// `set_topology_and_pme` installs the molecular topology, atom charges, and PME parameters,
     /// and evaluates initial forces.
     pub fn set_topology_and_pme(&mut self, topo: Topology, charges: Vec<f64>, pme: PmeParams)

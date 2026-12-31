@@ -1,0 +1,36 @@
+# Rigid SPC/E liquid water in GROMACS units (nm, ps, u, kJ/mol, e, K, bar).
+units = "real"
+
+[engine]
+backend = "auto"
+
+[forcefield]
+potential = "lj-cut"
+cutoff = 0.9
+include = ["models/spce.itp"]
+
+[electrostatics]
+method = "pme"
+fourier_spacing = 0.12
+
+[system]
+density = 0.997
+temperature = 300.0
+seed = 42
+
+[[system.components]]
+molecule = "SOL"
+count = 512
+
+[integrator]
+dt = 0.002
+equil_steps = 100
+steps = 1000
+
+[integrator.thermostat]
+type = "csvr"
+temperature = 300.0
+tau = 0.1
+
+[output]
+print_every = 100

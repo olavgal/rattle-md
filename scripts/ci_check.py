@@ -241,6 +241,8 @@ def check_file_hygiene() -> list[str]:
         "sim/BUILD.bazel",
         "gpu/src/*.rs",
         "gpu/shaders/*.comp",
+        "cli/src/*.rs",
+        "python/rattle_md/*.py",
         "scripts/*.py",
         "benchmarks/*.py",
         ".github/workflows/*.yml",
@@ -281,15 +283,20 @@ def do_style(build_dir: str) -> None:
     print("  File hygiene (UTF-8, LF, no tabs/trailing WS): OK")
 
     # 2. Examine Python syntax.
-    py_files = sorted(glob.glob(os.path.join(ROOT, "benchmarks", "*.py")) + glob.glob(os.path.join(ROOT, "scripts", "*.py")))
+    py_files = sorted(
+        glob.glob(os.path.join(ROOT, "benchmarks", "*.py"))
+        + glob.glob(os.path.join(ROOT, "scripts", "*.py"))
+        + glob.glob(os.path.join(ROOT, "python", "rattle_md", "*.py"))
+    )
     for idx, pf in enumerate(py_files):
         py_compile.compile(pf, cfile=os.path.join(build_dir, f"check_{idx}.pyc"), doraise=True)
     print(f"  Python syntax check ({len(py_files)} files): OK")
 
-    # Step 3: The script validates `rustfmt` output on `gpu/src/*.rs`.
+    # Step 3: The script validates `rustfmt` output on `gpu/src/*.rs` and `cli/src/*.rs`.
     gpu_rs = sorted(glob.glob(os.path.join(ROOT, "gpu", "src", "*.rs")))
-    run(["rustfmt", "--edition", "2024", "--check", *gpu_rs])
-    print("  rustfmt --check (gpu/src/*.rs): OK")
+    cli_rs = sorted(glob.glob(os.path.join(ROOT, "cli", "src", "*.rs")))
+    run(["rustfmt", "--edition", "2024", "--check", *gpu_rs, *cli_rs])
+    print("  rustfmt --check (gpu/src/*.rs + cli/src/*.rs): OK")
 
     # Step 4: The script examines static parity of AnTT specs and proofs.
     antt_errs = check_antt_static()
@@ -305,6 +312,7 @@ def do_style(build_dir: str) -> None:
     bin_sim = os.path.join(build_dir, "md_sim_clippy")
     lib_gpu = os.path.join(build_dir, "libmd_gpu_clippy.rlib")
     bin_gpu = os.path.join(build_dir, "md_gpu_clippy")
+    bin_cli = os.path.join(build_dir, "rattle_clippy")
 
     clippy_flags = [
         "--edition=2024",
@@ -332,6 +340,19 @@ def do_style(build_dir: str) -> None:
             "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}",
             os.path.join(ROOT, "gpu", "src", "main.rs"),
             "-o", bin_gpu, "-l", "vulkan",
+        ])
+        run([
+            clippy, *clippy_flags, "--cfg", "gpu",
+            "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}",
+            os.path.join(ROOT, "cli", "src", "main.rs"),
+            "-o", bin_cli, "-l", "vulkan",
+        ])
+    else:
+        run([
+            clippy, *clippy_flags,
+            "--extern", f"md={lib_md}",
+            os.path.join(ROOT, "cli", "src", "main.rs"),
+            "-o", bin_cli,
         ])
     print("  clippy-driver (-D warnings, correctness + suspicious): OK")
 
@@ -546,9 +567,10 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
         run(["spirv-val", spv])
     print(f"  Vulkan GLSL -> SPIR-V compile + spirv-val ({len(shaders)} shaders): OK")
 
-    # 4. Stable `rustc` compiles the `md_gpu` Vulkan crate and binary.
+    # 4. Stable `rustc` compiles the `md_gpu` Vulkan crate, `md_gpu`, and `rattle` binaries.
     lib_gpu = os.path.join(s_dir, "libmd_gpu.rlib")
     bin_gpu = os.path.join(s_dir, "md_gpu")
+    bin_cli = os.path.join(s_dir, "rattle")
     run([
         "rustc", *flags, "--crate-type=lib", "--crate-name=md_gpu",
         "--extern", f"md={lib_md}", os.path.join(ROOT, "gpu", "src", "lib.rs"),
@@ -559,7 +581,12 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
         os.path.join(ROOT, "gpu", "src", "main.rs"),
         "-o", bin_gpu, "-l", "vulkan",
     ])
-    print("  Vulkan GPU crate build (libmd_gpu + md_gpu): OK")
+    run([
+        "rustc", *flags, "--cfg", "gpu", "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}",
+        os.path.join(ROOT, "cli", "src", "main.rs"),
+        "-o", bin_cli, "-l", "vulkan",
+    ])
+    print("  Vulkan GPU crate build (libmd_gpu + md_gpu + rattle): OK")
     return lib_md, bin_sim
 
 

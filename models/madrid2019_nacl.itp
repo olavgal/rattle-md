@@ -1,0 +1,29 @@
+; Madrid-2019 NaCl ion force field for TIP4P/2005 water (GROMACS units: nm, u, kJ/mol, e)
+; Reference: Zeron, Abascal, and Vega, J. Chem. Phys. 151, 134504 (2019)
+
+[ atomtypes ]
+; name   mass      charge   ptype  sigma       epsilon
+Na       22.9898   0.0000   A      0.221737    1.472356
+Cl       35.4530   0.0000   A      0.469906    0.076923
+
+[ nonbond_params ]
+; i    j    funct  sigma       epsilon
+Na     Cl   1      0.300512    1.438894
+Na     OW   1      0.260838    0.793388
+Cl     OW   1      0.423867    0.061983
+
+[ moleculetype ]
+; name   nrexcl
+NA       1
+
+[ atoms ]
+; nr  type  resnr  residue  atom  cgnr  charge   mass
+1     Na    1      NA       NA    1     0.8500   22.9898
+
+[ moleculetype ]
+; name   nrexcl
+CL       1
+
+[ atoms ]
+; nr  type  resnr  residue  atom  cgnr  charge   mass
+1     Cl    1      CL       CL    1    -0.8500   35.4530

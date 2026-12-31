@@ -1,0 +1,31 @@
+# Kob-Andersen 80:20 binary Lennard-Jones glass-former (non-additive pair table).
+units = "lj"
+
+[engine]
+backend = "auto"
+
+[forcefield]
+potential = "lj-cut"
+cutoff = 2.5
+include = ["models/kob_andersen.itp"]
+
+[system]
+density = 1.2
+temperature = 0.8
+seed = 42
+
+[[system.components]]
+molecule = "A"
+count = 400
+
+[[system.components]]
+molecule = "B"
+count = 100
+
+[integrator]
+dt = 0.005
+equil_steps = 100
+steps = 1000
+
+[output]
+print_every = 100

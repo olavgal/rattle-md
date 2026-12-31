@@ -1,0 +1,44 @@
+# TIP4P/2005 water with Madrid-2019 NaCl (explicit non-Lorentz-Berthelot pair table).
+units = "real"
+
+[engine]
+backend = "auto"
+
+[forcefield]
+potential = "lj-cut"
+cutoff = 0.9
+include = ["models/tip4p2005.itp", "models/madrid2019_nacl.itp"]
+
+[electrostatics]
+method = "pme"
+fourier_spacing = 0.12
+
+[system]
+density = 1.07
+temperature = 300.0
+seed = 42
+
+[[system.components]]
+molecule = "SOL"
+count = 476
+
+[[system.components]]
+molecule = "NA"
+count = 18
+
+[[system.components]]
+molecule = "CL"
+count = 18
+
+[integrator]
+dt = 0.002
+equil_steps = 100
+steps = 1000
+
+[integrator.thermostat]
+type = "csvr"
+temperature = 300.0
+tau = 0.1
+
+[output]
+print_every = 100

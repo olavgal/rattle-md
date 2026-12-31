@@ -1,0 +1,335 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/olavgal/rattle-md/schema/simulation.schema.json",
+  "title": "Rattle Molecular Dynamics Simulation Specification",
+  "description": "Declarative simulation specification accepted by `rattle run` and `rattle check` as JSON or TOML. Designed for reproducible simulations and grammar-constrained local LLM generation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["units", "forcefield", "system", "integrator"],
+  "properties": {
+    "units": {
+      "type": "string",
+      "enum": ["real", "lj"],
+      "description": "Unit system: `real` (nm, ps, u, kJ/mol, e, K, bar; identical to GROMACS) or `lj` (dimensionless reduced Lennard-Jones units)."
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Execution backend and numerical precision settings.",
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": ["auto", "cpu-f32", "cpu-f64", "nlist", "all-pairs", "gpu"],
+          "default": "auto",
+          "description": "Compute backend. `auto` selects Vulkan GPU when compiled with GPU support and compatible, otherwise `cpu-f32`."
+        },
+        "precision": {
+          "type": "string",
+          "enum": ["f32", "mixed", "f64"],
+          "default": "f32",
+          "description": "`mixed` keeps positions and constraints in f64 with f32 forces (`cpu-f32` only)."
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "CPU worker thread count (`0` = automatic)."
+        },
+        "deterministic": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bitwise reproducible parallel reduction order on CPU cluster engines."
+        },
+        "list_move": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 10.0,
+          "default": 1.0,
+          "description": "Neighbor-list displacement multiplier (`1.0` = exact pair lists with zero missed pairs)."
+        },
+        "skin": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Optional neighbor-list skin override (nm or sigma)."
+        },
+        "skin_outer": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Optional outer cluster-list skin override (nm or sigma)."
+        },
+        "skin_inner": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Optional inner cluster-list skin override (nm or sigma)."
+        },
+        "gpu_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional Vulkan physical device index."
+        },
+        "spv_dir": {
+          "type": "string",
+          "description": "Optional directory containing compiled SPIR-V shaders (`.spv`)."
+        }
+      }
+    },
+    "forcefield": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cutoff"],
+      "description": "Nonbonded potential, combining rule, standard GROMACS `.itp` model includes, and optional inline species or pair overrides.",
+      "properties": {
+        "potential": {
+          "type": "string",
+          "enum": ["lj-cut", "lj-spline"],
+          "default": "lj-cut",
+          "description": "Short-range pair potential (`lj-cut` shifted at cutoff, or Hafskjold `lj-spline` for neutral single-species LJ)."
+        },
+        "cutoff": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Short-range interaction cutoff (nm in `real` units, sigma in `lj` units)."
+        },
+        "combining": {
+          "type": "string",
+          "enum": ["lorentz-berthelot", "geometric"],
+          "default": "lorentz-berthelot",
+          "description": "Default Lennard-Jones cross-term combining rule unless overridden in `[ nonbond_params ]` or `pairs`."
+        },
+        "include": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Paths to standard GROMACS `.itp` / `.top` topology files (resolved relative to the spec file or the repository `models/` directory)."
+        },
+        "species": {
+          "type": "array",
+          "default": [],
+          "description": "Inline atomic species definitions (equivalent to `[ atomtypes ]` + single-atom `[ moleculetype ]`).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "mass", "sigma", "epsilon"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "mass": { "type": "number", "minimum": 0.0 },
+              "sigma": { "type": "number", "minimum": 0.0 },
+              "epsilon": { "type": "number", "minimum": 0.0 },
+              "charge": { "type": "number", "default": 0.0 }
+            }
+          }
+        },
+        "pairs": {
+          "type": "array",
+          "default": [],
+          "description": "Explicit Lennard-Jones pair overrides between two named atom types (equivalent to GROMACS `[ nonbond_params ]`).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["a", "b", "sigma", "epsilon"],
+            "properties": {
+              "a": { "type": "string", "minLength": 1 },
+              "b": { "type": "string", "minLength": 1 },
+              "sigma": { "type": "number", "minimum": 0.0 },
+              "epsilon": { "type": "number", "minimum": 0.0 }
+            }
+          }
+        }
+      }
+    },
+    "electrostatics": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Long-range electrostatics configuration.",
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["auto", "none", "pme"],
+          "default": "auto",
+          "description": "`auto` enables PME if any atom carries a nonzero charge, otherwise `none`."
+        },
+        "rtol": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "exclusiveMaximum": 0.1,
+          "default": 1e-5,
+          "description": "Direct-space Ewald error tolerance at cutoff."
+        },
+        "alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Optional explicit Ewald splitting parameter (nm^-1 or sigma^-1)."
+        },
+        "grid": {
+          "oneOf": [
+            { "type": "string", "const": "auto" },
+            {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 8, "maximum": 512 },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          ],
+          "default": "auto",
+          "description": "PME grid dimensions `[kx, ky, kz]` (5-smooth even integers) or `auto`."
+        },
+        "fourier_spacing": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "default": 0.12,
+          "description": "Target PME grid spacing when `grid` is `auto` (nm in `real` units)."
+        },
+        "coulomb_const": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Optional explicit Coulomb constant (defaults to `138.93545764438198` for `real` and `1.0` for `lj`)."
+        }
+      }
+    },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Initial coordinates, box dimensions, and molecular composition. Supply either `structure` (`.gro`, `.pdb`, `.xyz`, `.extxyz`, `.state`) or `components` to construct a box.",
+      "properties": {
+        "structure": {
+          "type": "string",
+          "description": "Path to an initial coordinate file (`.gro`, `.pdb`, `.xyz`, `.extxyz`, or `.state`)."
+        },
+        "box": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0.0 },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Orthorhombic periodic box lengths `[Lx, Ly, Lz]` (nm or sigma). Overrides box from `structure` if given."
+        },
+        "density": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Target density when building from `components` without `box` (g/cm^3 in `real` units, number density N/V in `lj` units)."
+        },
+        "enlarge_box": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0.0 },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Center the system inside a larger box `[Lx, Ly, Lz]` (0 keeps the original side along that axis, e.g. for a liquid slab)."
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 300.0,
+          "description": "Initial Maxwell-Boltzmann velocity temperature (K or reduced T*) when velocities are not present in `structure`."
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 42,
+          "description": "Deterministic PRNG seed for initial placement, velocities, and CSVR thermostat."
+        },
+        "components": {
+          "type": "array",
+          "default": [],
+          "description": "Ordered list of molecule types (from `.itp` or inline `species`) and their counts.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["molecule", "count"],
+            "properties": {
+              "molecule": { "type": "string", "minLength": 1 },
+              "count": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "integrator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dt", "steps"],
+      "description": "Time integration, equilibration, and optional thermostat settings.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["velocity-verlet", "two-stage"],
+          "default": "velocity-verlet"
+        },
+        "dt": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Time step (ps in `real` units, tau in `lj` units)."
+        },
+        "equil_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Optional Berendsen NVT equilibration steps before production."
+        },
+        "equil_tau": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Berendsen equilibration coupling time (defaults to `0.1` ps or `0.5` tau)."
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of production steps."
+        },
+        "comm_every": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 100,
+          "description": "Remove center-of-mass velocity every N steps (`0` disables removal)."
+        },
+        "lambda": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "exclusiveMaximum": 0.5,
+          "description": "Two-stage integrator parameter (`two-stage` only)."
+        },
+        "thermostat": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["none", "csvr"]
+            },
+            "temperature": { "type": "number", "exclusiveMinimum": 0.0 },
+            "tau": { "type": "number", "exclusiveMinimum": 0.0 },
+            "every": { "type": "integer", "minimum": 1, "default": 10 }
+          }
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Logging and coordinate output files (format inferred from extension: `.gro`, `.pdb`, `.xyz`, `.extxyz`, `.state`).",
+      "properties": {
+        "print_every": { "type": "integer", "minimum": 1, "default": 100 },
+        "format": { "type": "string", "enum": ["text", "json"], "default": "text" },
+        "write_final": { "type": "string" },
+        "trajectory": { "type": "string" },
+        "trajectory_every": { "type": "integer", "minimum": 1, "default": 100 }
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "On-the-fly thermodynamic and interfacial analysis.",
+      "properties": {
+        "sample_every": { "type": "integer", "minimum": 0, "default": 0 },
+        "pressure_tensor": { "type": "boolean", "default": false },
+        "mode": {
+          "type": "string",
+          "enum": ["none", "slab", "sphere-droplet", "sphere-bubble", "cylinder-liquid", "cylinder-vapor"],
+          "default": "none"
+        },
+        "bin_width": { "type": "number", "exclusiveMinimum": 0.0, "default": 0.2 },
+        "widom": { "type": "integer", "minimum": 0, "default": 0 },
+        "out": { "type": "string" }
+      }
+    }
+  }
+}

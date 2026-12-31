@@ -1,0 +1,1339 @@
+//! General system, topology, and electrostatics builder for `rattle`.
+//!
+//! Translates a validated [`SimulationSpec`] plus standard `.itp`/`.top` force-field files and
+//! optional `.gro`/`.pdb`/`.xyz`/`.state` structures into an initialized [`md::System`] and
+//! per-atom structural metadata.
+
+use crate::formats::{
+    AtomRecord, ForceFieldLib, ItpAtom, ItpAtomType, ItpMolecule, Structure, read_structure,
+};
+use crate::spec::{
+    CombiningRule, ComponentSpec, Diagnostic, ElectrostaticsMethod, Potential, SimulationSpec,
+    Units,
+};
+use md::rng::Rng;
+use md::units::{Energy, Length, Mass, Time};
+use md::{
+    Angle, AtomType, BAR_PER_KJ_MOL_NM3, Bond, KB_KJ_MOL_K, KE_KJ_NM_MOL_E2, PmeParams,
+    SettleParams, SettleTriplet, SimParams, System, Topology, Vec3, VirtualSite,
+};
+use std::collections::{HashMap, VecDeque};
+use std::f64::consts::PI;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// Avogadro constant in `mol^-1` (CODATA 2018).
+const AVOGADRO: f64 = 6.022_140_76e23;
+
+/// Per-atom metadata retained for writing standard `.gro`, `.pdb`, and `.xyz` files.
+#[derive(Clone, Debug)]
+pub struct AtomMeta {
+    pub resnr: usize,
+    pub resname: String,
+    pub name: String,
+    pub element: String,
+}
+
+/// Complete built simulation state ready for validation reporting or execution.
+pub struct BuiltSimulation {
+    pub system: System,
+    pub meta: Vec<AtomMeta>,
+    pub net_charge: f64,
+    pub has_coulomb: bool,
+    pub has_topology: bool,
+    pub model_summary: String,
+}
+
+/// Interns dynamic force-field labels into `&'static str` for [`md::AtomType`] and [`md::Topology`].
+fn intern_label(s: &str) -> &'static str {
+    static POOL: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let mut map = POOL
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    if let Some(&existing) = map.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    map.insert(s.to_string(), leaked);
+    leaked
+}
+
+/// Discovers directories searched for `.itp` model files and relative paths.
+pub fn model_search_dirs(spec_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![spec_dir.to_path_buf(), spec_dir.join("models")];
+    if let Ok(env_dir) = std::env::var("RATTLE_MODELS_DIR") {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("models"));
+        dirs.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.join("models"));
+        if let Some(parent) = dir.parent() {
+            dirs.push(parent.join("models"));
+        }
+    }
+    dirs
+}
+
+fn resolve_file(raw: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let p = PathBuf::from(raw);
+    if p.is_file() {
+        return Some(p);
+    }
+    for d in search_dirs {
+        let cand = d.join(raw);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Loads all `.itp` includes and inline species/pair definitions into one [`ForceFieldLib`].
+pub fn load_forcefield(
+    spec: &SimulationSpec,
+    spec_dir: &Path,
+) -> Result<ForceFieldLib, Vec<Diagnostic>> {
+    let mut lib = ForceFieldLib::default();
+    let dirs = model_search_dirs(spec_dir);
+    let mut errs = Vec::new();
+
+    for (idx, inc) in spec.forcefield.include.iter().enumerate() {
+        match resolve_file(inc, &dirs) {
+            Some(path) => {
+                if let Err(msg) = lib.load_itp(&path, &dirs) {
+                    errs.push(Diagnostic::new(
+                        "itp_parse_error",
+                        format!("$.forcefield.include[{idx}]"),
+                        msg,
+                        None,
+                    ));
+                }
+            }
+            None => errs.push(Diagnostic::new(
+                "file_not_found",
+                format!("$.forcefield.include[{idx}]"),
+                format!("cannot locate topology file '{inc}'"),
+                Some(
+                    "Provide a valid path or set RATTLE_MODELS_DIR to the models/ directory."
+                        .to_string(),
+                ),
+            )),
+        }
+    }
+
+    // Inline species act as both an atomtype and a single-atom moleculetype.
+    for sp in &spec.forcefield.species {
+        lib.atom_types.insert(
+            sp.name.clone(),
+            ItpAtomType {
+                mass: sp.mass,
+                sigma: sp.sigma,
+                epsilon: sp.epsilon,
+            },
+        );
+        lib.molecules.insert(
+            sp.name.clone(),
+            ItpMolecule {
+                name: sp.name.clone(),
+                nrexcl: 1,
+                atoms: vec![ItpAtom {
+                    atom_type: sp.name.clone(),
+                    resname: sp.name.clone(),
+                    atom_name: sp.name.clone(),
+                    charge: sp.charge,
+                    mass: Some(sp.mass),
+                }],
+                bonds: Vec::new(),
+                angles: Vec::new(),
+                settles: Vec::new(),
+                vsites: Vec::new(),
+                exclusions: Vec::new(),
+            },
+        );
+    }
+
+    // Inline pair overrides take precedence over `[ nonbond_params ]`.
+    for pair in &spec.forcefield.pairs {
+        lib.pair_overrides.push(crate::formats::ItpPairOverride {
+            a: pair.a.clone(),
+            b: pair.b.clone(),
+            sigma: pair.sigma,
+            epsilon: pair.epsilon,
+        });
+    }
+
+    if errs.is_empty() { Ok(lib) } else { Err(errs) }
+}
+
+/// Builds and validates the full [`BuiltSimulation`] without launching integration.
+pub fn build_simulation(
+    spec: &SimulationSpec,
+    spec_dir: &Path,
+    compute_initial_forces: bool,
+) -> Result<BuiltSimulation, Vec<Diagnostic>> {
+    let lib = load_forcefield(spec, spec_dir)?;
+    let dirs = model_search_dirs(spec_dir);
+    let real_units = spec.units == Units::Real;
+
+    let structure = match &spec.system.structure {
+        Some(raw) => {
+            let path = resolve_file(raw, &dirs).ok_or_else(|| {
+                vec![Diagnostic::new(
+                    "file_not_found",
+                    "$.system.structure",
+                    format!("cannot locate structure file '{raw}'"),
+                    None,
+                )]
+            })?;
+            Some(read_structure(&path, real_units).map_err(|msg| {
+                vec![Diagnostic::new(
+                    "structure_parse_error",
+                    "$.system.structure",
+                    msg,
+                    None,
+                )]
+            })?)
+        }
+        None => None,
+    };
+
+    // Determine ordered molecular components `(molecule_name, count)`.
+    let components = resolve_components(spec, &lib, structure.as_ref())?;
+    if components.is_empty() {
+        return Err(vec![Diagnostic::new(
+            "empty_system",
+            "$.system.components",
+            "system has zero molecules",
+            None,
+        )]);
+    }
+
+    // Verify all referenced molecules and atom types exist.
+    let mut errs = Vec::new();
+    let mut used_types: Vec<String> = Vec::new();
+    let mut type_to_id: HashMap<String, usize> = HashMap::new();
+    let mut total_atoms = 0usize;
+    let mut total_mass = 0.0_f64;
+
+    for (mol_name, count) in &components {
+        let Some(mol) = lib.molecules.get(mol_name) else {
+            errs.push(Diagnostic::new(
+                "unknown_molecule",
+                "$.system.components",
+                format!("molecule '{mol_name}' is not defined in any included .itp or forcefield.species"),
+                Some(format!(
+                    "Available molecules: {}",
+                    sorted_keys(&lib.molecules).join(", ")
+                )),
+            ));
+            continue;
+        };
+        if mol.atoms.is_empty() {
+            errs.push(Diagnostic::new(
+                "empty_molecule",
+                "$.system.components",
+                format!("molecule '{mol_name}' has no atoms"),
+                None,
+            ));
+            continue;
+        }
+        total_atoms += mol.atoms.len() * (*count);
+        for a in &mol.atoms {
+            let Some(at) = lib.atom_types.get(&a.atom_type) else {
+                errs.push(Diagnostic::new(
+                    "unknown_atom_type",
+                    "$.forcefield",
+                    format!(
+                        "atom '{}' in molecule '{mol_name}' references undefined atomtype '{}'",
+                        a.atom_name, a.atom_type
+                    ),
+                    None,
+                ));
+                continue;
+            };
+            let m = a.mass.unwrap_or(at.mass);
+            total_mass += m * (*count as f64);
+            if !type_to_id.contains_key(&a.atom_type) {
+                let id = used_types.len();
+                type_to_id.insert(a.atom_type.clone(), id);
+                used_types.push(a.atom_type.clone());
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+
+    if let Some(st) = &structure
+        && st.atoms.len() != total_atoms
+    {
+        return Err(vec![Diagnostic::new(
+            "atom_count_mismatch",
+            "$.system.structure",
+            format!(
+                "structure contains {} atoms, but topology components expect {total_atoms} atoms",
+                st.atoms.len()
+            ),
+            None,
+        )]);
+    }
+
+    // Determine initial box lengths.
+    let mut box_len = if let Some(b) = spec.system.box_len {
+        Vec3::new(b[0], b[1], b[2])
+    } else if let Some(st) = &structure {
+        st.box_len.ok_or_else(|| {
+            vec![Diagnostic::new(
+                "missing_box",
+                "$.system.box",
+                "structure file does not specify a periodic box; set system.box = [Lx, Ly, Lz]",
+                None,
+            )]
+        })?
+    } else {
+        let density = spec.system.density.unwrap();
+        let side = if real_units {
+            // density [g/cm^3] -> total_mass [g/mol] / (N_A * 1e-21 cm^3/nm^3 * density)
+            let vol_nm3 = total_mass / (AVOGADRO * 1.0e-21 * density);
+            vol_nm3.cbrt()
+        } else {
+            ((total_atoms as f64) / density).cbrt()
+        };
+        Vec3::cube(side)
+    };
+
+    // Build global atom arrays and molecular topology entries.
+    let mut atom_types: Vec<AtomType> = Vec::with_capacity(used_types.len());
+    for name in &used_types {
+        let at = &lib.atom_types[name];
+        atom_types.push(AtomType {
+            sigma: at.sigma,
+            epsilon: at.epsilon,
+            mass: at.mass,
+            label: intern_label(name),
+        });
+    }
+
+    let mut atom_type_of = Vec::with_capacity(total_atoms);
+    let mut charges = Vec::with_capacity(total_atoms);
+    let mut masses = Vec::with_capacity(total_atoms);
+    let mut meta = Vec::with_capacity(total_atoms);
+    let mut bonds = Vec::new();
+    let mut angles = Vec::new();
+    let mut settle_params: Vec<SettleParams> = Vec::new();
+    let mut settles = Vec::new();
+    let mut vsites = Vec::new();
+    let mut exclusions = Vec::new();
+    let mut mol_spans: Vec<(usize, usize)> = Vec::new();
+
+    let mut resnr = 0usize;
+    let mut atom_offset = 0usize;
+    for (mol_name, count) in &components {
+        let mol = &lib.molecules[mol_name];
+        let local_excl = compute_molecule_exclusions(mol);
+
+        // Register unique SettleParams for this molecule template.
+        let mut local_settle_param_ids = Vec::with_capacity(mol.settles.len());
+        for s in &mol.settles {
+            if s.o + 2 >= mol.atoms.len() {
+                return Err(vec![Diagnostic::new(
+                    "invalid_settle",
+                    "$.forcefield",
+                    format!("SETTLE triplet in molecule '{mol_name}' exceeds molecule atom count"),
+                    None,
+                )]);
+            }
+            let mo = mol.atoms[s.o]
+                .mass
+                .unwrap_or(lib.atom_types[&mol.atoms[s.o].atom_type].mass);
+            let mh1 = mol.atoms[s.o + 1]
+                .mass
+                .unwrap_or(lib.atom_types[&mol.atoms[s.o + 1].atom_type].mass);
+            let mh2 = mol.atoms[s.o + 2]
+                .mass
+                .unwrap_or(lib.atom_types[&mol.atoms[s.o + 2].atom_type].mass);
+            if (mh1 - mh2).abs() > 1e-9 {
+                return Err(vec![Diagnostic::new(
+                    "asymmetric_settle",
+                    "$.forcefield",
+                    format!("SETTLE requires equal H masses in '{mol_name}'"),
+                    None,
+                )]);
+            }
+            let pid = settle_params.len();
+            settle_params.push(SettleParams::new(s.d_oh, s.d_hh, mo, mh1));
+            local_settle_param_ids.push(pid);
+        }
+
+        for _ in 0..*count {
+            resnr += 1;
+            let base = atom_offset;
+            mol_spans.push((base, mol.atoms.len()));
+            for a in &mol.atoms {
+                let tid = type_to_id[&a.atom_type];
+                let m = a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass);
+                atom_type_of.push(tid as u8);
+                charges.push(a.charge);
+                masses.push(m);
+                meta.push(AtomMeta {
+                    resnr,
+                    resname: a.resname.clone(),
+                    name: a.atom_name.clone(),
+                    element: element_from_atom(&a.atom_name),
+                });
+            }
+            for b in &mol.bonds {
+                bonds.push(Bond {
+                    i: base + b.i,
+                    j: base + b.j,
+                    r0: b.r0,
+                    kb: b.kb,
+                });
+            }
+            for a in &mol.angles {
+                angles.push(Angle {
+                    i: base + a.i,
+                    j: base + a.j,
+                    k: base + a.k,
+                    theta0: a.theta_deg * PI / 180.0,
+                    ktheta: a.ktheta,
+                });
+            }
+            for (si, s) in mol.settles.iter().enumerate() {
+                settles.push(SettleTriplet {
+                    o: base + s.o,
+                    h1: base + s.o + 1,
+                    h2: base + s.o + 2,
+                    param_idx: local_settle_param_ids[si],
+                });
+            }
+            for v in &mol.vsites {
+                vsites.push(VirtualSite {
+                    m: base + v.site,
+                    o: base + v.i,
+                    h1: base + v.j,
+                    h2: base + v.k,
+                    a: v.a,
+                });
+            }
+            for &(i, j) in &local_excl {
+                exclusions.push((base + i, base + j));
+            }
+            atom_offset += mol.atoms.len();
+        }
+    }
+
+    // Build initial positions and velocities (from structure or generated lattice).
+    let kb = if real_units { KB_KJ_MOL_K } else { 1.0 };
+    let pressure_scale = if real_units { BAR_PER_KJ_MOL_NM3 } else { 1.0 };
+    let (mut positions, mut velocities, had_velocities) = match &structure {
+        Some(st) => {
+            let mut pos = Vec::with_capacity(total_atoms);
+            let mut vel = Vec::with_capacity(total_atoms);
+            let all_vel = st.atoms.iter().all(|a| a.vel.is_some());
+            for (i, rec) in st.atoms.iter().enumerate() {
+                pos.push(rec.pos);
+                vel.push(rec.vel.unwrap_or(Vec3::new(0.0, 0.0, 0.0)));
+                if !rec.resname.is_empty() && rec.resname != "ATM" {
+                    meta[i].resnr = rec.resnr;
+                    meta[i].resname = rec.resname.clone();
+                    meta[i].name = rec.name.clone();
+                    meta[i].element = rec.element.clone();
+                }
+            }
+            (pos, vel, all_vel)
+        }
+        None => {
+            let (p, v) = generate_lattice_box(
+                &components,
+                &lib,
+                box_len,
+                spec.system.temperature,
+                kb,
+                spec.system.seed,
+            )?;
+            (p, v, true)
+        }
+    };
+
+    // Place virtual sites consistently from parent atoms.
+    for v in &vsites {
+        positions[v.m] = md::topology::place_virtual_site(
+            v.a,
+            positions[v.m],
+            positions[v.o],
+            positions[v.h1],
+            positions[v.h2],
+            box_len,
+        )
+        .wrap_box(box_len);
+        velocities[v.m] = Vec3::new(0.0, 0.0, 0.0);
+    }
+
+    // Apply optional box enlargement (e.g. liquid slab), preserving whole molecules.
+    if let Some(enlarge) = spec.system.enlarge_box {
+        let new_box = Vec3::new(
+            if enlarge[0] == 0.0 {
+                box_len.x
+            } else {
+                enlarge[0]
+            },
+            if enlarge[1] == 0.0 {
+                box_len.y
+            } else {
+                enlarge[1]
+            },
+            if enlarge[2] == 0.0 {
+                box_len.z
+            } else {
+                enlarge[2]
+            },
+        );
+        if new_box.x < box_len.x || new_box.y < box_len.y || new_box.z < box_len.z {
+            return Err(vec![Diagnostic::new(
+                "invalid_enlarge_box",
+                "$.system.enlarge_box",
+                "each non-zero side of enlarge_box must be >= the initial box side",
+                None,
+            )]);
+        }
+        let shift = (new_box - box_len) * 0.5;
+        for &(base, len) in &mol_spans {
+            let r0 = positions[base].wrap_box(box_len);
+            for k in 0..len {
+                let dr = (positions[base + k] - positions[base]).min_image(box_len);
+                positions[base + k] = (r0 + dr + shift).wrap_box(new_box);
+            }
+        }
+        box_len = new_box;
+    }
+
+    // Pre-flight physics checks on box, cutoff, and charges.
+    let mut rc = spec.forcefield.cutoff;
+    let first_t = &atom_types[0];
+    let rep_sigma = atom_types
+        .iter()
+        .find(|t| t.sigma > 0.0 && t.epsilon > 0.0)
+        .map_or(first_t.sigma.max(1.0), |t| t.sigma);
+    let rep_eps = atom_types
+        .iter()
+        .find(|t| t.sigma > 0.0 && t.epsilon > 0.0)
+        .map_or(first_t.epsilon.max(1.0), |t| t.epsilon);
+    let rep_mass = atom_types
+        .iter()
+        .find(|t| t.mass > 0.0)
+        .map_or(1.0, |t| t.mass);
+
+    let any_charge = charges.iter().any(|&q| q.abs() > 0.0);
+    let net_charge: f64 = charges.iter().sum();
+    let has_coulomb = match spec.electrostatics.method {
+        ElectrostaticsMethod::None => false,
+        ElectrostaticsMethod::Auto => any_charge,
+        ElectrostaticsMethod::Pme => true,
+    };
+
+    if has_coulomb && net_charge.abs() > 1e-4 {
+        return Err(vec![Diagnostic::new(
+            "non_neutral_charge",
+            "$.electrostatics",
+            format!(
+                "system net charge is {net_charge:+.6} e (PME requires an electrically neutral box)"
+            ),
+            Some(
+                "Balance counter-ions or check partial charges in the included .itp files."
+                    .to_string(),
+            ),
+        )]);
+    }
+
+    let is_simple_lj = !real_units
+        && atom_types.len() == 1
+        && bonds.is_empty()
+        && angles.is_empty()
+        && settles.is_empty()
+        && vsites.is_empty()
+        && exclusions.is_empty()
+        && lib.pair_overrides.is_empty();
+
+    if spec.forcefield.potential == Potential::LjSpline {
+        if has_coulomb || !is_simple_lj {
+            return Err(vec![Diagnostic::new(
+                "lj_spline_incompatible",
+                "$.forcefield.potential",
+                "lj-spline currently supports neutral single-species atomic fluids in lj units",
+                Some(
+                    "Use potential = \"lj-cut\" for charged, molecular, or multi-species systems."
+                        .to_string(),
+                ),
+            )]);
+        }
+        let sp = md::LjSpline::new(rep_sigma, rep_eps);
+        rc = sp.r_c;
+    }
+
+    if rc > 0.5 * box_len.smallest() {
+        return Err(vec![Diagnostic::new(
+            "cutoff_exceeds_half_box",
+            "$.forcefield.cutoff",
+            format!(
+                "cutoff ({rc:.4}) exceeds half the smallest box side ({:.4})",
+                0.5 * box_len.smallest()
+            ),
+            Some(
+                "Decrease forcefield.cutoff or increase the box size / molecule count.".to_string(),
+            ),
+        )]);
+    }
+
+    let params = match spec.forcefield.potential {
+        Potential::LjSpline => SimParams::lj_spline(
+            Time(spec.integrator.dt),
+            box_len,
+            Length(rep_sigma),
+            Energy(rep_eps),
+            Mass(rep_mass),
+        ),
+        Potential::LjCut => SimParams::new(
+            Time(spec.integrator.dt),
+            box_len,
+            Length(rc),
+            Length(rep_sigma),
+            Energy(rep_eps),
+            Mass(rep_mass),
+        ),
+    }
+    .map_err(|e| {
+        vec![Diagnostic::new(
+            "invalid_params",
+            "$.forcefield",
+            e.describe(),
+            None,
+        )]
+    })?;
+
+    // Check for severe inter-molecular atom overlaps before running.
+    if total_atoms <= 10_000 {
+        check_no_severe_overlap(&positions, &mol_spans, box_len, &masses)?;
+    }
+
+    // Generate velocities if the input structure had none.
+    if !had_velocities {
+        velocities = init_velocities_for_system(
+            &positions,
+            &masses,
+            &settles,
+            &settle_params,
+            &vsites,
+            box_len,
+            spec.system.temperature,
+            kb,
+            spec.system.seed,
+        );
+    }
+
+    let mut system = System::from_state_without_forces(positions, velocities, params);
+
+    // Build topology whenever needed (real units, multi-species, or bonded/constrained molecules).
+    let need_topology = !is_simple_lj;
+    let model_summary = components
+        .iter()
+        .map(|(m, c)| format!("{c}x {m}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+
+    let topo_opt = if need_topology {
+        let mut topo = Topology::new(
+            atom_types,
+            atom_type_of,
+            bonds,
+            angles,
+            settle_params,
+            settles,
+            exclusions,
+            rc,
+            kb,
+            pressure_scale,
+            intern_label(&model_summary),
+        );
+        // Apply per-atom mass overrides from `[ atoms ]` if any differed from `[ atomtypes ]`.
+        for (i, &m) in masses.iter().enumerate() {
+            topo.masses[i] = m;
+        }
+        // Apply geometric combining rule if requested before pair overrides.
+        if spec.forcefield.combining == CombiningRule::Geometric {
+            let nt = topo.n_types();
+            for ti in 0..nt {
+                for tj in (ti + 1)..nt {
+                    let sig = (topo.atom_types[ti].sigma * topo.atom_types[tj].sigma).sqrt();
+                    let eps = (topo.atom_types[ti].epsilon * topo.atom_types[tj].epsilon).sqrt();
+                    topo.set_lj_pair(ti, tj, sig, eps, rc);
+                }
+            }
+        }
+        // Apply explicit `[ nonbond_params ]` and inline `forcefield.pairs`.
+        for ov in &lib.pair_overrides {
+            if let (Some(&ti), Some(&tj)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
+                topo.set_lj_pair(ti, tj, ov.sigma, ov.epsilon, rc);
+            }
+        }
+        // Recompute `single_lj_type` and `main_lj_type` in case overrides enabled/disabled LJ pairs.
+        let nt = topo.n_types();
+        let active_lj: Vec<u8> = (0..nt)
+            .filter(|&ti| (0..nt).any(|tj| topo.c12_tab[ti * nt + tj] > 0.0))
+            .map(|t| t as u8)
+            .collect();
+        topo.single_lj_type = if active_lj.len() == 1 {
+            Some(active_lj[0])
+        } else {
+            None
+        };
+        topo.main_lj_type = active_lj
+            .iter()
+            .copied()
+            .max_by_key(|&t| topo.atom_type_of.iter().filter(|&&a| a == t).count());
+        if !vsites.is_empty() {
+            topo.set_vsites(vsites);
+        }
+        Some(topo)
+    } else {
+        None
+    };
+
+    let pme_opt = if has_coulomb {
+        let ke = spec.electrostatics.coulomb_const.unwrap_or(if real_units {
+            KE_KJ_NM_MOL_E2
+        } else {
+            1.0
+        });
+        let mut pme = if real_units {
+            PmeParams::auto_spacing(
+                box_len,
+                rc,
+                spec.electrostatics.rtol,
+                ke,
+                spec.electrostatics.fourier_spacing,
+            )
+        } else {
+            PmeParams::auto(box_len, rc, spec.electrostatics.rtol, ke)
+        };
+        if let Some(a) = spec.electrostatics.alpha {
+            pme = PmeParams::new(a, pme.grid_n, ke);
+        }
+        if let Some(g) = spec.electrostatics.grid {
+            pme = PmeParams::new(pme.alpha, g, ke);
+        }
+        Some(pme)
+    } else {
+        None
+    };
+
+    match (topo_opt, pme_opt) {
+        (Some(topo), Some(pme)) => {
+            if compute_initial_forces {
+                system.set_topology_and_pme(topo, charges, pme);
+            } else {
+                system.install_topology_and_pme(topo, charges, pme);
+            }
+        }
+        (Some(topo), None) => {
+            if compute_initial_forces {
+                system.set_topology(topo);
+            } else {
+                system.install_topology(topo);
+            }
+        }
+        (None, Some(pme)) => {
+            if compute_initial_forces {
+                system.set_charges_and_pme(charges, pme);
+            } else {
+                system.install_charges_and_pme(charges, pme);
+            }
+        }
+        (None, None) => {
+            if compute_initial_forces {
+                let _ = system.compute_forces();
+            }
+        }
+    }
+
+    if !had_velocities && spec.system.temperature > 0.0 {
+        system.zero_momentum();
+        system.rescale_temperature(spec.system.temperature);
+    }
+
+    Ok(BuiltSimulation {
+        has_topology: system.topology().is_some(),
+        system,
+        meta,
+        net_charge,
+        has_coulomb,
+        model_summary,
+    })
+}
+
+fn resolve_components(
+    spec: &SimulationSpec,
+    lib: &ForceFieldLib,
+    structure: Option<&Structure>,
+) -> Result<Vec<(String, usize)>, Vec<Diagnostic>> {
+    if !spec.system.components.is_empty() {
+        return Ok(spec
+            .system
+            .components
+            .iter()
+            .map(|c: &ComponentSpec| (c.molecule.clone(), c.count))
+            .collect());
+    }
+    if !lib.molecule_counts.is_empty() {
+        return Ok(lib.molecule_counts.clone());
+    }
+    let Some(st) = structure else {
+        return Err(vec![Diagnostic::new(
+            "missing_components",
+            "$.system.components",
+            "no molecules specified in system.components or [ molecules ]",
+            None,
+        )]);
+    };
+    if lib.molecules.len() == 1 {
+        let (name, mol) = lib.molecules.iter().next().unwrap();
+        let n_per = mol.atoms.len();
+        if n_per == 0 || st.atoms.len() % n_per != 0 {
+            return Err(vec![Diagnostic::new(
+                "atom_count_mismatch",
+                "$.system.structure",
+                format!(
+                    "structure has {} atoms, not divisible by molecule '{name}' ({n_per} atoms)",
+                    st.atoms.len()
+                ),
+                None,
+            )]);
+        }
+        return Ok(vec![(name.clone(), st.atoms.len() / n_per)]);
+    }
+    // Infer contiguous component runs from residue names in the structure file.
+    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < st.atoms.len() {
+        let resname = &st.atoms[idx].resname;
+        let matched = lib.molecules.get(resname).or_else(|| {
+            lib.molecules
+                .values()
+                .find(|m| m.atoms.first().is_some_and(|a| a.resname == *resname))
+        });
+        let Some(mol) = matched else {
+            return Err(vec![Diagnostic::new(
+                "cannot_infer_components",
+                "$.system.components",
+                format!(
+                    "cannot match structure residue '{resname}' at atom {} to a molecule type",
+                    idx + 1
+                ),
+                Some("Provide system.components explicitly.".to_string()),
+            )]);
+        };
+        let n_per = mol.atoms.len();
+        if idx + n_per > st.atoms.len() {
+            return Err(vec![Diagnostic::new(
+                "atom_count_mismatch",
+                "$.system.structure",
+                format!("truncated molecule '{}' at atom {}", mol.name, idx + 1),
+                None,
+            )]);
+        }
+        if let Some(last) = out.last_mut()
+            && last.0 == mol.name
+        {
+            last.1 += 1;
+        } else {
+            out.push((mol.name.clone(), 1));
+        }
+        idx += n_per;
+    }
+    Ok(out)
+}
+
+/// Computes all canonical `(i < j)` intramolecular exclusion pairs for one molecule template.
+fn compute_molecule_exclusions(mol: &ItpMolecule) -> Vec<(usize, usize)> {
+    let n = mol.atoms.len();
+    let mut pairs: Vec<(usize, usize)> = mol.exclusions.clone();
+    let mut adj = vec![Vec::<usize>::new(); n];
+    for b in &mol.bonds {
+        if b.i < n && b.j < n && b.i != b.j {
+            adj[b.i].push(b.j);
+            adj[b.j].push(b.i);
+        }
+    }
+    for s in &mol.settles {
+        for &(u, v) in &[(s.o, s.o + 1), (s.o, s.o + 2), (s.o + 1, s.o + 2)] {
+            if u < n && v < n {
+                adj[u].push(v);
+                adj[v].push(u);
+                pairs.push((u.min(v), u.max(v)));
+            }
+        }
+    }
+    for v in &mol.vsites {
+        for &p in &[v.i, v.j, v.k] {
+            if v.site < n && p < n && v.site != p {
+                adj[v.site].push(p);
+                adj[p].push(v.site);
+                pairs.push((v.site.min(p), v.site.max(p)));
+            }
+        }
+    }
+    if mol.nrexcl > 0 {
+        for src in 0..n {
+            let mut dist = vec![usize::MAX; n];
+            let mut q = VecDeque::new();
+            dist[src] = 0;
+            q.push_back(src);
+            while let Some(u) = q.pop_front() {
+                if dist[u] >= mol.nrexcl {
+                    continue;
+                }
+                for &w in &adj[u] {
+                    if dist[w] == usize::MAX {
+                        dist[w] = dist[u] + 1;
+                        pairs.push((src.min(w), src.max(w)));
+                        q.push_back(w);
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+/// Computes local template coordinates for one molecule from its `.itp` geometry.
+fn molecule_template_coords(mol: &ItpMolecule) -> Vec<Vec3> {
+    let n = mol.atoms.len();
+    let mut r = vec![Vec3::new(0.0, 0.0, 0.0); n];
+    if n <= 1 {
+        return r;
+    }
+    if let Some(s) = mol.settles.first() {
+        let half_hh = 0.5 * s.d_hh;
+        let y = (s.d_oh * s.d_oh - half_hh * half_hh).max(1e-12).sqrt();
+        r[s.o] = Vec3::new(0.0, 0.0, 0.0);
+        r[s.o + 1] = Vec3::new(half_hh, y, 0.0);
+        r[s.o + 2] = Vec3::new(-half_hh, y, 0.0);
+        for v in &mol.vsites {
+            r[v.site] = r[v.i] + (r[v.j] - r[v.i]) * v.a + (r[v.k] - r[v.i]) * v.b;
+        }
+        return r;
+    }
+    if n == 2 {
+        let d = mol.bonds.first().map_or(0.1, |b| b.r0);
+        r[1] = Vec3::new(d, 0.0, 0.0);
+        return r;
+    }
+    if n == 3
+        && let Some(ang) = mol.angles.first()
+    {
+        let bond_len = |u: usize, v: usize| -> f64 {
+            mol.bonds
+                .iter()
+                .find(|b| (b.i == u && b.j == v) || (b.i == v && b.j == u))
+                .map_or(0.1, |b| b.r0)
+        };
+        let r_ji = bond_len(ang.j, ang.i);
+        let r_jk = bond_len(ang.j, ang.k);
+        let th = ang.theta_deg * PI / 180.0;
+        r[ang.j] = Vec3::new(0.0, 0.0, 0.0);
+        r[ang.i] = Vec3::new(r_ji, 0.0, 0.0);
+        r[ang.k] = Vec3::new(r_jk * th.cos(), r_jk * th.sin(), 0.0);
+        return r;
+    }
+    // Fallback open chain for larger custom molecules without a structure file.
+    for i in 1..n {
+        let d = mol
+            .bonds
+            .iter()
+            .find(|b| (b.i == i - 1 && b.j == i) || (b.i == i && b.j == i - 1))
+            .map_or(0.15, |b| b.r0);
+        r[i] = r[i - 1] + Vec3::new(d, 0.0, 0.0);
+    }
+    r
+}
+
+fn generate_lattice_box(
+    components: &[(String, usize)],
+    lib: &ForceFieldLib,
+    box_len: Vec3,
+    temperature: f64,
+    kb: f64,
+    seed: u64,
+) -> Result<(Vec<Vec3>, Vec<Vec3>), Vec<Diagnostic>> {
+    let total_mols: usize = components.iter().map(|(_, c)| *c).sum();
+    let mut rng = Rng::new(seed);
+
+    // Choose FCC lattice if all molecules are single atoms and an FCC supercell matches well,
+    // otherwise use a simple orthorhombic cubic lattice.
+    let all_monoatomic = components
+        .iter()
+        .all(|(name, _)| lib.molecules[name].atoms.len() == 1);
+    let mut sites: Vec<Vec3> = Vec::with_capacity(total_mols);
+    let fcc_c = ((total_mols as f64) / 4.0).cbrt().ceil().max(1.0) as usize;
+    if all_monoatomic && 4 * fcc_c * fcc_c * fcc_c >= total_mols {
+        let basis = [
+            Vec3::new(0.25, 0.25, 0.25),
+            Vec3::new(0.75, 0.75, 0.25),
+            Vec3::new(0.75, 0.25, 0.75),
+            Vec3::new(0.25, 0.75, 0.75),
+        ];
+        let cx = box_len.x / (fcc_c as f64);
+        let cy = box_len.y / (fcc_c as f64);
+        let cz = box_len.z / (fcc_c as f64);
+        for ix in 0..fcc_c {
+            for iy in 0..fcc_c {
+                for iz in 0..fcc_c {
+                    for b in basis {
+                        sites.push(Vec3::new(
+                            ((ix as f64) + b.x) * cx,
+                            ((iy as f64) + b.y) * cy,
+                            ((iz as f64) + b.z) * cz,
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        // Aspect-ratio-aware orthorhombic grid.
+        let vol = box_len.x * box_len.y * box_len.z;
+        let spacing = (vol / (total_mols as f64)).cbrt();
+        let mut nx = (box_len.x / spacing).round().max(1.0) as usize;
+        let mut ny = (box_len.y / spacing).round().max(1.0) as usize;
+        let mut nz = (box_len.z / spacing).round().max(1.0) as usize;
+        while nx * ny * nz < total_mols {
+            let sx = box_len.x / (nx as f64);
+            let sy = box_len.y / (ny as f64);
+            let sz = box_len.z / (nz as f64);
+            if sx >= sy && sx >= sz {
+                nx += 1;
+            } else if sy >= sz {
+                ny += 1;
+            } else {
+                nz += 1;
+            }
+        }
+        let dx = box_len.x / (nx as f64);
+        let dy = box_len.y / (ny as f64);
+        let dz = box_len.z / (nz as f64);
+        for ix in 0..nx {
+            for iy in 0..ny {
+                for iz in 0..nz {
+                    sites.push(Vec3::new(
+                        ((ix as f64) + 0.5) * dx,
+                        ((iy as f64) + 0.5) * dy,
+                        ((iz as f64) + 0.5) * dz,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Fisher-Yates shuffle of lattice sites so multi-component mixtures are uniformly dispersed
+    // while keeping atom indices in exact component order.
+    if components.len() > 1 || sites.len() > total_mols {
+        for i in (1..sites.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            sites.swap(i, j);
+        }
+    }
+
+    let total_atoms: usize = components
+        .iter()
+        .map(|(m, c)| lib.molecules[m].atoms.len() * (*c))
+        .sum();
+    let mut positions = Vec::with_capacity(total_atoms);
+    let mut velocities = Vec::with_capacity(total_atoms);
+    let mut site_idx = 0usize;
+
+    for (mol_name, count) in components {
+        let mol = &lib.molecules[mol_name];
+        let tmpl = molecule_template_coords(mol);
+        let mol_masses: Vec<f64> = mol
+            .atoms
+            .iter()
+            .map(|a| a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass))
+            .collect();
+        let m_tot: f64 = mol_masses.iter().sum();
+        let com_local = if m_tot > 0.0 {
+            tmpl.iter()
+                .zip(&mol_masses)
+                .fold(Vec3::new(0.0, 0.0, 0.0), |acc, (&r, &m)| acc + r * m)
+                / m_tot
+        } else {
+            Vec3::new(0.0, 0.0, 0.0)
+        };
+        let is_rigid = !mol.settles.is_empty();
+
+        for _ in 0..*count {
+            let origin = sites[site_idx];
+            site_idx += 1;
+            let rot = random_rotation(&mut rng);
+            let v_com = if temperature > 0.0 && m_tot > 0.0 {
+                let s = (kb * temperature / m_tot).sqrt();
+                Vec3::new(
+                    rng.next_normal() * s,
+                    rng.next_normal() * s,
+                    rng.next_normal() * s,
+                )
+            } else {
+                Vec3::new(0.0, 0.0, 0.0)
+            };
+            for (k, &rk) in tmpl.iter().enumerate() {
+                let r_rot = mat_vec(rot, rk - com_local);
+                positions.push((origin + r_rot).wrap_box(box_len));
+                let mk = mol_masses[k];
+                if mk <= 0.0 {
+                    velocities.push(Vec3::new(0.0, 0.0, 0.0));
+                } else if is_rigid {
+                    // Pure translational velocity satisfies SETTLE velocity constraints identically.
+                    velocities.push(v_com);
+                } else if temperature > 0.0 {
+                    let s = (kb * temperature / mk).sqrt();
+                    velocities.push(Vec3::new(
+                        rng.next_normal() * s,
+                        rng.next_normal() * s,
+                        rng.next_normal() * s,
+                    ));
+                } else {
+                    velocities.push(Vec3::new(0.0, 0.0, 0.0));
+                }
+            }
+        }
+    }
+
+    // Remove COM drift and rescale to exact target kinetic temperature.
+    let mut sum_p = Vec3::new(0.0, 0.0, 0.0);
+    let mut sum_m = 0.0_f64;
+    let mut idx = 0usize;
+    let mut flat_masses = Vec::with_capacity(total_atoms);
+    let mut n_settles = 0usize;
+    for (mol_name, count) in components {
+        let mol = &lib.molecules[mol_name];
+        n_settles += mol.settles.len() * (*count);
+        for _ in 0..*count {
+            for a in &mol.atoms {
+                let m = a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass);
+                flat_masses.push(m);
+                sum_p += velocities[idx] * m;
+                sum_m += m;
+                idx += 1;
+            }
+        }
+    }
+    if sum_m > 0.0 {
+        let v_cm = sum_p / sum_m;
+        for (i, &m) in flat_masses.iter().enumerate() {
+            if m > 0.0 {
+                velocities[i] -= v_cm;
+            }
+        }
+    }
+    let n_mass = flat_masses.iter().filter(|&&m| m > 0.0).count();
+    let n_dof = (3 * n_mass).saturating_sub(3 + 3 * n_settles).max(1);
+    let ke: f64 = velocities
+        .iter()
+        .zip(&flat_masses)
+        .map(|(v, &m)| 0.5 * m * v.norm_sq())
+        .sum();
+    if temperature > 0.0 && ke > 0.0 {
+        let cur_t = 2.0 * ke / (kb * (n_dof as f64));
+        let scale = (temperature / cur_t).sqrt();
+        for v in &mut velocities {
+            *v = *v * scale;
+        }
+    }
+    Ok((positions, velocities))
+}
+
+fn init_velocities_for_system(
+    positions: &[Vec3],
+    masses: &[f64],
+    settles: &[SettleTriplet],
+    settle_params: &[SettleParams],
+    vsites: &[VirtualSite],
+    box_len: Vec3,
+    temperature: f64,
+    kb: f64,
+    seed: u64,
+) -> Vec<Vec3> {
+    let mut rng = Rng::new(seed);
+    let n = positions.len();
+    let mut vel = vec![Vec3::new(0.0, 0.0, 0.0); n];
+    if temperature <= 0.0 {
+        return vel;
+    }
+    for i in 0..n {
+        if masses[i] > 0.0 {
+            let s = (kb * temperature / masses[i]).sqrt();
+            vel[i] = Vec3::new(
+                rng.next_normal() * s,
+                rng.next_normal() * s,
+                rng.next_normal() * s,
+            );
+        }
+    }
+    // Enforce zero relative velocity along rigid SETTLE bonds.
+    for t in settles {
+        let sp = &settle_params[t.param_idx];
+        let v_cm = (vel[t.o] * sp.m_o + vel[t.h1] * sp.m_h + vel[t.h2] * sp.m_h) / sp.m_tot;
+        vel[t.o] = v_cm;
+        vel[t.h1] = v_cm;
+        vel[t.h2] = v_cm;
+        let _ = box_len;
+    }
+    for v in vsites {
+        vel[v.m] = Vec3::new(0.0, 0.0, 0.0);
+    }
+    vel
+}
+
+fn random_rotation(rng: &mut Rng) -> [[f64; 3]; 3] {
+    // Uniform random SO(3) rotation from normalized Gaussian quaternion.
+    let q0 = rng.next_normal();
+    let q1 = rng.next_normal();
+    let q2 = rng.next_normal();
+    let q3 = rng.next_normal();
+    let inv = 1.0 / (q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3).sqrt().max(1e-18);
+    let (w, x, y, z) = (q0 * inv, q1 * inv, q2 * inv, q3 * inv);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+fn mat_vec(m: [[f64; 3]; 3], v: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+        m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+        m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z,
+    )
+}
+
+fn check_no_severe_overlap(
+    positions: &[Vec3],
+    mol_spans: &[(usize, usize)],
+    box_len: Vec3,
+    masses: &[f64],
+) -> Result<(), Vec<Diagnostic>> {
+    let mut mol_of = vec![0usize; positions.len()];
+    for (mid, &(base, len)) in mol_spans.iter().enumerate() {
+        for k in 0..len {
+            mol_of[base + k] = mid;
+        }
+    }
+    let min_r2 = 1.0e-8;
+    for i in 0..positions.len() {
+        if masses[i] <= 0.0 {
+            continue;
+        }
+        for j in (i + 1)..positions.len() {
+            if masses[j] <= 0.0 || mol_of[i] == mol_of[j] {
+                continue;
+            }
+            let r2 = (positions[i] - positions[j]).min_image(box_len).norm_sq();
+            if r2 < min_r2 {
+                return Err(vec![Diagnostic::new(
+                    "overlapping_atoms",
+                    "$.system",
+                    format!("atoms {i} and {j} overlap (distance {:.3e})", r2.sqrt()),
+                    Some(
+                        "Increase box size, decrease density, or inspect the input structure."
+                            .to_string(),
+                    ),
+                )]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn element_from_atom(name: &str) -> String {
+    let letters: String = name
+        .chars()
+        .skip_while(|c| c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.is_empty() {
+        return "X".to_string();
+    }
+    let up = letters.to_ascii_uppercase();
+    if up.starts_with("CL") {
+        "Cl".to_string()
+    } else if up.starts_with("NA") {
+        "Na".to_string()
+    } else if up.starts_with("OW") || up == "O" {
+        "O".to_string()
+    } else if up.starts_with("HW") || up == "H" {
+        "H".to_string()
+    } else if up.starts_with("MW") {
+        "M".to_string()
+    } else {
+        letters.chars().take(2).collect()
+    }
+}
+
+fn sorted_keys<V>(map: &HashMap<String, V>) -> Vec<String> {
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// Converts live system coordinates and metadata into a [`Structure`] for standard format export.
+pub fn snapshot_structure(
+    title: &str,
+    box_len: Vec3,
+    positions: &[Vec3],
+    velocities: &[Vec3],
+    charges: &[f64],
+    meta: &[AtomMeta],
+    include_charges: bool,
+) -> Structure {
+    let mut atoms = Vec::with_capacity(positions.len());
+    for i in 0..positions.len() {
+        let m = &meta[i];
+        atoms.push(AtomRecord {
+            resnr: m.resnr,
+            resname: m.resname.clone(),
+            name: m.name.clone(),
+            element: m.element.clone(),
+            pos: positions[i],
+            vel: Some(velocities[i]),
+            charge: if include_charges {
+                Some(charges[i])
+            } else {
+                None
+            },
+        });
+    }
+    Structure {
+        title: title.to_string(),
+        box_len: Some(box_len),
+        atoms,
+    }
+}

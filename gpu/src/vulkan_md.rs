@@ -570,6 +570,8 @@ pub struct VulkanMdSystem {
     has_coul: bool,
     water_lj: bool,
     is_water: bool,
+    has_topology: bool,
+    typed_lj: bool,
     is_rigid: bool,
     is_flexible: bool,
     pme: Option<PmeParams>,
@@ -643,7 +645,16 @@ impl VulkanMdSystem {
         let dt = params.dt;
 
         let topo = sys.topology();
-        let is_water = topo.is_some();
+        let has_topology = topo.is_some();
+        let is_water = topo.is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
+        if let Some(t) = topo
+            && !t.bonds.is_empty()
+            && t.angles.is_empty()
+        {
+            return Err(
+                "general bonded molecules without water angles use the CPU engine".to_string(),
+            );
+        }
         let (
             is_rigid,
             is_flexible,
@@ -734,9 +745,11 @@ impl VulkanMdSystem {
 
         let pme_opt = sys.pme_params().copied();
         let has_coul = pme_opt.is_some();
-        if params.spline.is_some() && (has_coul || is_water) {
+        if params.spline.is_some()
+            && (has_coul || is_water || topo.is_some_and(|t| t.n_types() > 1))
+        {
             return Err(
-                "the Lennard-Jones/spline potential is not possible with charges or molecules"
+                "the Lennard-Jones/spline potential is not possible with charges, molecules, or mixtures"
                     .to_string(),
             );
         }
@@ -763,7 +776,6 @@ impl VulkanMdSystem {
             ([4; 3], [(1, 4, 0); 3], 0.0, 0.0)
         };
 
-        let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
         // The SETTLE molecules and the virtual sites have the same sequence. All sites have the same weight.
         let vsite = topo.and_then(|t| t.vsites.first());
         let sites = if vsite.is_some() {
@@ -774,6 +786,20 @@ impl VulkanMdSystem {
             1
         };
         let vsite_a = vsite.map_or(0.0, |v| v.a as f32);
+        let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
+        let typed_lj = !use_water_mol && topo.is_some_and(|t| t.n_types() > 1);
+        if let Some(t) = topo
+            && (typed_lj || (is_water && n_atoms > sites * n_mol))
+            && t.n_types() > 8
+        {
+            return Err(format!(
+                "the GPU pair table supports up to 8 atom types, got {}",
+                t.n_types()
+            ));
+        }
+        if !use_water_mol && topo.is_some_and(|t| !t.exclusions.is_empty()) {
+            return Err("non-water intramolecular exclusions use the CPU engine".to_string());
+        }
         if vsite.is_some() && !use_water_mol {
             return Err("4-site water on the GPU needs PME".to_string());
         }
@@ -1397,7 +1423,7 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
-            // The values of `constant_id` 0 to 43 in the shaders. Vulkan ignores a value that a shader does not use.
+            // The values of `constant_id` 0 to 44 in the shaders. Vulkan ignores a value that a shader does not use.
             let m_on_line = if use_water_mol {
                 vsite_a / center_w as f32
             } else {
@@ -1459,6 +1485,8 @@ impl VulkanMdSystem {
                 fft[0].0,
                 fft[0].1,
                 fft[0].2,
+                // `TYPED_LJ`
+                typed_lj as u32,
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
@@ -1723,6 +1751,8 @@ impl VulkanMdSystem {
                 has_coul,
                 water_lj,
                 is_water,
+                has_topology,
+                typed_lj,
                 is_rigid,
                 is_flexible,
                 pme: pme_opt,
@@ -1757,8 +1787,8 @@ impl VulkanMdSystem {
             gpu.upload_buf(0, &init_pos_q)?;
             gpu.upload_buf(1, &init_vel_im)?;
             gpu.upload_buf(4, &init_meta)?;
-            if let Some(t) = topo.filter(|_| n_ions > 0) {
-                // The LJ values of each pair of atom types, for the pairs with an ion.
+            if let Some(t) = topo.filter(|_| n_ions > 0 || typed_lj) {
+                // The LJ values of each pair of atom types, for mixtures and solutions.
                 let nt = t.n_types();
                 let mut table = [[0.0_f32; 4]; 64];
                 for i in 0..nt {
@@ -2833,7 +2863,7 @@ impl VulkanMdSystem {
         let ke = 0.5 * ke2;
         let temp = (2.0 * ke) / ((self.n_dof as f64) * self.kb_thermo);
         let vol = self.box_len.x * self.box_len.y * self.box_len.z;
-        let pressure = if self.is_water {
+        let pressure = if self.has_topology {
             ((2.0 * ke + vir) / (3.0 * vol)) * self.pressure_scale
         } else {
             ((self.n_atoms as f64) * temp + vir / 3.0) / vol
@@ -2905,7 +2935,11 @@ impl VulkanMdSystem {
     /// two `advance` operations. The pair list then has all pairs, and the forces are for the same positions.
     pub fn analysis_pairs(&self, fr: &Frame) -> Result<PairWork, String> {
         let n_sums = Self::analysis_sums(fr);
-        if self.is_water || self.has_coul || (n_sums * 8) as u64 > self.bufs[20].size {
+        if self.is_water
+            || self.typed_lj
+            || self.has_coul
+            || (n_sums * 8) as u64 > self.bufs[20].size
+        {
             return Err("this analysis is not possible on the GPU".to_string());
         }
         let c = fr.center.wrap_box(self.box_len);

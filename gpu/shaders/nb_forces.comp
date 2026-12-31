@@ -20,6 +20,7 @@ layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_po
 layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 10) readonly buffer NlistCount { uint nlist_count[]; };
 layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint nlist_idx[]; };
+layout(std430, set = 0, binding = 18) readonly buffer LjTable { vec4 lj_table[]; }; // `c6`, `c12`, `vshift`.
 
 layout(push_constant) uniform PC {
     uint n_atoms;
@@ -64,6 +65,8 @@ layout(constant_id = 33) const float EC11 = 0.0;
 layout(constant_id = 34) const float EC12 = 0.0;
 layout(constant_id = 35) const float EC13 = 0.0;
 layout(constant_id = 36) const float EC14 = 0.0;
+// `1`: read Lennard-Jones parameters from `lj_table` by atom type.
+layout(constant_id = 44) const uint TYPED_LJ = 0u;
 
 shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe`.
 shared float s_vir[4][32];
@@ -129,6 +132,7 @@ void main() {
         vec4 piq = sorted_pos_q[s];
         vec3 pi = piq.xyz;
         float qi_ke = piq.w * pc.coul_ke;
+        uint ti = TYPED_LJ != 0u ? sorted_meta[s].y : 0u;
         uint cnt = nlist_count[s];
 
         if (!has_coul) {
@@ -140,8 +144,21 @@ void main() {
                 if (r2 < pc.rc2) {
                     float inv_r2 = 1.0 / r2;
                     float inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                    float w = inv_r6 * fma(pc.c12, inv_r6, -pc.c6);
-                    float e = calc_e ? fma(inv_r6, fma(pc.e12, inv_r6, -pc.e6), -pc.vshift) : 0.0;
+                    float c6 = pc.c6;
+                    float c12 = pc.c12;
+                    float e6 = pc.e6;
+                    float e12 = pc.e12;
+                    float vshift = pc.vshift;
+                    if (TYPED_LJ != 0u) {
+                        vec4 lj = lj_table[8u * ti + sorted_meta[j].y];
+                        c6 = lj.x;
+                        c12 = lj.y;
+                        e6 = lj.x * (1.0 / 6.0);
+                        e12 = lj.y * (1.0 / 12.0);
+                        vshift = lj.z;
+                    }
+                    float w = inv_r6 * fma(c12, inv_r6, -c6);
+                    float e = calc_e ? fma(inv_r6, fma(e12, inv_r6, -e6), -vshift) : 0.0;
                     if (LJ_SPLINE == 1u && r2 >= pc.spline_rs2) {
                         float r = sqrt(r2);
                         float d = r - pc.spline_rc;
@@ -171,12 +188,25 @@ void main() {
                     float qq = qi_ke * pjq.w;
                     float fs_c = qq * fc;
                     float inv_r6 = inv_r2 * inv_r2 * inv_r2;
-                    float w = inv_r6 * fma(pc.c12, inv_r6, -pc.c6);
+                    float c6 = pc.c6;
+                    float c12 = pc.c12;
+                    float e6 = pc.e6;
+                    float e12 = pc.e12;
+                    float vshift = pc.vshift;
+                    if (TYPED_LJ != 0u) {
+                        vec4 lj = lj_table[8u * ti + sorted_meta[j].y];
+                        c6 = lj.x;
+                        c12 = lj.y;
+                        e6 = lj.x * (1.0 / 6.0);
+                        e12 = lj.y * (1.0 / 12.0);
+                        vshift = lj.z;
+                    }
+                    float w = inv_r6 * fma(c12, inv_r6, -c6);
                     float fs = fs_c + w * inv_r2;
                     fi += dr * fs;
                     if (calc_e) {
                         pe += qq * fma(-pc.alpha, ewald_ecorr(v), inv_r)
-                            + fma(inv_r6, fma(pc.e12, inv_r6, -pc.e6), -pc.vshift);
+                            + fma(inv_r6, fma(e12, inv_r6, -e6), -vshift);
                         vir += fs_c * r2 + w;
                     }
                 }
