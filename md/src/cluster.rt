@@ -10813,7 +10813,7 @@ mod tests {
     }
 
     /// Multipliers for the units: length, energy, mass and temperature. All are `2^n`, and the time also (`2 sqrt(16 / 4) = 4`).
-    /// Thus these multipliers do not change the accuracy of a value. If all units are correct, the results are the same to the last bit.
+    /// Thus a value times a multiplier has no error. If all units are correct, the results are the same to the last bit.
     const LENGTH: f64 = 2.0;
     const ENERGY: f64 = 4.0;
     const MASS: f64 = 16.0;
@@ -10826,6 +10826,7 @@ mod tests {
     /// The same system in the other units.
     #[partial]
     fn in_other_units(sys: &System) -> System {
+        use crate::topology::{Angle, AtomType, Bond, SettleParams};
         let p = *sys.params();
         let l = p.box_len * LENGTH;
         let (dt, sigma, epsilon, mass) = (p.dt * TIME, p.sigma * LENGTH, p.epsilon * ENERGY, p.mass * MASS);
@@ -10834,24 +10835,35 @@ mod tests {
         } else {
             SimParams::new(dt, l, p.cutoff * LENGTH, sigma, epsilon, mass)
         };
-        let pos = sys.positions().iter().map(|r| *r * LENGTH).collect();
-        let vel = sys.velocities().iter().map(|v| *v * VELOCITY).collect();
+        let pos: Vec<Vec3> = sys.positions().iter().map(|r| *r * LENGTH).collect();
+        let vel: Vec<Vec3> = sys.velocities().iter().map(|v| *v * VELOCITY).collect();
+        assert!(vel.len() == pos.len());
         let mut out = System::from_state_without_forces(pos, vel, q.ok().unwrap());
         out.set_neighbor_list(None);
         if let (Some(topo), Some(pme)) = (sys.topology(), sys.pme_params()) {
-            let mut t = topo.clone();
             let l6 = LENGTH.powi(6);
-            t.atom_types.iter_mut().for_each(|a| (a.sigma, a.epsilon, a.mass) = (a.sigma * LENGTH, a.epsilon * ENERGY, a.mass * MASS));
-            t.masses.iter_mut().for_each(|m| *m *= MASS);
-            t.bonds.iter_mut().for_each(|b| (b.r0, b.kb) = (b.r0 * LENGTH, b.kb * ENERGY / (LENGTH * LENGTH)));
-            t.angles.iter_mut().for_each(|a| a.ktheta *= ENERGY);
-            t.settle_params.iter_mut().for_each(|s| *s = crate::topology::SettleParams::new(s.d_oh * LENGTH, s.d_hh * LENGTH, s.m_o * MASS, s.m_h * MASS));
-            for (tab, scale) in [(&mut t.c6_tab, ENERGY * l6), (&mut t.c12_tab, ENERGY * l6 * l6), (&mut t.e6_tab, ENERGY * l6), (&mut t.e12_tab, ENERGY * l6 * l6), (&mut t.vshift_tab, ENERGY)] {
-                tab.iter_mut().for_each(|c| *c *= scale);
-            }
-            t.kb *= ENERGY / KELVIN;
+            let types = topo.atom_types.iter().map(|a| AtomType { sigma: a.sigma * LENGTH, epsilon: a.epsilon * ENERGY, mass: a.mass * MASS, label: a.label }).collect();
+            let bonds = topo.bonds.iter().map(|b| Bond { i: b.i, j: b.j, r0: b.r0 * LENGTH, kb: b.kb * ENERGY / (LENGTH * LENGTH) }).collect();
+            let angles = topo.angles.iter().map(|a| Angle { i: a.i, j: a.j, k: a.k, theta0: a.theta0, ktheta: a.ktheta * ENERGY }).collect();
+            let settle = topo.settle_params.iter().map(|s| SettleParams::new(s.d_oh * LENGTH, s.d_hh * LENGTH, s.m_o * MASS, s.m_h * MASS)).collect();
+            let mut t = Topology::new(
+                types, topo.atom_type_of.clone(), bonds, angles, settle, topo.settles.clone(), topo.exclusions.clone(),
+                p.cutoff * LENGTH, topo.kb * ENERGY / KELVIN, topo.pressure_scale, topo.model_name,
+            );
+            t.set_vsites(topo.vsites.clone());
+            assert!(t.n_dof == topo.n_dof && t.masses.iter().zip(&topo.masses).all(|(a, b)| *a == b * MASS));
+            // The pairs of ions have special values. Thus the tables come from those of `topo`.
+            let table = |tab: &[f64], scale: f64| -> Vec<f64> { tab.iter().map(|c| c * scale).collect() };
+            let (c6, c12) = (table(&topo.c6_tab, ENERGY * l6), table(&topo.c12_tab, ENERGY * l6 * l6));
+            let (e6, e12) = (table(&topo.e6_tab, ENERGY * l6), table(&topo.e12_tab, ENERGY * l6 * l6));
+            let shift = table(&topo.vshift_tab, ENERGY);
+            let nt2 = t.atom_types.len() * t.atom_types.len();
+            assert!(c6.len() == nt2 && c12.len() == nt2 && e6.len() == nt2 && e12.len() == nt2 && shift.len() == nt2);
+            (t.c6_tab, t.c12_tab, t.e6_tab, t.e12_tab, t.vshift_tab) = (c6, c12, e6, e12, shift);
             let pme = PmeParams { alpha: pme.alpha / LENGTH, grid_n: pme.grid_n, coulomb_const: pme.coulomb_const * ENERGY * LENGTH };
-            out.install_topology_and_pme(t, sys.charges().to_vec(), pme);
+            let q = sys.charges().to_vec();
+            assert!(q.len() == out.len());
+            out.install_topology_and_pme(t, q, pme);
         }
         out
     }
@@ -10867,6 +10879,7 @@ mod tests {
         // This method calculates the virtual sites again, and their last bit can be different. After some cycles it is the same.
         for _ in 0..20 {
             let (topo, pme, q) = (nacl.topology().unwrap().clone(), *nacl.pme_params().unwrap(), nacl.charges().to_vec());
+            assert!(q.len() == nacl.len());
             nacl.install_topology_and_pme(topo, q, pme);
         }
         vec![("lj", lj), ("spline", spline), ("spce", water("spce", 0, 0.002)), ("spcfw", water("spcfw", 0, 0.0005)), ("nacl", nacl)]
