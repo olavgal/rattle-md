@@ -1,10 +1,18 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : enable
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 // The number of PME grid points along each axis.
 layout(constant_id = 15) const uint KX = 32u;
 layout(constant_id = 16) const uint KY = 32u;
 layout(constant_id = 17) const uint KZ = 32u;
+// The host makes one pipeline for each mode. The stages are constant, thus the compiler removes the code of all other stages.
+// Mode `0`: forward Z-axis, `1`: forward Y-axis, `2`: X-axis pass with `G(k)`, `3`: inverse Y-axis, `4`: inverse Z-axis C2R.
+layout(constant_id = 37) const uint MODE = 0u;
+// The number of stages of the FFT. `F0` and `F1` hold the radix of each stage.
+layout(constant_id = 38) const uint N_STAGES = 1u;
+layout(constant_id = 39) const uint F0 = 0u;
+layout(constant_id = 40) const uint F1 = 0u;
 
 layout(std430, set = 0, binding = 12) buffer PmeGridQ { int pme_q_i32[]; };
 layout(std430, set = 0, binding = 13) buffer PmeFftA { vec2 pme_fft_a[]; };
@@ -12,12 +20,8 @@ layout(std430, set = 0, binding = 14) buffer PmeFftB { vec2 pme_fft_b[]; };
 layout(std430, set = 0, binding = 15) readonly buffer PmeGTable { vec2 pme_g_table[]; };
 
 layout(push_constant) uniform PC {
-    uint mode; // Mode `0`: forward Z-axis, `1`: forward Y-axis, `2`: X-axis pass with `G(k)`, `3`: inverse Y-axis, `4`: inverse Z-axis C2R.
-    uint n_stages; // The FFT stages of the axis of this mode. `f0` and `f1` hold the radix of each stage.
     uint compute_energy;
     float inv_q_fixed;
-    uint f0;
-    uint f1;
     uint pairs; // With `1`, each value of the grid is a part of a 64-bit pair from `water_step.comp`. Mode `0` corrects this.
     uint ev_offset; // Initial index in `pme_fft_b` for the energy and virial tail of each workgroup.
 } pc;
@@ -35,18 +39,34 @@ vec2 cmul(vec2 a, vec2 b) {
     return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
+// The FFT of 8 values. `dir` is the sign of the angle.
+void fft8(inout vec2 a[8], float dir) {
+    vec2 b0 = a[0] + a[4], b1 = a[0] - a[4], b2 = a[2] + a[6], b3 = a[2] - a[6];
+    vec2 c0 = a[1] + a[5], c1 = a[1] - a[5], c2 = a[3] + a[7], c3 = a[3] - a[7];
+    b3 = vec2(-dir * b3.y, dir * b3.x);
+    c3 = vec2(-dir * c3.y, dir * c3.x);
+    vec2 e0 = b0 + b2, e1 = b1 + b3, e2 = b0 - b2, e3 = b1 - b3;
+    vec2 o0 = c0 + c2, o1 = c1 + c3, o2 = c0 - c2, o3 = c1 - c3;
+    const float h = 0.7071067811865476;
+    o1 = h * vec2(o1.x - dir * o1.y, o1.y + dir * o1.x);
+    o2 = vec2(-dir * o2.y, dir * o2.x);
+    o3 = h * vec2(-o3.x - dir * o3.y, dir * o3.x - o3.y);
+    a = vec2[8](e0 + o0, e1 + o1, e2 + o2, e3 + o3, e0 - o0, e1 - o1, e2 - o2, e3 - o3);
+}
+
 uint get_factor(uint s) {
     if (s < 4u) {
-        return (pc.f0 >> (s * 8u)) & 0xFFu;
+        return (F0 >> (s * 8u)) & 0xFFu;
     } else {
-        return (pc.f1 >> ((s - 4u) * 8u)) & 0xFFu;
+        return (F1 >> ((s - 4u) * 8u)) & 0xFFu;
     }
 }
 
 uint run_stockham_tile(uint tid, uint K, uint nb_tile, float dir, uint src_idx) {
     uint m = 1u;
     uint cur = src_idx;
-    for (uint s = 0u; s < pc.n_stages; s++) {
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        if (s >= N_STAGES) break;
         uint r = get_factor(s);
         uint nxt = 1u - cur;
         uint rm = r * m;
@@ -62,7 +82,23 @@ uint run_stockham_tile(uint tid, uint K, uint nb_tile, float dir, uint src_idx) 
             uint ob = j * rm + k;
             float base_ang = dir * TWO_PI * float(k) / float(rm);
 
-            if (r == 2u) {
+            if (r == 8u) {
+                vec2 a[8];
+                [[unroll]] for (uint n = 0u; n < 8u; n++) a[n] = T(cur, p, ib + n * qm);
+                if (m > 1u && k > 0u) {
+                    vec2 w1 = vec2(cos(base_ang), sin(base_ang));
+                    vec2 w2 = cmul(w1, w1), w4 = cmul(w2, w2);
+                    a[1] = cmul(a[1], w1);
+                    a[2] = cmul(a[2], w2);
+                    a[3] = cmul(a[3], cmul(w2, w1));
+                    a[4] = cmul(a[4], w4);
+                    a[5] = cmul(a[5], cmul(w4, w1));
+                    a[6] = cmul(a[6], cmul(w4, w2));
+                    a[7] = cmul(a[7], cmul(cmul(w4, w2), w1));
+                }
+                fft8(a, dir);
+                [[unroll]] for (uint n = 0u; n < 8u; n++) T(nxt, p, ob + n * m) = a[n];
+            } else if (r == 2u) {
                 vec2 a0 = T(cur, p, ib);
                 vec2 a1 = T(cur, p, ib + qm);
                 if (m > 1u && k > 0u) {
@@ -161,7 +197,7 @@ void main() {
     const uint half_k = KZ >> 1u;
     const uint kh = half_k + 1u;
 
-    if (pc.mode == 0u) {
+    if (MODE == 0u) {
         // Forward Z-axis pass (`a = ix`, and `iy` from `z0` to `z0 + lines`). `KY` is a multiple of 2.
         uint lines = min(16u, KY - z0);
         // Read `pme_q_i32[(ix*KY + iy)*KZ + iz]`: the line `iy` gives `val.x`, and the line `iy + 1` gives `val.y`.
@@ -195,7 +231,7 @@ void main() {
             vec2 val = (l & 1u) == 0u ? vec2(u.x + v.x, u.y - v.y) : vec2(u.y + v.y, v.x - u.x);
             pme_fft_a[(iz * KX + a) * KY + (z0 + l)] = 0.5 * val;
         }
-    } else if (pc.mode == 1u) {
+    } else if (MODE == 1u) {
         // Forward Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
         uint nb_tile = min(8u, KX - b0);
         // Read `pme_fft_a[(iz*KX + ix)*KY + iy]` with coalesced access.
@@ -213,7 +249,7 @@ void main() {
             uint p = idx - iy * nb_tile;
             pme_fft_b[(a * KY + iy) * KX + (b0 + p)] = T(cur, p, iy);
         }
-    } else if (pc.mode == 2u) {
+    } else if (MODE == 2u) {
         // Forward X-axis pass, `G(k)` multiply, and inverse X-axis pass (`a = iz` in `0..kh`, `b = iy`).
         uint nb_tile = min(8u, KY - b0);
         // Read `pme_fft_b[(iz*KY + iy)*KX + ix]` with coalesced access.
@@ -263,7 +299,7 @@ void main() {
             uint p = idx - ix * nb_tile;
             pme_fft_a[(a * KX + ix) * KY + (b0 + p)] = T(cur2, p, ix);
         }
-    } else if (pc.mode == 3u) {
+    } else if (MODE == 3u) {
         // Inverse Y-axis pass (`a = iz` in `0..kh`, `b = ix` from `b0` to `b0 + nb_tile`).
         uint nb_tile = min(8u, KX - b0);
         uint total = nb_tile * KY;

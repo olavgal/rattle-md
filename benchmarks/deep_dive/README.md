@@ -224,6 +224,22 @@ A polynomial of degree 10 is 1 % faster, but its error is 6 times that of the ra
 
 These tests also found an error. The functions for the Ewald force are correct only for $\alpha r_c \le 4$. For larger values, the GPU engine gave incorrect forces without a message. It now stops with an error. The usual value is 3.1, and the CPU engines were correct.
 
+### The FFT with constant stages
+
+The FFT shaders read the number of stages and the radix of each stage from the host during each step. They thus had the code for all radix values, and the GPU could not remove it. Now the stages are constant when the engine makes the pipelines. Each pipeline has only the code for its grid. There is also a stage with radix 8, thus a grid with 32 or 64 points needs two stages and not three. Each stage needs a barrier.
+
+| System | Grid | Before (µs) | After (µs) | Change |
+|---|---|---:|---:|---:|
+| SPC/E, liquid, 3000 atoms | 32 × 32 × 32 | 40.2 | 33.3 | −17 % |
+| SPC/E, liquid, 24 000 atoms | 64 × 64 × 64 | 149.0 | 136.6 | −8 % |
+| SPC/E, liquid, 52 728 atoms | automatic | 299.2 | 275.5 | −8 % |
+| SPC/E, slab, 3000 atoms | 30 × 30 × 80 | 42.3 | 36.7 | −13 % |
+| SPC/E, slab, 24 000 atoms | 54 × 54 × 160 | 170.5 | 139.8 | −18 % |
+
+The code of a stage that is not used has a large effect. With radix 8 but without constant stages, the small slab became 5 % slower, although its grid does not use radix 8. A table for the sines and cosines did not give a gain. Constant values in the other shaders (the number of lanes, the type of the system, the mode of the water step) changed the time by 1 % or less, or made it longer.
+
+For LJ systems with more than 4000 atoms, the engine now examines the list after 2 steps and not after 3. The lists are then in use for 7.5 steps and not for 6. This is 5 to 6 % faster for 32 000 to 108 000 atoms, and 2 % for 16 384.
+
 ### The new pair list of large LJ systems
 
 For 108 000 LJ atoms, the new lists have 45 % of the time of a step, and the pair forces have 37 %. The shader examines all candidates two times: first to count the neighbors, then to write them. We tested if one scan is faster. It is not:
@@ -237,7 +253,7 @@ For 108 000 LJ atoms, the new lists have 45 % of the time of a step, and the pai
 
 To find the cause, we did each part one more time. For 108 000 atoms, one more scan needs 42 µs, but one more scan with the write needs 169 µs. The write is thus the largest part. This list has approximately 41 MB, which is more than the caches of the GPU can hold, and the pair forces read it in each step.
 
-A list with 16-bit numbers relative to the atom has half the size. A step with 108 000 atoms is then 6 % faster, but with 32 000 atoms it is 5 % slower, and with 52 728 water atoms 2 % slower. We did not keep these changes. A list of clusters, as in GROMACS, is much smaller, and it is the next test.
+A list with 16-bit numbers relative to the atom has half the size. A step with 108 000 atoms is then 6 % faster, but with 32 000 atoms it is 5 % slower, and with 52 728 water atoms 2 % slower. We did not keep these changes. A list of clusters with 4 atoms, as in GROMACS, has six times fewer entries. But for a liquid with this density, it needs 36 % more distances, and approximately 25 additional writes of forces for each atom. We calculated this from the positions of the atoms, and did not write this engine.
 
 ## 4. Analysis during the simulation
 

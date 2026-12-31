@@ -10,6 +10,14 @@ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 15) const uint KX = 32u;
 layout(constant_id = 16) const uint KY = 32u;
 layout(constant_id = 17) const uint KZ = 32u;
+// The stages along `Y` and along `X`: their number, and the radix of each stage. They are constant, thus the compiler removes the
+// code of all other stages.
+layout(constant_id = 38) const uint N_STAGES = 1u;
+layout(constant_id = 39) const uint F0 = 0u;
+layout(constant_id = 40) const uint F1 = 0u;
+layout(constant_id = 41) const uint N_STAGES_X = 1u;
+layout(constant_id = 42) const uint F0_X = 0u;
+layout(constant_id = 43) const uint F1_X = 0u;
 
 layout(std430, set = 0, binding = 13) buffer PmeFftA { vec2 pme_fft_a[]; };
 layout(std430, set = 0, binding = 14) buffer PmeFftB { vec2 pme_fft_b[]; };
@@ -17,12 +25,6 @@ layout(std430, set = 0, binding = 15) readonly buffer PmeGTable { vec2 pme_g_tab
 
 layout(push_constant) uniform PC {
     uint n_ev;     // Number of energy and virial entries of each `iz` plane in `pme_fft_b` (the `gy` value of `pme_fft.comp`).
-    uint n_stages; // The FFT stages along `Y`. `f0` and `f1` hold the radix of each stage.
-    uint f0;
-    uint f1;
-    uint n_stages_x;
-    uint f0_x;
-    uint f1_x;
     uint compute_energy;
     uint ev_offset;
 } pc;
@@ -41,11 +43,26 @@ vec2 cmul(vec2 a, vec2 b) {
     return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
+// The FFT of 8 values. `dir` is the sign of the angle.
+void fft8(inout vec2 a[8], float dir) {
+    vec2 b0 = a[0] + a[4], b1 = a[0] - a[4], b2 = a[2] + a[6], b3 = a[2] - a[6];
+    vec2 c0 = a[1] + a[5], c1 = a[1] - a[5], c2 = a[3] + a[7], c3 = a[3] - a[7];
+    b3 = vec2(-dir * b3.y, dir * b3.x);
+    c3 = vec2(-dir * c3.y, dir * c3.x);
+    vec2 e0 = b0 + b2, e1 = b1 + b3, e2 = b0 - b2, e3 = b1 - b3;
+    vec2 o0 = c0 + c2, o1 = c1 + c3, o2 = c0 - c2, o3 = c1 - c3;
+    const float h = 0.7071067811865476;
+    o1 = h * vec2(o1.x - dir * o1.y, o1.y + dir * o1.x);
+    o2 = vec2(-dir * o2.y, dir * o2.x);
+    o3 = h * vec2(-o3.x - dir * o3.y, dir * o3.x - o3.y);
+    a = vec2[8](e0 + o0, e1 + o1, e2 + o2, e3 + o3, e0 - o0, e1 - o1, e2 - o2, e3 - o3);
+}
+
 uint get_factor(uint axis, uint s) {
     if (s < 4u) {
-        return ((axis == 0u ? pc.f0 : pc.f0_x) >> (s * 8u)) & 0xFFu;
+        return ((axis == 0u ? F0 : F0_X) >> (s * 8u)) & 0xFFu;
     } else {
-        return ((axis == 0u ? pc.f1 : pc.f1_x) >> ((s - 4u) * 8u)) & 0xFFu;
+        return ((axis == 0u ? F1 : F1_X) >> ((s - 4u) * 8u)) & 0xFFu;
     }
 }
 
@@ -59,14 +76,15 @@ uint plane_addr(uint axis, uint l, uint e) {
 void plane_fft(uint tid, uint axis, float dir) {
     uint len = axis == 0u ? KY : KX;   // The number of values in a line.
     uint lines = axis == 0u ? KX : KY; // The number of lines.
-    uint n_stages = axis == 0u ? pc.n_stages : pc.n_stages_x;
+    uint n_stages = axis == 0u ? N_STAGES : N_STAGES_X;
     uint m = 1u;
-    for (uint s = 0u; s < n_stages; s++) {
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        if (s >= n_stages) break;
         uint r = get_factor(axis, s);
         uint rm = r * m;
         uint qm = len / r;
         uint total_bf = lines * qm;
-        vec2 o[MAX_BF * 5u];
+        vec2 o[MAX_BF * 8u];
         [[unroll]] for (uint j = 0u; j < MAX_BF; j++) {
             uint bf = tid + j * NT;
             if (bf < total_bf) {
@@ -79,12 +97,30 @@ void plane_fft(uint tid, uint axis, float dir) {
                 float base_ang = dir * TWO_PI * float(k) / float(rm);
                 vec2 a0 = s_plane[plane_addr(axis, l, ib)];
                 vec2 a1 = s_plane[plane_addr(axis, l, ib + qm)];
-                if (r == 2u) {
+                if (r == 8u) {
+                    vec2 a[8];
+                    a[0] = a0;
+                    a[1] = a1;
+                    [[unroll]] for (uint n = 2u; n < 8u; n++) a[n] = s_plane[plane_addr(axis, l, ib + n * qm)];
+                    if (m > 1u && k > 0u) {
+                        vec2 w1 = vec2(cos(base_ang), sin(base_ang));
+                        vec2 w2 = cmul(w1, w1), w4 = cmul(w2, w2);
+                        a[1] = cmul(a[1], w1);
+                        a[2] = cmul(a[2], w2);
+                        a[3] = cmul(a[3], cmul(w2, w1));
+                        a[4] = cmul(a[4], w4);
+                        a[5] = cmul(a[5], cmul(w4, w1));
+                        a[6] = cmul(a[6], cmul(w4, w2));
+                        a[7] = cmul(a[7], cmul(cmul(w4, w2), w1));
+                    }
+                    fft8(a, dir);
+                    [[unroll]] for (uint n = 0u; n < 8u; n++) o[j * 8u + n] = a[n];
+                } else if (r == 2u) {
                     if (m > 1u && k > 0u) {
                         a1 = cmul(a1, vec2(cos(base_ang), sin(base_ang)));
                     }
-                    o[j * 5u] = a0 + a1;
-                    o[j * 5u + 1u] = a0 - a1;
+                    o[j * 8u] = a0 + a1;
+                    o[j * 8u + 1u] = a0 - a1;
                 } else if (r == 4u) {
                     vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm)];
@@ -101,10 +137,10 @@ void plane_fft(uint tid, uint axis, float dir) {
                     vec2 t2 = a1 + a3;
                     vec2 t3 = a1 - a3;
                     vec2 t3r = vec2(-dir * t3.y, dir * t3.x);
-                    o[j * 5u] = t0 + t2;
-                    o[j * 5u + 1u] = t1 + t3r;
-                    o[j * 5u + 2u] = t0 - t2;
-                    o[j * 5u + 3u] = t1 - t3r;
+                    o[j * 8u] = t0 + t2;
+                    o[j * 8u + 1u] = t1 + t3r;
+                    o[j * 8u + 2u] = t0 - t2;
+                    o[j * 8u + 3u] = t1 - t3r;
                 } else if (r == 3u) {
                     vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     if (m > 1u && k > 0u) {
@@ -118,9 +154,9 @@ void plane_fft(uint tid, uint axis, float dir) {
                     vec2 mid = a0 - 0.5 * sum12;
                     float s3 = dir * 0.8660254037844386;
                     vec2 rot = vec2(-s3 * dif12.y, s3 * dif12.x);
-                    o[j * 5u] = a0 + sum12;
-                    o[j * 5u + 1u] = mid + rot;
-                    o[j * 5u + 2u] = mid - rot;
+                    o[j * 8u] = a0 + sum12;
+                    o[j * 8u + 1u] = mid + rot;
+                    o[j * 8u + 2u] = mid - rot;
                 } else {
                     vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm)];
@@ -147,11 +183,11 @@ void plane_fft(uint tid, uint axis, float dir) {
                     vec2 r1 = vec2(-(s51 * d14.y + s52 * d23.y), (s51 * d14.x + s52 * d23.x));
                     vec2 m2 = a0 + c52 * s14 + c51 * s23;
                     vec2 r2 = vec2(-(s52 * d14.y - s51 * d23.y), (s52 * d14.x - s51 * d23.x));
-                    o[j * 5u] = a0 + s14 + s23;
-                    o[j * 5u + 1u] = m1 + r1;
-                    o[j * 5u + 2u] = m2 + r2;
-                    o[j * 5u + 3u] = m2 - r2;
-                    o[j * 5u + 4u] = m1 - r1;
+                    o[j * 8u] = a0 + s14 + s23;
+                    o[j * 8u + 1u] = m1 + r1;
+                    o[j * 8u + 2u] = m2 + r2;
+                    o[j * 8u + 3u] = m2 - r2;
+                    o[j * 8u + 4u] = m1 - r1;
                 }
             }
         }
@@ -164,9 +200,9 @@ void plane_fft(uint tid, uint axis, float dir) {
                 uint jj = t / m;
                 uint k = t - jj * m;
                 uint ob = jj * rm + k;
-                [[unroll]] for (uint n = 0u; n < 5u; n++) {
+                [[unroll]] for (uint n = 0u; n < 8u; n++) {
                     if (n < r) {
-                        s_plane[plane_addr(axis, l, ob + n * m)] = o[j * 5u + n];
+                        s_plane[plane_addr(axis, l, ob + n * m)] = o[j * 8u + n];
                     }
                 }
             }

@@ -64,3 +64,16 @@ polynomial, degree 12, terms in pairs           42.4 161.4 77.9
 degree 12, and the shift added to one molecule  40.6 149.0 63.8
 degree 12, and one operation less for x         40.3 149.1 65.5
 separate array for the centers (not degree 12)  40.9 154.9 71.4
+# FFT with constant stages and radix 8: us for each step (before, radix 8 only, radix 8 and constant stages)
+SPC/E liquid 3000    40.2 38.2 33.3
+SPC/E liquid 24000   149.0 141.4 136.6
+SPC/E liquid 52728   299.2 289.4 275.5
+SPC/E slab 3000      42.3 44.1 36.7
+SPC/E slab 24000     170.5 170.2 139.8
+# Time of the FFT passes 0, 1 to 3, and 4 (3000 and 24000 atoms)
+before   4.08 12.27 4.09  8.18 20.47 8.19
+after    4.07 4.08 4.10   6.12 8.20 6.13
+# LJ with a list check after 1, 2 and 3 steps (4000, 16384, 32000, 62500 and 108000 atoms)
+1  31.9 43.1 59.0 95.2 146.2
+2  25.0 36.8 52.7 90.1 144.7
+3  22.7 37.5 55.5 96.0 154.2

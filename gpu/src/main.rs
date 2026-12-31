@@ -705,9 +705,8 @@ fn main() {
     }
     if cfg.nstlist == 0 {
         cfg.nstlist = match cfg.water {
-            None => 3 + small as usize,
             Some(w) if w.spec().rigid => 1 + small as usize,
-            Some(_) => 2 + 2 * small as usize,
+            _ => 2 + 2 * small as usize,
         };
     }
 

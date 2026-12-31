@@ -76,12 +76,17 @@ fn bspline4_moduli_sq(k: usize) -> Vec<f64> {
     b2
 }
 
-/// Factorizes a smooth grid dimension `k <= 128` into radix values from `{4, 3, 5, 2}` for `pme_fft.comp`.
+/// Factorizes a smooth grid dimension `k <= 128` into radix values from `{8, 4, 3, 5, 2}` for `pme_fft.comp`.
 fn factorize_fft(mut k: usize) -> Result<Vec<u8>, String> {
     if k == 0 || k > 512 {
         return Err(format!("GPU PME FFT requires 1 <= K <= 512, got {k}"));
     }
     let mut factors = Vec::new();
+    // Each stage has a barrier in shared memory, thus a smaller number of stages is faster. `16 = 4 * 4` and `4 * 8 = 32`.
+    while k % 8 == 0 && k.trailing_zeros() != 4 {
+        factors.push(8);
+        k /= 8;
+    }
     while k % 4 == 0 {
         factors.push(4);
         k /= 4;
@@ -348,12 +353,6 @@ struct PcPmeSpread {
 #[derive(Clone, Copy)]
 struct PcPmeFftPlane {
     n_ev: u32,
-    n_stages: u32,
-    f0: u32,
-    f1: u32,
-    n_stages_x: u32,
-    f0_x: u32,
-    f1_x: u32,
     compute_energy: u32,
     ev_offset: u32,
 }
@@ -361,12 +360,8 @@ struct PcPmeFftPlane {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PcPmeFft {
-    mode: u32,
-    n_stages: u32,
     compute_energy: u32,
     inv_q_fixed: f32,
-    f0: u32,
-    f1: u32,
     pairs: u32,
     ev_offset: u32,
 }
@@ -503,7 +498,8 @@ pub struct VulkanMdSystem {
     p_water_nb: [ComputePipe; 2],
     p_bonded_excl: ComputePipe,
     p_pme_spread: ComputePipe,
-    p_pme_fft: ComputePipe,
+    /// One pipeline for each mode of `pme_fft.comp`.
+    p_pme_fft: [ComputePipe; 5],
     p_pme_fft_plane: ComputePipe,
     p_pme_gather: ComputePipe,
     p_vv_step: ComputePipe,
@@ -578,8 +574,6 @@ pub struct VulkanMdSystem {
     pme_kh: usize,
     pme_ev_offset: usize,
     pme_ev_count: usize,
-    /// For each axis: `n_stages`, `f0` and `f1` of the FFT.
-    fft: [(u32, u32, u32); 3],
     /// With `fft_plane`, `pme_fft_plane.comp` does the FFT passes 1, 2 and 3 in one pass (grids with `K <= 64`).
     fft_plane: bool,
     e_self_bg: f64,
@@ -1400,7 +1394,7 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
-            // The values of `constant_id` 0 to 36 in the shaders. Vulkan ignores a value that a shader does not use.
+            // The values of `constant_id` 0 to 43 in the shaders. Vulkan ignores a value that a shader does not use.
             let m_on_line = if use_water_mol {
                 vsite_a / center_w as f32
             } else {
@@ -1454,6 +1448,14 @@ impl VulkanMdSystem {
                 ewald_c(12),
                 ewald_c(13),
                 ewald_c(14),
+                // The FFT: the mode, then the stages along one axis or along `Y` and `X`.
+                0,
+                fft[1].0,
+                fft[1].1,
+                fft[1].2,
+                fft[0].0,
+                fft[0].1,
+                fft[0].2,
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
@@ -1575,7 +1577,20 @@ impl VulkanMdSystem {
             let p_bonded_excl =
                 load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
             let p_pme_spread = load_pipe("pme_spread", std::mem::size_of::<PcPmeSpread>() as u32)?;
-            let p_pme_fft = load_pipe("pme_fft", std::mem::size_of::<PcPmeFft>() as u32)?;
+            // One pipeline for each mode, with the stages of its axis.
+            let load_fft = |mode: usize| -> Result<ComputePipe, String> {
+                let axis = fft[[2, 1, 0, 1, 2][mode]];
+                let mut data = spec_data;
+                data[37..41].copy_from_slice(&[mode as u32, axis.0, axis.1, axis.2]);
+                load_pipe_with("pme_fft", std::mem::size_of::<PcPmeFft>() as u32, &data)
+            };
+            let p_pme_fft = [
+                load_fft(0)?,
+                load_fft(1)?,
+                load_fft(2)?,
+                load_fft(3)?,
+                load_fft(4)?,
+            ];
             let p_pme_fft_plane =
                 load_pipe("pme_fft_plane", std::mem::size_of::<PcPmeFftPlane>() as u32)?;
             let p_pme_gather = load_pipe("pme_gather", std::mem::size_of::<PcPmeGather>() as u32)?;
@@ -1712,7 +1727,6 @@ impl VulkanMdSystem {
                 pme_kh,
                 pme_ev_offset,
                 pme_ev_count,
-                fft,
                 fft_plane,
                 e_self_bg,
                 e_bg,
@@ -2314,7 +2328,7 @@ impl VulkanMdSystem {
 
             let [kx, ky, _] = self.pme_k.map(|k| k as u32);
             let kh = self.pme_kh as u32;
-            // For each mode of `pme_fft.comp`: the number of workgroups, and the axis of its FFT.
+            // For each mode of `pme_fft.comp`: the number of workgroups.
             let gx_modes = [kx, kh, kh, kh, ky];
             // Each workgroup of the passes along `Z` has 16 lines, and that of the other passes has 8.
             let gy_modes = [
@@ -2324,7 +2338,6 @@ impl VulkanMdSystem {
                 kx.div_ceil(8),
                 kx.div_ceil(16),
             ];
-            let fft_modes = [2, 1, 0, 1, 2].map(|a: usize| self.fft[a]);
 
             // Stage B: calculate nonbonded forces at the same time as PME FFT Mode 0 (forward Z-axis pass and clear).
             if self.use_water_mol {
@@ -2387,14 +2400,10 @@ impl VulkanMdSystem {
             if self.has_coul {
                 self.split_mark("pair forces");
                 self.dispatch_2d(
-                    &self.p_pme_fft,
+                    &self.p_pme_fft[0],
                     &PcPmeFft {
-                        mode: 0,
-                        n_stages: fft_modes[0].0,
                         compute_energy: 0,
                         inv_q_fixed: INV_Q_FIXED_SCALE,
-                        f0: fft_modes[0].1,
-                        f1: fft_modes[0].2,
                         pairs: merged.packed as u32,
                         ev_offset: self.pme_ev_offset as u32,
                     },
@@ -2459,12 +2468,6 @@ impl VulkanMdSystem {
                         &self.p_pme_fft_plane,
                         &PcPmeFftPlane {
                             n_ev: gy_modes[2],
-                            n_stages: self.fft[1].0,
-                            f0: self.fft[1].1,
-                            f1: self.fft[1].2,
-                            n_stages_x: self.fft[0].0,
-                            f0_x: self.fft[0].1,
-                            f1_x: self.fft[0].2,
                             compute_energy: compute_energy as u32,
                             ev_offset: self.pme_ev_offset as u32,
                         },
@@ -2483,14 +2486,10 @@ impl VulkanMdSystem {
                         self.list_pass(false);
                     }
                     self.dispatch_2d(
-                        &self.p_pme_fft,
+                        &self.p_pme_fft[mode as usize],
                         &PcPmeFft {
-                            mode,
-                            n_stages: fft_modes[mode as usize].0,
                             compute_energy: if compute_energy && mode == 2 { 1 } else { 0 },
                             inv_q_fixed: INV_Q_FIXED_SCALE,
-                            f0: fft_modes[mode as usize].1,
-                            f1: fft_modes[mode as usize].2,
                             pairs: 0,
                             ev_offset: self.pme_ev_offset as u32,
                         },
@@ -3324,7 +3323,11 @@ impl Drop for VulkanMdSystem {
                 &self.p_water_nb[1],
                 &self.p_bonded_excl,
                 &self.p_pme_spread,
-                &self.p_pme_fft,
+                &self.p_pme_fft[0],
+                &self.p_pme_fft[1],
+                &self.p_pme_fft[2],
+                &self.p_pme_fft[3],
+                &self.p_pme_fft[4],
                 &self.p_pme_fft_plane,
                 &self.p_pme_gather,
                 &self.p_vv_step,
