@@ -1,0 +1,12 @@
+AB 8 before b24k 3146.4  b3k 552.4  lj32k 656.6  lj4k 125.4 
+AB 8 after b24k 3227.0  b3k 450.9  lj32k 629.9  lj4k 92.6 
+AB 24 before b24k 2436.7  b3k 401.7  lj32k 582.3  lj4k 112.8 
+AB 24 after b24k 2614.2  b3k 407.1  lj32k 544.9  lj4k 113.4 
+AB 8 before b24k 3170.6  b3k 489.5  lj32k 652.2  lj4k 132.8 
+AB 8 after b24k 3140.7  b3k 440.3  lj32k 632.8  lj4k 94.6 
+AB 24 before b24k 2443.1  b3k 406.7  lj32k 589.0  lj4k 114.8 
+AB 24 after b24k 2393.0  b3k 568.5  lj32k 542.2  lj4k 111.6 
+AB 8 before b24k 3175.1  b3k 486.6  lj32k 651.4  lj4k 99.4 
+AB 8 after b24k 3128.0  b3k 429.0  lj32k 632.9  lj4k 94.0 
+AB 24 before b24k 2431.0  b3k 402.8  lj32k 579.3  lj4k 113.1 
+AB 24 after b24k 2393.7  b3k 404.1  lj32k 541.4  lj4k 112.8 

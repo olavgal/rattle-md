@@ -98,7 +98,7 @@ With 24 threads and 24 000 water atoms, the sort uses 24 µs for each step, and 
 
 ### The same for `cluster-f64`
 
-`cluster-f64` now also divides the box between the threads. One thread continues to sort its atoms. All 20 comparisons with `--deterministic yes` give the same bits, for LJ, LJ/spline, rigid and flexible water, and salt water, with 1 to 3 threads.
+`cluster-f64` now also divides the box between the threads. All 20 comparisons with `--deterministic yes` give the same bits, for LJ, LJ/spline, rigid and flexible water, and salt water, with 1 to 3 threads.
 
 Shortest time of three runs in µs for each step, before → after, with `--comm-every 0`:
 
@@ -110,6 +110,15 @@ Shortest time of three runs in µs for each step, before → after, with `--comm
 | LJ, 4000 atoms | 117 → 111 | 166 → 97 | 236 → 111 |
 
 Before, the step became slower with more than 8 to 16 threads.
+
+After this measurement, `cluster-f64` also got the sort with all threads. The 20 comparisons again give the same bits. The effect is small, because the sort is a small part of the step:
+
+| System | 8 threads | 24 threads |
+|---|---:|---:|
+| SPC/E water, 24 000 atoms | 3146 → 3128 | 2431 → 2393 |
+| SPC/E water, 3000 atoms | 487 → 429 | 402 → 404 |
+| LJ, 32 000 atoms | 651 → 630 | 579 → 541 |
+| LJ, 4000 atoms | 99 → 93 | 113 → 112 |
 
 ## 3. GPU
 
@@ -148,7 +157,6 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 
 ## Possible next steps
 
-- On the CPU, sort the atoms of `cluster-f64` with all threads also.
 - A smaller pair-list buffer also makes rattle faster, but the lists must continue to contain all pairs. This property is more important than the speed.
 
 ## Files
@@ -157,6 +165,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_regions.txt`](results/285_regions.txt): the times and the timers of the step in which each thread has a part of the box.
 - [`results/285_sort.txt`](results/285_sort.txt): the same measurements for the sort with all threads.
 - [`results/285_f64.txt`](results/285_f64.txt): the same measurements for `cluster-f64`.
+- [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).
 - Times of `md_gpu` for the last two tables: [`results/285_gpu.txt`](results/285_gpu.txt), with the system, the version, the run or the number of simulations, the steps and the seconds.
 - The total times come from [`slab.py`](../master/tools/stress/slab.py). Results: [`slab_speed.jsonl`](../master/stress/285/slab_speed.jsonl).
