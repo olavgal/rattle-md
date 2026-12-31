@@ -1,0 +1,23 @@
+# --list-move F, Core Ultra 9 285, cluster-f32, --comm-every 0: us for each step, two runs. Inner skin in nm.
+SPC/E 24000  8 threads   F 1, 0.10: 1508 1559   F 1, 0.06: 1476 1471   F 2, 0.06: 1313 1334   F 3, 0.06: 1268 1278
+SPC/E 24000  24 threads  F 1, 0.10: 1208 1210   F 1, 0.06: 1160 1133   F 2, 0.06: 1412 1091   F 3, 0.06: 1031 1009
+SPC/E 3000   8 threads   F 1, 0.10: 234 228     F 1, 0.06: 237 231     F 2, 0.06: 210 216     F 3, 0.06: 224 223
+SPC/E 3000   24 threads  F 1, 0.10: 315 239     F 1, 0.06: 341 253     F 2, 0.06: 235 225     F 3, 0.06: 250 223
+LJ 32000     8 threads   F 1: 336 333           F 1.5: 303 298
+LJ 32000     24 threads  F 1: 285 285           F 1.5: 255 263
+# md_gpu, GeForce RTX 5070. F, and the steps between two checks of the list
+SPC/E 3000, liquid       F 1, 1: 32.5    F 2, 2: 31.0    F 3, 3: 30.7
+SPC/E 24000, liquid      F 1, 1: 138.0   F 2, 2: 128.9   F 3, 3: 126.6
+SPC/E 24000, slab        F 1, 1: 142.2   F 2, 2: 134.7   F 3, 3: 131.9
+LJ 32000                 F 1, 2: 52.6    F 1.5, 2: 47.1  F 2, 2: 44.1
+LJ 108000                F 1, 2: 143.3   F 1.5, 2: 122.8 F 2, 2: 112.2
+# Drift of the total energy (md_gpu), relative to the kinetic energy
+SPC/E 3000, 600 ps, for each ns: F 1: +1.3e-4  F 1.5: -0.1e-4  F 2: +1.8e-4  F 2.5: -1.6e-4  F 3: -1.4e-4  (errors 0.8e-4)
+LJ/spline 10976, T = 0.56, 1000 time units: F 1: +1.4e-5  F 1.5: -1.4e-4  F 2: -1.6e-2  F 2.5: -2.4e-1
+# Parts of the step of cluster-f32 (us), SPC/E 24000, 8 and 24 threads
+pair forces 958 582   outer list 99 85   FFT 144 188   spread and gather 87 65   SETTLE 103 158   wait for other threads 8 97
+# The pair kernel of cluster-f32: us for each step, shortest of three runs, SPC/E 24000 and 3000 (8 threads), LJ 32000 (8 threads)
+usual kernel                      1523 228 332
+no bounds checks (unsafe)         1622 244 329
+polynomial for the Ewald force    1524 228 334
+the same, terms in pairs          1517 230 328

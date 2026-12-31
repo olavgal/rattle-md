@@ -111,6 +111,42 @@ LJ has the same bits as before. Water has a different sequence of the sum, thus 
 
 **Tests without a gain.** Three changes of the pair kernel for water did not decrease the time by more than the noise (3 %): one division for each row in place of two, a simpler test of the cutoff, and a loop with one row at a time. Smaller or larger pair-list buffers give 3 % or less.
 
+### What limits the step now
+
+With 8 threads and 24 000 water atoms, the pair forces are 65 % of the step, the FFT 10 %, the outer list 7 %, SETTLE 7 %, and the PME spread and gather 6 %. The waits for other threads are less than 1 % (6 % with 24 threads). We tested two changes of the pair kernel that need no other accuracy:
+
+- **No bounds checks.** A kernel with `unsafe` access to the arrays was not faster. For water it was 6 % slower. The safe code thus has no cost here.
+- **A polynomial for the Ewald force**, as on the GPU, gave no gain. The CPU has a fast approximate division.
+
+### Fewer pairs: `--list-move`
+
+GROMACS calculates 30 % fewer pairs with its default buffer, because it permits a small number of missing pairs. The lists of rattle are exact: they become new before any two atoms can enter the cutoff without being in the list. The few fastest atoms control this. The option `--list-move F` of `md_sim` and `md_gpu` permits movements that are `F` times larger. The default is 1, which is exact.
+
+| System | Engine | `F` = 1 (µs) | `F` | (µs) | Change |
+|---|---|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | `cluster-f32`, 8 threads | 1533 | 3 | 1273 | −17 % |
+| SPC/E, 24 000 atoms | `cluster-f32`, 24 threads | 1209 | 3 | 1020 | −16 % |
+| SPC/E, 24 000 atoms | `md_gpu`, RTX 5070 | 138.0 | 3 | 126.6 | −8 % |
+| LJ, 32 000 atoms | `cluster-f32`, 8 threads | 334 | 1.5 | 300 | −10 % |
+| LJ, 32 000 atoms | `md_gpu`, RTX 5070 | 52.6 | 1.5 | 47.1 | −10 % |
+| LJ, 108 000 atoms | `md_gpu`, RTX 5070 | 143.3 | 1.5 | 122.8 | −14 % |
+
+The values for water with `F` = 3 also have an inner skin of 0.06 nm on the CPU, and a check of the list after 3 steps on the GPU (`--nstlist 3`).
+
+**The accuracy.** The drift of the total energy shows the effect of missing pairs:
+
+| `F` | SPC/E, 3000 atoms (drift in 1 ns / kinetic energy) | LJ/spline, $T = 0.56$ (drift in 1000 time units / kinetic energy) |
+|---:|---:|---:|
+| 1 | (1.3 ± 0.8) × 10<sup>−4</sup> | 0.1 × 10<sup>−4</sup> |
+| 1.5 | (−0.1 ± 0.7) × 10<sup>−4</sup> | −1.4 × 10<sup>−4</sup> |
+| 2 | (1.8 ± 0.7) × 10<sup>−4</sup> | −160 × 10<sup>−4</sup> |
+| 2.5 | (−1.6 ± 0.8) × 10<sup>−4</sup> | −2400 × 10<sup>−4</sup> |
+| 3 | (−1.4 ± 0.7) × 10<sup>−4</sup> | not measured |
+
+For water, we see no effect up to 3, because the light hydrogen atoms make the exact limit very strict. For LJ, 1.5 is the largest value that we recommend, and 2 is too large. Other systems and temperatures need a new test. All results in the papers use exact lists.
+
+The engine `cluster-f32` now uses an inner skin of 0.06 nm for rigid water, and not 0.10 nm. The lists are exact, and 24 000 atoms are 3 to 5 % faster.
+
 ### The same for `cluster-f64`
 
 `cluster-f64` now also divides the box between the threads. All 20 comparisons with `--deterministic yes` give the same bits, for LJ, LJ/spline, rigid and flexible water, and salt water, with 1 to 3 threads.
@@ -279,6 +315,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_f64.txt`](results/285_f64.txt): the same measurements for `cluster-f64`.
 - [`results/285_f64_sort.txt`](results/285_f64_sort.txt): the same measurements for the sort of `cluster-f64`.
 - [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
+- [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
 - `rows.sh OLD NEW STATES` compares two builds. Results: [`results/285_rows.txt`](results/285_rows.txt).

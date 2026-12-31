@@ -39,6 +39,7 @@ struct Config {
     skin: f64,
     skin_set: bool,
     nstlist: usize,
+    list_move: f64,
     check_list: usize,
     batch_steps: usize,
     seed: u64,
@@ -92,6 +93,7 @@ impl Config {
             skin: 0.45,
             skin_set: false,
             nstlist: 0,
+            list_move: 1.0,
             check_list: 0,
             batch_steps: 50,
             seed: 42,
@@ -274,6 +276,12 @@ fn parse_args() -> Result<Config, String> {
                 cfg.skin_set = true;
             }
             "--check-list" => cfg.check_list = val.parse().map_err(|_| "bad --check-list")?,
+            "--list-move" => {
+                cfg.list_move = val.parse().map_err(|_| "bad --list-move")?;
+                if !(1.0..=10.0).contains(&cfg.list_move) {
+                    return Err("--list-move must be from 1 to 10".to_string());
+                }
+            }
             "--nstlist" => cfg.nstlist = val.parse().map_err(|_| "bad --nstlist")?,
             "--batch" => cfg.batch_steps = val.parse().map_err(|_| "bad --batch")?,
             "--seed" => cfg.seed = val.parse().map_err(|_| "bad --seed")?,
@@ -824,6 +832,7 @@ fn main() {
     }
     let [sample_every, traj_every] = rec.intervals();
     gpu.set_comm_every(cfg.comm_every);
+    gpu.set_list_move(cfg.list_move);
     let rec = Mutex::new(rec);
     let half = |m: StepMetrics, gpu: &VulkanMdSystem| {
         system.half_step_metrics(m, kick, &gpu.positions(), &gpu.velocities(), &gpu.forces())

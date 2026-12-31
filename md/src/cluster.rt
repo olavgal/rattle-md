@@ -1035,6 +1035,8 @@ pub struct ClusterSystemF32 {
     vshift: f32,
     skin_outer: f64,
     skin_inner: f64,
+    /// See `set_list_move`.
+    list_move: f64,
 
     n_jclusters: usize,
     x: Vec<F32x8>,
@@ -1356,6 +1358,7 @@ impl ClusterSystemF32 {
             vshift: params.energy_shift as f32,
             skin_outer,
             skin_inner,
+            list_move: 1.0,
             n_jclusters: 0,
             x: Vec::new(),
             y: Vec::new(),
@@ -1481,6 +1484,19 @@ impl ClusterSystemF32 {
         self.rebuild_outer();
         self.eval_forces_no_energy(2);
         self
+    }
+
+    /// Sets how far the atoms can move before a list becomes new, relative to the correct limit. With 1, the lists always contain all
+    /// pairs. With a larger value, the engine is faster, but a list possibly does not contain some pairs near the cutoff.
+    pub fn set_list_move(&mut self, factor: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if factor >= 1.0 {
+            self.list_move = factor;
+        }
     }
 
     /// Removes the velocity of the center of mass after each `n` steps, as `remove_com_velocity`. With 0, there is no removal.
@@ -3824,7 +3840,7 @@ impl ClusterSystemF32 {
     }
 
     fn check_displacement(&self) -> u8 {
-        let inner_half = (0.5 * self.skin_inner) as f32;
+        let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
         let inner_half_sq_v = V8::splat(inner_half * inner_half);
         let mut max_in_v = V8::zero();
         for jc in 0..self.n_jclusters {
@@ -3863,10 +3879,10 @@ impl ClusterSystemF32 {
         // The error of an `f32` position is less than `1.2e-7` of the box length. `margin` is much larger than this error.
         let l = self.params.box_len;
         let margin = 2.0e-6 * l.x.max(l.y).max(l.z);
-        if ((top[0].sqrt() + top[1].sqrt()) as f64) <= self.skin_inner - margin {
+        if ((top[0].sqrt() + top[1].sqrt()) as f64) <= self.skin_inner * self.list_move - margin {
             return 0;
         }
-        if ((top[2].sqrt() + top[3].sqrt()) as f64) > (self.skin_outer - self.skin_inner) - margin {
+        if ((top[2].sqrt() + top[3].sqrt()) as f64) > (self.skin_outer - self.skin_inner) * self.list_move - margin {
             2
         } else {
             1
@@ -4276,7 +4292,7 @@ impl ClusterSystemF32 {
             self.kick(kick_dt);
             let d = self.drift_f64();
             let max_d2 = self.drift_master(d);
-            let inner_half = (0.5 * self.skin_inner) as f32;
+            let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
             if max_d2 <= inner_half * inner_half {
                 return 0;
             }
@@ -4284,7 +4300,7 @@ impl ClusterSystemF32 {
         }
         let kdt_v = V8::splat(kick_dt);
         let ddt_v = V8::splat(drift_dt);
-        let inner_half = (0.5 * self.skin_inner) as f32;
+        let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
         let inner_half_sq_v = V8::splat(inner_half * inner_half);
         let mut max_in_v = V8::zero();
 
@@ -5957,7 +5973,7 @@ impl ClusterSystemF32 {
             }
         }
         let mixed = self.mixed;
-        let inner_half = (0.5 * self.skin_inner) as f32;
+        let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
         let init_nc = self.n_jclusters;
 
         let mut pme_kx = 0usize;
@@ -6694,6 +6710,8 @@ pub struct ClusterSystemF64 {
     vshift: f64,
     skin_outer: f64,
     skin_inner: f64,
+    /// See `set_list_move`.
+    list_move: f64,
 
     n_clusters: usize,
     x: Vec<F64x4>,
@@ -6794,6 +6812,19 @@ impl ClusterSystemF64 {
     {
         assert!(self.atom_slot.len() == self.n && self.orig_id.len() == self.n_clusters * 4, "incorrect number of slots");
         check_slots(&self.orig_id, &self.atom_slot);
+    }
+
+    /// Sets how far the atoms can move before a list becomes new, relative to the correct limit. With 1, the lists always contain all
+    /// pairs. With a larger value, the engine is faster, but a list possibly does not contain some pairs near the cutoff.
+    pub fn set_list_move(&mut self, factor: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if factor >= 1.0 {
+            self.list_move = factor;
+        }
     }
 
     /// Removes the velocity of the center of mass after each `n` steps, as `remove_com_velocity`. With 0, there is no removal.
@@ -6919,6 +6950,7 @@ impl ClusterSystemF64 {
             vshift: params.energy_shift,
             skin_outer,
             skin_inner,
+            list_move: 1.0,
             n_clusters: 0,
             x: Vec::new(), y: Vec::new(), z: Vec::new(),
             ref_outer_x: Vec::new(), ref_outer_y: Vec::new(), ref_outer_z: Vec::new(),
@@ -8611,7 +8643,7 @@ impl ClusterSystemF64 {
     }
 
     fn check_displacement(&self) -> u8 {
-        let inner_half = 0.5 * self.skin_inner;
+        let inner_half = 0.5 * self.skin_inner * self.list_move;
         let inner_half_sq_v = V4::splat(inner_half * inner_half);
         let mut max_in_v = V4::zero();
         for c in 0..self.n_clusters {
@@ -8646,10 +8678,10 @@ impl ClusterSystemF64 {
 
     /// The change of the lists (see `ClusterSystemF32::action_for`).
     fn action_for(&self, top: [f64; 4]) -> u8 {
-        if top[0].sqrt() + top[1].sqrt() <= self.skin_inner - 1.0e-12 {
+        if top[0].sqrt() + top[1].sqrt() <= self.skin_inner * self.list_move - 1.0e-12 {
             return 0;
         }
-        if top[2].sqrt() + top[3].sqrt() > (self.skin_outer - self.skin_inner) - 1.0e-12 {
+        if top[2].sqrt() + top[3].sqrt() > (self.skin_outer - self.skin_inner) * self.list_move - 1.0e-12 {
             2
         } else {
             1
@@ -8769,7 +8801,7 @@ impl ClusterSystemF64 {
     {
         let kdt_v = V4::splat(kick_dt);
         let ddt_v = V4::splat(drift_dt);
-        let inner_half = 0.5 * self.skin_inner;
+        let inner_half = 0.5 * self.skin_inner * self.list_move;
         let inner_half_sq_v = V4::splat(inner_half * inner_half);
         let mut max_in_v = V4::zero();
 
@@ -9286,7 +9318,7 @@ impl ClusterSystemF64 {
             }
         }
         let has_vsites = self.topology.as_ref().is_some_and(|t| !t.vsites.is_empty());
-        let inner_half = 0.5 * self.skin_inner;
+        let inner_half = 0.5 * self.skin_inner * self.list_move;
         let parts: Vec<RwLock<PartF64>> = (0..nt).map(|_| RwLock::new(PartF64::default())).collect();
         // The sort of the atoms: the atoms of each thread, the columns, and the new clusters of each thread.
         let sort_atoms: Vec<RwLock<AtomsF64>> = (0..nt).map(|_| RwLock::new(AtomsF64::default())).collect();

@@ -62,6 +62,7 @@ struct Config {
     skin_outer_set: bool,
     skin_inner: f64,
     skin_inner_set: bool,
+    list_move: f64,
     engine: EngineKind,
     seed: u64,
     charge: f64,
@@ -119,6 +120,7 @@ impl Config {
             skin_outer_set: false,
             skin_inner: DEFAULT_SKIN_INNER,
             skin_inner_set: false,
+            list_move: 1.0,
             engine: EngineKind::ClusterF32,
             seed: 42,
             charge: 0.0,
@@ -157,6 +159,7 @@ fn usage() {
     eprintln!("  --steps STEPS     NVE production steps of length --dt (default: 1000)");
     eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5 / 0.1 ps)");
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
+    eprintln!("  --list-move F     Use the cluster lists until the atoms move F times the exact limit (default: 1, exact lists)");
     eprintln!("  --comm-every N    Remove the velocity of the center of mass every N steps, as GROMACS");
     eprintln!("                    comm-mode = Linear (default: 100, as GROMACS nstcomm; 0 = no removal)");
     eprintln!("  --thermostat NAME Thermostat of the production steps: none | csvr (default: none; csvr = Bussi, Donadio");
@@ -200,7 +203,7 @@ fn usage() {
     eprintln!("  --engine KIND     Force engine: nlist | all-pairs | cluster-f32 | cluster-f64 (default: cluster-f32)");
     eprintln!("  --skin S          Verlet neighbor-list skin for nlist (default: 0.3 / 0.12 nm)");
     eprintln!("  --skin-outer S    Outer cluster-list skin (default: 1.15 / 0.35 nm)");
-    eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25 / 0.10 nm)");
+    eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25 / 0.10 nm, or 0.06 nm for rigid water with cluster-f32)");
     eprintln!("  --no-nlist        Alias for --engine all-pairs");
     eprintln!("  --seed S          Deterministic PRNG seed (default: 42)");
     eprintln!("  --charge Q        Enable alternating +Q/-Q charges + PME (default: 0.0)");
@@ -300,6 +303,12 @@ fn parse_args() -> Result<Config, String> {
                 cfg.tau_set = true;
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
+            "--list-move" => {
+                cfg.list_move = val.parse().map_err(|_| format!("invalid --list-move: {val}"))?;
+                if !(cfg.list_move >= 1.0 && cfg.list_move <= 10.0) {
+                    return Err("--list-move must be from 1 to 10".to_string());
+                }
+            }
             "--comm-every" => cfg.comm_every = val.parse().map_err(|_| format!("invalid --comm-every: {val}"))?,
             "--thermostat" => {
                 cfg.csvr = match val {
@@ -385,7 +394,10 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.tau_set { cfg.tau = 0.1; }
         if !cfg.skin_set { cfg.skin = 0.12; }
         if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
-        if !cfg.skin_inner_set { cfg.skin_inner = 0.10; }
+        // For rigid water, `cluster-f32` is 3 to 5 % faster with the smaller value.
+        if !cfg.skin_inner_set {
+            cfg.skin_inner = if spec.rigid && matches!(cfg.engine, EngineKind::ClusterF32) { 0.06 } else { 0.10 };
+        }
         if !cfg.coulomb_const_set { cfg.coulomb_const = KE_KJ_NM_MOL_E2; }
     }
     if cfg.lj_spline && (cfg.water.is_some() || cfg.charge != 0.0 || cfg.cutoff_set) {
@@ -891,6 +903,7 @@ fn main() {
             }
             cl.set_deterministic(cfg.deterministic);
             cl.set_comm_every(cfg.comm_every);
+            cl.set_list_move(cfg.list_move);
             if cfg.two_stage {
                 cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
             }
@@ -989,6 +1002,7 @@ fn main() {
             let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
             cl.set_deterministic(cfg.deterministic);
             cl.set_comm_every(cfg.comm_every);
+            cl.set_list_move(cfg.list_move);
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));

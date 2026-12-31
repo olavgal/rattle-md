@@ -3075,6 +3075,12 @@ impl VulkanMdSystem {
         }
     }
 
+    /// Sets how far the atoms can move before the list becomes new, relative to the correct limit, as `set_list_move` of the CPU engines.
+    /// Use this function one time only, before the first step.
+    pub fn set_list_move(&mut self, factor: f64) {
+        self.move_max *= factor.max(1.0);
+    }
+
     /// The GPU removes the velocity of the center of mass each `every` steps. With zero, it does not remove it.
     pub fn set_comm_every(&mut self, every: usize) {
         (self.comm_every, self.comm_steps) = (every, 0);
