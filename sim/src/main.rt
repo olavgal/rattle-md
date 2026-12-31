@@ -889,6 +889,7 @@ fn main() {
                 cl = cl.with_mixed_precision(&system);
             }
             cl.set_deterministic(cfg.deterministic);
+            cl.set_comm_every(cfg.comm_every);
             if cfg.two_stage {
                 cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
             }
@@ -913,18 +914,27 @@ fn main() {
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
             'steps_f32: while done < last {
-                let next = next_stop(done, last, &[cfg.print_every, cfg.comm_every, sample_every, traj_every]);
-                let m_last = cl.run_nve_parallel(next - done, cfg.threads);
+                let next = next_stop(done, last, &[cfg.print_every, sample_every, traj_every]);
+                // Only the rows of the log use the energy.
+                let row = next % cfg.print_every == 0 || next == last;
+                let metrics = if row {
+                    Some(cl.run_nve_parallel(next - done, cfg.threads))
+                } else {
+                    cl.advance(next - done, cfg.threads);
+                    None
+                };
                 done = next;
-                if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
-                    cl.remove_com_velocity();
-                }
                 if record(&mut rec, done, || (cl.positions_by_original_id(), cl.velocities_by_original_id())) {
                     last = done;
                 }
-                if done % cfg.print_every != 0 && done != last {
+                if !row && done != last {
                     continue;
                 }
+                // `record` can stop the simulation at a step without a row.
+                let m_last = match metrics {
+                    Some(m) => m,
+                    None => cl.metrics(),
+                };
                 let q = cl.bath_energy();
                 let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
@@ -977,6 +987,7 @@ fn main() {
         EngineKind::ClusterF64 => {
             let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
             cl.set_deterministic(cfg.deterministic);
+            cl.set_comm_every(cfg.comm_every);
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
@@ -998,18 +1009,27 @@ fn main() {
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0_usize;
             'steps_f64: while done < last {
-                let next = next_stop(done, last, &[cfg.print_every, cfg.comm_every, sample_every, traj_every]);
-                let m_last = cl.run_nve_parallel(next - done, cfg.threads);
+                let next = next_stop(done, last, &[cfg.print_every, sample_every, traj_every]);
+                // Only the rows of the log use the energy.
+                let row = next % cfg.print_every == 0 || next == last;
+                let metrics = if row {
+                    Some(cl.run_nve_parallel(next - done, cfg.threads))
+                } else {
+                    cl.advance(next - done, cfg.threads);
+                    None
+                };
                 done = next;
-                if cfg.comm_every > 0 && done % cfg.comm_every == 0 {
-                    cl.remove_com_velocity();
-                }
                 if record(&mut rec, done, || (cl.positions_by_original_id(), cl.velocities_by_original_id())) {
                     last = done;
                 }
-                if done % cfg.print_every != 0 && done != last {
+                if !row && done != last {
                     continue;
                 }
+                // `record` can stop the simulation at a step without a row.
+                let m_last = match metrics {
+                    Some(m) => m,
+                    None => cl.metrics(),
+                };
                 let q = cl.bath_energy();
                 let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }

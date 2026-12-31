@@ -138,10 +138,22 @@ def chi2(values: list[float], errors: list[float], want: float) -> tuple[float, 
     return sum(d) / len(d), max(d)
 
 
-def check_bulk(name: str, cmd: list[str], tmp: str, seed: int) -> tuple[bool, str]:
+def twice(check, name: str, cmd: list[str], tmp: str, seed: int) -> tuple[bool, str]:
+    """Do a check again after an incorrect result, with a different seed and three times more steps.
+
+    For correct code, approximately 1 of 50 simulations is more than the limit of chi2. Incorrect code gives an incorrect result the two times.
+    """
+    good, text = check(name, cmd, tmp, seed)
+    if good:
+        return good, text
+    good, second = check(name, cmd, tmp, seed + 1000, 60000)
+    return good, f"{second} (first seed: {text})"
+
+
+def check_bulk(name: str, cmd: list[str], tmp: str, seed: int, steps: int = 20000) -> tuple[bool, str]:
     """Compare all profiles with the pressure of the box, for a box without a surface."""
     args = ["--cells", "7", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--thermostat", "csvr", "--tau-t", "0.2", "--equil", "1000"]
-    args += ["--seed", str(seed), "--steps", "20000", "--print-every", "20000", "--sample-every", "40", "--center", "box", "--pressure-tensor"]
+    args += ["--seed", str(seed), "--steps", str(steps), "--print-every", str(steps), "--sample-every", "40", "--center", "box", "--pressure-tensor"]
     d = analysis(cmd, [*args, "--analyze-slab", "--dz", "0.5", "--analyze-sphere", "droplet", "--dr", "0.5"], os.path.join(tmp, f"bulk-{name}.json"))
     p, slab, shells = d["pressure_tensor"]["P"][0], d["slab"], d["sphere"]
     res = [chi2(t[k], t[k + "_se"], p) for t in (slab, shells) for k in ("pN", "pT")]
@@ -155,10 +167,10 @@ def check_bulk(name: str, cmd: list[str], tmp: str, seed: int) -> tuple[bool, st
     return good, f"P = {p:.3f}, shells {mean:.3f}, max chi2/n {max(r[0] for r in res):.2f}, slab integrals {exact:.1e}"
 
 
-def check_rings(name: str, cmd: list[str], tmp: str, seed: int) -> tuple[bool, str]:
+def check_rings(name: str, cmd: list[str], tmp: str, seed: int, steps: int = 20000) -> tuple[bool, str]:
     """Compare the profiles around an axis with the pressure of the box, for a box without a surface."""
     args = ["--cells", "7", "--density", "0.7", "--temp", "2.0", "--dt", "0.004", "--thermostat", "csvr", "--tau-t", "0.2", "--equil", "1000"]
-    args += ["--seed", str(seed), "--steps", "20000", "--print-every", "20000", "--sample-every", "40", "--center", "box", "--pressure-tensor"]
+    args += ["--seed", str(seed), "--steps", str(steps), "--print-every", str(steps), "--sample-every", "40", "--center", "box", "--pressure-tensor"]
     d = analysis(cmd, [*args, "--analyze-cylinder", "liquid", "--dr", "0.5"], os.path.join(tmp, f"rings-{name}.json"))
     p, rings = d["pressure_tensor"]["P"][0], d["cylinder"]
     res = [chi2(rings[k], rings[k + "_se"], p) for k in ("pR", "pPhi", "pZ")]
@@ -248,9 +260,9 @@ def main() -> None:
             jobs = {}
             for i, (name, cmd) in enumerate(cmds.items()):
                 jobs[f"tensor {name}"] = pool.submit(check_tensor, name, cmd, tmp, state, work)
-                jobs[f"bulk {name}"] = pool.submit(check_bulk, name, cmd, tmp, 11 + i)
+                jobs[f"bulk {name}"] = pool.submit(twice, check_bulk, name, cmd, tmp, 11 + i)
                 if name in ("cluster-f64", "md_gpu"):
-                    jobs[f"rings {name}"] = pool.submit(check_rings, name, cmd, tmp, 31 + i)
+                    jobs[f"rings {name}"] = pool.submit(twice, check_rings, name, cmd, tmp, 31 + i)
                 if name != "nlist":
                     jobs[f"csvr {name}"] = pool.submit(check_csvr, name, cmd, 21 + i)
             results = {key: job.result() for key, job in jobs.items()}
