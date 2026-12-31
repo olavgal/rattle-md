@@ -12,7 +12,7 @@ GROMACS has many options with an effect on its speed. [`compare.py`](compare.py)
 | GROMACS, CPU | mixed precision, AVX2. Options: a new pair list each 10, 20, 40 or 80 steps with the default buffer, or each 10 steps with a fixed buffer; N, N/2 or 1 ranks, with and without ranks for PME only; `md` or `md-vv` |
 
 - **Rattle** is the default. Its pair lists contain all pairs in the cutoff.
-- **Rattle, `--list-move`** makes a new list less frequently (value 1.5 for LJ and 3 for water). A small number of pairs near the cutoff is then possibly not in the list for some steps. The default buffer of GROMACS accepts such an error too. The [deep dive](../deep_dive/README.md) gives the effect on the energy.
+- **Rattle, `--list-move`** makes a new list less frequently (value 1.5 for LJ and 3 for water). A small number of pairs near the cutoff is then possibly not in the list for some steps. The default buffer of GROMACS accepts such an error too. [Energy drift](#energy-drift-with---list-move) gives the effect on the energy.
 - The PME grid and the cutoff stay the same (`-notunepme`). GROMACS can also change them during a simulation.
 - If "GROMACS / Rattle" is larger than 1, Rattle with its default lists is faster.
 
@@ -72,6 +72,19 @@ Rattle is faster for 32,000 LJ atoms (`1.21x`), 108,000 LJ atoms (`1.17x`), and 
 
 Water is SPC/E with a cutoff of 0.9 nm. The slabs are in boxes of 1 × 1 × 3 with vapor on the two sides. Cold water has a temperature of 238 K. Hot LJ has $`T^{\ast} = 4`$ and $`\rho^{\ast} = 0.85`$, and the salt water has 2 mol/kg NaCl in TIP4P/2005 (Madrid-2019).
 
+## Energy drift with `--list-move`
+
+NVE runs with `md_gpu` for 15 000 time units (LJ) and 3 ns (salt water). The values are the change of the total energy for each atom and unit of time, with the error from 10 parts of the run.
+
+| System | Default lists | `--list-move` |
+|---|---:|---:|
+| LJ, $`T^{\ast} = 2`$, 4000 atoms, value 1.5 | (2.0 ± 2.0) × 10⁻⁷ | (−1.3 ± 1.4) × 10⁻⁷ |
+| Hot LJ, $`T^{\ast} = 4`$, 4000 atoms, value 1.5 | (3.0 ± 0.3) × 10⁻⁶ | (3.3 ± 0.3) × 10⁻⁶ |
+| Salt water, 5054 sites, value 3 (kJ/mol/ps) | (−0.5 ± 1.5) × 10⁻⁷ | (6.6 ± 1.2) × 10⁻⁷ |
+
+- **LJ**: `--list-move` has no effect on the drift. Hot LJ also has a small drift with exact lists, thus the lists are not its cause.
+- **Salt water**: with `--list-move 3`, the energy increases slowly. The temperature increases by less than 0.05 K for each ns. Use a smaller value for long NVE runs.
+
 ## Options of GROMACS with a large effect
 
 - **CPU threads with the GPU**: GROMACS makes the pair list on the CPU. With one thread, 108 000 LJ atoms need 1.4 times and 81 000 water atoms 1.2 times the time of the best number of threads.
@@ -82,3 +95,4 @@ Water is SPC/E with a cutoff of 0.9 nm. The slabs are in boxes of 1 × 1 × 3 wi
 
 - [`compare.py`](compare.py): the tests, and the tables on this page (`python3 compare.py table results/285_5070.txt`).
 - [`results/285_5070.txt`](results/285_5070.txt): all values, also the first run with each option.
+- [`results/5070_drift.txt`](results/5070_drift.txt): the energy drift with `--list-move`.
