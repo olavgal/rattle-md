@@ -195,6 +195,20 @@ The charges are real numbers, but the FFT along `z` used complex numbers with a 
 
 A GPU without 64-bit atomic operations uses one pass for each part, as before. In a different test, each group had molecules that are far apart, thus fewer threads change the same point at the same time. This was slower (61 µs, not 52 µs).
 
+### The pair forces without the energy
+
+Most steps do not calculate the energy. But the shader had the code for the energy behind a test, and this code made all steps slower. Now the engine makes two pipelines from the same shader, one with the energy and one without it.
+
+| System | Before (µs) | After (µs) | Change |
+|---|---:|---:|---:|
+| SPC/E, liquid, 3000 atoms | 42.2 | 40.7 | −4 % |
+| SPC/E, liquid, 24 000 atoms | 161.7 | 154.3 | −5 % |
+| SPC/E, slab, 24 000 atoms | 183.7 | 175.7 | −4 % |
+| LJ, 10 976 atoms | 33.1 | 33.1 | 0 % |
+| LJ, 32 000 atoms | 55.9 | 55.0 | −2 % |
+
+For 24 000 water atoms, approximately half of the time of the pair forces is for the list and the distances between the centers of the molecules. Two changes did not give a gain: a list with 16-bit numbers, and a calculation without branches at the cutoff.
+
 ## 4. Analysis during the simulation
 
 Simulations of droplets, bubbles and slabs have a sample every 100 steps, with the profiles, the center at three times and the surface waves. The CPU now does this analysis in `f64` while the GPU continues, and its algorithms are faster. The results are the same. The table gives the time for each step (µs) for one simulation on the full machine, and for 8 simulations at the same time.

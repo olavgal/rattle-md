@@ -27,6 +27,10 @@ layout(constant_id = 10) const float INV_Y = 1.0;
 layout(constant_id = 11) const float INV_Z = 1.0;
 const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
 
+// The host makes two pipelines from this shader: one with the energy and the virial, and one with the forces only. Without the
+// code for the energy, the forces are faster.
+layout(constant_id = 19) const uint ENERGY = 1u;
+
 layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
 layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
@@ -39,7 +43,7 @@ layout(std430, set = 0, binding = 18) readonly buffer LjTable { vec4 lj_table[];
 layout(push_constant) uniform PC {
     uint n_items;
     uint n_items_pad;
-    uint flags; // Bit 2: `compute_energy`, bit 3: `add_vir`.
+    uint flags; // Bit 3: `add_vir`.
     float rc2;
     float r2_center_max;
     float c6;
@@ -146,7 +150,7 @@ void main() {
     float vir = 0.0;
 
     bool valid = s < pc.n_items;
-    bool calc_e = (pc.flags & 4u) != 0u;
+    const bool calc_e = ENERGY != 0u;
     bool add_vir = (pc.flags & 8u) != 0u;
 
     if (valid) {

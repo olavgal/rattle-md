@@ -498,8 +498,9 @@ pub struct VulkanMdSystem {
     p_water_pack: ComputePipe,
     p_nlist_build: ComputePipe,
     p_list_state: ComputePipe,
-    p_nb_forces: ComputePipe,
-    p_water_nb: ComputePipe,
+    /// The pair forces without and with the energy.
+    p_nb_forces: [ComputePipe; 2],
+    p_water_nb: [ComputePipe; 2],
     p_bonded_excl: ComputePipe,
     p_pme_spread: ComputePipe,
     p_pme_fft: ComputePipe,
@@ -1390,7 +1391,7 @@ impl VulkanMdSystem {
 
             // Read a SPIR-V shader file and make a GPU shader pipeline.
             let entry_main = CString::new("main").unwrap();
-            // The values of `constant_id` 0 to 18 in the shaders. Vulkan ignores a value that a shader does not use.
+            // The values of `constant_id` 0 to 19 in the shaders. Vulkan ignores a value that a shader does not use.
             let m_on_line = if use_water_mol {
                 vsite_a / center_w as f32
             } else {
@@ -1417,7 +1418,11 @@ impl VulkanMdSystem {
                 pme_k[1] as u32,
                 pme_k[2] as u32,
                 fft_tile as u32,
+                // `ENERGY`
+                1,
             ];
+            let mut spec_forces = spec_data;
+            spec_forces[19] = 0;
             let spec_map: Vec<VkSpecializationMapEntry> = (0..spec_data.len() as u32)
                 .map(|c| VkSpecializationMapEntry {
                     constantID: c,
@@ -1425,83 +1430,92 @@ impl VulkanMdSystem {
                     size: 4,
                 })
                 .collect();
-            let spec_info = VkSpecializationInfo {
-                mapEntryCount: spec_data.len() as u32,
-                pMapEntries: spec_map.as_ptr(),
-                dataSize: std::mem::size_of_val(&spec_data),
-                pData: spec_data.as_ptr() as *const c_void,
-            };
-            let load_pipe = |name: &str, pc_size: u32| -> Result<ComputePipe, String> {
-                let path = spv_dir.join(format!("{name}.spv"));
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("failed to read shader {}: {e}", path.display()))?;
-                if bytes.len() % 4 != 0 {
-                    return Err(format!("invalid SPIR-V size for {name}"));
-                }
-                let words: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                let sm_ci = VkShaderModuleCreateInfo {
-                    sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                    pNext: ptr::null(),
-                    flags: 0,
-                    codeSize: bytes.len(),
-                    pCode: words.as_ptr(),
-                };
-                let mut module: VkShaderModule = 0;
-                vk_check(
-                    vkCreateShaderModule(device, &sm_ci, ptr::null(), &mut module),
-                    name,
-                )?;
-
-                let pc_range = VkPushConstantRange {
-                    stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
-                    offset: 0,
-                    size: pc_size,
-                };
-                let pl_ci = VkPipelineLayoutCreateInfo {
-                    sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                    pNext: ptr::null(),
-                    flags: 0,
-                    setLayoutCount: 1,
-                    pSetLayouts: &desc_layout,
-                    pushConstantRangeCount: 1,
-                    pPushConstantRanges: &pc_range,
-                };
-                let mut layout: VkPipelineLayout = 0;
-                vk_check(
-                    vkCreatePipelineLayout(device, &pl_ci, ptr::null(), &mut layout),
-                    name,
-                )?;
-
-                let cp_ci = VkComputePipelineCreateInfo {
-                    sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                    pNext: ptr::null(),
-                    flags: 0,
-                    stage: VkPipelineShaderStageCreateInfo {
-                        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            let load_pipe_with =
+                |name: &str, pc_size: u32, data: &[u32]| -> Result<ComputePipe, String> {
+                    let spec_info = VkSpecializationInfo {
+                        mapEntryCount: data.len() as u32,
+                        pMapEntries: spec_map.as_ptr(),
+                        dataSize: std::mem::size_of_val(data),
+                        pData: data.as_ptr() as *const c_void,
+                    };
+                    let path = spv_dir.join(format!("{name}.spv"));
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| format!("failed to read shader {}: {e}", path.display()))?;
+                    if bytes.len() % 4 != 0 {
+                        return Err(format!("invalid SPIR-V size for {name}"));
+                    }
+                    let words: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let sm_ci = VkShaderModuleCreateInfo {
+                        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                         pNext: ptr::null(),
                         flags: 0,
-                        stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                        codeSize: bytes.len(),
+                        pCode: words.as_ptr(),
+                    };
+                    let mut module: VkShaderModule = 0;
+                    vk_check(
+                        vkCreateShaderModule(device, &sm_ci, ptr::null(), &mut module),
+                        name,
+                    )?;
+
+                    let pc_range = VkPushConstantRange {
+                        stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+                        offset: 0,
+                        size: pc_size,
+                    };
+                    let pl_ci = VkPipelineLayoutCreateInfo {
+                        sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                        pNext: ptr::null(),
+                        flags: 0,
+                        setLayoutCount: 1,
+                        pSetLayouts: &desc_layout,
+                        pushConstantRangeCount: 1,
+                        pPushConstantRanges: &pc_range,
+                    };
+                    let mut layout: VkPipelineLayout = 0;
+                    vk_check(
+                        vkCreatePipelineLayout(device, &pl_ci, ptr::null(), &mut layout),
+                        name,
+                    )?;
+
+                    let cp_ci = VkComputePipelineCreateInfo {
+                        sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                        pNext: ptr::null(),
+                        flags: 0,
+                        stage: VkPipelineShaderStageCreateInfo {
+                            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                            pNext: ptr::null(),
+                            flags: 0,
+                            stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                            module,
+                            pName: entry_main.as_ptr(),
+                            pSpecializationInfo: &spec_info,
+                        },
+                        layout,
+                        basePipelineHandle: 0,
+                        basePipelineIndex: -1,
+                    };
+                    let mut pipeline: VkPipeline = 0;
+                    vk_check(
+                        vkCreateComputePipelines(device, 0, 1, &cp_ci, ptr::null(), &mut pipeline),
+                        name,
+                    )?;
+                    Ok(ComputePipe {
                         module,
-                        pName: entry_main.as_ptr(),
-                        pSpecializationInfo: &spec_info,
-                    },
-                    layout,
-                    basePipelineHandle: 0,
-                    basePipelineIndex: -1,
+                        layout,
+                        pipeline,
+                    })
                 };
-                let mut pipeline: VkPipeline = 0;
-                vk_check(
-                    vkCreateComputePipelines(device, 0, 1, &cp_ci, ptr::null(), &mut pipeline),
-                    name,
-                )?;
-                Ok(ComputePipe {
-                    module,
-                    layout,
-                    pipeline,
-                })
+            let load_pipe = |name: &str, pc_size: u32| load_pipe_with(name, pc_size, &spec_data);
+            // The pipelines for the forces only, and for the forces with the energy.
+            let load_two = |name: &str, pc_size: u32| -> Result<[ComputePipe; 2], String> {
+                Ok([
+                    load_pipe_with(name, pc_size, &spec_forces)?,
+                    load_pipe_with(name, pc_size, &spec_data)?,
+                ])
             };
 
             let p_cell_count = load_pipe("cell_count", std::mem::size_of::<PcCellCount>() as u32)?;
@@ -1522,8 +1536,8 @@ impl VulkanMdSystem {
             let p_nlist_build =
                 load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
             let p_list_state = load_pipe("list_state", std::mem::size_of::<PcListState>() as u32)?;
-            let p_nb_forces = load_pipe("nb_forces", std::mem::size_of::<PcNbForces>() as u32)?;
-            let p_water_nb = load_pipe("water_nb", std::mem::size_of::<PcWaterNb>() as u32)?;
+            let p_nb_forces = load_two("nb_forces", std::mem::size_of::<PcNbForces>() as u32)?;
+            let p_water_nb = load_two("water_nb", std::mem::size_of::<PcWaterNb>() as u32)?;
             let p_bonded_excl =
                 load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
             let p_pme_spread = load_pipe("pme_spread", std::mem::size_of::<PcPmeSpread>() as u32)?;
@@ -2253,9 +2267,6 @@ impl VulkanMdSystem {
             if self.water_lj {
                 flags |= 2;
             }
-            if compute_energy {
-                flags |= 4;
-            }
             if add_vir {
                 flags |= 8;
             }
@@ -2286,7 +2297,7 @@ impl VulkanMdSystem {
                 let r_center = self.r_center as f32;
                 let wg_water_nb = self.n_items.div_ceil(128 >> self.lanes_log2) as u32;
                 self.dispatch(
-                    &self.p_water_nb,
+                    &self.p_water_nb[compute_energy as usize],
                     &PcWaterNb {
                         n_items: self.n_items as u32,
                         n_items_pad: self.n_items_pad as u32,
@@ -2312,7 +2323,7 @@ impl VulkanMdSystem {
             } else {
                 let wg_nb = ((self.n_atoms + 31) / 32) as u32;
                 self.dispatch(
-                    &self.p_nb_forces,
+                    &self.p_nb_forces[compute_energy as usize],
                     &PcNbForces {
                         n_atoms: self.n_atoms as u32,
                         n_pad: self.n_pad as u32,
@@ -3273,8 +3284,10 @@ impl Drop for VulkanMdSystem {
                 &self.p_water_pack,
                 &self.p_nlist_build,
                 &self.p_list_state,
-                &self.p_nb_forces,
-                &self.p_water_nb,
+                &self.p_nb_forces[0],
+                &self.p_nb_forces[1],
+                &self.p_water_nb[0],
+                &self.p_water_nb[1],
                 &self.p_bonded_excl,
                 &self.p_pme_spread,
                 &self.p_pme_fft,

@@ -24,7 +24,7 @@ layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint nlist_idx[
 layout(push_constant) uniform PC {
     uint n_atoms;
     uint n_pad;
-    uint flags; // Bit 0: `has_coul`, bit 1: `water_lj`, bit 2: `compute_energy`, bit 3: `add_vir`.
+    uint flags; // Bit 0: `has_coul`, bit 1: `water_lj`, bit 3: `add_vir`.
     float rc2;
     float c6;
     float c12;
@@ -43,6 +43,9 @@ layout(push_constant) uniform PC {
 
 // `1`: Lennard-Jones/spline potential. The value is constant, thus the Lennard-Jones potential has no more operations.
 layout(constant_id = 5) const uint LJ_SPLINE = 0u;
+// The host makes two pipelines from this shader: one with the energy and the virial, and one with the forces only. Without the
+// code for the energy, the forces are faster.
+layout(constant_id = 19) const uint ENERGY = 1u;
 
 shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe`.
 shared float s_vir[4][32];
@@ -78,7 +81,7 @@ void main() {
     bool valid = s < pc.n_atoms;
     bool has_coul = (pc.flags & 1u) != 0u;
     bool water_lj = (pc.flags & 2u) != 0u;
-    bool calc_e = (pc.flags & 4u) != 0u;
+    const bool calc_e = ENERGY != 0u;
 
     if (valid) {
         vec4 piq = sorted_pos_q[s];

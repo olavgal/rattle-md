@@ -36,3 +36,18 @@ without the PME spread           6.1 24.6
 without the PME gather           10.2 47.5
 distant molecules in each group  12.3 61.3
 64-bit charge pairs              8.4 43.6
+# Pair forces without the code for the energy: us for each step (before, after)
+SPC/E liquid 3000    42.2 40.7
+SPC/E liquid 24000   161.7 154.3
+SPC/E slab 24000     183.7 175.7
+LJ 10976  33.1 33.1
+LJ 16384  38.4 38.0
+LJ 32000  55.9 55.0
+# Tests in the pair forces of water (time of this pass, 3000 and 24000 atoms)
+all parts                                  16.4 78.0
+without the code for the energy            15.7 69.7
+only the list and the distance of centers  8.2 36.9
+without branches at the cutoff             16.4 78.4
+# List with 16-bit numbers: us for each step (3000 and 24000 atoms, slab with 24000)
+32 bits  42.3 161.6 184.2
+16 bits  42.5 163.2 186.2
