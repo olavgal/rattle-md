@@ -48,9 +48,9 @@ def run(name: str, tmp: str, remove: str | None, tests: list[str]) -> int:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
         end = text.index(remove)
-        start = text.rindex("barrier.wait();", 0, end)
+        start = text.rindex("\n", 0, text.rindex("barrier.wait();", 0, end))
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text[:start] + text[start + len("barrier.wait();") :])
+            fh.write(text[:start] + text[text.index("\n", start + 1) :])
     tool = os.path.join(folder, "md_test")
     flags = ["--edition=2024", "-C", "opt-level=2", *ci_check.rustc_target_flags(), "-Zsanitizer=thread", "-C", "unsafe-allow-abi-mismatch=sanitizer"]
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", TSAN_OPTIONS="halt_on_error=0 exitcode=0")

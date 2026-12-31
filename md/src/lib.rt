@@ -30,7 +30,7 @@ pub mod units;
 pub mod vec3;
 
 pub use cluster::{
-    ClusterStats, ClusterSystemF32, ClusterSystemF64, Integrator, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
+    ClusterStats, ClusterSystemF32, ClusterSystemF64, Integrator, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_OUTER_NM,
     TWO_STAGE_MIN_ERROR_LAMBDA,
 };
 pub use analysis::{next_stop, Analysis, AnalysisConfig, Frame, PairWork, Prepared, Recorder, Sums};

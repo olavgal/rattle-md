@@ -9,7 +9,7 @@
 
 use md::{
     alternating_charges, box_label, grid_label, parse_box, parse_grid, next_stop, parse_state_header, select_water_charges, state_file, AnalysisConfig, Recorder, ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, WaterModel, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL,
-    DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
+    DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_OUTER_NM, KE_KJ_NM_MOL_E2, PmeParams, SimParams, StepMetrics,
     System, Vec3, TWO_STAGE_MIN_ERROR_LAMBDA,
 };
 use std::fs::{self, File};
@@ -63,6 +63,7 @@ struct Config {
     skin_inner: f64,
     skin_inner_set: bool,
     list_move: f64,
+    pme_threads: usize,
     engine: EngineKind,
     seed: u64,
     charge: f64,
@@ -123,6 +124,7 @@ impl Config {
             skin_inner: DEFAULT_SKIN_INNER,
             skin_inner_set: false,
             list_move: 1.0,
+            pme_threads: 0,
             engine: EngineKind::ClusterF32,
             seed: 42,
             charge: 0.0,
@@ -162,6 +164,7 @@ fn usage() {
     eprintln!("  --steps STEPS     NVE production steps of length --dt (default: 1000)");
     eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5 / 0.1 ps)");
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
+    eprintln!("  --pme-threads K   Threads of the cluster engines that start with the PME part (default: 0 = from the work)");
     eprintln!("  --list-move F     Use the cluster lists until the atoms move F times the exact limit (default: 1, exact lists)");
     eprintln!("  --comm-every N    Remove the velocity of the center of mass every N steps, as GROMACS");
     eprintln!("                    comm-mode = Linear (default: 100, as GROMACS nstcomm; 0 = no removal)");
@@ -205,7 +208,7 @@ fn usage() {
     eprintln!("  --dump-final PATH Dump state after NVE production");
     eprintln!("  --engine KIND     Force engine: nlist | all-pairs | cluster-f32 | cluster-f64 (default: cluster-f32)");
     eprintln!("  --skin S          Verlet neighbor-list skin for nlist (default: 0.3 / 0.12 nm)");
-    eprintln!("  --skin-outer S    Outer cluster-list skin (default: 1.15 / 0.35 nm)");
+    eprintln!("  --skin-outer S    Outer cluster-list skin (default: 1.7 / 0.5 nm)");
     eprintln!("  --skin-inner S    Inner cluster-list skin (default: 0.25 / 0.10 nm, or 0.06 nm for rigid water with cluster-f32)");
     eprintln!("  --no-nlist        Alias for --engine all-pairs");
     eprintln!("  --seed S          Deterministic PRNG seed (default: 42)");
@@ -307,6 +310,7 @@ fn parse_args() -> Result<Config, String> {
                 cfg.tau_set = true;
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
+            "--pme-threads" => cfg.pme_threads = val.parse().map_err(|_| format!("invalid --pme-threads: {val}"))?,
             "--list-move" => {
                 cfg.list_move = val.parse().map_err(|_| format!("invalid --list-move: {val}"))?;
                 if !(cfg.list_move >= 1.0 && cfg.list_move <= 10.0) {
@@ -405,7 +409,7 @@ fn parse_args() -> Result<Config, String> {
         if !cfg.dt_set { cfg.dt = if spec.rigid { 0.002 } else { 0.0005 }; }
         if !cfg.tau_set { cfg.tau = 0.1; }
         if !cfg.skin_set { cfg.skin = 0.12; }
-        if !cfg.skin_outer_set { cfg.skin_outer = 0.35; }
+        if !cfg.skin_outer_set { cfg.skin_outer = DEFAULT_SKIN_OUTER_NM; }
         // For rigid water, `cluster-f32` is 3 to 5 % faster with the smaller value.
         if !cfg.skin_inner_set {
             cfg.skin_inner = if spec.rigid && matches!(cfg.engine, EngineKind::ClusterF32) { 0.06 } else { 0.10 };
@@ -967,6 +971,7 @@ fn main() {
             cl.set_deterministic(cfg.deterministic);
             cl.set_comm_every(cfg.comm_every);
             cl.set_list_move(cfg.list_move);
+            cl.set_pme_threads(cfg.pme_threads);
             if cfg.two_stage {
                 cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
             }
@@ -1066,6 +1071,7 @@ fn main() {
             cl.set_deterministic(cfg.deterministic);
             cl.set_comm_every(cfg.comm_every);
             cl.set_list_move(cfg.list_move);
+            cl.set_pme_threads(cfg.pme_threads);
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));

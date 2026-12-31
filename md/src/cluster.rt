@@ -32,6 +32,17 @@ use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::shared::{run_thread, Pinned, Shared};
 
+/// The number of threads for the PME part, if there are `nt` threads. At the same time, the other threads calculate the pairs.
+///
+/// If this number is too small, all other threads must wait for the PME part. Thus it is the PME part of the total work, plus 10 %.
+/// The time in ns on one CPU (`Core Ultra 9 285`) is 26 for each atom, 3.9 for each grid point, and 25 for each pair of clusters. In
+/// `f64`, the time for the atoms and for the grid is two times as long.
+fn pme_group(nt: usize, atoms: f64, grid: f64, pairs: f64) -> usize {
+    let pme = 26.0 * atoms + 3.9 * grid;
+    let part = pme / (pme + 25.0 * pairs).max(1.0);
+    ((1.1 * part * nt as f64).ceil() as usize).max(1).min(nt)
+}
+
 /// The largest `n` of `x^n` in the polynomial of the Ewald force.
 const EWALD_DEGREE: usize = 12;
 
@@ -873,7 +884,10 @@ impl PartF64 {
     }
 }
 
-pub const DEFAULT_SKIN_OUTER: f64 = 1.15;
+/// The outer list contains pairs up to this distance from the cutoff, in LJ units. A larger value makes new lists less frequent.
+pub const DEFAULT_SKIN_OUTER: f64 = 1.7;
+/// The value for water and other simulations in nm.
+pub const DEFAULT_SKIN_OUTER_NM: f64 = 0.5;
 pub const DEFAULT_SKIN_INNER: f64 = 0.25;
 
 /// With `split_kinds`, the column width is larger by this value. The values give the shortest step times.
@@ -1041,6 +1055,8 @@ pub struct ClusterSystemF32 {
     skin_inner: f64,
     /// See `set_list_move`.
     list_move: f64,
+    /// The number of threads for the PME part of a step. 0: the engine selects it.
+    pme_threads: usize,
 
     n_jclusters: usize,
     x: Vec<F32x8>,
@@ -1378,6 +1394,7 @@ impl ClusterSystemF32 {
             skin_outer,
             skin_inner,
             list_move: 1.0,
+            pme_threads: 0,
             n_jclusters: 0,
             x: Vec::new(),
             y: Vec::new(),
@@ -1505,6 +1522,25 @@ impl ClusterSystemF32 {
         self.rebuild_outer();
         self.eval_forces_no_energy(2);
         self
+    }
+
+    /// Sets the number of threads for the PME part of a step. At the same time, the other threads calculate the pairs. With 0, the
+    /// engine calculates it from the work (see `pme_group`).
+    pub fn set_pme_threads(&mut self, n: usize)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.pme_threads = n;
+    }
+
+    fn pme_threads_of(&self, nt: usize) -> usize {
+        if self.pme_threads > 0 {
+            return self.pme_threads.min(nt);
+        }
+        let [kx, ky, kz] = self.pme_grid.as_ref().map_or([0; 3], |g| g.counts());
+        pme_group(nt, 1.0 * self.n as f64, 1.0 * (kx * ky * kz) as f64, self.inner_j.len() as f64)
     }
 
     /// Sets how far the atoms can move before a list becomes new, relative to the correct limit. With 1, the lists always contain all
@@ -5571,6 +5607,7 @@ impl ClusterSystemF32 {
         let mut pme_plane_len = 0usize;
         let mut pme_plane2_len = 0usize;
         let mut pme_slab_len = 0usize;
+        let n_pme = self.pme_threads_of(nt);
         let mut fft_scratches: Vec<Shared<PmeWorkerScratchF32>> = Vec::new();
         let mut spread_grids: Vec<Shared<(Vec<f32>, Vec<bool>)>> = Vec::new();
         let mut pme_pass1: Vec<Shared<(Vec<f32>, Vec<f32>)>> = Vec::new();
@@ -5586,7 +5623,7 @@ impl ClusterSystemF32 {
             pme_plane_len = pme.plane_len();
             pme_plane2_len = pme.plane2_len();
             pme_slab_len = pme.slab_real_len();
-            for _ in 0..nt {
+            for _ in 0..n_pme {
                 fft_scratches.push(Shared::new(pme.new_worker_scratch()));
                 spread_grids.push(Shared::new((vec![0.0_f32; pme_grid_len], vec![false; pme_kx + 3])));
             }
@@ -5632,6 +5669,7 @@ impl ClusterSystemF32 {
         }
 
         let barrier = SpinBarrier::new(nt);
+        let pme_barrier = SpinBarrier::new(n_pme);
         let det = self.deterministic;
         let quiet = !self.energy;
         self.energy_threads = nt;
@@ -5648,11 +5686,11 @@ impl ClusterSystemF32 {
         let next_self = WorkQueue::new(nt);
         let next_slab = WorkQueue::new(nt);
         let next_excl = WorkQueue::new(nt);
-        let next_spread = WorkQueue::new(nt);
+        let next_spread = WorkQueue::new(n_pme);
         let next_p1 = AtomicUsize::new(0);
         let next_p2 = AtomicUsize::new(0);
         let next_p3 = AtomicUsize::new(0);
-        let next_gather = WorkQueue::new(nt);
+        let next_gather = WorkQueue::new(n_pme);
         let final_metrics: Shared<Option<StepMetrics>> = Shared::new(None);
 
         let run_worker = |tid: usize| {
@@ -5871,6 +5909,153 @@ impl ClusterSystemF32 {
                         let mut w_guard = workers[tid].write();
                         let w: &mut WorkerBufF32 = &mut *w_guard;
                         w.touched.clear(nc, F32x8([0.0; 8]), [&mut w.fx, &mut w.fy, &mut w.fz]);
+                    }
+
+                    // The first `n_pme` threads do the PME part and then help the other threads with the pairs.
+                    // Phase 1e: Parallel PME charge spread into active X-slabs.
+                    if has_coul && tid < n_pme {
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let sp_chunk = ((nc + 2 * n_pme - 1) / (2 * n_pme)).max(16);
+                        {
+                            let mut sg_guard = spread_grids[tid].write();
+                            let (ref mut sg, ref mut touched) = *sg_guard;
+                            pme.clear_touched_slabs(sg, touched);
+                            let mut chunk_k = 0usize;
+                            while let Some((s, e)) = next_spread.next(det, &mut chunk_k, tid, nc, sp_chunk) {
+                                for jc in s..e {
+                                    pme.spread_cluster_into(
+                                        &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc], sg, touched,
+                                    );
+                                }
+                            }
+                        }
+
+                        pme_barrier.wait();
+
+                        // Phase 2a: Do PME Pass 1 on parallel slab groups with active grid sums.
+                        {
+                            let g_guards: Vec<_> = spread_grids.iter().map(|g| g.read()).collect();
+                            let g_slices: Vec<&[f32]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
+                            let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
+                            let mut scr = fft_scratches[tid].write();
+                            let mut chunk_k = 0usize;
+                            loop {
+                                let grp = next_chunk(&next_p1, det, &mut chunk_k, tid, n_pme, 1);
+                                if grp >= pme_n_grp { break; }
+                                let ix0 = grp * pme_grp;
+                                let ix1 = (ix0 + pme_grp).min(pme_kx);
+                                let mut p1 = pme_pass1[grp].write();
+                                let (ref mut re_all, ref mut im_all) = *p1;
+                                for ix in ix0..ix1 {
+                                    let off = (ix - ix0) * pme_plane_len;
+                                    pme.pass1_ix_from_grids(
+                                        ix, &g_slices, &t_slices, &mut scr,
+                                        &mut re_all[off..off + pme_plane_len],
+                                        &mut im_all[off..off + pme_plane_len],
+                                    );
+                                }
+                            }
+                        }
+
+                        pme_barrier.wait();
+
+                        // Phase 2b: Do PME Pass 2 on parallel `iy` pencil groups.
+                        {
+                            let p1_guards: Vec<_> = pme_pass1.iter().map(|p| p.read()).collect();
+                            let mut p1_re: Vec<&[f32]> = Vec::with_capacity(pme_kx);
+                            let mut p1_im: Vec<&[f32]> = Vec::with_capacity(pme_kx);
+                            for g in 0..pme_n_grp {
+                                let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
+                                for c in 0..cnt {
+                                    let off = c * pme_plane_len;
+                                    p1_re.push(&p1_guards[g].0[off..off + pme_plane_len]);
+                                    p1_im.push(&p1_guards[g].1[off..off + pme_plane_len]);
+                                }
+                            }
+                            let mut scr = fft_scratches[tid].write();
+                            let mut chunk_k = 0usize;
+                            loop {
+                                let grp = next_chunk(&next_p2, det, &mut chunk_k, tid, n_pme, 1);
+                                if grp >= pme_n_grp_y { break; }
+                                let iy0 = grp * pme_grp;
+                                let iy1 = (iy0 + pme_grp).min(pme_ky);
+                                let mut p2 = pme_pass2[grp].write();
+                                let (ref mut re_all, ref mut im_all) = *p2;
+                                for iy in iy0..iy1 {
+                                    let off = (iy - iy0) * pme_plane2_len;
+                                    pme.pass2_iy_from_planes(
+                                        iy, &p1_re, &p1_im, &mut scr,
+                                        &mut re_all[off..off + pme_plane2_len],
+                                        &mut im_all[off..off + pme_plane2_len],
+                                    );
+                                }
+                            }
+                        }
+
+                        pme_barrier.wait();
+
+                        // Phase 2c: Do PME Pass 3 on parallel `ix` slab groups into potential slabs.
+                        {
+                            let p2_guards: Vec<_> = pme_pass2.iter().map(|p| p.read()).collect();
+                            let mut p2_re: Vec<&[f32]> = Vec::with_capacity(pme_ky);
+                            let mut p2_im: Vec<&[f32]> = Vec::with_capacity(pme_ky);
+                            for g in 0..pme_n_grp_y {
+                                let cnt = ((g + 1) * pme_grp).min(pme_ky) - g * pme_grp;
+                                for c in 0..cnt {
+                                    let off = c * pme_plane2_len;
+                                    p2_re.push(&p2_guards[g].0[off..off + pme_plane2_len]);
+                                    p2_im.push(&p2_guards[g].1[off..off + pme_plane2_len]);
+                                }
+                            }
+                            let mut scr = fft_scratches[tid].write();
+                            let mut chunk_k = 0usize;
+                            loop {
+                                let grp = next_chunk(&next_p3, det, &mut chunk_k, tid, n_pme, 1);
+                                if grp >= pme_n_grp { break; }
+                                let ix0 = grp * pme_grp;
+                                let ix1 = (ix0 + pme_grp).min(pme_kx);
+                                let mut rs_all = pme_real[grp].write();
+                                for ix in ix0..ix1 {
+                                    let off = (ix - ix0) * pme_slab_len;
+                                    pme.pass3_ix_from_planes(
+                                        ix, &p2_re, &p2_im, &mut scr,
+                                        &mut rs_all[off..off + pme_slab_len],
+                                    );
+                                }
+                            }
+                        }
+
+                        pme_barrier.wait();
+
+                        // Phase 2d: Parallel PME force gather into `workers[tid]`.
+                        {
+                            let r_guards: Vec<_> = pme_real.iter().map(|r| r.read()).collect();
+                            let mut r_slices: Vec<&[f32]> = Vec::with_capacity(pme_kx);
+                            for g in 0..pme_n_grp {
+                                let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
+                                for c in 0..cnt {
+                                    let off = c * pme_slab_len;
+                                    r_slices.push(&r_guards[g][off..off + pme_slab_len]);
+                                }
+                            }
+                            let mut w_guard = workers[tid].write();
+                            let w: &mut WorkerBufF32 = &mut *w_guard;
+                            let mut chunk_k = 0usize;
+                            while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
+                                w.touched.range(s, e);
+                                for jc in s..e {
+                                    pme.gather_cluster_from_slabs(
+                                        &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc],
+                                        &r_slices, &mut w.fx[jc], &mut w.fy[jc], &mut w.fz[jc],
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    {
+                        let mut w_guard = workers[tid].write();
+                        let w: &mut WorkerBufF32 = &mut *w_guard;
 
                         // Phase 1a: Evaluate pairs in each cluster.
                         let mut chunk_k = 0usize;
@@ -5949,147 +6134,6 @@ impl ClusterSystemF32 {
 
                         // Phase 1d: Bonded forces and PME exclusions.
                         sim.eval_bonded_exclusions_into(&parts[tid].read().bonded, &mut w.touched, &mut w.fx, &mut w.fy, &mut w.fz);
-                    }
-
-                    // Phase 1e: Parallel PME charge spread into active X-slabs.
-                    if has_coul {
-                        let pme = sim.pme_grid.as_ref().unwrap();
-                        let sp_chunk = ((nc + 2 * nt - 1) / (2 * nt)).max(16);
-                        {
-                            let mut sg_guard = spread_grids[tid].write();
-                            let (ref mut sg, ref mut touched) = *sg_guard;
-                            pme.clear_touched_slabs(sg, touched);
-                            let mut chunk_k = 0usize;
-                            while let Some((s, e)) = next_spread.next(det, &mut chunk_k, tid, nc, sp_chunk) {
-                                for jc in s..e {
-                                    pme.spread_cluster_into(
-                                        &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc], sg, touched,
-                                    );
-                                }
-                            }
-                        }
-
-                        barrier.wait();
-
-                        // Phase 2a: Do PME Pass 1 on parallel slab groups with active grid sums.
-                        {
-                            let g_guards: Vec<_> = spread_grids.iter().map(|g| g.read()).collect();
-                            let g_slices: Vec<&[f32]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
-                            let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
-                            let mut scr = fft_scratches[tid].write();
-                            let mut chunk_k = 0usize;
-                            loop {
-                                let grp = next_chunk(&next_p1, det, &mut chunk_k, tid, nt, 1);
-                                if grp >= pme_n_grp { break; }
-                                let ix0 = grp * pme_grp;
-                                let ix1 = (ix0 + pme_grp).min(pme_kx);
-                                let mut p1 = pme_pass1[grp].write();
-                                let (ref mut re_all, ref mut im_all) = *p1;
-                                for ix in ix0..ix1 {
-                                    let off = (ix - ix0) * pme_plane_len;
-                                    pme.pass1_ix_from_grids(
-                                        ix, &g_slices, &t_slices, &mut scr,
-                                        &mut re_all[off..off + pme_plane_len],
-                                        &mut im_all[off..off + pme_plane_len],
-                                    );
-                                }
-                            }
-                        }
-
-                        barrier.wait();
-
-                        // Phase 2b: Do PME Pass 2 on parallel `iy` pencil groups.
-                        {
-                            let p1_guards: Vec<_> = pme_pass1.iter().map(|p| p.read()).collect();
-                            let mut p1_re: Vec<&[f32]> = Vec::with_capacity(pme_kx);
-                            let mut p1_im: Vec<&[f32]> = Vec::with_capacity(pme_kx);
-                            for g in 0..pme_n_grp {
-                                let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
-                                for c in 0..cnt {
-                                    let off = c * pme_plane_len;
-                                    p1_re.push(&p1_guards[g].0[off..off + pme_plane_len]);
-                                    p1_im.push(&p1_guards[g].1[off..off + pme_plane_len]);
-                                }
-                            }
-                            let mut scr = fft_scratches[tid].write();
-                            let mut chunk_k = 0usize;
-                            loop {
-                                let grp = next_chunk(&next_p2, det, &mut chunk_k, tid, nt, 1);
-                                if grp >= pme_n_grp_y { break; }
-                                let iy0 = grp * pme_grp;
-                                let iy1 = (iy0 + pme_grp).min(pme_ky);
-                                let mut p2 = pme_pass2[grp].write();
-                                let (ref mut re_all, ref mut im_all) = *p2;
-                                for iy in iy0..iy1 {
-                                    let off = (iy - iy0) * pme_plane2_len;
-                                    pme.pass2_iy_from_planes(
-                                        iy, &p1_re, &p1_im, &mut scr,
-                                        &mut re_all[off..off + pme_plane2_len],
-                                        &mut im_all[off..off + pme_plane2_len],
-                                    );
-                                }
-                            }
-                        }
-
-                        barrier.wait();
-
-                        // Phase 2c: Do PME Pass 3 on parallel `ix` slab groups into potential slabs.
-                        {
-                            let p2_guards: Vec<_> = pme_pass2.iter().map(|p| p.read()).collect();
-                            let mut p2_re: Vec<&[f32]> = Vec::with_capacity(pme_ky);
-                            let mut p2_im: Vec<&[f32]> = Vec::with_capacity(pme_ky);
-                            for g in 0..pme_n_grp_y {
-                                let cnt = ((g + 1) * pme_grp).min(pme_ky) - g * pme_grp;
-                                for c in 0..cnt {
-                                    let off = c * pme_plane2_len;
-                                    p2_re.push(&p2_guards[g].0[off..off + pme_plane2_len]);
-                                    p2_im.push(&p2_guards[g].1[off..off + pme_plane2_len]);
-                                }
-                            }
-                            let mut scr = fft_scratches[tid].write();
-                            let mut chunk_k = 0usize;
-                            loop {
-                                let grp = next_chunk(&next_p3, det, &mut chunk_k, tid, nt, 1);
-                                if grp >= pme_n_grp { break; }
-                                let ix0 = grp * pme_grp;
-                                let ix1 = (ix0 + pme_grp).min(pme_kx);
-                                let mut rs_all = pme_real[grp].write();
-                                for ix in ix0..ix1 {
-                                    let off = (ix - ix0) * pme_slab_len;
-                                    pme.pass3_ix_from_planes(
-                                        ix, &p2_re, &p2_im, &mut scr,
-                                        &mut rs_all[off..off + pme_slab_len],
-                                    );
-                                }
-                            }
-                        }
-
-                        barrier.wait();
-
-                        // Phase 2d: Parallel PME force gather into `workers[tid]`.
-                        {
-                            let r_guards: Vec<_> = pme_real.iter().map(|r| r.read()).collect();
-                            let mut r_slices: Vec<&[f32]> = Vec::with_capacity(pme_kx);
-                            for g in 0..pme_n_grp {
-                                let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
-                                for c in 0..cnt {
-                                    let off = c * pme_slab_len;
-                                    r_slices.push(&r_guards[g][off..off + pme_slab_len]);
-                                }
-                            }
-                            let mut w_guard = workers[tid].write();
-                            let w: &mut WorkerBufF32 = &mut *w_guard;
-                            let mut chunk_k = 0usize;
-                            while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
-                                w.touched.range(s, e);
-                                for jc in s..e {
-                                    pme.gather_cluster_from_slabs(
-                                        &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc],
-                                        &r_slices, &mut w.fx[jc], &mut w.fy[jc], &mut w.fz[jc],
-                                    );
-                                }
-                            }
-                        }
                     }
                 } // Release the `sim` read lock on each thread.
 
@@ -6299,6 +6343,8 @@ pub struct ClusterSystemF64 {
     skin_inner: f64,
     /// See `set_list_move`.
     list_move: f64,
+    /// The number of threads for the PME part of a step. 0: the engine selects it.
+    pme_threads: usize,
 
     n_clusters: usize,
     x: Vec<F64x4>,
@@ -6399,6 +6445,25 @@ impl ClusterSystemF64 {
     {
         assert!(self.atom_slot.len() == self.n && self.orig_id.len() == self.n_clusters * 4, "incorrect number of slots");
         check_slots(&self.orig_id, &self.atom_slot);
+    }
+
+    /// Sets the number of threads for the PME part of a step. At the same time, the other threads calculate the pairs. With 0, the
+    /// engine calculates it from the work (see `pme_group`).
+    pub fn set_pme_threads(&mut self, n: usize)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.pme_threads = n;
+    }
+
+    fn pme_threads_of(&self, nt: usize) -> usize {
+        if self.pme_threads > 0 {
+            return self.pme_threads.min(nt);
+        }
+        let [kx, ky, kz] = self.pme_grid.as_ref().map_or([0; 3], |g| g.counts());
+        pme_group(nt, 2.0 * self.n as f64, 2.0 * (kx * ky * kz) as f64, self.inner_j.len() as f64)
     }
 
     /// Sets how far the atoms can move before a list becomes new, relative to the correct limit. With 1, the lists always contain all
@@ -6538,6 +6603,7 @@ impl ClusterSystemF64 {
             skin_outer,
             skin_inner,
             list_move: 1.0,
+            pme_threads: 0,
             n_clusters: 0,
             x: Vec::new(), y: Vec::new(), z: Vec::new(),
             ref_outer_x: Vec::new(), ref_outer_y: Vec::new(), ref_outer_z: Vec::new(),
@@ -8869,6 +8935,7 @@ impl ClusterSystemF64 {
         let mut pme_plane_len = 0usize;
         let mut pme_plane2_len = 0usize;
         let mut pme_slab_len = 0usize;
+        let n_pme = self.pme_threads_of(nt);
         let mut fft_scratches: Vec<Shared<PmeWorkerScratchF64>> = Vec::new();
         let mut spread_grids: Vec<Shared<(Vec<f64>, Vec<bool>)>> = Vec::new();
         let mut pme_pass1: Vec<Shared<(Vec<f64>, Vec<f64>)>> = Vec::new();
@@ -8883,7 +8950,7 @@ impl ClusterSystemF64 {
             pme_plane_len = pme.plane_len();
             pme_plane2_len = pme.plane2_len();
             pme_slab_len = pme.slab_real_len();
-            for _ in 0..nt {
+            for _ in 0..n_pme {
                 fft_scratches.push(Shared::new(pme.new_worker_scratch()));
                 spread_grids.push(Shared::new((vec![0.0_f64; pme_grid_len], vec![false; pme_kx + 3])));
             }
@@ -8933,6 +9000,7 @@ impl ClusterSystemF64 {
         }
 
         let barrier = SpinBarrier::new(nt);
+        let pme_barrier = SpinBarrier::new(n_pme);
         let det = self.deterministic;
         let quiet = !self.energy;
         self.energy_threads = nt;
@@ -8940,13 +9008,13 @@ impl ClusterSystemF64 {
         let step_action = AtomicUsize::new(0);
         let next_slab = WorkQueue::new(nt);
         let final_metrics: Shared<Option<StepMetrics>> = Shared::new(None);
-        let next_spread = WorkQueue::new(nt);
+        let next_spread = WorkQueue::new(n_pme);
         // The bits of the largest displacement of all threads. For positive values, the bits have the same sequence as the values.
         let largest_move = AtomicU64::new(0);
         let next_p1 = AtomicUsize::new(0);
         let next_p2 = AtomicUsize::new(0);
         let next_p3 = AtomicUsize::new(0);
-        let next_gather = WorkQueue::new(nt);
+        let next_gather = WorkQueue::new(n_pme);
         let next_self = WorkQueue::new(nt);
         let reb_ncx = AtomicUsize::new(0);
         let reb_ncy = AtomicUsize::new(0);
@@ -9196,20 +9264,164 @@ impl ClusterSystemF64 {
                     barrier.wait();
                 }
 
+                {
+                    let nc = sim_lock.read().n_clusters;
+                    let mut w_guard = workers[tid].write();
+                    let w: &mut WorkerBufF64 = &mut *w_guard;
+                    for f in [&mut w.fx, &mut w.fy, &mut w.fz] {
+                        f.clear();
+                        f.resize(nc, F64x4([0.0; 4]));
+                    }
+                }
+
+                // PME: spread, three FFT passes, and gather into `workers[tid]`. The first `n_pme` threads do this part and then help the
+                // other threads with the pairs.
+                if has_pme && tid < n_pme {
+                    {
+                        let sim = sim_lock.read();
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let nc = sim.n_clusters;
+                        let sp_chunk = ((nc + 2 * n_pme - 1) / (2 * n_pme)).max(16);
+                        let mut sg_guard = spread_grids[tid].write();
+                        let (ref mut sg, ref mut touched) = *sg_guard;
+                        pme.clear_touched_slabs(sg, touched);
+                        let mut chunk_k = 0usize;
+                        while let Some((s, e)) = next_spread.next(det, &mut chunk_k, tid, nc, sp_chunk) {
+                            for c in s..e {
+                                pme.spread_cluster_into(&sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], sg, touched);
+                            }
+                        }
+                    }
+
+                    pme_barrier.wait();
+
+                    {
+                        let sim = sim_lock.read();
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let g_guards: Vec<_> = spread_grids.iter().map(|g| g.read()).collect();
+                        let g_slices: Vec<&[f64]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
+                        let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
+                        let mut scr = fft_scratches[tid].write();
+                        let mut chunk_k = 0usize;
+                        loop {
+                            let grp = next_chunk(&next_p1, det, &mut chunk_k, tid, n_pme, 1);
+                            if grp >= pme_n_grp { break; }
+                            let ix0 = grp * pme_grp;
+                            let ix1 = (ix0 + pme_grp).min(pme_kx);
+                            let mut p1 = pme_pass1[grp].write();
+                            let (ref mut re_all, ref mut im_all) = *p1;
+                            for ix in ix0..ix1 {
+                                let off = (ix - ix0) * pme_plane_len;
+                                pme.pass1_ix_from_grids(
+                                    ix, &g_slices, &t_slices, &mut scr,
+                                    &mut re_all[off..off + pme_plane_len],
+                                    &mut im_all[off..off + pme_plane_len],
+                                );
+                            }
+                        }
+                    }
+
+                    pme_barrier.wait();
+
+                    {
+                        let sim = sim_lock.read();
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let p1_guards: Vec<_> = pme_pass1.iter().map(|p| p.read()).collect();
+                        let mut p1_re: Vec<&[f64]> = Vec::with_capacity(pme_kx);
+                        let mut p1_im: Vec<&[f64]> = Vec::with_capacity(pme_kx);
+                        for g in 0..pme_n_grp {
+                            let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
+                            for c in 0..cnt {
+                                let off = c * pme_plane_len;
+                                p1_re.push(&p1_guards[g].0[off..off + pme_plane_len]);
+                                p1_im.push(&p1_guards[g].1[off..off + pme_plane_len]);
+                            }
+                        }
+                        let mut scr = fft_scratches[tid].write();
+                        let mut chunk_k = 0usize;
+                        loop {
+                            let grp = next_chunk(&next_p2, det, &mut chunk_k, tid, n_pme, 1);
+                            if grp >= pme_n_grp_y { break; }
+                            let iy0 = grp * pme_grp;
+                            let iy1 = (iy0 + pme_grp).min(pme_ky);
+                            let mut p2 = pme_pass2[grp].write();
+                            let (ref mut re_all, ref mut im_all) = *p2;
+                            for iy in iy0..iy1 {
+                                let off = (iy - iy0) * pme_plane2_len;
+                                pme.pass2_iy_from_planes(
+                                    iy, &p1_re, &p1_im, &mut scr,
+                                    &mut re_all[off..off + pme_plane2_len],
+                                    &mut im_all[off..off + pme_plane2_len],
+                                );
+                            }
+                        }
+                    }
+
+                    pme_barrier.wait();
+
+                    {
+                        let sim = sim_lock.read();
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let p2_guards: Vec<_> = pme_pass2.iter().map(|p| p.read()).collect();
+                        let mut p2_re: Vec<&[f64]> = Vec::with_capacity(pme_ky);
+                        let mut p2_im: Vec<&[f64]> = Vec::with_capacity(pme_ky);
+                        for g in 0..pme_n_grp_y {
+                            let cnt = ((g + 1) * pme_grp).min(pme_ky) - g * pme_grp;
+                            for c in 0..cnt {
+                                let off = c * pme_plane2_len;
+                                p2_re.push(&p2_guards[g].0[off..off + pme_plane2_len]);
+                                p2_im.push(&p2_guards[g].1[off..off + pme_plane2_len]);
+                            }
+                        }
+                        let mut scr = fft_scratches[tid].write();
+                        let mut chunk_k = 0usize;
+                        loop {
+                            let grp = next_chunk(&next_p3, det, &mut chunk_k, tid, n_pme, 1);
+                            if grp >= pme_n_grp { break; }
+                            let ix0 = grp * pme_grp;
+                            let ix1 = (ix0 + pme_grp).min(pme_kx);
+                            let mut rs_all = pme_real[grp].write();
+                            for ix in ix0..ix1 {
+                                let off = (ix - ix0) * pme_slab_len;
+                                pme.pass3_ix_from_planes(ix, &p2_re, &p2_im, &mut scr, &mut rs_all[off..off + pme_slab_len]);
+                            }
+                        }
+                    }
+
+                    pme_barrier.wait();
+
+                    {
+                        let sim = sim_lock.read();
+                        let pme = sim.pme_grid.as_ref().unwrap();
+                        let nc = sim.n_clusters;
+                        let r_guards: Vec<_> = pme_real.iter().map(|r| r.read()).collect();
+                        let mut r_slices: Vec<&[f64]> = Vec::with_capacity(pme_kx);
+                        for g in 0..pme_n_grp {
+                            let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
+                            for c in 0..cnt {
+                                let off = c * pme_slab_len;
+                                r_slices.push(&r_guards[g][off..off + pme_slab_len]);
+                            }
+                        }
+                        let mut w_guard = workers[tid].write();
+                        let w: &mut WorkerBufF64 = &mut *w_guard;
+                        let mut chunk_k = 0usize;
+                        while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
+                            for c in s..e {
+                                pme.gather_cluster_from_slabs(
+                                    &sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], &r_slices,
+                                    &mut w.fx[c], &mut w.fy[c], &mut w.fz[c],
+                                );
+                            }
+                        }
+                    }
+                }
+
                 // Evaluate pair forces and prune slabs between clusters across workers.
                 {
                     let sim = sim_lock.read();
-                    let nc = sim.n_clusters;
                     let mut w_guard = workers[tid].write();
                     let w: &mut WorkerBufF64 = &mut *w_guard;
-                    if w.fx.len() != nc {
-                        w.fx.resize(nc, F64x4([0.0; 4]));
-                        w.fy.resize(nc, F64x4([0.0; 4]));
-                        w.fz.resize(nc, F64x4([0.0; 4]));
-                    }
-                    w.fx.fill(F64x4([0.0; 4]));
-                    w.fy.fill(F64x4([0.0; 4]));
-                    w.fz.fill(F64x4([0.0; 4]));
 
                     let rc2_v = V4::splat(sim.rc2);
                     let c6_v = V4::splat(sim.c6);
@@ -9485,148 +9697,6 @@ impl ClusterSystemF64 {
                         sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                     }
                     sim.eval_bonded_exclusions_slice_into(tid, nt, &mut w.fx, &mut w.fy, &mut w.fz);
-                }
-
-                // PME on all threads: spread, three FFT passes, and gather into `workers[tid]`.
-                if has_pme {
-                    {
-                        let sim = sim_lock.read();
-                        let pme = sim.pme_grid.as_ref().unwrap();
-                        let nc = sim.n_clusters;
-                        let sp_chunk = ((nc + 2 * nt - 1) / (2 * nt)).max(16);
-                        let mut sg_guard = spread_grids[tid].write();
-                        let (ref mut sg, ref mut touched) = *sg_guard;
-                        pme.clear_touched_slabs(sg, touched);
-                        let mut chunk_k = 0usize;
-                        while let Some((s, e)) = next_spread.next(det, &mut chunk_k, tid, nc, sp_chunk) {
-                            for c in s..e {
-                                pme.spread_cluster_into(&sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], sg, touched);
-                            }
-                        }
-                    }
-
-                    barrier.wait();
-
-                    {
-                        let sim = sim_lock.read();
-                        let pme = sim.pme_grid.as_ref().unwrap();
-                        let g_guards: Vec<_> = spread_grids.iter().map(|g| g.read()).collect();
-                        let g_slices: Vec<&[f64]> = g_guards.iter().map(|g| g.0.as_slice()).collect();
-                        let t_slices: Vec<&[bool]> = g_guards.iter().map(|g| g.1.as_slice()).collect();
-                        let mut scr = fft_scratches[tid].write();
-                        let mut chunk_k = 0usize;
-                        loop {
-                            let grp = next_chunk(&next_p1, det, &mut chunk_k, tid, nt, 1);
-                            if grp >= pme_n_grp { break; }
-                            let ix0 = grp * pme_grp;
-                            let ix1 = (ix0 + pme_grp).min(pme_kx);
-                            let mut p1 = pme_pass1[grp].write();
-                            let (ref mut re_all, ref mut im_all) = *p1;
-                            for ix in ix0..ix1 {
-                                let off = (ix - ix0) * pme_plane_len;
-                                pme.pass1_ix_from_grids(
-                                    ix, &g_slices, &t_slices, &mut scr,
-                                    &mut re_all[off..off + pme_plane_len],
-                                    &mut im_all[off..off + pme_plane_len],
-                                );
-                            }
-                        }
-                    }
-
-                    barrier.wait();
-
-                    {
-                        let sim = sim_lock.read();
-                        let pme = sim.pme_grid.as_ref().unwrap();
-                        let p1_guards: Vec<_> = pme_pass1.iter().map(|p| p.read()).collect();
-                        let mut p1_re: Vec<&[f64]> = Vec::with_capacity(pme_kx);
-                        let mut p1_im: Vec<&[f64]> = Vec::with_capacity(pme_kx);
-                        for g in 0..pme_n_grp {
-                            let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
-                            for c in 0..cnt {
-                                let off = c * pme_plane_len;
-                                p1_re.push(&p1_guards[g].0[off..off + pme_plane_len]);
-                                p1_im.push(&p1_guards[g].1[off..off + pme_plane_len]);
-                            }
-                        }
-                        let mut scr = fft_scratches[tid].write();
-                        let mut chunk_k = 0usize;
-                        loop {
-                            let grp = next_chunk(&next_p2, det, &mut chunk_k, tid, nt, 1);
-                            if grp >= pme_n_grp_y { break; }
-                            let iy0 = grp * pme_grp;
-                            let iy1 = (iy0 + pme_grp).min(pme_ky);
-                            let mut p2 = pme_pass2[grp].write();
-                            let (ref mut re_all, ref mut im_all) = *p2;
-                            for iy in iy0..iy1 {
-                                let off = (iy - iy0) * pme_plane2_len;
-                                pme.pass2_iy_from_planes(
-                                    iy, &p1_re, &p1_im, &mut scr,
-                                    &mut re_all[off..off + pme_plane2_len],
-                                    &mut im_all[off..off + pme_plane2_len],
-                                );
-                            }
-                        }
-                    }
-
-                    barrier.wait();
-
-                    {
-                        let sim = sim_lock.read();
-                        let pme = sim.pme_grid.as_ref().unwrap();
-                        let p2_guards: Vec<_> = pme_pass2.iter().map(|p| p.read()).collect();
-                        let mut p2_re: Vec<&[f64]> = Vec::with_capacity(pme_ky);
-                        let mut p2_im: Vec<&[f64]> = Vec::with_capacity(pme_ky);
-                        for g in 0..pme_n_grp_y {
-                            let cnt = ((g + 1) * pme_grp).min(pme_ky) - g * pme_grp;
-                            for c in 0..cnt {
-                                let off = c * pme_plane2_len;
-                                p2_re.push(&p2_guards[g].0[off..off + pme_plane2_len]);
-                                p2_im.push(&p2_guards[g].1[off..off + pme_plane2_len]);
-                            }
-                        }
-                        let mut scr = fft_scratches[tid].write();
-                        let mut chunk_k = 0usize;
-                        loop {
-                            let grp = next_chunk(&next_p3, det, &mut chunk_k, tid, nt, 1);
-                            if grp >= pme_n_grp { break; }
-                            let ix0 = grp * pme_grp;
-                            let ix1 = (ix0 + pme_grp).min(pme_kx);
-                            let mut rs_all = pme_real[grp].write();
-                            for ix in ix0..ix1 {
-                                let off = (ix - ix0) * pme_slab_len;
-                                pme.pass3_ix_from_planes(ix, &p2_re, &p2_im, &mut scr, &mut rs_all[off..off + pme_slab_len]);
-                            }
-                        }
-                    }
-
-                    barrier.wait();
-
-                    {
-                        let sim = sim_lock.read();
-                        let pme = sim.pme_grid.as_ref().unwrap();
-                        let nc = sim.n_clusters;
-                        let r_guards: Vec<_> = pme_real.iter().map(|r| r.read()).collect();
-                        let mut r_slices: Vec<&[f64]> = Vec::with_capacity(pme_kx);
-                        for g in 0..pme_n_grp {
-                            let cnt = ((g + 1) * pme_grp).min(pme_kx) - g * pme_grp;
-                            for c in 0..cnt {
-                                let off = c * pme_slab_len;
-                                r_slices.push(&r_guards[g][off..off + pme_slab_len]);
-                            }
-                        }
-                        let mut w_guard = workers[tid].write();
-                        let w: &mut WorkerBufF64 = &mut *w_guard;
-                        let mut chunk_k = 0usize;
-                        while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
-                            for c in s..e {
-                                pme.gather_cluster_from_slabs(
-                                    &sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], &r_slices,
-                                    &mut w.fx[c], &mut w.fy[c], &mut w.fz[c],
-                                );
-                            }
-                        }
-                    }
                 }
 
                 barrier.wait();
@@ -10271,6 +10341,7 @@ mod tests {
             assert!(e0 < 1.0e-9 && e1 < 1.0e-9, "f64 force errors {e0} {e1}");
             assert!((m.potential_energy - pe_ref).abs() < 1.0e-9 * pe_ref.abs());
             assert!((m.virial - vir_ref).abs() < 1.0e-5, "{} vs {vir_ref}", m.virial);
+            c.set_pme_threads((*nt + 1) / 2);
             let m = c.run_nve_parallel(50, *nt);
             assert!((m.total_energy - m_ref.total_energy).abs() < 1.0e-5, "{} vs {}", m.total_energy, m_ref.total_energy);
             assert!((m.pressure - m_ref.pressure).abs() < 1.0e-2, "{} vs {}", m.pressure, m_ref.pressure);
@@ -10283,6 +10354,7 @@ mod tests {
             assert!(e0 < 1.0e-5 && e1 < 1.0e-5, "f32 force errors {e0} {e1}");
             assert!((m.potential_energy - pe_ref).abs() < 2.0e-6 * pe_ref.abs());
             assert!((m.virial - vir_ref).abs() < 1.0, "{} vs {vir_ref}", m.virial);
+            c.set_pme_threads((*nt + 1) / 2);
             let m = c.run_nve_parallel(50, *nt);
             assert!((m.total_energy - m_ref.total_energy).abs() < 1.0e-5 * m_ref.total_energy.abs());
             assert!((m.pressure - m_ref.pressure).abs() < 5.0, "{} vs {}", m.pressure, m_ref.pressure);
@@ -10464,6 +10536,18 @@ mod tests {
     }
 
     #[test]
+    fn pme_group_agrees_with_the_measured_times() {
+        // Water with 24000 atoms in a full box and as a slab, on a `Core Ultra 9 285`. The best numbers were 2, 4 and 6 threads for the
+        // full box, and 4, 6 and 8 for the slab. With 2 threads for the slab, the step was 25 % slower.
+        let group = |nt, kz: usize, pairs| super::pme_group(nt, 24000.0, (64 * 64 * kz) as f64, pairs);
+        assert_eq!([8, 16, 24].map(|nt| group(nt, 64, 280000.0)), [2, 4, 6]);
+        assert_eq!([8, 16, 24].map(|nt| group(nt, 192, 262000.0)), [4, 7, 10]);
+        assert_eq!([1, 2, 4].map(|nt| group(nt, 64, 280000.0)), [1, 1, 1]);
+        // Without charges, there is no grid, and the number has no effect.
+        assert!(super::pme_group(8, 4000.0, 0.0, 100000.0) >= 1);
+    }
+
+    #[test]
     #[partial]
     fn cluster_f32_and_f64_parallel_match_single_thread() {
         use crate::alternating_charges;
@@ -10506,6 +10590,8 @@ mod tests {
             let mut c32_1 = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
             let mut c32_4 = ClusterSystemF32::from_system(&sys, 1.15, 0.25);
             let m32_1 = c32_1.run_nve(50);
+            // Two threads do the PME part, and two threads start with the pairs.
+            c32_4.set_pme_threads(2);
             let m32_4 = c32_4.run_nve_parallel(50, 4);
             let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
             assert!(rel32 < 2.0e-5, "PME f32 parallel vs single E rel diff = {rel32}");
@@ -10514,6 +10600,8 @@ mod tests {
             let mut c64_1 = ClusterSystemF64::from_system(&sys, 1.15, 0.25);
             let mut c64_4 = ClusterSystemF64::from_system(&sys, 1.15, 0.25);
             let m64_1 = c64_1.run_nve(50);
+            // Two threads do the PME part, and two threads start with the pairs.
+            c64_4.set_pme_threads(2);
             let m64_4 = c64_4.run_nve_parallel(50, 4);
             let rel64 = (m64_1.total_energy - m64_4.total_energy).abs() / m64_1.total_energy.abs();
             assert!(rel64 < 1.0e-11, "PME f64 parallel vs single E rel diff = {rel64}");
@@ -10529,6 +10617,8 @@ mod tests {
             let mut c32_1 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
             let mut c32_4 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
             let m32_1 = c32_1.run_nve(50);
+            // Two threads do the PME part, and two threads start with the pairs.
+            c32_4.set_pme_threads(2);
             let m32_4 = c32_4.run_nve_parallel(50, 4);
             let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
             assert!(rel32 < 2.0e-5, "SPCE f32 parallel vs single E rel diff = {rel32}");
@@ -10553,6 +10643,8 @@ mod tests {
             let mut c64_1 = ClusterSystemF64::from_system(&sys, 0.30, 0.08);
             let mut c64_4 = ClusterSystemF64::from_system(&sys, 0.30, 0.08);
             let m64_1 = c64_1.run_nve(50);
+            // Two threads do the PME part, and two threads start with the pairs.
+            c64_4.set_pme_threads(2);
             let m64_4 = c64_4.run_nve_parallel(50, 4);
             let rel64 = (m64_1.total_energy - m64_4.total_energy).abs() / m64_1.total_energy.abs();
             assert!(rel64 < 1.0e-11, "SPCE f64 parallel vs single E rel diff = {rel64}");
@@ -10568,6 +10660,8 @@ mod tests {
             let mut c32_1 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
             let mut c32_4 = ClusterSystemF32::from_system(&sys, 0.30, 0.08);
             let m32_1 = c32_1.run_nve(50);
+            // Two threads do the PME part, and two threads start with the pairs.
+            c32_4.set_pme_threads(2);
             let m32_4 = c32_4.run_nve_parallel(50, 4);
             let rel32 = (m32_1.total_energy - m32_4.total_energy).abs() / m32_1.total_energy.abs();
             assert!(rel32 < 2.0e-5, "SPCFW f32 parallel vs single E rel diff = {rel32}");

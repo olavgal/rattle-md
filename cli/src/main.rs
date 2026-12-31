@@ -16,8 +16,8 @@ use formats::{CoordFormat, read_structure, write_structure};
 use md::analysis::{AnalysisConfig, Cylinder, Recorder, Sphere};
 use md::{
     ClusterSystemF32, ClusterSystemF64, Csvr, DEFAULT_SKIN, DEFAULT_SKIN_INNER, DEFAULT_SKIN_OUTER,
-    Integrator, StepMetrics, TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, box_label, grid_label, next_stop,
-    parse_box, state_file,
+    DEFAULT_SKIN_OUTER_NM, Integrator, StepMetrics, TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, box_label,
+    grid_label, next_stop, parse_box, state_file,
 };
 #[cfg(gpu)]
 use md_gpu::VulkanMdSystem;
@@ -545,10 +545,11 @@ fn cmd_run(args: &[String]) -> i32 {
         .engine
         .skin
         .unwrap_or(if real_units { 0.12 } else { DEFAULT_SKIN });
-    let skin_outer =
-        spec.engine
-            .skin_outer
-            .unwrap_or(if real_units { 0.35 } else { DEFAULT_SKIN_OUTER });
+    let skin_outer = spec.engine.skin_outer.unwrap_or(if real_units {
+        DEFAULT_SKIN_OUTER_NM
+    } else {
+        DEFAULT_SKIN_OUTER
+    });
     let skin_inner = spec.engine.skin_inner.unwrap_or(if real_units {
         if is_rigid && backend == Backend::CpuF32 {
             0.06

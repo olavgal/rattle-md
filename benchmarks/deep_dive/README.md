@@ -196,6 +196,44 @@ For the kernel alone, the time for a pair of clusters decreases from 20.4 to 15.
 
 For LJ, the bits are the same as before. On one slow CPU, LJ is 1 to 3 % slower: the new list needs a second calculation of the distances, and the polynomial has no effect there. Data: [`results/285_kernel.txt`](results/285_kernel.txt).
 
+### PME on some of the threads
+
+With 24 threads, the PME part (charge spread, FFT and gather) needed as much time as with the 8 fast CPUs: approximately 200 µs for SPC/E with 24 000 atoms. The slow CPUs had no effect there. Now a group of threads does the PME part first, while the other threads calculate the pairs. Then the group helps with the pairs. GROMACS uses the same idea with its PME ranks.
+
+Change of the time for each step with groups of different sizes:
+
+| System | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 24 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms, 8 threads | −3 % | −2 % | −1 % | 0 % | 0 % | – | – | – |
+| SPC/E, 24 000 atoms, 16 threads | – | – | −3 % | −3 % | −2 % | +2 % | +2 % | – |
+| SPC/E, 24 000 atoms, 24 threads | – | −1 % | −7 % | −8 % | −8 % | −6 % | −5 % | +2 % |
+| Slab, SPC/E, 24 000 atoms, 8 threads | +25 % | 0 % | −3 % | −1 % | +1 % | – | – | – |
+| Slab, SPC/E, 24 000 atoms, 16 threads | – | – | −10 % | −14 % | −13 % | −4 % | 0 % | – |
+| Slab, SPC/E, 24 000 atoms, 24 threads | – | +14 % | −10 % | −27 % | −29 % | −23 % | −19 % | +1 % |
+
+- **The best size depends on the system.** A quarter of the threads is best for the liquid. The slab has three times as many grid points, and it needs a third to a half of the threads.
+- **A group that is too small is worse than no group**, because all other threads wait for it at the end.
+- Thus `md_sim` calculates the size from the work: 26 ns for each atom, 3.9 ns for each grid point and 25 ns for each pair of clusters, plus 10 %. In ten tests, the result was not more than 2.7 percentage points slower than the best size. `--pme-threads K` sets a different size.
+
+Time for each step in µs, before → after:
+
+| System | Engine | 8 threads | 16 threads | 24 threads |
+|---|---|---:|---:|---:|
+| SPC/E, 24 000 atoms | `cluster-f32` | 1343 → 1310 (−2 %) | 1028 → 990 (−4 %) | 916 → 855 (−7 %) |
+| SPC/E, 24 000 atoms | `cluster-f64` | 3150 → 3066 (−3 %) | 2463 → 2378 (−3 %) | 2204 → 2020 (−8 %) |
+| SPC/E, 3000 atoms | `cluster-f32` | 190 → 182 (−4 %) | 156 → 148 (−5 %) | 145 → 136 (−6 %) |
+| SPC/E, 3000 atoms | `cluster-f64` | 410 → 389 (−5 %) | 328 → 309 (−6 %) | 309 → 278 (−10 %) |
+| Slab, SPC/E, 24 000 atoms | `cluster-f32` | 1562 → 1502 (−4 %) | 1299 → 1184 (−9 %) | 1339 → 1021 (−24 %) |
+| Slab, SPC/E, 24 000 atoms | `cluster-f64` | 3997 → 3703 (−7 %) | 3472 → 3025 (−13 %) | 3798 → 2627 (−31 %) |
+| Slab, SPC/E, 3000 atoms | `cluster-f32` | 210 → 194 (−8 %) | 176 → 164 (−7 %) | 178 → 152 (−15 %) |
+| Slab, SPC/E, 3000 atoms | `cluster-f64` | 428 → 401 (−6 %) | 355 → 338 (−5 %) | 350 → 304 (−13 %) |
+| Salt water, 5054 sites | `cluster-f32` | 293 → 272 (−7 %) | 237 → 220 (−7 %) | 218 → 202 (−7 %) |
+| Salt water, 5054 sites | `cluster-f64` | 588 → 549 (−7 %) | 452 → 430 (−5 %) | 421 → 383 (−9 %) |
+
+LJ has no PME part, and its time changes by 2 % or less.
+
+**The margin of the outer list.** After these changes, a larger outer list is faster: 0.5 nm (before: 0.35) for water and 1.7 (before: 1.15) for LJ. This decreases the time by 2 to 5 % for the large systems and for hot LJ, and by 0 to 3 % for the small systems. The lists contain all pairs as before. Data: [`results/285_pme_threads.txt`](results/285_pme_threads.txt).
+
 ## 2. GPU
 
 | System | rattle | GROMACS `md` | GROMACS `md-vv` | OpenMM single |
@@ -329,6 +367,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_touched.txt`](results/285_touched.txt): the measurements for the sum of the forces.
 - [`results/285_locks.txt`](results/285_locks.txt): the runs with and without locks.
 - [`results/285_kernel.txt`](results/285_kernel.txt): the parts of the step on different CPUs, the pair kernel alone, and the time for each step before and after its changes.
+- [`results/285_pme_threads.txt`](results/285_pme_threads.txt): the runs with different numbers of PME threads and different margins of the outer list.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
