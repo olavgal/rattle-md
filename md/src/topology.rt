@@ -1553,4 +1553,19 @@ mod tests {
         assert!(select_water_charges(model_q.clone(), None, true).is_err());
         assert!(select_water_charges(model_q.clone(), Some(model_q[..3].to_vec()), false).is_err());
     }
+
+    /// `KB_KJ_MOL_K`, `KE_KJ_NM_MOL_E2` and `BAR_PER_KJ_MOL_NM3` must agree with the SI values of `CODATA 2018`.
+    #[test]
+    fn constants_agree_with_the_si_values() {
+        let (k_b, n_a, e, eps_0) = (1.380649e-23_f64, 6.02214076e23_f64, 1.602176634e-19_f64, 8.8541878128e-12_f64);
+        // `J` in `kJ`, `m` in `nm`, and `Pa` in `bar`.
+        let (kj, nm, bar) = (1.0e-3, 1.0e9, 1.0e-5);
+        let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1.0e-9;
+        assert!(near(KB_KJ_MOL_K, k_b * n_a * kj));
+        assert!(near(KE_KJ_NM_MOL_E2, e * e / (4.0 * PI * eps_0) * n_a * kj * nm), "{}", e * e / (4.0 * PI * eps_0) * n_a * kj * nm);
+        assert!(near(BAR_PER_KJ_MOL_NM3, 1.0 / kj / n_a * nm * nm * nm * bar));
+        // `u nm^2 / ps^2` is `kJ / mol`. Thus the kinetic energy has no multiplier.
+        let (u, ps) = (1.0e-3 / n_a, 1.0e-12);
+        assert!(near(u / (nm * nm) / (ps * ps) * n_a * kj, 1.0));
+    }
 }

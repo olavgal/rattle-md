@@ -389,6 +389,15 @@ fn cells_per_side(n: usize) -> usize {
     ((n as f64 / 32.0).cbrt() as usize).clamp(1, 8)
 }
 
+/// The square of the longest distance between two atoms of an exclusion, with 2 % more for the error of `f32` and of SETTLE. `pos`
+/// gives the position of an atom.
+fn exclusion_reach_sq(topo: Option<&Topology>, box_len: Vec3, pos: impl Fn(usize) -> Vec3) -> f64 {
+    let Some(topo) = topo else { return 0.0 };
+    let far = topo.exclusions.iter().map(|&(a, b)| (pos(b) - pos(a)).min_image(box_len).norm_sq()).fold(0.0_f64, f64::max);
+    let rigid = topo.settle_params.iter().map(|s| s.d_oh.max(s.d_hh)).fold(0.0_f64, f64::max);
+    1.02 * far.max(rigid * rigid)
+}
+
 /// The masks of the pairs in one cluster that are not exclusions.
 fn self_mask_of(topo: &Topology, ids: &[usize; 8]) -> [u8; 4] {
     let mut m4 = [0xFFu8; 4];
@@ -755,6 +764,9 @@ pub struct ClusterSystemF32 {
     self_mask: Vec<[u8; 4]>,
     /// Tiles between clusters that have one or more exclusion pairs: `(ci, shift, jc, mask32)`.
     excl_tiles: Vec<(u32, u8, u32, u32)>,
+    /// The square of the longest distance between two atoms of an exclusion (see `exclusion_reach_sq`). Two clusters with a larger
+    /// distance have no exclusions.
+    excl_reach_sq: f32,
     old_x: Vec<F32x8>,
     old_y: Vec<F32x8>,
     old_z: Vec<F32x8>,
@@ -1064,6 +1076,7 @@ impl ClusterSystemF32 {
             lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(),
             self_mask: Vec::new(),
             excl_tiles: Vec::new(),
+            excl_reach_sq: 0.0,
             old_x: Vec::new(),
             old_y: Vec::new(),
             old_z: Vec::new(),
@@ -1826,6 +1839,10 @@ impl ClusterSystemF32 {
             }
         }
         self.check_placed();
+        // The distances in rigid molecules are constant.
+        if self.excl_reach_sq == 0.0 || self.topology.as_ref().is_some_and(|t| !t.bonds.is_empty()) {
+            self.excl_reach_sq = exclusion_reach_sq(self.topology.as_ref(), self.params.box_len, |a| self.slot_pos(self.atom_slot[a])) as f32;
+        }
 
         // Pad SoA AABBs by `+8` for safe 8-wide SIMD reads without masks.
         for _ in 0..8 {
@@ -2093,7 +2110,7 @@ impl ClusterSystemF32 {
                                         let dx = (i0x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i0x1).max(0.0);
                                         let dy = (i0y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i0y1).max(0.0);
                                         let dz = (i0z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i0z1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
+                                        if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
                                             self.outer_j.push(jc_j_u);
                                             continue;
                                         }
@@ -2145,7 +2162,7 @@ impl ClusterSystemF32 {
                                         let dx = (i1x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i1x1).max(0.0);
                                         let dy = (i1y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i1y1).max(0.0);
                                         let dz = (i1z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i1z1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
+                                        if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
                                             self.outer_j.push(jc_j_u);
                                             continue;
                                         }
@@ -3528,10 +3545,13 @@ impl ClusterSystemF32 {
     /// The change of the lists. `top` has the two largest squares of the displacements from the inner list, then those from the
     /// outer list. The result is 0 for no change, 1 for a new inner list, and 2 for new clusters and two new lists.
     fn action_for(&self, top: [f32; 4]) -> u8 {
-        if ((top[0].sqrt() + top[1].sqrt()) as f64) <= self.skin_inner - 1.0e-5 {
+        // The error of an `f32` position is less than `1.2e-7` of the box length. `margin` is much larger than this error.
+        let l = self.params.box_len;
+        let margin = 2.0e-6 * l.x.max(l.y).max(l.z);
+        if ((top[0].sqrt() + top[1].sqrt()) as f64) <= self.skin_inner - margin {
             return 0;
         }
-        if ((top[2].sqrt() + top[3].sqrt()) as f64) > (self.skin_outer - self.skin_inner) - 1.0e-5 {
+        if ((top[2].sqrt() + top[3].sqrt()) as f64) > (self.skin_outer - self.skin_inner) - margin {
             2
         } else {
             1
@@ -5102,7 +5122,7 @@ impl ClusterSystemF32 {
                                     let dx = (i0x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i0x1).max(0.0);
                                     let dy = (i0y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i0y1).max(0.0);
                                     let dz = (i0z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i0z1).max(0.0);
-                                    if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
+                                    if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
                                         w.outer_j_tmp.push(jc_j_u);
                                         continue;
                                     }
@@ -5152,7 +5172,7 @@ impl ClusterSystemF32 {
                                     let dx = (i1x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i1x1).max(0.0);
                                     let dy = (i1y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i1y1).max(0.0);
                                     let dz = (i1z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i1z1).max(0.0);
-                                    if dx * dx + dy * dy + dz * dz >= 0.09_f32 {
+                                    if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
                                         w.outer_j_tmp.push(jc_j_u);
                                         continue;
                                     }
@@ -6396,6 +6416,8 @@ pub struct ClusterSystemF64 {
     row_c12: Vec<F64x4>,
     /// 4x4 tiles between clusters that contain one or more exclusion pairs: `(ci, shift, cj, mask16)`.
     excl_tiles: Vec<(u32, u8, u32, u16)>,
+    /// See `ClusterSystemF32`.
+    excl_reach_sq: f64,
     old_x: Vec<F64x4>,
     old_y: Vec<F64x4>,
     old_z: Vec<F64x4>,
@@ -6605,7 +6627,7 @@ impl ClusterSystemF64 {
             c6_j: Vec::new(), c12_j: Vec::new(), atype: Vec::new(),
             orig_id: Vec::new(), atom_slot: vec![0; n],
             has_coulomb, coul_ke, alpha2_div16, alpha3, pme_params, pme_grid,
-            topology, water_lj, split_kinds, c_kind: Vec::new(), lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(),
+            topology, water_lj, split_kinds, c_kind: Vec::new(), lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(), excl_reach_sq: 0.0,
             old_x: Vec::new(), old_y: Vec::new(), old_z: Vec::new(),
             min_x: Vec::new(), max_x: Vec::new(),
             min_y: Vec::new(), max_y: Vec::new(),
@@ -7076,6 +7098,10 @@ impl ClusterSystemF64 {
         self.col_c_start.push(self.x.len());
         self.n_clusters = self.x.len();
         self.check_placed();
+        // The distances in rigid molecules are constant.
+        if self.excl_reach_sq == 0.0 || self.topology.as_ref().is_some_and(|t| !t.bonds.is_empty()) {
+            self.excl_reach_sq = exclusion_reach_sq(self.topology.as_ref(), self.params.box_len, |a| self.slot_pos(self.atom_slot[a]));
+        }
 
         self.excl_tiles.clear();
 
@@ -7295,7 +7321,7 @@ impl ClusterSystemF64 {
                                         let dx = (ix0 - self.max_x[cj_idx]).max(self.min_x[cj_idx] - ix1).max(0.0);
                                         let dy = (iy0 - self.max_y[cj_idx]).max(self.min_y[cj_idx] - iy1).max(0.0);
                                         let dz = (iz0 - self.max_z[cj_idx]).max(self.min_z[cj_idx] - iz1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz >= 0.25 {
+                                        if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
                                             outer_j.push(cj_u);
                                             continue;
                                         }
@@ -10781,6 +10807,186 @@ mod tests {
                         assert!(((p[i2] - p[io]).min_image(l).norm() - spec.r_oh).abs() < 1.0e-12);
                         assert!(((p[i2] - p[i1]).min_image(l).norm() - spec.d_hh).abs() < 1.0e-12);
                     }
+                }
+            }
+        }
+    }
+
+    /// Multipliers for the units: length, energy, mass and temperature. All are `2^n`, and the time also (`2 sqrt(16 / 4) = 4`).
+    /// Thus these multipliers do not change the accuracy of a value. If all units are correct, the results are the same to the last bit.
+    const LENGTH: f64 = 2.0;
+    const ENERGY: f64 = 4.0;
+    const MASS: f64 = 16.0;
+    const TIME: f64 = 4.0;
+    const KELVIN: f64 = 2.0;
+    const FORCE: f64 = ENERGY / LENGTH;
+    const VELOCITY: f64 = LENGTH / TIME;
+    const PRESSURE: f64 = ENERGY / (LENGTH * LENGTH * LENGTH);
+
+    /// The same system in the other units.
+    #[partial]
+    fn in_other_units(sys: &System) -> System {
+        let p = *sys.params();
+        let l = p.box_len * LENGTH;
+        let (dt, sigma, epsilon, mass) = (p.dt * TIME, p.sigma * LENGTH, p.epsilon * ENERGY, p.mass * MASS);
+        let q = if p.spline.is_some() {
+            SimParams::lj_spline(dt, l, sigma, epsilon, mass)
+        } else {
+            SimParams::new(dt, l, p.cutoff * LENGTH, sigma, epsilon, mass)
+        };
+        let pos = sys.positions().iter().map(|r| *r * LENGTH).collect();
+        let vel = sys.velocities().iter().map(|v| *v * VELOCITY).collect();
+        let mut out = System::from_state_without_forces(pos, vel, q.ok().unwrap());
+        out.set_neighbor_list(None);
+        if let (Some(topo), Some(pme)) = (sys.topology(), sys.pme_params()) {
+            let mut t = topo.clone();
+            let l6 = LENGTH.powi(6);
+            t.atom_types.iter_mut().for_each(|a| (a.sigma, a.epsilon, a.mass) = (a.sigma * LENGTH, a.epsilon * ENERGY, a.mass * MASS));
+            t.masses.iter_mut().for_each(|m| *m *= MASS);
+            t.bonds.iter_mut().for_each(|b| (b.r0, b.kb) = (b.r0 * LENGTH, b.kb * ENERGY / (LENGTH * LENGTH)));
+            t.angles.iter_mut().for_each(|a| a.ktheta *= ENERGY);
+            t.settle_params.iter_mut().for_each(|s| *s = crate::topology::SettleParams::new(s.d_oh * LENGTH, s.d_hh * LENGTH, s.m_o * MASS, s.m_h * MASS));
+            for (tab, scale) in [(&mut t.c6_tab, ENERGY * l6), (&mut t.c12_tab, ENERGY * l6 * l6), (&mut t.e6_tab, ENERGY * l6), (&mut t.e12_tab, ENERGY * l6 * l6), (&mut t.vshift_tab, ENERGY)] {
+                tab.iter_mut().for_each(|c| *c *= scale);
+            }
+            t.kb *= ENERGY / KELVIN;
+            let pme = PmeParams { alpha: pme.alpha / LENGTH, grid_n: pme.grid_n, coulomb_const: pme.coulomb_const * ENERGY * LENGTH };
+            out.install_topology_and_pme(t, sys.charges().to_vec(), pme);
+        }
+        out
+    }
+
+    /// The systems of the test: atoms, atoms with the spline, rigid water, flexible water, and salt water with virtual sites.
+    #[partial]
+    fn systems_for_units() -> Vec<(&'static str, System)> {
+        let lj = System::fcc_lattice(6, 0.7, 2.0, 0.005, 19).ok().unwrap();
+        let p = SimParams::lj_spline(0.0025, lj.params().box_len, 1.0, 1.0, 1.0).ok().unwrap();
+        let spline = System::from_state_without_forces(lj.positions().to_vec(), lj.velocities().to_vec(), p);
+        let water = |m: &str, pairs: usize, dt: f64| System::solution_box(crate::topology::WaterModel::from_name(m).unwrap(), 6, pairs, 0.997, 300.0, dt, 0.85, 5).ok().unwrap();
+        let mut nacl = water("tip4p2005", 4, 0.002);
+        // This method calculates the virtual sites again, and their last bit can be different. After some cycles it is the same.
+        for _ in 0..20 {
+            let (topo, pme, q) = (nacl.topology().unwrap().clone(), *nacl.pme_params().unwrap(), nacl.charges().to_vec());
+            nacl.install_topology_and_pme(topo, q, pme);
+        }
+        vec![("lj", lj), ("spline", spline), ("spce", water("spce", 0, 0.002)), ("spcfw", water("spcfw", 0, 0.0005)), ("nacl", nacl)]
+    }
+
+    /// All values of `b` must be those of `a` times `scale`, with the same bits.
+    #[partial]
+    fn same_in_other_units(what: &str, a: &[f64], b: &[f64], scale: f64) {
+        assert!(a.len() == b.len() && a.iter().any(|x| *x != 0.0), "{what}: no values");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!((x * scale).to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()) || x * scale == *y, "{what}, value {i}: {} is not {y}", x * scale);
+        }
+    }
+
+    #[partial]
+    fn flat(v: &[Vec3]) -> Vec<f64> {
+        v.iter().flat_map(|r| [r.x, r.y, r.z]).collect()
+    }
+
+    #[partial]
+    fn same_metrics(what: &str, a: StepMetrics, b: StepMetrics, kelvin: f64) {
+        same_in_other_units(&format!("{what}, energy"), &[a.kinetic_energy, a.potential_energy, a.total_energy, a.virial], &[b.kinetic_energy, b.potential_energy, b.total_energy, b.virial], ENERGY);
+        same_in_other_units(&format!("{what}, temperature"), &[a.temperature], &[b.temperature], kelvin);
+        same_in_other_units(&format!("{what}, pressure"), &[a.pressure], &[b.pressure], PRESSURE);
+    }
+
+    /// A simulation in other units gives the same results in these units, with the same bits. If one value has an incorrect unit,
+    /// for example `r` and not `r^2`, the results are different. This test includes all cluster engines and their SIMD kernels.
+    #[test]
+    #[partial]
+    fn results_do_not_depend_on_the_units() {
+        for (name, sys) in systems_for_units() {
+            let other = in_other_units(&sys);
+            // For Lennard-Jones atoms, `k_B` is 1, and the unit of the temperature is that of the energy.
+            let kelvin = if sys.topology().is_some() { KELVIN } else { ENERGY };
+            let (so, si) = (DEFAULT_SKIN_OUTER * sys.params().sigma, DEFAULT_SKIN_INNER * sys.params().sigma);
+            let steps = 60;
+            macro_rules! compare {
+                ($engine:expr, $make:expr) => {
+                    for threads in [1usize, 3] {
+                        let what = format!("{name}, {}, {threads} threads", $engine);
+                        let (mut a, mut b) = ($make(&sys, so, si), $make(&other, so * LENGTH, si * LENGTH));
+                        a.set_deterministic(true);
+                        b.set_deterministic(true);
+                        a.set_comm_every(7);
+                        b.set_comm_every(7);
+                        let kt = sys.kb() * 300.0_f64.min(if kelvin == ENERGY { 2.0 } else { 300.0 });
+                        let dt = sys.params().dt;
+                        a.set_thermostat(Csvr::new(kt, 50.0 * dt, dt, 10, sys.n_dof(), 3).with_half_steps(0.5 * dt));
+                        b.set_thermostat(Csvr::new(kt * ENERGY, 50.0 * dt * TIME, dt * TIME, 10, sys.n_dof(), 3).with_half_steps(0.5 * dt * TIME));
+                        same_metrics(&format!("{what}, start"), a.metrics(), b.metrics(), kelvin);
+                        let (ma, mb) = (a.run_nve_parallel(steps, threads), b.run_nve_parallel(steps, threads));
+                        same_metrics(&what, ma, mb, kelvin);
+                        same_in_other_units(&format!("{what}, forces"), &flat(&a.forces_by_original_id()), &flat(&b.forces_by_original_id()), FORCE);
+                        same_in_other_units(&format!("{what}, positions"), &flat(&a.positions_by_original_id()), &flat(&b.positions_by_original_id()), LENGTH);
+                        same_in_other_units(&format!("{what}, velocities"), &flat(&a.velocities_by_original_id()), &flat(&b.velocities_by_original_id()), VELOCITY);
+                    }
+                };
+            }
+            compare!("cluster-f64", |s: &System, o: f64, i: f64| ClusterSystemF64::from_system(s, o, i));
+            compare!("cluster-f32", |s: &System, o: f64, i: f64| ClusterSystemF32::from_system(s, o, i));
+            compare!("mixed", |s: &System, o: f64, i: f64| ClusterSystemF32::from_system(s, o, i).with_mixed_precision(s));
+
+            let (mut a, mut b) = (sys, other);
+            a.set_neighbor_list(None);
+            let (ea, eb) = (a.compute_forces(), b.compute_forces());
+            same_in_other_units(&format!("{name}, all pairs"), &[ea.0, ea.1], &[eb.0, eb.1], ENERGY);
+            for _ in 0..3 {
+                same_metrics(&format!("{name}, all pairs"), a.step_velocity_verlet(), b.step_velocity_verlet(), kelvin);
+            }
+            same_in_other_units(&format!("{name}, all pairs, forces"), &flat(a.forces()), &flat(b.forces()), FORCE);
+        }
+    }
+
+    /// The units of the analysis: the pressure tensor, the tension, and the profiles of a slab, a sphere and a cylinder.
+    #[test]
+    #[partial]
+    fn analysis_does_not_depend_on_the_units() {
+        use crate::analysis::{Analysis, AnalysisConfig, Cylinder, Sphere};
+        for (name, sys) in systems_for_units() {
+            let other = in_other_units(&sys);
+            let mut cfg = AnalysisConfig::new();
+            cfg.sample_every = 1;
+            cfg.tensor = true;
+            let atoms = sys.topology().is_none();
+            for shape in 0..if atoms { 3 } else { 1 } {
+                if atoms {
+                    (cfg.slab, cfg.sphere, cfg.cylinder) = (shape == 0, None, None);
+                    if shape == 1 {
+                        cfg.sphere = Some(Sphere::Droplet);
+                    } else if shape == 2 {
+                        cfg.cylinder = Some(Cylinder::Liquid);
+                    }
+                }
+                let mut big = cfg.clone();
+                for d in [&mut big.dz, &mut big.dr, &mut big.r_bond, &mut big.grid_spacing, &mut big.r_void] {
+                    *d *= LENGTH;
+                }
+                let (mut a, mut b) = (Analysis::new(&cfg, &sys, 2).ok().unwrap(), Analysis::new(&big, &other, 2).ok().unwrap());
+                let what = format!("{name}, analysis {shape}");
+                let (pa, pb) = (a.pressure_tensor(sys.positions(), sys.velocities()), b.pressure_tensor(other.positions(), other.velocities()));
+                same_in_other_units(&what, &pa, &pb, PRESSURE);
+                a.sample(0, sys.positions(), sys.velocities());
+                b.sample(0, other.positions(), other.velocities());
+                let (ta, tb) = (a.tensor_result(), b.tensor_result());
+                for k in 0..5 {
+                    // The last value is a tension.
+                    same_in_other_units(&format!("{what}, result {k}"), &[ta[k].0], &[tb[k].0], if k < 4 { PRESSURE } else { PRESSURE * LENGTH });
+                }
+                let density = 1.0 / (LENGTH * LENGTH * LENGTH);
+                let units = [LENGTH, density, ENERGY, PRESSURE, PRESSURE, PRESSURE];
+                let table = |a: &Analysis, k: usize| -> Vec<f64> {
+                    match shape {
+                        0 => a.slab_profile().iter().map(|r| r[k].0).collect(),
+                        1 => a.sphere_profile().iter().map(|r| r[k].0).collect(),
+                        _ => a.cylinder_profile().iter().map(|r| r[k].0).collect(),
+                    }
+                };
+                for k in 0..if !atoms { 0 } else if shape == 2 { 6 } else { 5 } {
+                    same_in_other_units(&format!("{what}, column {k}"), &table(&a, k), &table(&b, k), units[k]);
                 }
             }
         }
