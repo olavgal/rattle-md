@@ -17,6 +17,7 @@ use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_tensor, spread_virtual_site_force,
     Topology,
 };
+use crate::units::{Area, Density, Energy, Length, Pressure, Tension, Volume};
 use crate::vec3::{Vec3, ZERO};
 
 /// The largest number of blocks for the standard errors. If there are more samples, two blocks become one block.
@@ -1312,15 +1313,24 @@ fn region_mu<'a>(rows: impl Iterator<Item = (&'a [f64], f64)>, temp: f64) -> f64
     temp * (n / w).ln()
 }
 
+/// The density, the temperature, `P_N` and `P_T` of one bin. `b[0]` is the number of atoms. `b[1]` and `b[2]` are the sums of `m v^2`
+/// for `P_T` and for `P_N`, and `b[3]` and `b[4]` are the virials for `P_T` and for `P_N`.
+fn bin_values(b: &[f64], vol: Volume) -> [f64; 4] {
+    let rho: Density = b[0] / vol;
+    let temp = Energy(b[1] + b[2]) / (3.0 * b[0]);
+    let (normal, tangential): (Pressure, Pressure) = (Energy(b[2] + b[4]) / vol, 0.5 * Energy(b[1] + b[3]) / vol);
+    [rho.0, temp.0, normal.0, tangential.0]
+}
+
 /// The volume of the shell `k`.
-fn shell_volume(k: usize, dr: f64) -> f64 {
-    let (a, b) = (k as f64 * dr, (k + 1) as f64 * dr);
+fn shell_volume(k: usize, dr: f64) -> Volume {
+    let (a, b) = (k as f64 * Length(dr), (k + 1) as f64 * Length(dr));
     4.0 / 3.0 * PI * (b - a) * (a * a + a * b + b * b)
 }
 
 /// The area of the ring `k`.
-fn ring_area(k: usize, dr: f64) -> f64 {
-    PI * dr * dr * (2 * k + 1) as f64
+fn ring_area(k: usize, dr: f64) -> Area {
+    PI * Length(dr) * Length(dr) * (2 * k + 1) as f64
 }
 
 /// The means of blocks of samples with many values.
@@ -1646,13 +1656,19 @@ fn mode_power(a: &[f64]) -> Vec<f64> {
     out
 }
 
+/// The radius of the surface of tension and its tension, from the integrals `I_2` and `I_-1` of `P_N - P_T`.
+fn laplace(i_2: Energy, i_m1: Pressure) -> (Length, Tension) {
+    // `I_2 I_-1^2` has the units of `gamma^3`.
+    ((i_2 / i_m1).cbrt(), Tension((i_2.0 * i_m1.0 * i_m1.0).cbrt()))
+}
+
 /// `R_e` and the densities in the center and far from the center, from the number of atoms in each shell.
 fn equimolar(count: &[f64], dr: f64) -> (f64, f64, f64) {
     let n = count.len();
     let range = |lo: usize, hi: usize| {
         let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
-        let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + count[k], v + shell_volume(k, dr)));
-        c / v
+        let (c, v) = (a..b).fold((0.0_f64, Volume(0.0)), |(c, v), k| (c + count[k], v + shell_volume(k, dr)));
+        (c / v).0
     };
     let (atoms, r_max) = (count.iter().sum::<f64>(), n as f64 * dr);
     // The density in the center uses the shells up to half the radius. The density far from the center uses the outer half of
@@ -1673,21 +1689,24 @@ fn equimolar_cylinder(count: &[f64], dr: f64, lz: f64) -> (f64, f64, f64) {
     let n = count.len();
     let (atoms, r_max) = (count.iter().sum::<f64>(), n as f64 * dr);
     let mut r_e = 0.5 * r_max;
-    let (mut inner, mut outer) = (ring_mean(n, dr, 0, 1, |k| count[k]) / lz, ring_mean(n, dr, n - 1, n, |k| count[k]) / lz);
+    let density = |lo: usize, hi: usize| {
+        let (c, area) = ring_sum(n, dr, lo, hi, |k| count[k]);
+        c / area.0 / lz
+    };
+    let (mut inner, mut outer) = (density(0, 1), density(n - 1, n));
     for _ in 0..20 {
-        inner = ring_mean(n, dr, 0, (0.5 * r_e / dr).ceil() as usize, |k| count[k]) / lz;
-        outer = ring_mean(n, dr, (0.5 * (r_e + r_max) / dr) as usize, n, |k| count[k]) / lz;
+        inner = density(0, (0.5 * r_e / dr).ceil() as usize);
+        outer = density((0.5 * (r_e + r_max) / dr) as usize, n);
         let r2 = (atoms / (PI * lz) - outer * r_max * r_max) / (inner - outer);
         r_e = r2.max(0.0).sqrt().clamp(dr, r_max - dr);
     }
     (r_e, inner, outer)
 }
 
-/// The sum of `f` for the rings `lo..hi`, divided by their area. There is always one ring or more.
-fn ring_mean<F: Fn(usize) -> f64>(n: usize, dr: f64, lo: usize, hi: usize, f: F) -> f64 {
+/// The sum of `f` for the rings `lo..hi`, and their area. There is always one ring or more.
+fn ring_sum<F: Fn(usize) -> f64>(n: usize, dr: f64, lo: usize, hi: usize, f: F) -> (f64, Area) {
     let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
-    let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + f(k), v + ring_area(k, dr)));
-    c / v
+    (a..b).fold((0.0_f64, Area(0.0)), |(c, v), k| (c + f(k), v + ring_area(k, dr)))
 }
 
 /// The distance between 10 % and 90 % of the density change, divided by `sigma_eff`.
@@ -2249,22 +2268,20 @@ impl Analysis {
     pub fn slab_profile(&self) -> Vec<[(f64, f64); 5]> {
         let l = self.params.box_len;
         let width = l.z / self.n_slab.max(1) as f64;
-        let vol = l.x * l.y * width;
-        let v = self.slab.derived(|m| {
-            m.chunks_exact(5)
-                .flat_map(|b| [b[0] / vol, (b[1] + b[2]) / (3.0 * b[0]), (b[2] + b[4]) / vol, 0.5 * (b[1] + b[3]) / vol])
-                .collect()
-        });
+        let vol = Length(l.x) * Length(l.y) * Length(width);
+        let v = self.slab.derived(|m| m.chunks_exact(5).flat_map(|b| bin_values(b, vol)).collect());
         v.chunks_exact(4).enumerate().map(|(k, c)| [((k as f64 + 0.5) * width, 0.0), c[0], c[1], c[2], c[3]]).collect()
     }
 
     /// `P_xx`, `P_yy`, `P_zz`, their mean, and the tension of two flat surfaces: `Lz / 2 (P_zz - (P_xx + P_yy) / 2)`.
     /// For molecules, the unit of the tension is `bar nm` (`0.1 mN/m`).
     pub fn tensor_result(&self) -> Vec<(f64, f64)> {
-        let (vol, lz) = (self.params.volume() / self.scale, self.params.box_len.z);
+        let (vol, lz) = (Volume(self.params.volume() / self.scale), Length(self.params.box_len.z));
         self.tensor.derived(|m| {
-            let p = [0, 1, 2].map(|d| (m[d] + m[d + 3]) / vol);
-            vec![p[0], p[1], p[2], (p[0] + p[1] + p[2]) / 3.0, 0.5 * lz * (p[2] - 0.5 * (p[0] + p[1]))]
+            let p = [0, 1, 2].map(|d| Energy(m[d] + m[d + 3]) / vol);
+            let mean: Pressure = (p[0] + p[1] + p[2]) / 3.0;
+            let tension: Tension = 0.5 * lz * (p[2] - 0.5 * (p[0] + p[1]));
+            vec![p[0].0, p[1].0, p[2].0, mean.0, tension.0]
         })
     }
 
@@ -2273,10 +2290,7 @@ impl Analysis {
         let (n, dr) = (self.n_shell, self.cfg.dr);
         let v = self.shells.derived(|m| {
             (0..n)
-                .flat_map(|k| {
-                    let (b, vol) = (&m[5 * k..5 * k + 5], shell_volume(k, dr));
-                    [b[0] / vol, (b[1] + b[2]) / (3.0 * b[0]), (b[2] + b[4]) / vol, 0.5 * (b[1] + b[3]) / vol]
-                })
+                .flat_map(|k| bin_values(&m[5 * k..5 * k + 5], shell_volume(k, dr)))
                 .collect()
         });
         v.chunks_exact(4).enumerate().map(|(k, c)| [((k as f64 + 0.5) * dr, 0.0), c[0], c[1], c[2], c[3]]).collect()
@@ -2290,26 +2304,27 @@ impl Analysis {
             let count: Vec<f64> = (0..n).map(|k| m[5 * k]).collect();
             let r_max = n as f64 * dr;
             let (r_e, inner, outer) = equimolar(&count, dr);
-            let (mut i_m1, mut i_2) = (0.0_f64, 0.0_f64);
+            let (mut i_m1, mut i_2) = (Pressure(0.0), Energy(0.0));
             for k in 0..n {
                 let b = &m[5 * k..5 * k + 5];
-                let diff = (b[2] + b[4]) - 0.5 * (b[1] + b[3]);
+                let diff = Energy(b[2] + b[4]) - 0.5 * Energy(b[1] + b[3]);
                 let ln = if k == 0 { 2.0 } else { ((k + 1) as f64 / k as f64).ln() };
-                i_m1 += diff / shell_volume(k, dr) * ln;
-                i_2 += diff / (4.0 * PI);
+                i_m1 = i_m1 + diff / shell_volume(k, dr) * ln;
+                i_2 = i_2 + diff / (4.0 * PI);
             }
-            let (r_s, g_s) = ((i_2 / i_m1).cbrt(), (i_2 * i_m1 * i_m1).cbrt());
+            let (r_s, g_s) = laplace(i_2, i_m1);
             // `dP_N/dr = 2 (P_T - P_N) / r` gives `I_-1 = (P_N(center) - P_N(outer)) / 2`. This has a much smaller error,
             // because the small shells near the center have only a small number of pairs.
             let p_n = |lo: usize, hi: usize| {
                 let (a, b) = (lo.min(n - 1), hi.clamp(lo.min(n - 1) + 1, n));
-                let (c, v) = (a..b).fold((0.0_f64, 0.0_f64), |(c, v), k| (c + m[5 * k + 2] + m[5 * k + 4], v + shell_volume(k, dr)));
-                c / v
+                let (c, v) = (a..b).fold((0.0_f64, Volume(0.0)), |(c, v), k| (c + m[5 * k + 2] + m[5 * k + 4], v + shell_volume(k, dr)));
+                Energy(c) / v
             };
             let dp = p_n(0, (0.5 * r_e / dr).ceil() as usize) - p_n((0.5 * (r_e + r_max) / dr) as usize, n);
-            let (r_b, g_b) = ((2.0 * i_2 / dp).cbrt(), (0.25 * i_2 * dp * dp).cbrt());
+            // The integral `I_-1` is half the pressure difference.
+            let (r_b, g_b) = ((2.0 * i_2 / dp).cbrt(), Tension((0.25 * i_2.0 * dp.0 * dp.0).cbrt()));
             let p_out = p_n((0.5 * (r_e + r_max) / dr) as usize, n);
-            let bins: Vec<(f64, f64, f64)> = (0..n).map(|k| ((k as f64 + 0.5) * dr, shell_volume(k, dr), m[5 * k])).collect();
+            let bins: Vec<(f64, f64, f64)> = (0..n).map(|k| ((k as f64 + 0.5) * dr, shell_volume(k, dr).0, m[5 * k])).collect();
             let (r_0, width) = profile_fit(&bins, Shape::Tanh, r_e, 2.0);
             let (r_erf, sigma) = profile_fit(&bins, Shape::Erf, r_e, 1.0);
             // Move the center by `s`. Then the sum of the positions of the atoms in a sphere changes by
@@ -2317,7 +2332,7 @@ impl Analysis {
             let k_far = ((r_e + 3.0 * sigma) / dr).ceil().min(n as f64).max(1.0) as usize - 1;
             let weight = (inner - outer) * 4.0 / 3.0 * PI * r_e * r_e * r_e;
             let jitter = m[5 * n + 4 + k_far] / (weight * weight);
-            vec![r_e, i_m1, i_2, r_s, g_s, r_e - r_s, inner, outer, dp, r_b, g_b, r_e - r_b, r_0, width, dp + p_out, p_out, r_erf, sigma, W_10_90 * sigma, jitter]
+            vec![r_e, i_m1.0, i_2.0, r_s.0, g_s.0, r_e - r_s.0, inner, outer, dp.0, r_b.0, g_b.0, r_e - r_b.0, r_0, width, (dp + p_out).0, p_out.0, r_erf, sigma, W_10_90 * sigma, jitter]
         })
     }
 
@@ -2326,14 +2341,14 @@ impl Analysis {
     pub fn balance_result(&self) -> Vec<(f64, f64)> {
         let (n, dr) = (self.n_shell, self.cfg.dr);
         self.shells.derived(|m| {
-            let p = |k: usize, d: usize| (m[5 * k + d] + m[5 * k + d + 2]) / shell_volume(k, dr);
-            let mut sum = 0.0_f64;
+            let p = |k: usize, d: usize| Energy(m[5 * k + d] + m[5 * k + d + 2]) / shell_volume(k, dr);
+            let mut sum = Pressure(0.0);
             (0..n - 1)
                 .map(|k| {
                     // Column 1 and column 3 are the sums of two directions.
-                    sum += 0.5 * (2 * k + 1) as f64 * p(k, 1);
+                    sum = sum + 0.5 * (2 * k + 1) as f64 * p(k, 1);
                     let edge = (k + 1) as f64;
-                    0.5 * (p(k, 2) + p(k + 1, 2)) - sum / (edge * edge)
+                    (0.5 * (p(k, 2) + p(k + 1, 2)) - sum / (edge * edge)).0
                 })
                 .collect()
         })
@@ -2392,8 +2407,10 @@ impl Analysis {
         let v = self.rings.derived(|m| {
             (0..n)
                 .flat_map(|k| {
-                    let (b, vol) = (&m[7 * k..7 * k + 7], ring_area(k, dr) * lz);
-                    [b[0] / vol, (b[1] + b[2] + b[3]) / (3.0 * b[0]), (b[1] + b[4]) / vol, (b[2] + b[5]) / vol, (b[3] + b[6]) / vol]
+                    let (b, vol) = (&m[7 * k..7 * k + 7], ring_area(k, dr) * Length(lz));
+                    let temp = Energy(b[1] + b[2] + b[3]) / (3.0 * b[0]);
+                    let [p_r, p_phi, p_z] = [1, 2, 3].map(|d| Energy(b[d] + b[d + 3]) / vol);
+                    [(b[0] / vol).0, temp.0, p_r.0, p_phi.0, p_z.0]
                 })
                 .collect()
         });
@@ -2410,21 +2427,26 @@ impl Analysis {
             let count: Vec<f64> = (0..n).map(|k| m[7 * k]).collect();
             let r_max = n as f64 * dr;
             let (r_e, inner, outer) = equimolar_cylinder(&count, dr, lz);
-            let p_r = |lo: usize, hi: usize| ring_mean(n, dr, lo, hi, |k| m[7 * k + 1] + m[7 * k + 4]) / lz;
+            let p_r = |lo: usize, hi: usize| -> Pressure {
+                let (sum, area) = ring_sum(n, dr, lo, hi, |k| m[7 * k + 1] + m[7 * k + 4]);
+                Energy(sum) / area / Length(lz)
+            };
             let (p_in, p_out) = (p_r(0, (0.5 * r_e / dr).ceil() as usize), p_r((0.5 * (r_e + r_max) / dr) as usize, n));
             // `P_r` and `P_phi` are equal on the axis. The first ring thus has only noise.
             let integral = (1..n)
                 .map(|k| {
                     let b = &m[7 * k..7 * k + 7];
-                    (b[1] + b[4] - b[2] - b[5]) / (ring_area(k, dr) * lz) * ((k + 1) as f64 / k as f64).ln()
+                    Energy(b[1] + b[4] - b[2] - b[5]) / (ring_area(k, dr) * Length(lz)) * ((k + 1) as f64 / k as f64).ln()
                 })
-                .sum::<f64>();
+                .fold(Pressure(0.0), |a, b| a + b);
             let t = &m[7 * n..7 * n + 6];
-            let stretch = (0.5 * (t[0] + t[3] + t[1] + t[4]) - t[2] - t[5]) / (PI * r_e * lz);
-            let bins: Vec<(f64, f64, f64)> = (0..n).map(|k| ((k as f64 + 0.5) * dr, ring_area(k, dr) * lz, m[7 * k])).collect();
+            let stretch: Tension = Energy(0.5 * (t[0] + t[3] + t[1] + t[4]) - t[2] - t[5]) / (PI * Length(r_e) * Length(lz));
+            let bins: Vec<(f64, f64, f64)> = (0..n).map(|k| ((k as f64 + 0.5) * dr, (ring_area(k, dr) * Length(lz)).0, m[7 * k])).collect();
             let (r_0, width) = profile_fit(&bins, Shape::Tanh, r_e, 2.0);
             let (r_erf, sigma) = profile_fit(&bins, Shape::Erf, r_e, 1.0);
-            vec![r_e, inner, outer, p_in, p_out, p_in - p_out, (p_in - p_out) * r_e, r_e * integral, stretch, r_0, width, r_erf, sigma, W_10_90 * sigma]
+            let from_pressures: Tension = (p_in - p_out) * Length(r_e);
+            let from_integral: Tension = Length(r_e) * integral;
+            vec![r_e, inner, outer, p_in.0, p_out.0, (p_in - p_out).0, from_pressures.0, from_integral.0, stretch.0, r_0, width, r_erf, sigma, W_10_90 * sigma]
         })
     }
 
@@ -2432,12 +2454,12 @@ impl Analysis {
     pub fn cylinder_balance(&self) -> Vec<(f64, f64)> {
         let (n, dr, lz) = (self.n_ring, self.cfg.dr, self.params.box_len.z);
         self.rings.derived(|m| {
-            let p = |k: usize, d: usize| (m[7 * k + d] + m[7 * k + d + 3]) / (ring_area(k, dr) * lz);
-            let mut sum = 0.0_f64;
+            let p = |k: usize, d: usize| Energy(m[7 * k + d] + m[7 * k + d + 3]) / (ring_area(k, dr) * Length(lz));
+            let mut sum = Pressure(0.0);
             (0..n - 1)
                 .map(|k| {
-                    sum += p(k, 2);
-                    0.5 * (p(k, 1) + p(k + 1, 1)) - sum / (k + 1) as f64
+                    sum = sum + p(k, 2);
+                    (0.5 * (p(k, 1) + p(k + 1, 1)) - sum / (k + 1) as f64).0
                 })
                 .collect()
         })
@@ -2484,7 +2506,7 @@ impl Analysis {
         } else if k <= self.n_slab {
             l.x * l.y * l.z / self.n_slab as f64
         } else {
-            shell_volume(k - 1 - self.n_slab, self.cfg.dr)
+            shell_volume(k - 1 - self.n_slab, self.cfg.dr).0
         }
     }
 
@@ -2551,7 +2573,9 @@ impl Analysis {
             let width = l.z / self.n_slab as f64;
             let vol = l.x * l.y * width;
             let g = self.slab.derived(|m| {
-                vec![0.5 * m.chunks_exact(5).map(|b| (b[2] + b[4]) - 0.5 * (b[1] + b[3])).sum::<f64>() / vol * width]
+                let sum = Energy(m.chunks_exact(5).map(|b| (b[2] + b[4]) - 0.5 * (b[1] + b[3])).sum::<f64>());
+                let tension: Tension = 0.5 * sum / Volume(vol) * Length(width);
+                vec![tension.0]
             });
             // The two surfaces have the same distance from the center.
             let fit = self.slab.derived(|m| {
@@ -3060,7 +3084,7 @@ mod tests {
             let pos: Vec<Vec3> = sys.positions().iter().map(|r| *r + s).collect();
             a.sample(0, &pos, sys.velocities());
             let p = a.pressure_tensor(&pos, sys.velocities());
-            let sum: f64 = a.sphere_profile().iter().enumerate().map(|(k, r)| shell_volume(k, dr) * (r[3].0 + 2.0 * r[4].0) / 3.0).sum();
+            let sum: f64 = a.sphere_profile().iter().enumerate().map(|(k, r)| shell_volume(k, dr).0 * (r[3].0 + 2.0 * r[4].0) / 3.0).sum();
             let want = (p[0] + p[1] + p[2]) / 3.0;
             assert!(near(sum / (l.x * l.y * l.z), want, 1.0e-12), "dr {dr}: {sum} {want}");
         }
@@ -3121,7 +3145,7 @@ mod tests {
             a.sample(0, &pos, sys.velocities());
             let p = a.pressure_tensor(&pos, sys.velocities());
             let rows = a.cylinder_profile();
-            let sum = |d: usize| rows.iter().enumerate().map(|(k, r)| ring_area(k, dr) * r[d].0).sum::<f64>() / (l.x * l.y);
+            let sum = |d: usize| rows.iter().enumerate().map(|(k, r)| ring_area(k, dr).0 * r[d].0).sum::<f64>() / (l.x * l.y);
             assert!(near(sum(3) + sum(4), p[0] + p[1], 1.0e-12) && near(sum(5), p[2], 1.0e-12), "dr {dr}: {} {} {} {p:?}", sum(3), sum(4), sum(5));
         }
     }
@@ -3276,7 +3300,7 @@ mod tests {
             let (res, shells) = (a.sphere_result(), a.sphere_profile());
             let (r_e, r_max) = (res[0].0, shells.len() as f64 * 0.8);
             let mean = |lo: usize, hi: usize| {
-                let w: Vec<(f64, f64)> = (lo..hi).map(|k| (shell_volume(k, 0.8), shells[k][3].0)).collect();
+                let w: Vec<(f64, f64)> = (lo..hi).map(|k| (shell_volume(k, 0.8).0, shells[k][3].0)).collect();
                 w.iter().map(|(v, p)| v * p).sum::<f64>() / w.iter().map(|(v, _)| v).sum::<f64>()
             };
             let first = (((0.5 * (r_e + r_max)) / 0.8) as usize).min(shells.len() - 1);
@@ -3428,7 +3452,7 @@ mod tests {
             for (r0, d) in [(5.8, 2.5), (12.3, 3.1), (7.0, 1.0)] {
                 for (a, b) in [(0.03, 0.7), (0.7, -0.68)] {
                     let bins: Vec<(f64, f64, f64)> = (0..80)
-                        .map(|k| ((k as f64 + 0.5) * 0.25, shell_volume(k, 0.25)))
+                        .map(|k| ((k as f64 + 0.5) * 0.25, shell_volume(k, 0.25).0))
                         .map(|(x, v)| (x, v, v * (a + b * shape.value(x - r0, d))))
                         .collect();
                     let (r, w) = profile_fit(&bins, shape, r0 + 0.4, 1.6);

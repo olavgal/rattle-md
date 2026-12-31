@@ -24,6 +24,7 @@ pub mod rng;
 pub mod simd_ops;
 pub mod system;
 pub mod topology;
+pub mod units;
 pub mod vec3;
 
 pub use cluster::{

@@ -1,0 +1,172 @@
+//! `units` gives a type to each physical quantity. The compiler then finds errors in the units. For example, the sum of a length
+//! and a pressure is an error, and a pressure times a length is a tension.
+//!
+//! Each type contains only one `f64`. Thus a value uses the same memory as an `f64`, and the operators give the same instructions.
+//! The value is public, for the SIMD kernels and for the input and output data.
+
+#![dialect(Rust)]
+
+use core::ops::{Add, Div, Mul, Neg, Sub};
+
+/// Makes the type of a quantity, with its sum, its difference and its products with a number.
+macro_rules! quantity {
+    ($(#[$doc:meta] $name:ident),*) => {$(
+        #[$doc]
+        #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+        #[repr(transparent)]
+        pub struct $name(pub f64);
+
+        impl Add for $name {
+            type Output = $name;
+            #[inline(always)]
+            fn add(self, b: $name) -> $name {
+                $name(self.0 + b.0)
+            }
+        }
+
+        impl Sub for $name {
+            type Output = $name;
+            #[inline(always)]
+            fn sub(self, b: $name) -> $name {
+                $name(self.0 - b.0)
+            }
+        }
+
+        impl Neg for $name {
+            type Output = $name;
+            #[inline(always)]
+            fn neg(self) -> $name {
+                $name(-self.0)
+            }
+        }
+
+        impl Mul<f64> for $name {
+            type Output = $name;
+            #[inline(always)]
+            fn mul(self, k: f64) -> $name {
+                $name(self.0 * k)
+            }
+        }
+
+        impl Mul<$name> for f64 {
+            type Output = $name;
+            #[inline(always)]
+            fn mul(self, b: $name) -> $name {
+                $name(self * b.0)
+            }
+        }
+
+        impl Div<f64> for $name {
+            type Output = $name;
+            #[inline(always)]
+            fn div(self, k: f64) -> $name {
+                $name(self.0 / k)
+            }
+        }
+
+        /// A length divided by a length is a number. This applies to all quantities.
+        impl Div for $name {
+            type Output = f64;
+            #[inline(always)]
+            fn div(self, b: $name) -> f64 {
+                self.0 / b.0
+            }
+        }
+    )*};
+}
+
+/// Makes the operators for `a * b = c`: the two products, `c / a` and `c / b`.
+macro_rules! product {
+    ($($a:ident * $b:ident = $c:ident),*) => {$(
+        product!(@mul $a, $b, $c);
+        product!(@mul $b, $a, $c);
+        product!(@div $c, $a, $b);
+        product!(@div $c, $b, $a);
+    )*};
+    (@mul $a:ident, $b:ident, $c:ident) => {
+        impl Mul<$b> for $a {
+            type Output = $c;
+            #[inline(always)]
+            fn mul(self, b: $b) -> $c {
+                $c(self.0 * b.0)
+            }
+        }
+    };
+    (@div $a:ident, $b:ident, $c:ident) => {
+        impl Div<$b> for $a {
+            type Output = $c;
+            #[inline(always)]
+            fn div(self, b: $b) -> $c {
+                $c(self.0 / b.0)
+            }
+        }
+    };
+}
+
+quantity!(
+    /// A length: `sigma` or `nm`.
+    Length,
+    /// An area.
+    Area,
+    /// A volume.
+    Volume,
+    /// An energy: `epsilon` or `kJ / mol`. `k_B T` and the virial are also energies.
+    Energy,
+    /// A pressure, which is an energy for each unit of volume.
+    Pressure,
+    /// A surface tension, which is an energy for each unit of area.
+    Tension,
+    /// A number of atoms for each unit of volume.
+    Density
+);
+
+product!(Area * Length = Volume, Pressure * Volume = Energy, Tension * Area = Energy, Pressure * Length = Tension, Density * Energy = Pressure);
+product!(@mul Length, Length, Area);
+product!(@div Area, Length, Length);
+
+impl Volume {
+    /// The side of a cube with this volume.
+    #[inline(always)]
+    pub fn cbrt(self) -> Length {
+        Length(self.0.cbrt())
+    }
+}
+
+/// A density times a volume is a number of atoms.
+impl Mul<Volume> for Density {
+    type Output = f64;
+    #[inline(always)]
+    fn mul(self, v: Volume) -> f64 {
+        self.0 * v.0
+    }
+}
+
+impl Div<Volume> for f64 {
+    type Output = Density;
+    #[inline(always)]
+    fn div(self, v: Volume) -> Density {
+        Density(self / v.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quantity must not use more memory than an `f64`.
+    #[test]
+    fn quantities_have_the_size_of_a_number() {
+        assert!(size_of::<[Pressure; 5]>() == size_of::<[f64; 5]>() && align_of::<Pressure>() == align_of::<f64>());
+        assert!(size_of::<Option<Tension>>() == size_of::<Option<f64>>());
+    }
+
+    #[test]
+    fn products_have_the_correct_units() {
+        let (l, p) = (Length(2.0), Pressure(3.0));
+        let tension: Tension = p * l;
+        let energy: Energy = tension * (l * l);
+        assert!(energy / (l * l * l) == p && energy == Energy(24.0));
+        let gas: Pressure = Density(0.5) * Energy(4.0);
+        assert!(gas == Pressure(2.0) && 6.0 / Volume(3.0) == Density(2.0));
+    }
+}
