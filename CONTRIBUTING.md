@@ -48,4 +48,4 @@ For `md/`, `sim/`, or `gpu/` code, measure the maximum `RAM` of the previous ver
 - **Thread safety**: Code that changes [`md/shim/shared.rs`](md/shim/shared.rs) or thread barriers must pass `python3 scripts/ci_threads.py` (`ThreadSanitizer`).
 - **Rattle and AnTT contracts**: Do not remove contracts in `.rt` files or specifications in `md/specs/`. If you have no local `Rattle` compiler, we operate `scripts/ci_check.py --check antt` and `scripts/ci_check.py --check proof` before we accept the `PR`.
 - **`ASD-STE100` prose**: Root `*.md` files, `.rt`, `.rs`, `.comp`, `.py`, and `.antt` comments and docstrings must pass `scripts/ste_check.py --fail-on error`.
-- **`LLM` information**: If an `LLM` wrote code, tests, or prose in the `PR`, state this fact clearly. Make sure that all results come from tests and scripts that you operated.
+- **`LLM` information**: If an `LLM` wrote code, tests, or prose in the `PR`, state this fact clearly. Add an `Assisted-by: <model> (<tool>)` line to each `git commit`. Make sure that all results come from tests and scripts that you operated.

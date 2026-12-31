@@ -1,6 +1,6 @@
 # Rattle simulator for molecular dynamics
 
-> **LLM information**: `LLM` systems wrote the code, scripts, and `Markdown` files in this project with direction from persons. Tests, `AnTT` proofs (where noted), and tests that compare with `LAMMPS` and `GROMACS` examine the output.
+> **LLM information**: `LLM` systems wrote the code, scripts, and `Markdown` files in this project with direction from persons. The primary systems are `Claude Opus` (`Claude Code`) and `Gemini` (`Antigravity`), and each new `git commit` records the system with an `Assisted-by:` line. Tests, `AnTT` proofs (where noted), and tests that compare with `LAMMPS` and `GROMACS` examine the output.
 
 The molecular dynamics simulator uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle is not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
 

@@ -56,4 +56,4 @@
 
 ## 4. Provenance
 
-- [ ] If an LLM assisted with code, tests, or prose, this is disclosed below and all reported test/benchmark numbers were executed directly.
+- [ ] If an LLM assisted with code, tests, or prose, this is disclosed below and recorded with `Assisted-by: <model> (<tool>)` commit trailers, and all reported test/benchmark numbers were executed directly.
