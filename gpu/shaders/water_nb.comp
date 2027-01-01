@@ -83,26 +83,27 @@ layout(push_constant) uniform PC {
     float coul_ke;
 } pc;
 
-// Depth-4 polynomial tree for `f(z)` in `[-1, 1]`; decreases serial FMA latency from 14 to 4.
-#define EC_OR0(n, c) ((EWALD_DEG >= (n)) ? (c) : 0.0)
+// The polynomial from the last value `EC` to the first. The compiler removes the steps that `EWALD_DEG` does not use.
+// A tree with a smaller depth has more operations, and it is slower on the GPU.
+#define EWALD_TERM(n, c) if (EWALD_DEG == n) y = c; else if (EWALD_DEG > n) y = fma(y, x, c);
 float ewald_poly_x(float x) {
-    float x2 = x * x;
-    float x4 = x2 * x2;
-    float x8 = x4 * x4;
-    float p01 = fma(EC_OR0(1u, EC1), x, EC_OR0(0u, EC0));
-    float p23 = fma(EC_OR0(3u, EC3), x, EC_OR0(2u, EC2));
-    float p45 = fma(EC_OR0(5u, EC5), x, EC_OR0(4u, EC4));
-    float p67 = fma(EC_OR0(7u, EC7), x, EC_OR0(6u, EC6));
-    float p89 = fma(EC_OR0(9u, EC9), x, EC_OR0(8u, EC8));
-    float p1011 = fma(EC_OR0(11u, EC11), x, EC_OR0(10u, EC10));
-    float p1213 = fma(EC_OR0(13u, EC13), x, EC_OR0(12u, EC12));
-    float q03 = fma(p23, x2, p01);
-    float q47 = fma(p67, x2, p45);
-    float q811 = fma(p1011, x2, p89);
-    float q1214 = fma(EC_OR0(14u, EC14), x2, p1213);
-    float lo = fma(q47, x4, q03);
-    float hi = fma(q1214, x4, q811);
-    return fma(hi, x8, lo);
+    float y = 0.0;
+    EWALD_TERM(14u, EC14)
+    EWALD_TERM(13u, EC13)
+    EWALD_TERM(12u, EC12)
+    EWALD_TERM(11u, EC11)
+    EWALD_TERM(10u, EC10)
+    EWALD_TERM(9u, EC9)
+    EWALD_TERM(8u, EC8)
+    EWALD_TERM(7u, EC7)
+    EWALD_TERM(6u, EC6)
+    EWALD_TERM(5u, EC5)
+    EWALD_TERM(4u, EC4)
+    EWALD_TERM(3u, EC3)
+    EWALD_TERM(2u, EC2)
+    EWALD_TERM(1u, EC1)
+    EWALD_TERM(0u, EC0)
+    return y;
 }
 
 float ewald_fcorr(float v) {

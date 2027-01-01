@@ -46,26 +46,27 @@ __device__ __forceinline__ unsigned int first_atom(unsigned int item) {
 // Ewald short-range force polynomial (Estrin depth-4 tree) and energy Pade
 // =========================================================================
 
-#define EC_OR0(n, c) ((EWALD_DEG >= (n)) ? (c) : 0.0f)
-
+// The polynomial from the last value `EC` to the first. The compiler removes the steps that `EWALD_DEG` does not use.
+// A tree with a smaller depth has more operations, and it is slower on the GPU.
+#define EWALD_TERM(n, c) if (EWALD_DEG == n) y = c; else if (EWALD_DEG > n) y = fmaf(y, x, c);
 __device__ __forceinline__ float ewald_poly_x(float x) {
-    float x2 = x * x;
-    float x4 = x2 * x2;
-    float x8 = x4 * x4;
-    float p01 = fmaf(EC_OR0(1, EC1), x, EC_OR0(0, EC0));
-    float p23 = fmaf(EC_OR0(3, EC3), x, EC_OR0(2, EC2));
-    float p45 = fmaf(EC_OR0(5, EC5), x, EC_OR0(4, EC4));
-    float p67 = fmaf(EC_OR0(7, EC7), x, EC_OR0(6, EC6));
-    float p89 = fmaf(EC_OR0(9, EC9), x, EC_OR0(8, EC8));
-    float p1011 = fmaf(EC_OR0(11, EC11), x, EC_OR0(10, EC10));
-    float p1213 = fmaf(EC_OR0(13, EC13), x, EC_OR0(12, EC12));
-    float q03 = fmaf(p23, x2, p01);
-    float q47 = fmaf(p67, x2, p45);
-    float q811 = fmaf(p1011, x2, p89);
-    float q1214 = fmaf(EC_OR0(14, EC14), x2, p1213);
-    float lo = fmaf(q47, x4, q03);
-    float hi = fmaf(q1214, x4, q811);
-    return fmaf(hi, x8, lo);
+    float y = 0.0f;
+    EWALD_TERM(14, EC14)
+    EWALD_TERM(13, EC13)
+    EWALD_TERM(12, EC12)
+    EWALD_TERM(11, EC11)
+    EWALD_TERM(10, EC10)
+    EWALD_TERM(9, EC9)
+    EWALD_TERM(8, EC8)
+    EWALD_TERM(7, EC7)
+    EWALD_TERM(6, EC6)
+    EWALD_TERM(5, EC5)
+    EWALD_TERM(4, EC4)
+    EWALD_TERM(3, EC3)
+    EWALD_TERM(2, EC2)
+    EWALD_TERM(1, EC1)
+    EWALD_TERM(0, EC0)
+    return y;
 }
 
 __device__ __forceinline__ float ewald_fcorr(float v) {
