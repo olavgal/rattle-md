@@ -570,7 +570,7 @@ def main() -> int:
         check_sensitivity(rattle_bin)
 
         # 10. Random systems on all engines, and numbers of atoms near each limit in the GPU engines.
-        check_systems(rattle_bin, [*KNOWN, *range(24)], [*CPU, *active])
+        check_systems(rattle_bin, [*KNOWN, *range(60)], [*CPU, *active])
         # 11. Each engine obeys the laws of mechanics and of thermodynamics, without a different engine.
         check_laws(rattle_bin, [*KNOWN, *range(16)], ["nlist", *CPU, *active])
         check_thermodynamics(rattle_bin, ["cpu-f32", *active])

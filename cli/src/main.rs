@@ -566,6 +566,17 @@ fn is_gpu_compatible(spec: &SimulationSpec, built: &BuiltSimulation) -> Result<(
             p.box_len.smallest()
         ));
     }
+    // The shaders calculate the Ewald forces only for `alpha r <= 4`.
+    if built
+        .system
+        .pme_params()
+        .is_some_and(|e| e.alpha * p.cutoff > 4.0)
+    {
+        return Err(
+            "alpha * cutoff is larger than 4: this system must use a CPU engine (or use a larger rtol)"
+                .to_string(),
+        );
+    }
     let Some(t) = built.system.topology() else {
         return Ok(());
     };

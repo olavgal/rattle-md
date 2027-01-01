@@ -27,7 +27,7 @@ from gpu_devices import has_cuda_gpu, has_vulkan_gpu  # noqa: E402
 FOLDERS = ("benchmarks", "cli", "cuda", "gpu", "md", "models", "python", "schema", "scripts", "sim")
 # The command of each test. `{rattle}` is the binary with the error. All commands are the same as in the usual checks.
 TESTS = {
-    "random": "ci_random_systems.py {rattle} --count 24 --engines {engines}",
+    "random": "ci_random_systems.py {rattle} --count 60 --engines {engines}",
     "laws": "ci_laws.py {rattle} --engines {engines}",
     "sensitivity": "ci_input_sensitivity.py {rattle}",
     "inputs": "ci_cli_inputs.py {rattle}",
@@ -70,6 +70,8 @@ FAULTS = [
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", TWO_STAGE, "false", 1)]),
     Fault("new-limit", "limits", [(CUDA, "use_water_mol || n_items <= 16_384;", "use_water_mol || n_items <= 50_000;", 1)]),
     Fault("cuda-ions-and-3-sites", "random", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
+    Fault("ewald-above-4", "random", [("md/src/pme.rt", "    if v_in.gt(one).any() {\n        let a = v_in.to_array();\n        let r = res.to_array();\n        return V4::from_array([\n            ewald_fcorr_tail(", "    if false {\n        let a = v_in.to_array();\n        let r = res.to_array();\n        return V4::from_array([\n            ewald_fcorr_tail(", 1)]),
+    Fault("type-without-radius", "random", [(TOPOLOGY, "        let lj_types: Vec<u8> = (0..nt)\n            .filter(|&ti| (0..nt).any(|tj| c12_tab", "        let lj_types: Vec<u8> = (0..nt)\n            .filter(|&ti| atom_types[ti].sigma > 0.0 && (0..nt).any(|tj| c12_tab", 1)]),
     Fault("laws-cuda-ions-and-3-sites", "laws", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
     Fault("vulkan-ions-and-3-sites", "random", [("gpu/shaders/water_nb_u16.comp", "if (SITES == 3u || is_ion(", "if (is_ion(", 1)], "vulkan", "vulkan"),
     Fault("gpu-accepts-all-molecules", "random", [(TOPOLOGY, "        let rigid = !self.settles.is_empty();\n        let n_atoms", "        if !charges.is_empty() {\n            return Ok(());\n        }\n        let rigid = !self.settles.is_empty();\n        let n_atoms", 1)], "cuda", "cuda"),

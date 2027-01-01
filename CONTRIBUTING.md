@@ -35,7 +35,7 @@ On 2027-01-01, an inspection found 30 errors, and all tests passed. The tests ha
 - **New input**: Each part must have an effect, or give an error. For each part, `scripts/ci_input_sensitivity.py` uses a different number or name. It also removes each line.
 - **New limit**: If an engine uses different code from a number of atoms, `scripts/ci_size_limits.py` must examine the numbers below and above it. The script finds such limits in the source files.
 - **New method of an engine**: Add it to the random sequences in `scripts/sequence_gate.rs`.
-- **Laws of physics**: Each engine must obey the laws in `cli/src/laws.rs` (`rattle verify`) and in `scripts/ci_thermodynamics.py`, without a different engine. If you know a law that no test examines, add it.
+- **Laws of physics**: Each engine must obey the laws in `cli/src/laws.rs` (`rattle verify`) and in `scripts/ci_thermodynamics.py`, without a different engine. If there is no test for a law, add one.
 - **Correction of an error**: Find the type of test that was missing, and add it for all engines and systems. Add the error to `scripts/ci_fault_injection.py`. The script puts it back into a copy of the code, and a test must find it. Operate the script if a test is different.
 - **Large changes**: Operate `python3 scripts/ci_random_systems.py RATTLE --first 1000 --count 2000` with new numbers.
 - **Parts without a test**: If a script cannot examine something, its output must contain `NOT EXAMINED`. `run_ci_local.py` shows a list of these lines at the end.

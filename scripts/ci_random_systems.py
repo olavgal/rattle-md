@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,26 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
     spec, words = (water if r.random() < 0.6 else atoms)(r, folder)
     integrator = spec["integrator"]
     charged = "electrostatics" in spec
+    # Unusual values. They have different random numbers, thus the systems in `KNOWN` stay the same.
+    more = random.Random(number + 1_000_000)
+    if charged and more.random() < 0.15:
+        spec["electrostatics"]["rtol"] = 1e-9
+        words.append("rtol 1e-9")
+    path = folder / "atoms.itp"
+    if path.exists() and "type without LJ" in words and more.random() < 0.5:
+        # An atom type with an energy but without a radius has forces only with the other types.
+        text = path.read_text(encoding="utf-8")
+        path.write_text(re.sub(r"(?m)^(T\d 1\.0 0\.0 A) \S+ 0\.0$", r"\1 0.0 0.5", text), encoding="utf-8")
+        words.append("radius 0")
+    path = folder / "water.itp"
+    if path.exists() and more.random() < 0.15:
+        # A different geometry of the molecule.
+        text = path.read_text(encoding="utf-8")
+        d = round(more.uniform(0.085, 0.13), 4)
+        text = re.sub(r"(?m)^(\s*1\s+1\s+)0\.\d+\s+0\.\d+", rf"\g<1>{d} {round(d * more.uniform(1.45, 1.75), 4)}", text)
+        text = re.sub(r"(?m)^(\s*1\s+[23]\s+1\s+)0\.\d+", rf"\g<1>{d}", text)
+        path.write_text(text, encoding="utf-8")
+        words.append(f"O-H {d}")
     steps = 24
     if charged and r.random() < 0.35:
         every = r.choice([2, 4]) if integrator["dt"] * 4 <= 0.0085 or spec["units"] == "lj" else 2
