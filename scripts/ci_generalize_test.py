@@ -20,8 +20,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from ci_cli_inputs import check_inputs  # noqa: E402
 from ci_gromacs_topologies import check_topologies  # noqa: E402
 from ci_input_sensitivity import check_sensitivity  # noqa: E402
+from ci_laws import check_laws  # noqa: E402
 from ci_random_systems import CPU, KNOWN, check_systems  # noqa: E402
 from ci_size_limits import check_sizes, check_sources  # noqa: E402
+from ci_thermodynamics import check_thermodynamics  # noqa: E402
 from gpu_devices import has_cuda_gpu, has_vulkan_gpu  # noqa: E402
 
 from rattle_md import (  # noqa: E402
@@ -569,6 +571,9 @@ def main() -> int:
 
         # 10. Random systems on all engines, and numbers of atoms near each limit in the GPU engines.
         check_systems(rattle_bin, [*KNOWN, *range(24)], [*CPU, *active])
+        # 11. Each engine obeys the laws of mechanics and of thermodynamics, without a different engine.
+        check_laws(rattle_bin, [*KNOWN, *range(16)], ["nlist", *CPU, *active])
+        check_thermodynamics(rattle_bin, ["cpu-f32", *active])
         if os.environ.get("GMX_BIN") or shutil.which("gmx"):
             check_topologies(rattle_bin, range(24))
         else:

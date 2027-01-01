@@ -28,6 +28,7 @@ FOLDERS = ("benchmarks", "cli", "cuda", "gpu", "md", "models", "python", "schema
 # The command of each test. `{rattle}` is the binary with the error. All commands are the same as in the usual checks.
 TESTS = {
     "random": "ci_random_systems.py {rattle} --count 24 --engines {engines}",
+    "laws": "ci_laws.py {rattle} --engines {engines}",
     "sensitivity": "ci_input_sensitivity.py {rattle}",
     "inputs": "ci_cli_inputs.py {rattle}",
     "sizes": "ci_size_limits.py {rattle} {engines}",
@@ -53,6 +54,9 @@ WAIT = "        // `cuMemcpyDtoH` does not wait for the kernels in the stream.\n
 TWO_STAGE = "self.integrator.kind == IntegratorKind::TwoStage\n                && !(gpu || backend == Backend::CpuF32)"
 FAULTS = [
     Fault("atoms-without-lj", "random", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)]),
+    # The laws must find these errors without a different engine.
+    Fault("laws-atoms-without-lj", "laws", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)], engines="cpu-f64"),
+    Fault("laws-atoms-outside-the-box", "laws", [("md/src/neighbor.rt", "cell_of(positions[i].wrap_box(box_len), ", "cell_of(positions[i], ", 1)], engines="nlist"),
     Fault(
         "old-pme-forces",
         "sequences",
@@ -66,6 +70,7 @@ FAULTS = [
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", TWO_STAGE, "false", 1)]),
     Fault("new-limit", "limits", [(CUDA, "use_water_mol || n_items <= 16_384;", "use_water_mol || n_items <= 50_000;", 1)]),
     Fault("cuda-ions-and-3-sites", "random", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
+    Fault("laws-cuda-ions-and-3-sites", "laws", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
     Fault("vulkan-ions-and-3-sites", "random", [("gpu/shaders/water_nb_u16.comp", "if (SITES == 3u || is_ion(", "if (is_ion(", 1)], "vulkan", "vulkan"),
     Fault("gpu-accepts-all-molecules", "random", [(TOPOLOGY, "        let rigid = !self.settles.is_empty();\n        let n_atoms", "        if !charges.is_empty() {\n            return Ok(());\n        }\n        let rigid = !self.settles.is_empty();\n        let n_atoms", 1)], "cuda", "cuda"),
     Fault("cuda-200000-atoms", "sizes", [(KERNELS, "float4 last = (drift_dt > 0.0f) ? pq : sorted_pos_q[s];", "float4 last = pq;", 1)], "cuda", "cuda"),

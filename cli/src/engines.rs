@@ -3,7 +3,9 @@
 //! All engines must give the same forces. Thus `rattle` calculates the forces of the first and the last step again with an engine that
 //! uses different code. An error in one engine then stops the simulation, and does not give incorrect results without a message.
 
-use md::{ClusterSystemF32, ClusterSystemF64, Csvr, StepMetrics, System, Vec3};
+use md::{
+    ClusterSystemF32, ClusterSystemF64, Csvr, PmeParams, SimParams, StepMetrics, System, Vec3,
+};
 #[cfg(cuda)]
 use md_cuda::CudaMdSystem;
 #[cfg(gpu)]
@@ -156,6 +158,8 @@ impl Scalar {
             system,
             system.positions().to_vec(),
             system.velocities().to_vec(),
+            *system.params(),
+            false,
         );
         system.set_neighbor_list(skin);
         Self {
@@ -253,18 +257,37 @@ impl Engine for Scalar {
     }
 }
 
-/// The same system with other positions and velocities.
-fn copy_of(system: &System, positions: Vec<Vec3>, velocities: Vec<Vec3>) -> System {
-    let mut new = System::from_state_without_forces(positions, velocities, *system.params());
-    match (system.topology(), system.pme_params()) {
+/// The same system with other positions, velocities and parameters. With `axes`, the grid of PME has the sequence `Y`, `Z`, `X`.
+pub fn copy_of(
+    system: &System,
+    positions: Vec<Vec3>,
+    velocities: Vec<Vec3>,
+    params: SimParams,
+    axes: bool,
+) -> System {
+    let mut new = System::from_state_without_forces(positions, velocities, params);
+    let pme = system.pme_params().map(|p| {
+        let [x, y, z] = p.grid_n;
+        let grid = if axes { [y, z, x] } else { [x, y, z] };
+        PmeParams::new(p.alpha, grid, p.coulomb_const)
+    });
+    match (system.topology(), pme) {
         (Some(t), Some(pme)) => {
-            new.install_topology_and_pme(t.clone(), system.charges().to_vec(), *pme)
+            new.install_topology_and_pme(t.clone(), system.charges().to_vec(), pme)
         }
         (Some(t), None) => new.install_topology(t.clone()),
-        (None, Some(pme)) => new.install_charges_and_pme(system.charges().to_vec(), *pme),
+        (None, Some(pme)) => new.install_charges_and_pme(system.charges().to_vec(), pme),
         (None, None) => {}
     }
     new
+}
+
+/// The usual size of a force. In a lattice, the forces of the pairs cancel, and the sum is only rounding. Thus this also uses the energy
+/// for each atom.
+pub fn force_size(system: &System, forces: &[Vec3], energies: f64) -> f64 {
+    let n = system.len() as f64;
+    let mean = forces.iter().map(|f| f.norm_sq()).sum::<f64>() / n;
+    mean.sqrt() + energies / (n * 0.1 * system.params().cutoff)
 }
 
 /// The largest force of a pair of atoms at the cutoff. The potential is zero there, but the force is not.
@@ -341,7 +364,13 @@ pub fn compare(
     if same_code && system.len() > MAX_SCALAR_ATOMS {
         return Ok(None);
     }
-    let state = copy_of(system, engine.positions(), engine.velocities());
+    let state = copy_of(
+        system,
+        engine.positions(),
+        engine.velocities(),
+        *system.params(),
+        false,
+    );
     let mut other: Box<dyn Engine> = if same_code {
         Box::new(Scalar::new(&state, None, None, 0, "nlist"))
     } else {
@@ -365,9 +394,7 @@ pub fn compare(
     // In a lattice of molecules, large positive and negative energies cancel, but the virial shows their size.
     let energies =
         want.potential_energy.abs() + want.kinetic_energy + want.virial.abs() + f64::MIN_POSITIVE;
-    // In a lattice, the forces of the pairs cancel, and the sum is only rounding. The energy for each atom gives the usual size of a force.
-    let length = 0.1 * system.params().cutoff;
-    let size = mean(&|i| g[i].norm_sq()) + energies / (system.len() as f64 * length);
+    let size = force_size(system, &g, energies);
     let relative = |i: usize| {
         let d = (f[i] - g[i]).norm_sq().sqrt();
         d / (size + g[i].norm_sq().sqrt())

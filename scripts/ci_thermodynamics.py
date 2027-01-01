@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Examine the laws of thermodynamics for each engine, and some systems with a known result.
+
+- `ideal gas`: without forces, `P V` is 2/3 of the kinetic energy in each step.
+- `lattice energy`: the energy of a NaCl lattice agrees with the Madelung number.
+- `zeroth law`: after some time, atoms with different masses have the same temperature.
+- `first law`: the change of the energy is the heat from the thermostat.
+- `second law`: the heat goes from the hot atoms to the cold atoms, and the entropy increases.
+- `velocities`: the velocities have the distribution of Maxwell and Boltzmann.
+- `virial gas`: the energy and the pressure of a gas with a low density agree with the integrals for two atoms.
+- `heat capacity`: the fluctuations of the energy agree with its change with the temperature.
+- `energy and pressure`: `dU/dV = T dP/dT - P` at a constant temperature.
+- `solid`: at a low temperature, each movement of an atom in a lattice has the potential energy `T / 2`.
+
+Each test uses only energies, pressures and velocities. No different engine is necessary.
+
+Command: `ci_thermodynamics.py RATTLE [cpu-f32,cuda]`.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import statistics
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+CUTOFF = 2.5
+# The largest permitted difference of a mean value, in standard errors. If it is larger, a new simulation must agree.
+SIGMAS = 3.5
+
+
+def topology(atoms: dict[str, tuple[float, float, float, float]]) -> str:
+    """One molecule type for each atom: its mass, charge, sigma and epsilon."""
+    text = "[ atomtypes ]\n" + "".join(f"{a} 1.0 0.0 A {s} {e}\n" for a, (_, _, s, e) in atoms.items())
+    return text + "".join(f"[ moleculetype ]\n{a} 1\n[ atoms ]\n1 {a} 1 {a} {a} 1 {q} {m}\n" for a, (m, q, _, _) in atoms.items())
+
+
+def structure(box: list[float], names: list[str], r: list[list[float]], v: list[list[float]] | None = None) -> str:
+    """An extended XYZ file."""
+    kind = "species:S:1:pos:R:3" + (":vel:R:3" if v else "")
+    lines = [str(len(r)), f'Lattice="{box[0]} 0 0 0 {box[1]} 0 0 0 {box[2]}" Properties={kind}']
+    for i, a in enumerate(r):
+        lines.append(" ".join([names[i], *(f"{x:.9f}" for x in a), *(f"{x:.9f}" for x in (v[i] if v else ()))]))
+    return "\n".join(lines) + "\n"
+
+
+class Engine:
+    """One engine of `rattle`, and the directory for its files."""
+
+    def __init__(self, binary: Path, name: str, folder: Path) -> None:
+        self.binary, self.name, self.folder = binary, name, folder
+
+    def run(self, title: str, top: str, parts: list[tuple[str, int]], steps: int, every: int, dt: float = 0.004, start: str = "", **more: object) -> tuple[dict, list[list[float]], Path]:
+        """The output, the rows of the log (step, t, KE, PE, E, T, P), and the directory with the files."""
+        here = self.folder / title.replace(" ", "_")
+        here.mkdir(exist_ok=True)
+        (here / "top.itp").write_text(top, encoding="utf-8")
+        system: dict = {"temperature": more.get("temperature", 1.0), "seed": more.get("seed", 1), "components": [{"molecule": a, "count": n} for a, n in parts]}
+        if start:
+            (here / "start.extxyz").write_text(start, encoding="utf-8")
+            system["structure"] = "start.extxyz"
+        else:
+            system["density"] = more["density"]
+        spec = {
+            "units": "lj",
+            "engine": {"backend": self.name, "threads": 1},
+            "forcefield": {"potential": "lj-cut", "cutoff": more.get("cutoff", CUTOFF), "include": ["top.itp"]},
+            "system": system,
+            "integrator": {"dt": dt, "steps": steps, "equil_steps": more.get("equil", 0)},
+            "output": {"print_every": every, **({"trajectory": "path.extxyz", "trajectory_every": more["frames"]} if "frames" in more else {})},
+        }
+        if "bath" in more:
+            spec["integrator"]["thermostat"] = {"type": "csvr", "temperature": more["bath"], "tau": more.get("tau", 0.2), "every": 10}
+        if "electrostatics" in more:
+            spec["electrostatics"] = more["electrostatics"]
+        (here / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        words = [str(self.binary), "run", "spec.json"]
+        done = subprocess.run(words, cwd=here, capture_output=True, text=True, timeout=900)
+        if done.returncode != 0:
+            raise AssertionError(f"{self.name}, {title}: {(done.stderr or done.stdout)[-400:]}")
+        rows = [[float(x) for x in line.split()] for line in done.stdout.splitlines() if line.split() and line.split()[0].isdigit()]
+        return {"text": done.stdout}, rows, here
+
+
+def mean(values: list[float], blocks: int = 20) -> tuple[float, float]:
+    """The mean and its standard error from the means of blocks."""
+    k = len(values) // blocks
+    means = [statistics.fmean(values[i * k : (i + 1) * k]) for i in range(blocks)]
+    return statistics.fmean(means), statistics.stdev(means) / math.sqrt(blocks)
+
+
+def frames(path: Path) -> list[tuple[list[list[float]], list[list[float]]]]:
+    """The positions and velocities of all frames."""
+    lines, out, i = path.read_text(encoding="utf-8").splitlines(), [], 0
+    while i < len(lines):
+        n = int(lines[i])
+        rows = [[float(x) for x in line.split()[1:7]] for line in lines[i + 2 : i + 2 + n]]
+        out.append(([a[:3] for a in rows], [a[3:] for a in rows]))
+        i += n + 2
+    return out
+
+
+def pair_integral(f, temperature: float) -> float:
+    """The integral of `f(u, r u', exp(-u / T))` along all distances of two LJ atoms, with the potential of the engines."""
+    shift = 4.0 * (CUTOFF**-12 - CUTOFF**-6)
+    n, total = 200_000, 0.0
+    for k in range(n):
+        r = (k + 0.5) * CUTOFF / n
+        if r < 0.3:
+            continue
+        s6 = r**-6
+        u, w = 4.0 * (s6 * s6 - s6) - shift, -24.0 * (2.0 * s6 * s6 - s6)
+        total += f(u, w, math.exp(-min(u / temperature, 700.0))) * 4.0 * math.pi * r * r * CUTOFF / n
+    return total
+
+
+ARGON = topology({"A": (1.0, 0.0, 1.0, 1.0)})
+
+
+def ideal_gas(e: Engine, seed: int) -> list[tuple]:
+    n, density = 500, 0.3
+    _, rows, _ = e.run("ideal gas", topology({"A": (1.0, 0.0, 1.0, 0.0)}), [("A", n)], 200, 50, density=density, seed=seed)
+    # A system with a topology uses the kinetic energy for the pressure, as GROMACS. This is `N - 1` times the temperature, not `N` times.
+    ratio = [x[6] * n / density / (2.0 / 3.0 * x[2]) for x in rows]
+    return [("ideal gas", "P V / (2/3 kinetic energy)", max(ratio, key=lambda y: abs(y - 1.0)), 1.0, 1e-5)]
+
+
+def lattice_energy(e: Engine, seed: int) -> list[tuple]:
+    k, a = 8, 1.5
+    places = [(x, y, z) for x in range(k) for y in range(k) for z in range(k)]
+    first = [p for p in places if sum(p) % 2 == 0]
+    second = [p for p in places if sum(p) % 2 == 1]
+    r = [[a * (x + 0.25) for x in p] for p in first + second]
+    names = ["A"] * len(first) + ["B"] * len(second)
+    top = topology({"A": (1.0, 1.0, 1.0, 0.0), "B": (1.0, -1.0, 1.0, 0.0)})
+    pme = {"method": "pme", "coulomb_const": 1.0, "rtol": 1e-6, "fourier_spacing": 0.3}
+    _, rows, _ = e.run("lattice", top, [("A", len(first)), ("B", len(second))], 0, 1, start=structure([k * a] * 3, names, r), cutoff=5.0, electrostatics=pme, seed=seed)
+    # The energy of one ion is the Madelung number divided by two times the distance.
+    return [("lattice energy", "Madelung constant", -2.0 * rows[0][3] * a / len(r), 1.747564594633, 3e-4)]
+
+
+def heat_flow(e: Engine, seed: int) -> list[tuple]:
+    """Light and hot atoms together with heavy and cold atoms."""
+    r = random.Random(seed)
+    masses = {"A": 1.0, "B": 20.0}
+    top = topology({k: (m, 0.0, 1.0, 1.0) for k, m in masses.items()})
+    half, hot, cold = 700, 2.2, 0.8
+    parts = [("A", half), ("B", half)]
+    _, _, here = e.run("mixing", top, parts, 3000, 3000, density=0.6, bath=1.5, equil=300, frames=3000, temperature=1.5, seed=seed)
+    place = frames(here / "path.extxyz")[-1][0]
+    side = (2 * half / 0.6) ** (1.0 / 3.0)
+    names = ["A"] * half + ["B"] * half
+    v = [[r.gauss(0.0, math.sqrt((hot if k == "A" else cold) / masses[k])) for _ in range(3)] for k in names]
+    momentum = [sum(masses[k] * u[x] for k, u in zip(names, v)) / sum(masses[k] for k in names) for x in range(3)]
+    v = [[u[x] - momentum[x] for x in range(3)] for u in v]
+    _, rows, here = e.run("heat flow", top, parts, 20000, 1000, start=structure([side] * 3, names, place, v), frames=100, seed=seed)
+    temperature = lambda u, k: masses[k] * statistics.fmean(x * x for a, b in zip(names, u) if a == k for x in b)  # noqa: E731
+    path = [(temperature(u, "A"), temperature(u, "B")) for _, u in frames(here / "path.extxyz")]
+    # The heat goes from the hot atoms to the cold atoms. This is clear only while the difference is much larger than its fluctuations.
+    large = [(a, b) for a, b in zip(path, path[1:]) if a[0] - a[1] > 0.35]
+    wrong = sum(b[1] < a[1] - 0.06 for a, b in large)
+    entropy = lambda p: 1.5 * half * (math.log(p[0]) + math.log(p[1]))  # noqa: E731
+    a, b = (mean([p[k] for p in path[60:]], 10) for k in (0, 1))
+    speeds = [x * math.sqrt(masses[k]) for _, u in frames(here / "path.extxyz")[60::20] for k, w in zip(names, u) for x in w]
+    square = statistics.fmean(x * x for x in speeds)
+    fourth = statistics.fmean(x**4 for x in speeds) / (3.0 * square * square)
+    drift = max(abs(x[4] - rows[0][4]) for x in rows) / (3.0 * half)
+    return [
+        ("second law", "parts of the path with heat from cold to hot", float(wrong), 0.0, 0.5 if large else -1.0),
+        ("second law", "change of the entropy for each atom (above 0)", min(0.0, entropy(path[-1]) - entropy((hot, cold))), 0.0, 1e-9),
+        ("zeroth law", "T(light) - T(heavy)", a[0] - b[0], 0.0, SIGMAS * math.hypot(a[1], b[1])),
+        ("first law", "change of the total energy without heat", drift, 0.0, 2e-3),
+        ("velocities", "<v^4> / (3 <v^2>^2)", fourth, 1.0, SIGMAS * math.sqrt(24.0 / len(speeds)) + 1e-3),
+    ]
+
+
+def heating(e: Engine, seed: int) -> list[tuple]:
+    """A thermostat with a higher temperature. The last line of the log has the energy without the heat."""
+    n = 800
+    out, rows, _ = e.run("heating", ARGON, [("A", n)], 5000, 100, density=0.7, equil=500, bath=2.0, seed=seed)
+    heat = (rows[-1][4] - rows[0][4]) / n
+    error = float(out["text"].split("max|dE/E0|=")[1].split()[0]) * max(1.0, abs(rows[0][4])) / n
+    return [("first law", "energy minus heat, relative to the heat", error / heat, 0.0, 5e-3)]
+
+
+def virial_gas(e: Engine, seed: int) -> list[tuple]:
+    n, density, t = 1500, 0.02, 1.6
+    _, rows, _ = e.run("gas", ARGON, [("A", n)], 150_000, 50, density=density, equil=3000, bath=t, temperature=t, seed=seed, dt=0.005)
+    rows = rows[200:]
+    # The integrals are for a very low density. At this density, the difference is approximately 2 %.
+    u, du = mean([x[3] / n for x in rows])
+    w, dw = mean([(x[6] / (density * x[5]) - 1.0) / density for x in rows])
+    want_u = 0.5 * density * pair_integral(lambda u, _, b: u * b, t)
+    want_b = -pair_integral(lambda _, w, b: w * b, t) / (6.0 * t)
+    return [
+        ("virial gas", "energy for each atom", u, want_u, SIGMAS * du + 0.03 * abs(want_u)),
+        ("virial gas", "second virial coefficient", w, want_b, SIGMAS * dw + 0.05 * abs(want_b)),
+    ]
+
+
+def response(e: Engine, seed: int) -> list[tuple]:
+    """Five states near one state of the liquid."""
+    n, t, dt, density, dv = 500, 1.4, 0.1, 0.7, 0.04
+    states = {"middle": (t, density), "hot": (t + dt, density), "cold": (t - dt, density), "large": (t, density / (1 + dv)), "small": (t, density / (1 - dv))}
+    u, p, rows = {}, {}, []
+    for name, (temperature, rho) in states.items():
+        _, r, _ = e.run(f"state {name}", ARGON, [("A", n)], 120_000, 20, density=rho, equil=1000, bath=temperature, temperature=temperature, seed=seed)
+        r = r[300:]
+        rows = r if name == "middle" else rows
+        u[name], p[name] = mean([x[3] for x in r]), mean([x[6] for x in r])
+    middle = statistics.fmean(x[3] for x in rows)
+    c, dc = mean([(x[3] - middle) ** 2 / (t * t * n) for x in rows])
+    slope = (u["hot"][0] - u["cold"][0]) / (2 * dt * n)
+    dslope = math.hypot(u["hot"][1], u["cold"][1]) / (2 * dt * n)
+    volume = n / density
+    left = (u["large"][0] - u["small"][0]) / (2 * dv * volume)
+    right = t * (p["hot"][0] - p["cold"][0]) / (2 * dt) - p["middle"][0]
+    error = math.sqrt((u["large"][1] ** 2 + u["small"][1] ** 2) / (2 * dv * volume) ** 2 + (t / (2 * dt)) ** 2 * (p["hot"][1] ** 2 + p["cold"][1] ** 2) + p["middle"][1] ** 2)
+    return [
+        ("heat capacity", "var(U) / T^2 and dU/dT", c, slope, SIGMAS * math.hypot(dc, dslope) + 0.03 * slope),
+        ("energy and pressure", "dU/dV and T dP/dT - P", left, right, SIGMAS * error + 0.03 * abs(right)),
+    ]
+
+
+def solid(e: Engine, seed: int) -> list[tuple]:
+    k, density, t = 5, 1.05, 0.02
+    side = k * (4.0 / density) ** (1.0 / 3.0)
+    basis = ((0.25, 0.25, 0.25), (0.75, 0.75, 0.25), (0.75, 0.25, 0.75), (0.25, 0.75, 0.75))
+    r = [[(c + b) * side / k for c, b in zip((x, y, z), s)] for x in range(k) for y in range(k) for z in range(k) for s in basis]
+    n = len(r)
+    start = structure([side] * 3, ["A"] * n, r)
+    _, rows, _ = e.run("solid", ARGON, [("A", n)], 60_000, 20, start=start, temperature=t, bath=t, seed=seed)
+    u, du = mean([x[3] for x in rows[300:]])
+    return [("solid", "potential energy / (3/2 (N - 1) T)", (u - rows[0][3]) / (1.5 * (n - 1) * t), 1.0, SIGMAS * du / (1.5 * n * t) + 0.03)]
+
+
+PARTS = (ideal_gas, lattice_energy, heat_flow, heating, virial_gas, response, solid)
+
+
+def check_thermodynamics(binary: Path, engines: list[str], threads: int = 4) -> None:
+    """Examine all laws with all engines. If a result is not correct, a simulation with a different `seed` must be correct."""
+
+    def one(work: tuple[str, object]) -> list[str]:
+        name, part = work
+        lines = []
+        for seed in (1, 2):
+            with tempfile.TemporaryDirectory(prefix="rattle_thermo_") as tmp:
+                try:
+                    results = part(Engine(binary, name, Path(tmp)), seed)
+                except AssertionError as error:
+                    return [f"  {name:<8} {part.__name__}: FAIL: {error}"]
+            good = all(abs(value - want) <= limit for _, _, value, want, limit in results)
+            if good or seed == 2:
+                for law, text, value, want, limit in results:
+                    ok = abs(value - want) <= limit
+                    lines.append(f"  {name:<8} {law:<20} {text:<46} {value:>10.5f} (expected {want:.5f} +- {limit:.1g})  {'PASS' if ok else 'FAIL'}")
+                break
+        return lines
+
+    with ThreadPoolExecutor(threads) as pool:
+        lines = [line for out in pool.map(one, [(e, p) for e in engines for p in PARTS]) for line in out]
+    print("\n".join(lines))
+    if failed := sum("FAIL" in line for line in lines):
+        raise AssertionError(f"{failed} results do not agree with the laws of thermodynamics")
+    print(f"[PASS] {', '.join(engines)}: {len(lines)} results agree with the laws of thermodynamics")
+
+
+if __name__ == "__main__":
+    check_thermodynamics(Path(sys.argv[1]).resolve(), sys.argv[2].split(",") if len(sys.argv) > 2 else ["cpu-f32"])

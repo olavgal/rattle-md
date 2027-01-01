@@ -3,6 +3,7 @@
 //! Subcommands:
 //! - `rattle run <spec.toml|spec.json> [overrides]` — validate, build, and execute a simulation.
 //! - `rattle check <spec.toml|spec.json> [--json]` — run schema and physics pre-flight checks.
+//! - `rattle verify <spec.toml|spec.json> [--backend KIND] [--json]` — examine the laws of mechanics for the system.
 //! - `rattle convert <in> <out> [--units real|lj]` — convert `.gro`, `.pdb`, `.xyz`, `.extxyz`, `.state`.
 //! - `rattle schema` — print the JSON Schema (`schema/simulation.schema.json`).
 //! - `rattle features` — print the engines in this program.
@@ -10,6 +11,7 @@
 mod builder;
 mod engines;
 mod formats;
+mod laws;
 mod parse;
 mod spec;
 
@@ -93,6 +95,10 @@ fn usage() {
     );
     eprintln!("      --units real|lj          Coordinate unit convention (default: real)");
     eprintln!("      --box Lx,Ly,Lz           Override periodic box lengths");
+    eprintln!("  verify <spec> [--backend KIND] [--json]");
+    eprintln!(
+        "                               Examine if an engine obeys the laws of mechanics for this system"
+    );
     eprintln!("  schema                       Print the JSON Schema for simulation specs");
     eprintln!(
         "  features                     Print the engines in this program: cpu, vulkan, cuda"
@@ -108,6 +114,9 @@ fn main() {
     match args[1].as_str() {
         "schema" => {
             print!("{EMBEDDED_SCHEMA}");
+        }
+        "verify" => {
+            std::process::exit(cmd_verify(&args[2..]));
         }
         "features" => {
             let gpu = if cfg!(gpu) { " vulkan" } else { "" };
@@ -232,6 +241,101 @@ fn print_diagnostics(diags: &[Diagnostic], as_json: bool) {
             }
         }
     }
+}
+
+/// Examines the laws of mechanics for one engine and the system of the specification (see `laws.rs`).
+fn cmd_verify(args: &[String]) -> i32 {
+    let as_json = args.iter().any(|a| a == "--json");
+    let fail = |diags: &[Diagnostic]| {
+        print_diagnostics(diags, as_json);
+        1
+    };
+    let mut words = args.iter().filter(|a| *a != "--json");
+    let Some(path) = words.next() else {
+        eprintln!("usage: rattle verify <spec.toml|spec.json> [--backend KIND] [--json]");
+        return 2;
+    };
+    let mut spec = match load_spec_file(Path::new(path)) {
+        Ok(s) => s,
+        Err(diags) => return fail(&diags),
+    };
+    while let Some(word) = words.next() {
+        let value = words.next().and_then(|v| parse_backend(v));
+        let (true, Some(backend)) = (word == "--backend", value) else {
+            eprintln!("error: unknown option or value '{word}'");
+            return 2;
+        };
+        spec.engine.backend = backend;
+    }
+    // The laws are for the exact equations. Each of these options changes them, or is random.
+    spec.integrator.kind = IntegratorKind::VelocityVerlet;
+    spec.integrator.comm_every = 0;
+    spec.electrostatics.pme_every = 1;
+    spec.engine.list_move = 1.0;
+    let diags = spec.validate();
+    if !diags.is_empty() {
+        return fail(&diags);
+    }
+    let dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
+    let mut built = match build_simulation(&spec, dir, false) {
+        Ok(b) => b,
+        Err(diags) => return fail(&diags),
+    };
+    let backend = match resolve_backend(&spec, &built) {
+        Ok(b) => b,
+        Err(diags) => return fail(&diags),
+    };
+    let error = |msg: String| [Diagnostic::new("runtime_error", "$", msg, None)];
+    let skins = list_skins(&spec, &built, backend);
+    let threads = spec.engine.threads.max(1);
+    if spec.integrator.equil_steps > 0
+        && let Err(msg) = equilibrate(&mut built, &spec, threads, skins[1], skins[2])
+    {
+        return fail(&error(msg));
+    }
+    let make = |system: &md::System| make_engine(backend, &spec, system, None, threads, skins);
+    let exact = matches!(
+        backend,
+        Backend::CpuF64 | Backend::Nlist | Backend::AllPairs
+    );
+    let found = match laws::examine(&built, &make, exact) {
+        Ok(f) => f,
+        Err(msg) => return fail(&error(msg)),
+    };
+    let good = found.iter().all(laws::Law::good);
+    let name = backend_name(backend);
+    if as_json {
+        let items: Vec<String> = found
+            .iter()
+            .map(|l| {
+                let value = if l.value.is_finite() {
+                    format!("{:.3e}", l.value)
+                } else {
+                    "null".to_string()
+                };
+                format!(
+                    "{{\"law\":\"{}\",\"value\":{value},\"limit\":{:.1e},\"ok\":{}}}",
+                    l.name,
+                    l.limit,
+                    l.good()
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ok\":{good},\"backend\":\"{name}\",\"laws\":[{}]}}",
+            items.join(",")
+        );
+    } else {
+        println!("# {} | engine {name}", built.model_summary);
+        for l in &found {
+            let result = if l.good() { "yes" } else { "NO" };
+            println!(
+                "{:<20} {:>9.1e} (limit {:.0e})  {result:<4} {}",
+                l.name, l.value, l.limit, l.text
+            );
+        }
+    }
+    if good { 0 } else { 1 }
 }
 
 /// The options of the analysis, as for `md_sim`.
@@ -691,6 +795,45 @@ fn find_spv_dir(explicit: Option<&str>) -> Option<PathBuf> {
         .find(|d| d.join("nb_forces.spv").is_file() && d.join("vv_step.spv").is_file())
 }
 
+fn parse_backend(name: &str) -> Option<Backend> {
+    Some(match name {
+        "auto" => Backend::Auto,
+        "cpu-f32" => Backend::CpuF32,
+        "cpu-f64" => Backend::CpuF64,
+        "nlist" => Backend::Nlist,
+        "all-pairs" => Backend::AllPairs,
+        "gpu" => Backend::Gpu,
+        "vulkan" => Backend::Vulkan,
+        "cuda" => Backend::Cuda,
+        _ => return None,
+    })
+}
+
+/// The skins of the pair lists: that of `nlist`, and the outer and the inner one of the cluster engines.
+fn list_skins(spec: &SimulationSpec, built: &BuiltSimulation, backend: Backend) -> [f64; 3] {
+    let real_units = spec.units == Units::Real;
+    let is_rigid = built.system.topology().is_some_and(|t| t.has_settle());
+    let skin = spec
+        .engine
+        .skin
+        .unwrap_or(if real_units { 0.12 } else { DEFAULT_SKIN });
+    let skin_outer = spec.engine.skin_outer.unwrap_or(if real_units {
+        DEFAULT_SKIN_OUTER_NM
+    } else {
+        DEFAULT_SKIN_OUTER
+    });
+    let skin_inner = spec.engine.skin_inner.unwrap_or(if real_units {
+        if is_rigid && backend == Backend::CpuF32 {
+            0.06
+        } else {
+            0.10
+        }
+    } else {
+        DEFAULT_SKIN_INNER
+    });
+    [skin, skin_outer, skin_inner]
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("usage: rattle run <spec.toml|spec.json> [options]");
@@ -718,20 +861,11 @@ fn cmd_run(args: &[String]) -> i32 {
                     eprintln!("error: missing value for --backend");
                     return 2;
                 };
-                spec.engine.backend = match v.as_str() {
-                    "auto" => Backend::Auto,
-                    "cpu-f32" => Backend::CpuF32,
-                    "cpu-f64" => Backend::CpuF64,
-                    "nlist" => Backend::Nlist,
-                    "all-pairs" => Backend::AllPairs,
-                    "gpu" => Backend::Gpu,
-                    "vulkan" => Backend::Vulkan,
-                    "cuda" => Backend::Cuda,
-                    other => {
-                        eprintln!("error: unknown --backend '{other}'");
-                        return 2;
-                    }
+                let Some(backend) = parse_backend(v) else {
+                    eprintln!("error: unknown --backend '{v}'");
+                    return 2;
                 };
+                spec.engine.backend = backend;
                 i += 2;
             }
             "--steps" => {
@@ -808,25 +942,7 @@ fn cmd_run(args: &[String]) -> i32 {
         spec.engine.threads
     };
     let real_units = spec.units == Units::Real;
-    let is_rigid = built.system.topology().is_some_and(|t| t.has_settle());
-    let skin = spec
-        .engine
-        .skin
-        .unwrap_or(if real_units { 0.12 } else { DEFAULT_SKIN });
-    let skin_outer = spec.engine.skin_outer.unwrap_or(if real_units {
-        DEFAULT_SKIN_OUTER_NM
-    } else {
-        DEFAULT_SKIN_OUTER
-    });
-    let skin_inner = spec.engine.skin_inner.unwrap_or(if real_units {
-        if is_rigid && backend == Backend::CpuF32 {
-            0.06
-        } else {
-            0.10
-        }
-    } else {
-        DEFAULT_SKIN_INNER
-    });
+    let [skin, skin_outer, skin_inner] = list_skins(&spec, &built, backend);
 
     built
         .system
