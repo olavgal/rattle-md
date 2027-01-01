@@ -4,7 +4,7 @@
 Usage: compare.py CONFIG gpu|cpu [SYSTEM ...] >> RESULTS
        compare.py table RESULTS ...
 
-CONFIG is a JSON file. It gives the paths `md_gpu`, `md_sim`, `spv` (the shaders), `gmx` (for the CPU), `gmx_gpu`, and `work` (a folder
+CONFIG is a JSON file. It gives the paths `md_gpu` (Vulkan), `md_cuda`, `md_sim`, `spv` (the shaders), `gmx` (for the CPU), `gmx_gpu`, and `work` (a folder
 for the inputs of GROMACS). For each system in `systems`, it gives these values:
 
 - `lj`: `true` for a system without charges.
@@ -16,7 +16,8 @@ for the inputs of GROMACS). For each system in `systems`, it gives these values:
 - `gpu_steps` and `cpu_steps`: the number of steps on the GPU, and with 8 threads.
 
 GROMACS has many options with an effect on its speed. The script first tries them with one run each, and then measures the fastest ones
-again. The value is the shortest time of `REPS` runs (default: 3).
+again. The value is the shortest time of `REPS` runs (default: 3). With `TRIALS=RESULTS`, the script uses the first runs in the file RESULTS
+and measures only the fastest options. Use it only for the same version of GROMACS on the same computer.
 
 - GPU: 1, 4, 8 or 24 threads for the search of the pairs, a new list each 20, 40, 100 or 200 steps, with or without `GMX_CUDA_GRAPH=1`.
 - CPU: a new list each 10, 20, 40 or 80 steps with the default buffer, or each 10 steps with a fixed buffer. One rank for each core, or
@@ -41,11 +42,11 @@ def table(files):
                 v = json.loads(line[5:])
                 rows[v["mode"], v["system"], v.get("threads")] = v
     show = lambda x: f"{x:,.0f}" if x >= 1000 else f"{x:.0f}" if x >= 100 else f"{x:.1f}"
-    print("\n| System | Rattle, 1 thread | Rattle, `--list-move` | GROMACS, best number of threads | GROMACS, 1 thread | GROMACS / Rattle | Options of GROMACS |\n|---|---:|---:|---:|---:|---:|---|")
+    print("\n| System | Rattle CUDA | Rattle Vulkan | CUDA, `--list-move` | Vulkan, `--list-move` | GROMACS, best number of threads | GROMACS, 1 thread | GROMACS / CUDA | GROMACS / Vulkan | Options of GROMACS |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for s, name in NAMES.items():
         v = rows.get(("gpu", s, None))
         if v:
-            print(f"| {name} | " + " | ".join(show(v[k]) for k in ("rattle", "rattle_list_move", "gromacs", "gromacs_one_thread")) + f" | {v['gromacs'] / v['rattle']:.2f} | {re.sub('^1 threads', '1 thread', v['options'])} |")
+            print(f"| {name} | " + " | ".join(show(v[k]) for k in ("rattle_cuda", "rattle", "rattle_cuda_list_move", "rattle_list_move", "gromacs", "gromacs_one_thread")) + f" | {v['gromacs'] / v['rattle_cuda']:.2f} | {v['gromacs'] / v['rattle']:.2f} | {re.sub('^1 threads', '1 thread', v['options'])} |")
     print("\n| System | Threads | Rattle | Rattle, `--list-move` | GROMACS `md` | GROMACS `md-vv` | GROMACS / Rattle | Options of GROMACS |\n|---|---:|---:|---:|---:|---:|---:|---|")
     for s, name in NAMES.items():
         for threads in sorted(k[2] for k in rows if k[:2] == ("cpu", s)):
@@ -60,6 +61,10 @@ CFG = json.load(open(sys.argv[1]))
 MODE, ONLY = sys.argv[2], sys.argv[3:]
 REPS = int(os.environ.get("REPS", 3))
 THREADS = [int(t) for t in os.environ.get("THREADS", "8 24").split()]
+KNOWN = {}
+if os.environ.get("TRIALS"):
+    for row in map(json.loads, (x[5:] for x in open(os.environ["TRIALS"]) if x.startswith("FAIR {"))):
+        KNOWN[row["mode"], row["system"], row.get("threads")] = row["trials"]
 
 
 def rattle(cmd, steps):
@@ -109,8 +114,11 @@ def fastest(trials, n):
 
 def gpu(name, s):
     n = s["gpu_steps"]
-    base = [CFG["md_gpu"], "--spv-dir", CFG["spv"], "--load-state", s["state"], "--equil", "0", *s["options"]]
-    out = {"rattle": best(lambda: rattle(base, n)), "rattle_list_move": best(lambda: rattle([*base, "--list-move", str(s["list_move"]), *s.get("gpu_move", [])], n))}
+    out = {}
+    for key, cmd in (("rattle", [CFG["md_gpu"], "--spv-dir", CFG["spv"]]), ("rattle_cuda", [CFG["md_cuda"]])):
+        base = [*cmd, "--load-state", s["state"], "--equil", "0", *s["options"]]
+        out[key] = best(lambda: rattle(base, n))
+        out[key + "_list_move"] = best(lambda: rattle([*base, "--list-move", str(s["list_move"]), *s.get("gpu_move", [])], n))
     update = s.get("gmx_update", "gpu")
 
     def run(o, reps):
@@ -119,8 +127,9 @@ def gpu(name, s):
         return best(lambda: gromacs(CFG["gmx_gpu"], inputs(name, s, "md", nstlist, False), t, args, max(2 * n, 4000), graph), reps)
 
     graph = update == "gpu"
-    trials = {(k, t, graph): run((k, t, graph), 1) for k in (20, 40, 100, 200) for t in (1, 4, 8, 24)}
     text = lambda o: f"{o[1]} threads, `nstlist` {o[0]}" + (", CUDA graph" if o[2] else "")
+    known = KNOWN.get(("gpu", name, None))
+    trials = {o: known[text(o)] if known else run(o, 1) for o in ((k, t, graph) for k in (20, 40, 100, 200) for t in (1, 4, 8, 24))}
     first = fastest(trials, 3)
     single = fastest({o: v for o, v in trials.items() if o[1] == 1}, 2)
     final = {o: run(o, REPS) for o in dict.fromkeys([*first, *single, *([(*first[0][:2], False), (*single[0][:2], False)] if graph else [])])}
@@ -140,11 +149,13 @@ def cpu(name, s, t):
         args = ["-ntmpi", str(mpi), "-ntomp", str(t // mpi), "-nb", "cpu", *([] if s["lj"] else ["-pme", "cpu"]), *(["-npme", str(npme)] if npme >= 0 else [])]
         return best(lambda: gromacs(CFG["gmx"], inputs(name, s, integrator, nstlist, fixed), t, args, 2 * n), reps)
 
-    trials = {(k, (t, -1)): run((k, (t, -1)), 1) for k in ((10, False), (20, False), (40, False), (80, False), (10, True))}
+    text = lambda o: f"`nstlist` {o[0][0]}{' with a fixed buffer' if o[0][1] else ''}, {o[1][0]} ranks" + (f" with {o[1][1]} for PME" if o[1][1] > 0 else " without PME ranks" if o[1][1] == 0 else "")
+    known = KNOWN.get(("cpu", name, t))
+    first = lambda o: known.get(text(o)) if known else run(o, 1)
+    trials = {(k, (t, -1)): first((k, (t, -1))) for k in ((10, False), (20, False), (40, False), (80, False), (10, True))}
     lists = [o[0] for o in fastest(trials, 2)] or [(10, False)]
     ranks = [(t // 2, -1), (1, -1)] + ([] if s["lj"] else [(t, 0), (t, max(1, t // 4)), (t, max(1, t // 3))])
-    trials.update({(k, r): run((k, r), 1) for k in lists for r in ranks})
-    text = lambda o: f"`nstlist` {o[0][0]}{' with a fixed buffer' if o[0][1] else ''}, {o[1][0]} ranks" + (f" with {o[1][1]} for PME" if o[1][1] > 0 else " without PME ranks" if o[1][1] == 0 else "")
+    trials.update({(k, r): first((k, r)) for k in lists for r in ranks})
     final = {o: run(o, REPS) for o in fastest(trials, 3)}
     top = fastest(final, 1)[0]
     out.update(gromacs=final[top], options=text(top), gromacs_vv=run(top, REPS, "md-vv"), gromacs_one_rank=min((v for o, v in trials.items() if v and o[1][0] == 1), default=None))
