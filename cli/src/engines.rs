@@ -291,7 +291,7 @@ pub fn force_size(system: &System, forces: &[Vec3], energies: f64) -> f64 {
 }
 
 /// The largest force of a pair of atoms at the cutoff. The potential is zero there, but the force is not.
-fn force_at_cutoff(system: &System) -> f64 {
+pub fn force_at_cutoff(system: &System) -> f64 {
     let p = system.params();
     if p.spline.is_some() {
         return 0.0;

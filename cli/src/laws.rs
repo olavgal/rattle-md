@@ -4,7 +4,7 @@
 //! engine that omits a force, uses an incorrect mass, or has an error for one type of molecule does not obey one of these laws.
 
 use crate::builder::BuiltSimulation;
-use crate::engines::{Engine, copy_of, force_size};
+use crate::engines::{Engine, copy_of, force_at_cutoff, force_size};
 use md::topology::place_virtual_site;
 use md::{PmeParams, SimParams, System, Vec3};
 
@@ -185,6 +185,15 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
     let base = laws.at_rest(r.clone(), p, false)?;
     let parts = base.energy.abs() + base.virial.abs() + system.kinetic_energy();
     let size = force_size(system, &base.forces, parts);
+    // In `f32`, a pair at the cutoff can be on the other side of it after a movement of all atoms. This gives the force of some pairs.
+    let edge = if exact {
+        0.0
+    } else {
+        let pairs = (n as f64 / p.volume()) * 4.0 * std::f64::consts::PI * p.cutoff * p.cutoff;
+        let side = l.x.max(l.y).max(l.z);
+        let share = 4.0 / (n as f64).sqrt() + 2.0 * (pairs * 3.0e-7 * side).sqrt();
+        force_at_cutoff(system) * share / size
+    };
     let error = |a: &State, turned: Option<&dyn Fn(Vec3) -> Vec3>| {
         let f: Vec<Vec3> = match turned {
             Some(turn) => a.forces.iter().map(|x| turn(*x)).collect(),
@@ -201,7 +210,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "action and reaction",
         "the sum of all forces is zero (Newton 3)",
         total / (size * (n as f64).sqrt()),
-        limit(grid(1e-12, 3e-3), grid(1e-6, 3e-3)),
+        limit(grid(1e-12, 3e-3), grid(1e-6, 3e-3)) + edge,
     );
 
     // The work along a small movement is the change of the energy. Each atom moves approximately along its force.
@@ -276,7 +285,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "place",
         "a movement of all atoms, and other periodic images, change nothing",
         error(&laws.at_rest(other, p, false)?, None),
-        limit(grid(1e-11, 2e-3), grid(1e-4, 2e-3)),
+        limit(grid(1e-11, 2e-3), grid(1e-4, 2e-3)) + edge,
     );
     let turn = |a: Vec3| Vec3::new(a.y, a.z, a.x);
     let mut params = p;
@@ -287,7 +296,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "direction",
         "the axes of the box are equivalent",
         error(&new, Some(&inverse)),
-        limit(1e-11, 1e-5),
+        limit(1e-11, 1e-5) + edge,
     );
 
     // Molecules of one kind are identical: each one gets the place of the next one.
@@ -312,7 +321,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "identity",
         "molecules of one kind can change their places",
         error(&State { forces: f, ..new }, None),
-        limit(1e-11, 1e-5),
+        limit(1e-11, 1e-5) + edge,
     );
 
     // Newton's second law: the change of the momentum of a body is the force on it times the time.
