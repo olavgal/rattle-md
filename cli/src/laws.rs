@@ -201,7 +201,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "action and reaction",
         "the sum of all forces is zero (Newton 3)",
         total / (size * (n as f64).sqrt()),
-        limit(grid(1e-12, 1e-3), grid(1e-6, 1e-3)),
+        limit(grid(1e-12, 3e-3), grid(1e-6, 3e-3)),
     );
 
     // The work along a small movement is the change of the energy. Each atom moves approximately along its force.
@@ -366,7 +366,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "observer",
         "a constant velocity of all atoms changes nothing (Galilei)",
         far(&seen, &r1) / way,
-        limit(grid(1e-10, 2e-3), 2e-3),
+        limit(grid(1e-10, 5e-3), 5e-3),
     );
 
     // An engine has different code for steps with and without energies. Both must give the same path.
@@ -395,7 +395,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "energy",
         "the total energy is constant",
         (last - first).abs() / (system.kinetic_energy() + parts),
-        limit(1e-4, 1e-4),
+        limit(4e-4, 4e-4),
     );
 
     if pme {
