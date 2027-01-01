@@ -171,6 +171,42 @@ struct PcCellScatter {
 /// For neutral atomic systems, `sync_sorted_pos.comp` moves the atoms in sorted sequence if there are not more atoms than this.
 const MERGE_ATOMS_MAX: usize = 200_000;
 
+/// Gives `true` if the system has a Vulkan GPU. A CPU that operates as a GPU (`deviceType == 4`) does not count.
+pub fn is_vulkan_available() -> bool {
+    let inst_ci = VkInstanceCreateInfo {
+        sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        pNext: ptr::null(),
+        flags: 0,
+        pApplicationInfo: ptr::null(),
+        enabledLayerCount: 0,
+        ppEnabledLayerNames: ptr::null(),
+        enabledExtensionCount: 0,
+        ppEnabledExtensionNames: ptr::null(),
+    };
+    unsafe {
+        let mut instance: VkInstance = ptr::null_mut();
+        if vk_check(
+            vkCreateInstance(&inst_ci, ptr::null(), &mut instance),
+            "vkCreateInstance",
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut count = 0u32;
+        let _ = vkEnumeratePhysicalDevices(instance, &mut count, ptr::null_mut());
+        let mut devices = vec![ptr::null_mut(); count as usize];
+        let _ = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
+        let found = devices.iter().take(count as usize).any(|&device| {
+            let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
+            vkGetPhysicalDeviceProperties(device, &mut props);
+            props.deviceType != 4
+        });
+        vkDestroyInstance(instance, ptr::null());
+        found
+    }
+}
+
 /// Finds if the GPU has 16-bit integer access in buffers (Vulkan 1.1).
 unsafe fn has_storage16(phys: VkPhysicalDevice) -> bool {
     unsafe {

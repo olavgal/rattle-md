@@ -23,7 +23,7 @@ use md::{
 #[cfg(cuda)]
 use md_cuda::{CudaMdSystem, is_cuda_available};
 #[cfg(gpu)]
-use md_gpu::VulkanMdSystem;
+use md_gpu::{VulkanMdSystem, is_vulkan_available};
 use parse::{parse_document, write_json_string};
 use spec::{
     AnalysisMode, Backend, Diagnostic, IntegratorKind, OutputFormat, Precision, SimulationSpec,
@@ -505,7 +505,7 @@ fn select_backend(
                     return Ok(Backend::Cuda);
                 }
                 #[cfg(gpu)]
-                if find_spv_dir(spec.engine.spv_dir.as_deref()).is_some() {
+                if find_spv_dir(spec.engine.spv_dir.as_deref()).is_some() && is_vulkan_available() {
                     return Ok(Backend::Vulkan);
                 }
             }

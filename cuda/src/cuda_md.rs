@@ -516,6 +516,10 @@ impl CudaMdSystem {
                 (api.cuDevicePrimaryCtxRetain)(&mut ctx, device),
                 "cuDevicePrimaryCtxRetain",
             )?;
+            let mut context = ContextGuard {
+                release: Some(api.cuDevicePrimaryCtxRelease),
+                device,
+            };
             api.check((api.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
 
             let mut stream: CUstream = ptr::null_mut();
@@ -1258,6 +1262,8 @@ impl CudaMdSystem {
                 }
             }
 
+            // From here, `CudaMdSystem` releases all of it.
+            context.release = None;
             let mut cuda = CudaMdSystem {
                 api,
                 device,
@@ -4793,6 +4799,20 @@ impl CudaMdSystem {
         self.state_valid.set(true);
         self.list_stats()?;
         Ok(())
+    }
+}
+
+/// Releases the context if the constructor stops with an error. This also frees the buffers, the kernels and the stream of the context.
+struct ContextGuard {
+    release: Option<unsafe extern "C" fn(CUdevice) -> CUresult>,
+    device: CUdevice,
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            let _ = unsafe { release(self.device) };
+        }
     }
 }
 
