@@ -315,6 +315,12 @@ impl<'a> JsonParser<'a> {
                 ));
             }
             let key = self.parse_string()?;
+            if entries.iter().any(|(k, _): &(String, Value)| *k == key) {
+                return Err(format!(
+                    "key '{key}' occurs two times in a JSON object at byte {}",
+                    self.pos
+                ));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(format!(

@@ -167,10 +167,11 @@ def _ensure_rattle(binary: str | Path | None = None, gpu: bool = False) -> Path:
     found = find_rattle(binary)
     if found is not None and gpu:
         # A program without Vulkan would use a CPU and give no message.
-        names = subprocess.run([str(found), "features"], capture_output=True, text=True).stdout.split()
+        lines = subprocess.run([str(found), "features"], capture_output=True, text=True).stdout.splitlines()
+        names = " ".join(line for line in lines if line.startswith("available:")).split()
         if "vulkan" not in names and "cuda" not in names:
             if binary is not None:
-                raise RuntimeError(f"the rattle program '{binary}' has no GPU engine")
+                raise RuntimeError(f"the rattle program '{binary}' has no GPU engine for this computer")
             found = None
     if found is not None:
         return found

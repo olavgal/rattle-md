@@ -5,8 +5,8 @@
 //! per-atom structural metadata.
 
 use crate::formats::{
-    AtomRecord, ForceFieldLib, ItpAtom, ItpAtomType, ItpMolecule, Structure, infer_element,
-    read_structure,
+    AtomRecord, ForceFieldLib, ItpAtom, ItpAtomType, ItpMolecule, MAX_ATOMS, Structure,
+    infer_element, read_structure,
 };
 use crate::spec::{
     CombiningRule, ComponentSpec, Diagnostic, ElectrostaticsMethod, Potential, SimulationSpec,
@@ -265,7 +265,17 @@ pub fn build_simulation(
             ));
             continue;
         }
+        // `count` and the number of atoms in a molecule have limits, thus this cannot overflow.
         total_atoms += mol.atoms.len() * (*count);
+        if total_atoms > MAX_ATOMS {
+            errs.push(Diagnostic::new(
+                "too_many_atoms",
+                "$.system.components",
+                format!("the system has more than {MAX_ATOMS} atoms"),
+                None,
+            ));
+            return Err(errs);
+        }
         for a in &mol.atoms {
             let Some(at) = lib.atom_types.get(&a.atom_type) else {
                 errs.push(Diagnostic::new(
@@ -384,6 +394,21 @@ pub fn build_simulation(
         let mol = &lib.molecules[mol_name];
         let local_excl = compute_molecule_exclusions(mol);
 
+        for v in &mol.vsites {
+            let a = &mol.atoms[v.site];
+            if a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass) != 0.0 {
+                return Err(vec![Diagnostic::new(
+                    "virtual_site_with_mass",
+                    "$.forcefield",
+                    format!(
+                        "the virtual site '{}' in '{mol_name}' has a mass, but it must be 0",
+                        a.atom_name
+                    ),
+                    Some("Put its mass on the other atoms of the molecule.".to_string()),
+                )]);
+            }
+        }
+
         // Register unique SettleParams for this molecule template.
         let mut local_settle_param_ids = Vec::with_capacity(mol.settles.len());
         for s in &mol.settles {
@@ -409,6 +434,14 @@ pub fn build_simulation(
                     "asymmetric_settle",
                     "$.forcefield",
                     format!("SETTLE requires equal H masses in '{mol_name}'"),
+                    None,
+                )]);
+            }
+            if !(mo > 0.0 && mh1 > 0.0) {
+                return Err(vec![Diagnostic::new(
+                    "settle_without_mass",
+                    "$.forcefield",
+                    format!("the atoms of [ settles ] in '{mol_name}' need a mass"),
                     None,
                 )]);
             }
@@ -674,13 +707,31 @@ pub fn build_simulation(
     })?;
 
     // Atoms of different molecules that are much too near each other give forces that no time step can follow.
+    let nt = atom_types.len();
+    let mut pair_sigma = vec![0.0; nt * nt];
+    for (i, a) in atom_types.iter().enumerate() {
+        for (j, b) in atom_types.iter().enumerate() {
+            if a.epsilon > 0.0 && b.epsilon > 0.0 {
+                pair_sigma[i * nt + j] = match combining {
+                    CombiningRule::Geometric => (a.sigma * b.sigma).sqrt(),
+                    CombiningRule::LorentzBerthelot => 0.5 * (a.sigma + b.sigma),
+                };
+            }
+        }
+    }
+    for ov in &lib.pair_overrides {
+        if let (Some(&i), Some(&j)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
+            let s = if ov.epsilon > 0.0 { ov.sigma } else { 0.0 };
+            (pair_sigma[i * nt + j], pair_sigma[j * nt + i]) = (s, s);
+        }
+    }
     check_no_severe_overlap(
         &positions,
         &mol_spans,
         box_len,
         &masses,
         &atom_type_of,
-        &atom_types,
+        &pair_sigma,
         rep_sigma,
     )?;
 
@@ -778,6 +829,18 @@ pub fn build_simulation(
         if let Some(g) = spec.electrostatics.grid {
             pme = PmeParams::new(pme.alpha, g, ke);
         }
+        let points = pme.grid_n.iter().fold(1.0, |p, &n| p * n as f64);
+        if points > MAX_PME_POINTS || pme.grid_n.iter().any(|&n| n > 4096) {
+            return Err(vec![Diagnostic::new(
+                "pme_grid_too_large",
+                "$.electrostatics",
+                format!(
+                    "the PME grid would have {} x {} x {} points",
+                    pme.grid_n[0], pme.grid_n[1], pme.grid_n[2]
+                ),
+                Some("Use a larger fourier_spacing or rtol, or a smaller box.".to_string()),
+            )]);
+        }
         Some(pme)
     } else {
         None
@@ -861,7 +924,16 @@ fn check_sequence(
         "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S",
         "Cl", "Ar", "K", "Ca", "Fe", "Cu", "Zn", "Br", "Kr", "Ag", "I", "Xe", "Cs", "Ba", "Au",
     ];
-    let mut element_of: Vec<Option<(&str, usize)>> = vec![None; type_names.len()];
+    let is_element = |e: &str| ELEMENTS.contains(&e);
+    // `HA` and `HB` are names of hydrogen atoms. If a name has no known element, only its first letter is of use.
+    let kind = |e: &str| {
+        if is_element(e) {
+            e.to_string()
+        } else {
+            e[..1].to_ascii_uppercase()
+        }
+    };
+    let mut element_of: Vec<Option<(String, usize)>> = vec![None; type_names.len()];
     for (i, (rec, top)) in st.atoms.iter().zip(meta).enumerate() {
         // A `.state` file has no names.
         if rec.element == "X" || rec.element.is_empty() {
@@ -869,13 +941,11 @@ fn check_sequence(
         }
         let t = atom_type_of[i] as usize;
         let same_name = rec.name.eq_ignore_ascii_case(&top.name);
-        let (first, at) = *element_of[t].get_or_insert((&rec.element, i));
-        let is_element = |e: &str| ELEMENTS.contains(&e);
-        let other = rec.element != top.element
-            && is_element(&rec.element)
-            && is_element(&top.element)
-            && !same_name;
-        if other || (first != rec.element && !same_name) {
+        let element = kind(&rec.element);
+        let (first, at) = element_of[t].get_or_insert((element.clone(), i)).clone();
+        let wanted = kind(&top.element);
+        let other = element != wanted && is_element(&element) && is_element(&wanted) && !same_name;
+        if other || (first != element && !same_name) {
             return Err(vec![Diagnostic::new(
                 "atom_sequence_mismatch",
                 "$.system.structure",
@@ -885,7 +955,7 @@ fn check_sequence(
                     rec.name,
                     top.name,
                     type_names[t],
-                    if first == rec.element {
+                    if first == element {
                         String::new()
                     } else {
                         format!("; atom {} of the same type is '{}'", at + 1, st.atoms[at].name)
@@ -946,12 +1016,13 @@ fn resolve_components(
     let mut idx = 0usize;
     while idx < st.atoms.len() {
         let resname = &st.atoms[idx].resname;
-        let matched = lib.molecules.get(resname).or_else(|| {
-            lib.molecules
-                .values()
-                .find(|m| m.atoms.first().is_some_and(|a| a.resname == *resname))
-        });
-        let Some(mol) = matched else {
+        // The name of the molecule, or the residue name of only one molecule.
+        let mut same = lib
+            .molecules
+            .values()
+            .filter(|m| m.atoms.first().is_some_and(|a| a.resname == *resname));
+        let by_residue = same.next().filter(|_| same.next().is_none());
+        let Some(mol) = lib.molecules.get(resname).or(by_residue) else {
             return Err(vec![Diagnostic::new(
                 "cannot_infer_components",
                 "$.system.components",
@@ -1089,11 +1160,30 @@ fn molecule_template_coords(mol: &ItpMolecule) -> Vec<Vec3> {
     r
 }
 
+/// A larger PME grid uses more than 8 GB.
+const MAX_PME_POINTS: f64 = 5.0e8;
+
 /// The number of cells along each side for `n` cells or more, with almost the same length of a cell along the three sides.
 fn lattice_cells(box_len: Vec3, n: usize) -> [usize; 3] {
     let sides = [box_len.x, box_len.y, box_len.z];
-    let spacing = (sides[0] * sides[1] * sides[2] / (n as f64)).cbrt();
-    let mut c = sides.map(|l| (l / spacing).round().max(1.0) as usize);
+    // A side that is shorter than a cell has one cell. The other sides then divide the atoms between them.
+    let mut c = [0usize; 3];
+    let mut spacing = 0.0;
+    for _ in 0..3 {
+        let open = || (0..3).filter(|&k| c[k] == 0);
+        let volume: f64 = open().map(|k| sides[k]).product();
+        spacing = (volume / n as f64).powf(1.0 / open().count() as f64);
+        let shortest = open().min_by(|&a, &b| sides[a].total_cmp(&sides[b]));
+        let Some(k) = shortest.filter(|&k| sides[k] < spacing) else {
+            break;
+        };
+        c[k] = 1;
+    }
+    for k in 0..3 {
+        if c[k] == 0 {
+            c[k] = (sides[k] / spacing).round().max(1.0) as usize;
+        }
+    }
     while c[0] * c[1] * c[2] < n {
         let length = |k: usize| sides[k] / (c[k] as f64);
         let k = (0..3).fold(0, |a, b| if length(b) > length(a) { b } else { a });
@@ -1365,7 +1455,7 @@ fn check_no_severe_overlap(
     box_len: Vec3,
     masses: &[f64],
     atom_type_of: &[u8],
-    atom_types: &[AtomType],
+    pair_sigma: &[f64],
     sigma: f64,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut mol_of = vec![0usize; positions.len()];
@@ -1374,22 +1464,12 @@ fn check_no_severe_overlap(
             mol_of[base + k] = mid;
         }
     }
-    let radius: Vec<f64> = atom_types
-        .iter()
-        .map(|t| if t.epsilon > 0.0 { t.sigma } else { 0.0 })
-        .collect();
+    let nt = (pair_sigma.len() as f64).sqrt().round() as usize;
     let limit = |a: usize, b: usize| {
-        let (sa, sb) = (
-            radius[atom_type_of[a] as usize],
-            radius[atom_type_of[b] as usize],
-        );
-        if sa > 0.0 && sb > 0.0 {
-            0.25 * (sa + sb)
-        } else {
-            0.05 * sigma
-        }
+        let s = pair_sigma[atom_type_of[a] as usize * nt + atom_type_of[b] as usize];
+        if s > 0.0 { 0.5 * s } else { 0.05 * sigma }
     };
-    let reach = (0.5 * radius.iter().copied().fold(0.0, f64::max)).max(0.05 * sigma);
+    let reach = (0.5 * pair_sigma.iter().copied().fold(0.0, f64::max)).max(0.05 * sigma);
     // Each cell is as long as `reach` or longer, thus only adjacent cells contain the pairs.
     let n_max = (positions.len() as f64).cbrt().ceil().max(1.0);
     let sides = [box_len.x, box_len.y, box_len.z];

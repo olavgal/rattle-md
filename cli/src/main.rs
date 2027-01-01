@@ -113,6 +113,18 @@ fn main() {
             let gpu = if cfg!(gpu) { " vulkan" } else { "" };
             let cuda = if cfg!(cuda) { " cuda" } else { "" };
             println!("cpu{gpu}{cuda}");
+            // The engines that can operate on this computer.
+            #[allow(unused_mut)]
+            let mut available = String::from("available: cpu");
+            #[cfg(gpu)]
+            if is_vulkan_available() {
+                available.push_str(" vulkan");
+            }
+            #[cfg(cuda)]
+            if is_cuda_available() {
+                available.push_str(" cuda");
+            }
+            println!("{available}");
         }
         "convert" => {
             if let Err(msg) = cmd_convert(&args[2..]) {
@@ -288,8 +300,14 @@ fn check_outputs(
         let mut add = |code: &str, message: String| {
             errs.push(Diagnostic::new(code, key, message, None));
         };
-        if coordinates && let Err(e) = CoordFormat::from_path(path) {
-            add("unsupported_format", e);
+        match CoordFormat::from_path(path) {
+            Err(e) if coordinates => add("unsupported_format", e),
+            Ok(CoordFormat::State) if key == "$.output.trajectory" => add(
+                "unsupported_format",
+                "a .state file has only one state; use .gro, .pdb or .extxyz for a trajectory"
+                    .to_string(),
+            ),
+            _ => {}
         }
         if path.is_dir() {
             add("io_error", format!("'{name}' is a folder"));
@@ -304,7 +322,11 @@ fn check_outputs(
         }
         used.push((target, format!("the file of {key}")));
     }
-    if let Err(e) = analysis_config(spec).check() {
+    let acfg = analysis_config(spec);
+    let usable = acfg
+        .check()
+        .and_then(|()| Recorder::new(&acfg, &built.system, 1, spec.output.print_every).map(|_| ()));
+    if let Err(e) = usable {
         errs.push(Diagnostic::new("analysis_error", "$.analysis", e, None));
     }
     errs
@@ -328,6 +350,11 @@ fn cmd_check(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let diags = spec.validate();
+    if !diags.is_empty() {
+        print_diagnostics(&diags, as_json);
+        return 1;
+    }
     let spec_dir = spec_path.parent().unwrap_or_else(|| Path::new("."));
     let built = match build_simulation(&spec, spec_dir, false) {
         Ok(b) => b,
@@ -424,7 +451,17 @@ fn backend_name(b: Backend) -> &'static str {
 
 /// The GPU engines have one kernel for water (one LJ site, and the same charges and constants in all molecules, then single ions) and one
 /// for atoms without molecules. All other systems need a CPU engine.
-fn is_gpu_compatible(built: &BuiltSimulation) -> Result<(), String> {
+fn is_gpu_compatible(spec: &SimulationSpec, built: &BuiltSimulation) -> Result<(), String> {
+    let p = built.system.params();
+    // The pair list must have space for the movement of the atoms. In a small box, the GPU engines decrease it.
+    let (skin, _) = gpu_skin(spec, &built.system);
+    let room = 0.49 * p.box_len.smallest() - p.cutoff - 2.0 * gpu_site(&built.system);
+    if room < 0.6 * skin {
+        return Err(format!(
+            "the box ({:.3}) is too small for the pair list of the GPU engines: this system must use a CPU engine",
+            p.box_len.smallest()
+        ));
+    }
     let Some(t) = built.system.topology() else {
         return Ok(());
     };
@@ -508,7 +545,7 @@ fn select_backend(
                 && !spec.engine.deterministic
                 && spec.engine.skin_outer.is_none()
                 && spec.engine.skin_inner.is_none()
-                && is_gpu_compatible(built).is_ok()
+                && is_gpu_compatible(spec, built).is_ok()
             {
                 #[cfg(cuda)]
                 if spec.engine.spv_dir.is_none() && is_cuda_available() {
@@ -528,7 +565,7 @@ fn select_backend(
         Backend::CpuF32 => Ok(Backend::CpuF32),
         Backend::CpuF64 => Ok(Backend::CpuF64),
         Backend::Gpu => {
-            if let Err(msg) = is_gpu_compatible(built) {
+            if let Err(msg) = is_gpu_compatible(spec, built) {
                 return Err(vec![Diagnostic::new(
                     "unsupported_gpu_topology",
                     "$.engine.backend",
@@ -573,7 +610,7 @@ fn select_backend(
             }
             #[cfg(gpu)]
             {
-                if let Err(msg) = is_gpu_compatible(built) {
+                if let Err(msg) = is_gpu_compatible(spec, built) {
                     return Err(vec![Diagnostic::new(
                         "unsupported_gpu_topology",
                         "$.engine.backend",
@@ -602,7 +639,7 @@ fn select_backend(
             }
             #[cfg(cuda)]
             {
-                if let Err(msg) = is_gpu_compatible(built) {
+                if let Err(msg) = is_gpu_compatible(spec, built) {
                     return Err(vec![Diagnostic::new(
                         "unsupported_gpu_topology",
                         "$.engine.backend",
@@ -924,7 +961,11 @@ fn cmd_run(args: &[String]) -> i32 {
     let (analysis_text, analysis_files) = rec.finish();
     for (path, contents) in analysis_files {
         if let Err(e) = fs::write(&path, contents) {
-            eprintln!("error: failed to write analysis file '{path}': {e}");
+            let msg = format!("failed to write analysis file '{path}': {e}");
+            print_diagnostics(
+                &[Diagnostic::new("io_error", "$.analysis.out", msg, None)],
+                as_json,
+            );
             return 1;
         }
     }
@@ -1030,8 +1071,19 @@ fn equilibrate(
         .integrator
         .equil_tau
         .unwrap_or(if real_units { 0.1 } else { 0.5 });
-    let dt = built.system.params().dt;
+    // `two-stage` calculates the forces two times in a step, and this velocity Verlet only one time. Thus it needs half the step.
+    let parts = if spec.integrator.kind == IntegratorKind::TwoStage {
+        2
+    } else {
+        1
+    };
+    let usual = *built.system.params();
+    let dt = usual.dt / parts as f64;
+    let mut params = usual;
+    params.dt = dt;
+    built.system.set_pair_params(params);
     let mut cl = ClusterSystemF64::from_system(&built.system, skin_outer, skin_inner);
+    built.system.set_pair_params(usual);
     cl.set_comm_every(100);
     cl.set_deterministic(spec.engine.deterministic);
     cl.set_thermostat(
@@ -1047,14 +1099,18 @@ fn equilibrate(
     );
     cl.metrics();
     let mut done = 0;
-    while done < spec.integrator.equil_steps {
-        let n = (spec.integrator.equil_steps - done).min(1000);
+    let steps = parts * spec.integrator.equil_steps;
+    while done < steps {
+        let n = (steps - done).min(1000);
         cl.advance(n, threads);
         done += n;
-        let t = 2.0 * cl.kinetic_energy();
-        if !t.is_finite() {
+        let n_dof = built.system.n_dof() as f64;
+        let t = 2.0 * cl.kinetic_energy() / (n_dof * built.system.kb());
+        // The thermostat keeps the temperature near its value. A much higher temperature comes from atoms that are too near.
+        if !t.is_finite() || t > 100.0 * spec.system.temperature {
             return Err(format!(
-                "the equilibration became unstable before step {done} (use a smaller dt, or inspect the start structure)"
+                "the equilibration became unstable before step {} (use a smaller dt, or inspect the start structure)",
+                done / parts
             ));
         }
     }
@@ -1072,7 +1128,7 @@ fn run_engine(
     spec: &SimulationSpec,
     built: &mut BuiltSimulation,
     rec: &mut Recorder,
-    mut bath: Option<Csvr>,
+    bath: Option<Csvr>,
     threads: usize,
     skin: f64,
     skin_outer: f64,
@@ -1112,10 +1168,10 @@ fn run_engine(
             has_coulomb,
         );
         let text = match CoordFormat::from_path(path)? {
-            CoordFormat::Gro => formats::format_gro(&st),
+            CoordFormat::Gro => formats::format_gro(&st)?,
             // Each frame is one model of the file.
             CoordFormat::Pdb => {
-                let text = formats::format_pdb(&st, real_units);
+                let text = formats::format_pdb(&st, real_units)?;
                 let frame = step / traj_every.max(1);
                 let atoms = text.trim_end_matches("END\n");
                 format!("MODEL {frame:>8}\n{atoms}ENDMDL\n")
@@ -1132,14 +1188,22 @@ fn run_engine(
             .map_err(|e| format!("write '{}': {e}", path.display()))
     };
 
-    let mut engine = make_engine(
-        backend,
-        spec,
-        &built.system,
-        bath.take(),
-        threads,
-        [skin, skin_outer, skin_inner],
-    )?;
+    let skins = [skin, skin_outer, skin_inner];
+    let mut backend = backend;
+    let mut made = make_engine(backend, spec, &built.system, bath, threads, skins);
+    if let Err(msg) = &made
+        && spec.engine.backend == Backend::Auto
+        && matches!(backend, Backend::Vulkan | Backend::Cuda)
+    {
+        // For example, the box is too small for the pair list of the GPU.
+        eprintln!(
+            "note: {} cannot calculate this system ({msg}), thus 'auto' uses cpu-f32",
+            backend_name(backend)
+        );
+        backend = Backend::CpuF32;
+        made = make_engine(backend, spec, &built.system, bath, threads, skins);
+    }
+    let mut engine = made?;
     if !matches!(backend, Backend::AllPairs) {
         // This system has only the start state now. Without its pair list, it uses less memory.
         built.system.set_neighbor_list(Some(skin));
@@ -1249,6 +1313,37 @@ fn run_engine(
     Ok(summary)
 }
 
+/// The skin of the pair list of a GPU engine, and the steps between two checks of the list.
+fn gpu_skin(spec: &SimulationSpec, system: &md::System) -> (f64, usize) {
+    let t = system.topology();
+    let molecules = t.is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
+    let usual = match (spec.units, molecules) {
+        (Units::Real, true) => 0.14,
+        (Units::Real, false) => 0.15,
+        _ => 0.45,
+    };
+    let rigid = t.is_some_and(|t| t.has_settle());
+    (spec.engine.skin.unwrap_or(usual), if rigid { 2 } else { 4 })
+}
+
+/// The largest distance from an atom of water to the point for the pair list in the GPU engines (`site_max` in `vulkan_md.rs`).
+fn gpu_site(system: &md::System) -> f64 {
+    let Some(t) = system.topology() else {
+        return 0.0;
+    };
+    let (d_oh, d_hh, more) = if let Some(s) = t.settles.first() {
+        let p = &t.settle_params[s.param_idx];
+        (p.d_oh, p.d_hh, 0.0025)
+    } else if let (Some(b), Some(a)) = (t.bonds.first(), t.angles.first()) {
+        (b.r0, 2.0 * b.r0 * (0.5 * a.theta0).sin(), 0.0238)
+    } else {
+        return 0.0;
+    };
+    let height = (d_oh * d_oh - 0.25 * d_hh * d_hh).max(0.0).sqrt();
+    let center = 0.5 * height;
+    center.max((0.25 * d_hh * d_hh + (height - center).powi(2)).sqrt()) + more
+}
+
 /// Makes the engine for `backend` from the start state, with all options of the specification.
 fn make_engine(
     backend: Backend,
@@ -1265,17 +1360,7 @@ fn make_engine(
         Integrator::TwoStage { lambda }
     });
     #[cfg(any(gpu, cuda))]
-    let (gpu_skin, nstlist) = {
-        let t = system.topology();
-        let molecules = t.is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
-        let usual = match (spec.units, molecules) {
-            (Units::Real, true) => 0.14,
-            (Units::Real, false) => 0.15,
-            _ => 0.45,
-        };
-        let rigid = t.is_some_and(|t| t.has_settle());
-        (spec.engine.skin.unwrap_or(usual), if rigid { 2 } else { 4 })
-    };
+    let (gpu_skin, nstlist) = gpu_skin(spec, system);
     // The two GPU engines have the same functions, but no common type.
     #[cfg(any(gpu, cuda))]
     macro_rules! configure {
@@ -1454,7 +1539,8 @@ fn print_step(step: usize, time: f64, m: StepMetrics) {
 }
 
 fn check_stable(step: usize, m: StepMetrics) -> Result<(), String> {
-    if !m.total_energy.is_finite() || m.temperature > 1.0e7 {
+    let finite = m.total_energy.is_finite() && m.temperature.is_finite() && m.pressure.is_finite();
+    if !finite || m.temperature > 1.0e7 {
         Err(format!(
             "simulation became unstable at step {step} (Etot={}, T={})",
             m.total_energy, m.temperature

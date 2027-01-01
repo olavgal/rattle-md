@@ -194,14 +194,17 @@ pub fn is_vulkan_available() -> bool {
             return false;
         }
         let mut count = 0u32;
-        let _ = vkEnumeratePhysicalDevices(instance, &mut count, ptr::null_mut());
+        let mut ok = vkEnumeratePhysicalDevices(instance, &mut count, ptr::null_mut()) == 0;
         let mut devices = vec![ptr::null_mut(); count as usize];
-        let _ = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
-        let found = devices.iter().take(count as usize).any(|&device| {
-            let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
-            vkGetPhysicalDeviceProperties(device, &mut props);
-            props.deviceType != 4
-        });
+        if count > 0 {
+            ok &= vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr()) == 0;
+        }
+        let found = ok
+            && devices.iter().take(count as usize).any(|&device| {
+                let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
+                vkGetPhysicalDeviceProperties(device, &mut props);
+                props.deviceType != 4 && props.apiVersion >= vk_make_api_version(0, 1, 1, 0)
+            });
         vkDestroyInstance(instance, ptr::null());
         found
     }

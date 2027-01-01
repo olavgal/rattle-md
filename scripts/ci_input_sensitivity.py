@@ -37,7 +37,6 @@ SAME = {
     "engine.threads": 3,
     "engine.deterministic": True,
     "engine.self_check": False,
-    "engine.skin": 0.1,
     "engine.skin_outer": 0.3,
     "engine.skin_inner": 0.07,
     "output.print_every": 2,

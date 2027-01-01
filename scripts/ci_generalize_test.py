@@ -143,6 +143,9 @@ def main() -> int:
             gpu_compiled = True
             print(f"[BUILD] Built rattle with Vulkan GPU support: {rattle_bin}")
         except Exception as exc:
+            # Without `glslc`, the shaders cannot compile. Each other cause is an error.
+            if shutil.which("glslc") is not None and has_vulkan_gpu():
+                raise
             print(f"[BUILD] Vulkan GPU build unavailable ({exc}); building CPU-only rattle")
             rattle_bin = build_rattle(tmp_dir, gpu=False)
         md_sim = build_md_sim(tmp_dir)

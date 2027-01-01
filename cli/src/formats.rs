@@ -79,8 +79,8 @@ pub fn read_structure(path: &Path, real_units: bool) -> Result<Structure, String
 /// Writes coordinates to `.gro`, `.pdb`, `.xyz`/`.extxyz`, or `.state`.
 pub fn write_structure(path: &Path, structure: &Structure, real_units: bool) -> Result<(), String> {
     let content = match CoordFormat::from_path(path)? {
-        CoordFormat::Gro => format_gro(structure),
-        CoordFormat::Pdb => format_pdb(structure, real_units),
+        CoordFormat::Gro => format_gro(structure)?,
+        CoordFormat::Pdb => format_pdb(structure, real_units)?,
         CoordFormat::Xyz => format_xyz(structure, real_units),
         CoordFormat::State => format_state(structure)?,
     };
@@ -188,7 +188,8 @@ pub fn parse_gro(text: &str) -> Result<Structure, String> {
     })
 }
 
-pub fn format_gro(structure: &Structure) -> String {
+pub fn format_gro(structure: &Structure) -> Result<String, String> {
+    fits(structure, 1.0, ".gro")?;
     use std::fmt::Write as _;
     let mut out = String::new();
     let title = if structure.title.is_empty() {
@@ -219,7 +220,25 @@ pub fn format_gro(structure: &Structure) -> String {
     }
     let b = structure.box_len.unwrap_or(Vec3::new(0.0, 0.0, 0.0));
     let _ = writeln!(out, "{:10.5}{:10.5}{:10.5}", b.x, b.y, b.z);
-    out
+    Ok(out)
+}
+
+/// The columns of `.gro` and `.pdb` files have 8 characters. A longer number would move into the next column.
+fn fits(structure: &Structure, scale: f64, format: &str) -> Result<(), String> {
+    let wide = |v: Vec3, digits: usize| {
+        [v.x, v.y, v.z]
+            .iter()
+            .any(|x| format!("{:.digits$}", x * scale).len() > 8)
+    };
+    for (i, a) in structure.atoms.iter().enumerate() {
+        if wide(a.pos, 3) || (format == ".gro" && a.vel.is_some_and(|v| wide(v, 4))) {
+            return Err(format!(
+                "atom {} has a position or velocity that is too large for a {format} file (use .extxyz or .state)",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_pdb(text: &str, real_units: bool) -> Result<Structure, String> {
@@ -237,10 +256,11 @@ pub fn parse_pdb(text: &str, real_units: bool) -> Result<Structure, String> {
             };
             let sides = Vec3::new(side(0)?, side(1)?, side(2)?);
             for k in 0..3 {
-                let angle = column(line, 33 + 7 * k, 40 + 7 * k).unwrap_or(90.0);
-                if (angle - 90.0).abs() > 1e-3 {
+                let text = column_text(line, 33 + 7 * k, 40 + 7 * k);
+                let angle = finite(&text);
+                if !text.is_empty() && !angle.is_some_and(|a| (a - 90.0).abs() <= 1e-3) {
                     return Err(format!(
-                        "PDB line {}: the box has an angle of {angle} degrees; only orthorhombic boxes are supported",
+                        "PDB line {}: the box has an angle of {text} degrees; only orthorhombic boxes are supported",
                         idx + 1
                     ));
                 }
@@ -261,7 +281,9 @@ pub fn parse_pdb(text: &str, real_units: bool) -> Result<Structure, String> {
                 element: if elem.is_empty() {
                     infer_element(&name)
                 } else {
-                    elem
+                    // The format has `CL`, and the element is `Cl`.
+                    let (first, rest) = elem.split_at(elem.len().min(1));
+                    first.to_ascii_uppercase() + &rest.to_ascii_lowercase()
                 },
                 name,
                 pos: pos * scale,
@@ -282,9 +304,10 @@ pub fn parse_pdb(text: &str, real_units: bool) -> Result<Structure, String> {
     })
 }
 
-pub fn format_pdb(structure: &Structure, real_units: bool) -> String {
+pub fn format_pdb(structure: &Structure, real_units: bool) -> Result<String, String> {
     use std::fmt::Write as _;
     let scale = if real_units { 10.0 } else { 1.0 }; // nm -> Angstrom
+    fits(structure, scale, ".pdb")?;
     let mut out = String::new();
     let title = if structure.title.is_empty() {
         "rattle-md structure"
@@ -316,7 +339,7 @@ pub fn format_pdb(structure: &Structure, real_units: bool) -> String {
         );
     }
     out.push_str("END\n");
-    out
+    Ok(out)
 }
 
 pub fn parse_xyz(text: &str, real_units: bool) -> Result<Structure, String> {
@@ -558,6 +581,7 @@ pub fn format_state(structure: &Structure) -> Result<String, String> {
     use std::fmt::Write as _;
     let b = structure
         .box_len
+        .filter(|b| b.smallest() > 0.0)
         .ok_or("a .state file needs the box: use --box Lx,Ly,Lz")?;
     let mut out = format!(
         "{} {} {} 0.001 1.0 1.0 1.0 0.0 0.0 0.0\n",
@@ -606,6 +630,9 @@ pub fn infer_element(name: &str) -> String {
 }
 
 // ----------------------------------------------------------------------------- GROMACS .itp / .top parser
+
+/// A system with more atoms uses more memory than a computer has. Thus a larger number is an error in the input.
+pub const MAX_ATOMS: usize = 50_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItpAtomType {
@@ -783,8 +810,8 @@ impl ForceFieldLib {
         let mut dirs: Vec<PathBuf> = path.parent().map(Path::to_path_buf).into_iter().collect();
         dirs.extend_from_slice(search_dirs);
 
-        // One item for each open `#ifdef`: its lines are active, and the outer lines are active.
-        let mut conditions: Vec<(bool, bool)> = Vec::new();
+        // One item for each open `#ifdef`: its lines are active, the outer lines are active, and it has an `#else`.
+        let mut conditions: Vec<(bool, bool, bool)> = Vec::new();
         let mut joined = String::new();
         for (idx, raw_line) in text.lines().enumerate() {
             let at = format!("{source}:{}", idx + 1);
@@ -797,7 +824,9 @@ impl ForceFieldLib {
             joined.push_str(part);
             let line = std::mem::take(&mut joined);
             let line = line.trim();
-            let active = conditions.last().is_none_or(|&(own, outer)| own && outer);
+            let active = conditions
+                .last()
+                .is_none_or(|&(own, outer, _)| own && outer);
             if let Some(directive) = line.strip_prefix('#') {
                 let directive = directive.trim_start();
                 let (word, rest) = directive
@@ -808,14 +837,17 @@ impl ForceFieldLib {
                 match word {
                     "ifdef" | "ifndef" => {
                         let name = name.ok_or_else(|| format!("{at}: #{word} needs a name"))?;
-                        conditions
-                            .push((self.defines.contains_key(name) == (word == "ifdef"), active));
+                        let own = self.defines.contains_key(name) == (word == "ifdef");
+                        conditions.push((own, active, false));
                     }
                     "else" => {
                         let last = conditions
                             .last_mut()
                             .ok_or_else(|| format!("{at}: #else without #ifdef"))?;
-                        last.0 = !last.0;
+                        if last.2 {
+                            return Err(format!("{at}: #ifdef with two #else"));
+                        }
+                        (last.0, last.2) = (!last.0, true);
                     }
                     "endif" => {
                         conditions
@@ -868,6 +900,9 @@ impl ForceFieldLib {
             return Ok(());
         };
         let n = mol.atoms.len();
+        if n == 0 {
+            return Err(format!("molecule '{}' has no atoms", mol.name));
+        }
         let used = (mol.bonds.iter().flat_map(|b| [b.i, b.j]))
             .chain(mol.angles.iter().flat_map(|a| [a.i, a.j, a.k]))
             .chain(mol.settles.iter().map(|s| s.o + 2))
@@ -917,17 +952,24 @@ impl ForceFieldLib {
             state.section = name;
             return Ok(());
         }
-        // A name from `#define` is replaced by its text. Names of atoms and types stay as they are.
-        let mut expanded: Vec<String> = Vec::new();
-        for (k, tok) in line.split_ascii_whitespace().enumerate() {
-            match self
-                .defines
-                .get(tok)
-                .filter(|text| !text.is_empty() && k > 2)
-            {
-                Some(text) => expanded.extend(text.split_ascii_whitespace().map(str::to_string)),
-                None => expanded.push(tok.to_string()),
+        // As in GROMACS, each word with a `#define` is replaced by its text, which can have other such words.
+        let mut expanded: Vec<String> = line.split_ascii_whitespace().map(str::to_string).collect();
+        for level in 0.. {
+            let is_macro = |w: &String| self.defines.get(w).is_some_and(|text| !text.is_empty());
+            if !expanded.iter().any(is_macro) {
+                break;
             }
+            if level == MAX_INCLUDE_DEPTH {
+                return Err(format!("{at}: a #define contains itself"));
+            }
+            expanded = expanded
+                .iter()
+                .flat_map(|w| match self.defines.get(w) {
+                    Some(text) if !text.is_empty() => text.split_ascii_whitespace().collect(),
+                    _ => vec![w.as_str()],
+                })
+                .map(str::to_string)
+                .collect();
         }
         let cols: Vec<&str> = expanded.iter().map(String::as_str).collect();
         let num = |k: usize| parse_f64(cols[k], at);
@@ -954,8 +996,10 @@ impl ForceFieldLib {
                 if self.defaults.is_some() {
                     return Err(format!("{at}: [ defaults ] is there two times"));
                 }
-                if !self.atom_types.is_empty() {
-                    return Err(format!("{at}: [ defaults ] must be before [ atomtypes ]"));
+                if !(self.atom_types.is_empty() && self.pair_overrides.is_empty()) {
+                    return Err(format!(
+                        "{at}: [ defaults ] must be before [ atomtypes ] and [ nonbond_params ]"
+                    ));
                 }
                 if cols.len() < 2 {
                     return Err(format!("{at}: expected `nbfunc comb-rule` in [ defaults ]"));
@@ -1040,8 +1084,17 @@ impl ForceFieldLib {
                 }
                 let count = cols[1]
                     .parse()
-                    .map_err(|_| format!("{at}: invalid molecule count '{}'", cols[1]))?;
-                self.molecule_counts.push((cols[0].to_string(), count));
+                    .ok()
+                    .filter(|n| *n <= MAX_ATOMS)
+                    .ok_or_else(|| {
+                        format!(
+                            "{at}: invalid molecule count '{}' (limit {MAX_ATOMS})",
+                            cols[1]
+                        )
+                    })?;
+                if count > 0 {
+                    self.molecule_counts.push((cols[0].to_string(), count));
+                }
             }
             "" => return Err(format!("{at}: text before the first section")),
             s if DEFINITION_SECTIONS.contains(&s) => {}
@@ -1081,29 +1134,49 @@ impl ForceFieldLib {
                     }
                     "bonds" => {
                         simple(2, 5, "ai aj 1 r0 kb")?;
-                        mol.bonds.push(ItpBond {
+                        let bond = ItpBond {
                             i: index(0)?,
                             j: index(1)?,
                             r0: num(3)?,
                             kb: num(4)?,
-                        });
+                        };
+                        if bond.i == bond.j || bond.r0 < 0.0 || bond.kb < 0.0 {
+                            return Err(format!(
+                                "{at}: a bond needs two atoms, r0 >= 0 and kb >= 0"
+                            ));
+                        }
+                        mol.bonds.push(bond);
                     }
                     "angles" => {
                         simple(3, 6, "ai aj ak 1 th0 ktheta")?;
-                        mol.angles.push(ItpAngle {
+                        let angle = ItpAngle {
                             i: index(0)?,
                             j: index(1)?,
                             k: index(2)?,
                             theta_deg: num(4)?,
                             ktheta: num(5)?,
-                        });
+                        };
+                        let (i, j, k) = (angle.i, angle.j, angle.k);
+                        let in_range = (0.0..=180.0).contains(&angle.theta_deg);
+                        if i == j || j == k || i == k || !in_range || angle.ktheta < 0.0 {
+                            return Err(format!(
+                                "{at}: an angle needs three atoms, 0 to 180 degrees and ktheta >= 0"
+                            ));
+                        }
+                        mol.angles.push(angle);
                     }
                     "settles" => {
                         simple(1, 4, "ow 1 doh dhh")?;
+                        let (d_oh, d_hh) = (num(2)?, num(3)?);
+                        if !(d_oh > 0.0 && d_hh > 0.0 && d_hh < 2.0 * d_oh) {
+                            return Err(format!(
+                                "{at}: a molecule with doh = {d_oh} and dhh = {d_hh} is not possible (0 < dhh < 2 doh)"
+                            ));
+                        }
                         mol.settles.push(ItpSettle {
                             o: index(0)?,
-                            d_oh: num(2)?,
-                            d_hh: num(3)?,
+                            d_oh,
+                            d_hh,
                         });
                     }
                     "virtual_sites3" => {
@@ -1175,5 +1248,6 @@ fn parse_index1(tok: &str, at: &str) -> Result<usize, String> {
         .parse()
         .map_err(|_| format!("{at}: invalid 1-based atom index '{tok}'"))?;
     v.checked_sub(1)
-        .ok_or_else(|| format!("{at}: atom index must be >= 1"))
+        .filter(|&i| i < MAX_ATOMS)
+        .ok_or_else(|| format!("{at}: atom index {v} must be from 1 to {MAX_ATOMS}"))
 }

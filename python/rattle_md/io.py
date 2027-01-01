@@ -56,7 +56,7 @@ def read_gro(path: str | Path) -> Structure:
         raise ValueError("GRO file has fewer than 3 lines")
     title = lines[0].strip()
     n_atoms = int(lines[1].strip())
-    if len(lines) < n_atoms + 3:
+    if n_atoms < 0 or len(lines) < n_atoms + 3:
         raise ValueError(f"GRO file declares {n_atoms} atoms but only has {len(lines)} lines")
     # The distance between the decimal points gives the width of a number.
     dots = [k for k, c in enumerate(lines[2]) if c == "." and k >= 20] if n_atoms else []
@@ -75,6 +75,8 @@ def read_gro(path: str | Path) -> Structure:
             )
         )
     cols = [float(c) for c in lines[2 + n_atoms].split()]
+    if len(cols) < 3 or not all(math.isfinite(c) for c in cols):
+        raise ValueError("the last line of a GRO file must have the sides of the box")
     if any(abs(c) > 1e-9 for c in cols[3:]):
         raise ValueError("triclinic GRO boxes are not supported")
     return Structure(atoms=atoms, box=(cols[0], cols[1], cols[2]), title=title)
@@ -113,7 +115,7 @@ def read_pdb(path: str | Path, real_units: bool = True) -> Structure:
             title = line[10:].strip()
         elif line.startswith("CRYST1") and len(line) >= 33:
             box = _vector([line[6:15], line[15:24], line[24:33]], scale)
-            if any(abs(float(line[k : k + 7]) - 90.0) > 1e-3 for k in (33, 40, 47) if line[k : k + 7].strip()):
+            if not all(abs(float(line[k : k + 7]) - 90.0) <= 1e-3 for k in (33, 40, 47) if line[k : k + 7].strip()):
                 raise ValueError("only PDB boxes with angles of 90 degrees are supported")
         elif line.startswith(("ATOM  ", "HETATM")):
             name = line[12:16].strip()
@@ -156,6 +158,8 @@ def read_xyz(path: str | Path, real_units: bool = True) -> Structure:
     """Read `.xyz` or Extended XYZ `.extxyz` coordinates."""
     scale = 0.1 if real_units else 1.0
     lines = Path(path).read_text(encoding="utf-8").splitlines()
+    if len(lines) < 2:
+        raise ValueError("XYZ file has fewer than 2 lines")
     n_atoms = int(lines[0].strip())
     comment = lines[1].strip()
     box = None
@@ -164,7 +168,7 @@ def read_xyz(path: str | Path, real_units: bool = True) -> Structure:
         nums = [float(x) for x in raw.split()]
         if len(nums) == 9 and any(abs(nums[k]) > 1e-9 for k in (1, 2, 3, 5, 6, 7)):
             raise ValueError("triclinic XYZ boxes are not supported")
-        if len(nums) not in (3, 9):
+        if len(nums) not in (3, 9) or not all(math.isfinite(x) for x in nums):
             raise ValueError(f"Lattice needs 3 or 9 numbers, and has {len(nums)}")
         sides = nums if len(nums) == 3 else nums[::4]
         box = (sides[0] * scale, sides[1] * scale, sides[2] * scale)
@@ -178,6 +182,10 @@ def read_xyz(path: str | Path, real_units: bool = True) -> Structure:
         for name, count in zip(items[::3], items[2::3]):
             first[name] = total
             total += int(count)
+        counts = dict(zip(items[::3], items[2::3]))
+        expected = {"species": "1", "pos": "3", "vel": "3", "velo": "3", "velocities": "3"}
+        if any(counts.get(name, number) != number for name, number in expected.items()):
+            raise ValueError(f"Properties '{raw}' has a wrong number of columns")
         if "species" not in first or "pos" not in first:
             raise ValueError(f"Properties '{raw}' must contain species and pos")
     velocity = next((first[k] for k in ("vel", "velo", "velocities") if k in first), None)

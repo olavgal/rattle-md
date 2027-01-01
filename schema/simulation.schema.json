@@ -26,7 +26,6 @@
         "precision": {
           "type": "string",
           "enum": ["f32", "mixed", "f64"],
-          "default": "f32",
           "description": "`mixed` keeps positions and constraints in f64 with f32 forces (`cpu-f32` only). `f64` selects `cpu-f64`. The default is the precision of the backend."
         },
         "threads": {
@@ -98,7 +97,6 @@
         "combining": {
           "type": "string",
           "enum": ["lorentz-berthelot", "geometric"],
-          "default": "lorentz-berthelot",
           "description": "Combining rule for the Lennard-Jones cross terms, unless `[ nonbond_params ]` or `pairs` give them. Without this property, `comb-rule` of `[ defaults ]` in the topology applies."
         },
         "include": {

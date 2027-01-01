@@ -9,10 +9,12 @@ Usage: `ci_cli_inputs.py RATTLE [cuda,vulkan]`.
 from __future__ import annotations
 
 import json
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +221,82 @@ def files(c: Cases) -> None:
             c.energy(f"steps = {steps} in JSON", spec, wanted)
 
 
+def limits(c: Cases) -> None:
+    """Values that are not possible, and large or unusual values that are correct."""
+    pe = c.run(c.water())[1]["final_pe"]
+    settle = next(x for x in c.spce.splitlines() if re.match(r"\s*1\s+1\s+0\.1", x))
+    first, second = settle.split()[2:4]
+    for title, line in (("a negative distance", f"1 1 -{first} {second}"), ("an H-H distance that is too large", f"1 1 {first} 0.21"), ("a very large atom number", f"18446744073709551615 1 {first} {second}")):
+        c.file("more.itp", c.spce.replace(settle, line))
+        c.error(f"[ settles ] with {title}", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("more.itp", f"#define DOH {first}\n#define HH DOH2\n#define DOH2 {second}\n" + c.spce.replace(settle, "1 1 DOH HH"))
+    c.energy("#define in all columns, and in a different #define", c.water(itp="more.itp"), pe)
+    c.file("more.itp", "#define OW OW\n" + c.spce)
+    c.error("a #define that contains itself", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("more.itp", c.spce + "\n#ifdef A\n#else\n#else\n#endif\n")
+    c.error("#ifdef with two #else", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("more.itp", c.spce + "\n[ moleculetype ]\nEMPTY 1\n")
+    c.error("a molecule without atoms", c.water(itp="more.itp"), "itp_parse_error")
+    four = (ROOT / "models" / "tip4p2005.itp").read_text(encoding="utf-8")
+    site = next(x for x in four.splitlines() if re.match(r"\s*4\s+MW\s", x))
+    c.file("more.itp", four.replace(site, " ".join([*site.split()[:7], "1.0"])))
+    c.error("a virtual site with a mass", c.water(itp="more.itp"), "virtual_site_with_mass")
+    c.file("more.itp", "[ nonbond_params ]\nOW OW 1 0.3 0.6\n[ defaults ]\n1 1 no 1 1\n")
+    c.error("[ nonbond_params ] before [ defaults ]", c.water(itp='more.itp", "spce.itp'), "itp_parse_error")
+    c.error("a PME grid that is too large", c.water(pme="fourier_spacing = 0.0005"), "pme_grid_too_large")
+    c.error("trajectory_every is not a multiple of pme_every", c.water(pme="pme_every = 4", steps=8, every=4, output='trajectory = "t.extxyz"\ntrajectory_every = 3'), "invalid_pme_every_interval")
+    c.error("engine.skin with cpu-f64", c.water(backend='cpu-f64"\nskin = 0.3\nprecision = "f64'), "invalid_skin_backend")
+    c.error("a .state file as a trajectory", c.water(steps=2, output='trajectory = "t.state"'), "unsupported_format")
+    code, out = c.run(c.water(pme="pme_every = 4", steps=6, every=4), "--steps", "8")
+    c.note("an option of the command line corrects the file", code == 0 and out["steps"] == 8, str(out.get("steps", out.get("diagnostics"))))
+    code, out = c.run(c.atoms(start="box = [5.1, 5.1, 5e9]", count=10), command="check")
+    c.note("a very long box", code == 0, str(code))
+    # With a smaller `sigma` for the pair, the same distance is not an overlap.
+    c.file("pair.itp", "[ atomtypes ]\nA 1.0 0.0 A 1.0 1.0\nB 1.0 0.0 A 1.0 1.0\n[ nonbond_params ]\nA B 1 0.5 1.0\n[ moleculetype ]\nA 1\n[ atoms ]\n1 A 1 A A 1 0.0 1.0\n[ moleculetype ]\nB 1\n[ atoms ]\n1 B 1 B B 1 0.0 1.0\n")
+    c.file("two.xyz", '2\nLattice="9 0 0 0 9 0 0 0 9" Properties=species:S:1:pos:R:3\nA 1 1 1\nB 1 1 1.45\n')
+    spec = (c.folder / c.atoms(itp="pair.itp", start='structure = "two.xyz"', count=1)).read_text(encoding="utf-8")
+    code, out = c.run(c.file("spec.toml", spec.replace("[integrator]", '[[system.components]]\nmolecule = "B"\ncount = 1\n[integrator]')))
+    c.note("two atoms near each other with a small sigma of the pair", code == 0, str(out.get("final_pe", out.get("diagnostics"))))
+    c.error("a key two times in JSON", c.file("two.json", '{"units": "lj", "units": "real"}'), "syntax_error")
+    c.file("angle.pdb", "CRYST1   50.000   50.000   50.000    nan  90.00  90.00 P 1           1\nATOM      1 A    A   A   1       1.000   1.000   1.000  1.00  0.00\nEND\n")
+    c.error("a PDB box with an angle that is not a number", c.atoms(start='structure = "angle.pdb"', count=1), "structure_parse_error")
+    c.file("far.xyz", '1\nLattice="90000 0 0 0 90000 0 0 0 90000" Properties=species:S:1:pos:R:3\nA 80000 1 1\n')
+    done = subprocess.run([str(c.binary), "convert", "far.xyz", "far.gro", "--units", "lj"], cwd=c.folder, capture_output=True, text=True)
+    c.note("a position that is too large for a .gro file", done.returncode != 0 and "too large" in done.stderr, done.stderr.strip()[:60])
+
+
+def damaged(c: Cases) -> None:
+    """Random errors in a topology and in a specification. `rattle check` must always give JSON, and must not stop or operate for a long time."""
+    r = random.Random(5)
+    words = ["0", "-1", "1", "2", "9", "1e15", "1e-30", "-0.1", "nan", "inf", "18446744073709551615", "x", "", "[", "]", "\"", "#else", "#ifdef A", "[ atoms ]", "SOL", "\\"]
+    itp = (ROOT / "models" / "tip4p2005.itp").read_text(encoding="utf-8") + "\n#define K 1\n[ moleculetype ]\nDIM 1\n[ atoms ]\n1 OW 1 DIM A 1 0.0 1.0\n2 OW 1 DIM B 1 0.0 K\n[ bonds ]\n1 2 1 0.1 1000.0\n"
+    lines = [line for line in itp.splitlines() if line.split(";")[0].strip()]
+    spec = (c.folder / c.water(itp="damaged.itp", integrator="equil_steps = 2")).read_text(encoding="utf-8").splitlines()
+    worst, failed = 0.0, []
+    for k in range(400):
+        text, toml = list(lines), list(spec)
+        for _ in range(r.randint(1, 2)):
+            part = text if r.random() < 0.6 else toml
+            i = r.randrange(len(part))
+            tokens = re.split(r"(\s+)", part[i])
+            tokens[r.randrange(len(tokens))] = r.choice(words)
+            part[i] = r.choice(["".join(tokens), "".join(tokens), "", part[r.randrange(len(part))]])
+        c.file("damaged.itp", "\n".join(text) + "\n")
+        c.file("damaged.toml", "\n".join(toml) + "\n")
+        start = time.time()
+        try:
+            code, out = c.run("damaged.toml", command="check")
+        except subprocess.TimeoutExpired:
+            code, out = -1, {"diagnostics": [{"code": "no JSON: too slow"}]}
+        worst = max(worst, time.time() - start)
+        if code not in (0, 1) or any(d["code"].startswith("no JSON") for d in out.get("diagnostics", [])):
+            failed.append(k)
+            for name in ("damaged.itp", "damaged.toml"):
+                (c.folder / f"{k}_{name}").write_text((c.folder / name).read_text(encoding="utf-8"), encoding="utf-8")
+            print(f"    damaged input {k}: exit {code}, {out['diagnostics'][0]['code'][:200]}")
+    c.note("400 damaged inputs give JSON in less than 10 s", not failed and worst < 10.0, f"{len(failed)} errors, {worst:.1f} s")
+
+
 def outputs(c: Cases) -> None:
     size = (c.folder / "w.gro").stat().st_size
     c.error("the trajectory replaces the start structure", c.water(start='structure = "w.gro"', steps=2, output='trajectory = "w.gro"'), "output_replaces_file")
@@ -280,7 +358,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, structures, engines, files, outputs):
+    for part in (topologies, structures, engines, files, limits, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

@@ -295,7 +295,7 @@ const MAX_SCALAR_ATOMS: usize = 20_000;
 /// The differences between two engines for the same state.
 #[derive(Clone, Copy, Debug)]
 pub struct Difference {
-    /// The energy and the virial, relative to the sum of the absolute energies.
+    /// The energy and the virial, relative to the sum of the energies and the virial without their signs.
     pub energy: f64,
     pub virial: f64,
     /// The mean difference of the forces, relative to the mean force.
@@ -362,7 +362,9 @@ pub fn compare(
         (atoms.iter().map(|&i| v(i)).sum::<f64>() / atoms.len().max(1) as f64).sqrt()
     };
     let change = mean(&|i| (f[i] - g[i]).norm_sq());
-    let energies = want.potential_energy.abs() + want.kinetic_energy + f64::MIN_POSITIVE;
+    // In a lattice of molecules, large positive and negative energies cancel, but the virial shows their size.
+    let energies =
+        want.potential_energy.abs() + want.kinetic_energy + want.virial.abs() + f64::MIN_POSITIVE;
     // In a lattice, the forces of the pairs cancel, and the sum is only rounding. The energy for each atom gives the usual size of a force.
     let length = 0.1 * system.params().cutoff;
     let size = mean(&|i| g[i].norm_sq()) + energies / (system.len() as f64 * length);

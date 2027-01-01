@@ -447,7 +447,7 @@ impl SimulationSpec {
             output,
             analysis,
         };
-        errs.extend(spec.validate());
+        // `validate` comes after the options of the command line, which can correct a value of the file.
         if errs.is_empty() { Ok(spec) } else { Err(errs) }
     }
 
@@ -553,6 +553,14 @@ impl SimulationSpec {
                 },
             ),
             ("$.output.print_every", output.print_every),
+            (
+                "$.output.trajectory_every",
+                if output.trajectory.is_some() {
+                    output.trajectory_every
+                } else {
+                    0
+                },
+            ),
             ("$.analysis.sample_every", analysis.sample_every),
         ] {
             if value % steps != 0 {
@@ -628,6 +636,13 @@ impl SimulationSpec {
             "$.electrostatics.pme_every",
             "'pme_every > 1' is supported on 'cpu-f32', 'cpu-f64', 'vulkan', 'cuda', and 'gpu' backends",
             "Use one of these backends, or electrostatics.pme_every = 1.",
+        );
+        rule(
+            e.skin.is_some() && (cluster || backend == Backend::AllPairs),
+            "invalid_skin_backend",
+            "$.engine.skin",
+            "'cpu-f32' and 'cpu-f64' use skin_outer and skin_inner, and 'all-pairs' has no list",
+            "Remove engine.skin, or use a different backend.",
         );
         rule(
             e.list_move != 1.0 && scalar,
@@ -1555,6 +1570,14 @@ fn parse_integrator(v: &Value, errs: &mut Vec<Diagnostic>) -> IntegratorSpec {
                         None,
                     ));
                 }
+            }
+            if out.thermostat.temperature.is_some_and(|t| t <= 0.0) {
+                errs.push(Diagnostic::new(
+                    "invalid_range",
+                    "$.integrator.thermostat.temperature",
+                    "thermostat temperature must be > 0",
+                    None,
+                ));
             }
             let every = opt_usize(th, "every", "$.integrator.thermostat.every", 10, errs);
             if every == 0 {
