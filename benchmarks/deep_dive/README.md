@@ -262,6 +262,40 @@ One thread copied the inner lists of all threads into one list, each time the li
 
 `cluster-f64` gives the same results as before in all printed digits. The copy of the positions (20 µs for 32 000 atoms) is the largest remaining part on one thread. Data: [`results/285_lists.txt`](results/285_lists.txt).
 
+### The sum of the forces in `cluster-f64`
+
+In `cluster-f64`, each thread added the full force arrays of all threads, also the parts that are zero. And it got its bonds, angles and exclusions from the sequence of the molecules, thus from all parts of the box. Now the two are as in `cluster-f32`: a thread records the blocks of clusters with its forces, and it gets the bonds that start in its clusters. Time for each step in µs, before → after:
+
+| System | 4 threads | 8 threads | 16 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| LJ, 4000 atoms | 127 → 127 (−1 %) | 82.3 → 81.4 (−1 %) | 73.9 → 69.2 (−6 %) | 76.8 → 69.7 (−9 %) |
+| LJ, 32 000 atoms | 998 → 993 (0 %) | 601 → 568 (−6 %) | 513 → 472 (−8 %) | 483 → 406 (−16 %) |
+| SPC/E, 3000 atoms | 673 → 677 (+1 %) | 367 → 369 (+1 %) | 302 → 302 (0 %) | 269 → 269 (0 %) |
+| SPC/E, 24 000 atoms | 5437 → 5487 (+1 %) | 2930 → 2942 (0 %) | 2261 → 2243 (−1 %) | 1948 → 1930 (−1 %) |
+| Slab, SPC/E, 24 000 atoms | 6344 → 6404 (+1 %) | 3535 → 3542 (0 %) | 2964 → 2946 (−1 %) | 2574 → 2491 (−3 %) |
+| Salt water, 5054 sites | 952 → 961 (+1 %) | 522 → 526 (+1 %) | 418 → 419 (0 %) | 372 → 372 (0 %) |
+
+The results are the same as before in all printed digits. For water, the effect is small. The probable cause: the threads with the PME part have forces for all atoms.
+
+### Two changes that were not faster
+
+With 24 threads, the 16 slow CPUs need 2.7 times as much time as the fast ones to add the forces of their clusters, and the other threads wait. We tested two changes for this, but the code does not contain them. The results were correct. The table gives the change of the time for each step of `cluster-f32`.
+
+| System | Parts from the speed: 8 threads | 16 | 24 | Compact parts: 8 threads | 16 | 24 |
+|---|---:|---:|---:|---:|---:|---:|
+| LJ, 4000 atoms | −3 % | −7 % | −4 % | 0 % | +1 % | −1 % |
+| Hot LJ, 4000 atoms | −3 % | −6 % | −3 % | −1 % | +1 % | −6 % |
+| LJ, 32 000 atoms | −1 % | −2 % | +2 % | −1 % | +2 % | 0 % |
+| SPC/E, 3000 atoms | +2 % | −2 % | −1 % | +3 % | −1 % | +1 % |
+| SPC/E, 24 000 atoms | +2 % | 0 % | +2 % | +1 % | +1 % | +1 % |
+| Slab, SPC/E, 24 000 atoms | +3 % | +1 % | 0 % | +1 % | +5 % | +6 % |
+| Salt water, 5054 sites | +1 % | −2 % | −3 % | +4 % | −2 % | −1 % |
+
+- **Parts from the speed**: each thread measured the time for its clusters, and a fast thread got more clusters at the next sort. Water became slower. The probable cause: the pairs of a thread did not move with its clusters, thus more forces came from other threads.
+- **Compact parts**: the columns of the clusters had a different sequence, thus the part of each thread was a compact block and not a thin layer of the box. Its border is shorter, but the time did not decrease, and the slab became slower. The table compares this version with the version with parts from the speed.
+
+Data: [`results/285_parts_of_threads.txt`](results/285_parts_of_threads.txt).
+
 ## 2. GPU
 
 | System | rattle | GROMACS `md` | GROMACS `md-vv` | OpenMM single |
@@ -397,6 +431,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_kernel.txt`](results/285_kernel.txt): the parts of the step on different CPUs, the pair kernel alone, and the time for each step before and after its changes.
 - [`results/285_pme_threads.txt`](results/285_pme_threads.txt): the runs with different numbers of PME threads and different margins of the outer list.
 - [`results/285_lists.txt`](results/285_lists.txt): the parts of a step for LJ, and the time before and after each thread keeps its part of the inner list.
+- [`results/285_parts_of_threads.txt`](results/285_parts_of_threads.txt): the sum of the forces in `cluster-f64`, and the two changes that were not faster.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.

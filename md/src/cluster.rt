@@ -703,6 +703,7 @@ fn keep_two<T: Copy + PartialOrd>(top: &mut [T; 4], o: usize, x: T) {
 }
 
 struct WorkerBufF64 {
+    touched: Touched,
     fx: Vec<F64x4>,
     fy: Vec<F64x4>,
     fz: Vec<F64x4>,
@@ -851,6 +852,8 @@ struct PartF64 {
     f: [Vec<F64x4>; 3],
     /// The positions at the time of the last inner list (see `PartF32`).
     near: [Vec<F64x4>; 3],
+    /// The bonds, the angles and the exclusions that start in these clusters.
+    bonded: [Vec<u32>; 3],
     /// The rigid molecules with the oxygen atom in these clusters.
     mols: Vec<u32>,
 }
@@ -866,7 +869,7 @@ impl PartF64 {
 
     /// Copies the state of the clusters of thread `tid`, and finds their molecules. `mol_of[a]` is the molecule with the oxygen
     /// atom `a`, or `u32::MAX`.
-    fn load(&mut self, sim: &ClusterSystemF64, tid: usize, nt: usize, mol_of: &[u32]) {
+    fn load(&mut self, sim: &ClusterSystemF64, tid: usize, nt: usize, mol_of: &[u32], of: &BondedOf) {
         let nc = sim.n_clusters;
         (self.lo, self.hi) = (PartF32::first(tid, nc, nt), PartF32::first(tid + 1, nc, nt));
         let from = [[&sim.x, &sim.y, &sim.z], [&sim.vx, &sim.vy, &sim.vz], [&sim.fx, &sim.fy, &sim.fz]];
@@ -876,6 +879,7 @@ impl PartF64 {
                 a.extend_from_slice(&b[self.lo..self.hi]);
             }
         }
+        of.find(&sim.orig_id[4 * self.lo..4 * self.hi], &mut self.bonded);
         self.mols.clear();
         for &a in &sim.orig_id[4 * self.lo..4 * self.hi] {
             if a < mol_of.len() && mol_of[a] != u32::MAX {
@@ -8869,18 +8873,17 @@ impl ClusterSystemF64 {
     /// `eval_bonded_and_exclusions`, no energy) into `fx`, `fy`, `fz`.
     fn eval_bonded_exclusions_slice_into(
         &self,
-        tid: usize,
-        nt: usize,
+        bonded: &[Vec<u32>; 3],
+        touched: &mut Touched,
         out_fx: &mut [F64x4],
         out_fy: &mut [F64x4],
         out_fz: &mut [F64x4],
     ) {
         let box_len = self.params.box_len;
         let pme_opt = self.pme_params;
-        let part = |n: usize| ((tid * n) / nt, ((tid + 1) * n) / nt);
         let Some(topo) = self.topology.as_ref() else { return };
-        let (b0, b1) = part(topo.bonds.len());
-        for b in &topo.bonds[b0..b1] {
+        for &m in &bonded[0] {
+            let b = &topo.bonds[m as usize];
             let si = self.atom_slot[b.i];
             let sj = self.atom_slot[b.j];
             let (ci, li) = (si >> 2, si & 3);
@@ -8892,11 +8895,13 @@ impl ClusterSystemF64 {
             )
             .min_image(box_len);
             let ev = eval_bond(dr, b.r0, b.kb);
+            touched.one(ci);
+            touched.one(cj);
             out_fx[ci].0[li] += ev.force.x; out_fy[ci].0[li] += ev.force.y; out_fz[ci].0[li] += ev.force.z;
             out_fx[cj].0[lj] -= ev.force.x; out_fy[cj].0[lj] -= ev.force.y; out_fz[cj].0[lj] -= ev.force.z;
         }
-        let (a0, a1) = part(topo.angles.len());
-        for a in &topo.angles[a0..a1] {
+        for &m in &bonded[1] {
+            let a = &topo.angles[m as usize];
             let si = self.atom_slot[a.i];
             let sj = self.atom_slot[a.j];
             let sk = self.atom_slot[a.k];
@@ -8916,13 +8921,16 @@ impl ClusterSystemF64 {
             )
             .min_image(box_len);
             let (fi, fj, fk, _) = eval_angle(u, v, a.theta0, a.ktheta);
+            touched.one(ci);
+            touched.one(cj);
+            touched.one(ck);
             out_fx[ci].0[li] += fi.x; out_fy[ci].0[li] += fi.y; out_fz[ci].0[li] += fi.z;
             out_fx[cj].0[lj] += fj.x; out_fy[cj].0[lj] += fj.y; out_fz[cj].0[lj] += fj.z;
             out_fx[ck].0[lk] += fk.x; out_fy[ck].0[lk] += fk.y; out_fz[ck].0[lk] += fk.z;
         }
         if let Some(pme) = pme_opt.as_ref() {
-            let (e0, e1) = part(topo.exclusions.len());
-            for &(i, j) in &topo.exclusions[e0..e1] {
+            for &m in &bonded[2] {
+                let (i, j) = topo.exclusions[m as usize];
                 let si = self.atom_slot[i];
                 let sj = self.atom_slot[j];
                 let (ci, li) = (si >> 2, si & 3);
@@ -8936,6 +8944,8 @@ impl ClusterSystemF64 {
                     )
                     .min_image(box_len);
                     let ev = eval_pme_exclusion(dr, qij, pme);
+                    touched.one(ci);
+                    touched.one(cj);
                     out_fx[ci].0[li] += ev.force.x; out_fy[ci].0[li] += ev.force.y; out_fz[ci].0[li] += ev.force.z;
                     out_fx[cj].0[lj] -= ev.force.x; out_fy[cj].0[lj] -= ev.force.y; out_fz[cj].0[lj] -= ev.force.z;
                 }
@@ -9077,6 +9087,7 @@ impl ClusterSystemF64 {
         let mut workers: Vec<Shared<WorkerBufF64>> = Vec::with_capacity(nt);
         for _ in 0..nt {
             workers.push(Shared::new(WorkerBufF64 {
+                touched: Touched::default(),
                 fx: vec![F64x4([0.0; 4]); init_nc],
                 fy: vec![F64x4([0.0; 4]); init_nc],
                 fz: vec![F64x4([0.0; 4]); init_nc],
@@ -9094,6 +9105,7 @@ impl ClusterSystemF64 {
 
         let lists: Vec<Shared<InnerList>> = (0..nt).map(|_| Shared::new(InnerList::default())).collect();
         let prunes = AtomicUsize::new(0);
+        let bonded_of = BondedOf::new(self.topology.as_ref(), self.n);
         let barrier = SpinBarrier::new(nt);
         let pme_barrier = SpinBarrier::new(n_pme);
         let det = self.deterministic;
@@ -9123,7 +9135,7 @@ impl ClusterSystemF64 {
             {
                 let sim = sim_lock.read();
                 let mut part = parts[tid].write();
-                part.load(&sim, tid, nt, &mol_of);
+                part.load(&sim, tid, nt, &mol_of, &bonded_of);
                 part.set_near([&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z]);
                 lists[tid].write().take_part(&sim.inner_slabs, &sim.inner_j, tid, nt);
             }
@@ -9327,7 +9339,7 @@ impl ClusterSystemF64 {
                     {
                         let sim = sim_lock.read();
                         // The clusters are new, thus each thread gets its new atoms.
-                        parts[tid].write().load(&sim, tid, nt, &mol_of);
+                        parts[tid].write().load(&sim, tid, nt, &mol_of, &bonded_of);
                         let ncx = reb_ncx.load(Ordering::Relaxed);
                         let ncy = reb_ncy.load(Ordering::Relaxed);
                         let d_col = [reb_reach_x.load(Ordering::Relaxed), reb_reach_y.load(Ordering::Relaxed)];
@@ -9370,10 +9382,7 @@ impl ClusterSystemF64 {
                     let nc = sim_lock.read().n_clusters;
                     let mut w_guard = workers[tid].write();
                     let w: &mut WorkerBufF64 = &mut *w_guard;
-                    for f in [&mut w.fx, &mut w.fy, &mut w.fz] {
-                        f.clear();
-                        f.resize(nc, F64x4([0.0; 4]));
-                    }
+                    w.touched.clear(nc, F64x4([0.0; 4]), [&mut w.fx, &mut w.fy, &mut w.fz]);
                 }
 
                 // PME: spread, three FFT passes, and gather into `workers[tid]`. The first `n_pme` threads do this part and then help the
@@ -9509,6 +9518,7 @@ impl ClusterSystemF64 {
                         let w: &mut WorkerBufF64 = &mut *w_guard;
                         let mut chunk_k = 0usize;
                         while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
+                            w.touched.range(s, e);
                             for c in s..e {
                                 pme.gather_cluster_from_slabs(
                                     &sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], &r_slices,
@@ -9541,6 +9551,7 @@ impl ClusterSystemF64 {
                         let mut chunk_k = 0usize;
                         while let Some((v, s, e)) = next_slab.next_in_lists(det, &mut chunk_k, tid, |v| of[v].slabs.len(), 8) {
                             let inner_j = &of[v].j;
+                            w.touched.lists(&of[v].slabs[s..e], inner_j, 1);
                             for &(ci_u, sh_u, js, je) in &of[v].slabs[s..e] {
                                 let ci = ci_u as usize;
                                 let sx = sim.shift_x[sh_u as usize];
@@ -9770,6 +9781,8 @@ impl ClusterSystemF64 {
                                 }
                             }
                         }
+                        // The other clusters of the outer list are not nearer than the cutoff.
+                        w.touched.lists(&w.inner_slabs, &w.inner_j, 1);
                         let mut list = lists[tid].write();
                         core::mem::swap(&mut list.slabs, &mut w.inner_slabs);
                         core::mem::swap(&mut list.j, &mut w.inner_j);
@@ -9788,6 +9801,7 @@ impl ClusterSystemF64 {
                     let w: &mut WorkerBufF64 = &mut *w_guard;
                     let mut chunk_k = 0usize;
                     while let Some((s, e)) = next_self.next(det, &mut chunk_k, tid, nc, 16) {
+                        w.touched.range(s, e);
                         if has_coul && water_lj {
                             sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else if has_coul {
@@ -9803,9 +9817,13 @@ impl ClusterSystemF64 {
                     let n_et = sim.excl_tiles.len();
                     let mut chunk_k = 0usize;
                     while let Some((s, e)) = next_excl.next(det, &mut chunk_k, tid, n_et, 32) {
+                        for &(ci, _, cj, _) in &sim.excl_tiles[s..e] {
+                            w.touched.one(ci as usize);
+                            w.touched.one(cj as usize);
+                        }
                         sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                     }
-                    sim.eval_bonded_exclusions_slice_into(tid, nt, &mut w.fx, &mut w.fy, &mut w.fz);
+                    sim.eval_bonded_exclusions_slice_into(&parts[tid].read().bonded, &mut w.touched, &mut w.fx, &mut w.fy, &mut w.fz);
                 }
 
                 barrier.wait();
@@ -9815,20 +9833,19 @@ impl ClusterSystemF64 {
                     let w_reads: Vec<_> = workers.iter().map(|wk| wk.read()).collect();
                     let mut part_guard = parts[tid].write();
                     let part: &mut PartF64 = &mut *part_guard;
-                    let lo = part.lo;
-                    for i in 0..part.hi - lo {
-                        let c = lo + i;
-                        let mut fx = V4::from_array(w_reads[0].fx[c].0);
-                        let mut fy = V4::from_array(w_reads[0].fy[c].0);
-                        let mut fz = V4::from_array(w_reads[0].fz[c].0);
-                        for t in 1..nt {
-                            fx = fx.add(V4::from_array(w_reads[t].fx[c].0));
-                            fy = fy.add(V4::from_array(w_reads[t].fy[c].0));
-                            fz = fz.add(V4::from_array(w_reads[t].fz[c].0));
+                    let (lo, hi) = (part.lo, part.hi);
+                    for f in &mut part.f {
+                        f.fill(F64x4([0.0; 4]));
+                    }
+                    for block in lo / TOUCH..hi.div_ceil(TOUCH) {
+                        let clusters = (block * TOUCH).max(lo)..((block + 1) * TOUCH).min(hi);
+                        for w in w_reads.iter().filter(|w| w.touched.blocks[block]) {
+                            for (to, from) in part.f.iter_mut().zip([&w.fx, &w.fy, &w.fz]) {
+                                for (a, f) in to[clusters.start - lo..clusters.end - lo].iter_mut().zip(&from[clusters.clone()]) {
+                                    *a = F64x4(V4::from_array(a.0).add(V4::from_array(f.0)).to_array());
+                                }
+                            }
                         }
-                        part.f[0][i] = F64x4(fx.to_array());
-                        part.f[1][i] = F64x4(fy.to_array());
-                        part.f[2][i] = F64x4(fz.to_array());
                     }
                 }
                 // The forces on the virtual sites, as in `cluster-f32`.
@@ -9944,7 +9961,7 @@ impl ClusterSystemF64 {
                 }
                 if change && !last {
                     barrier.wait();
-                    parts[tid].write().load(&sim_lock.read(), tid, nt, &mol_of);
+                    parts[tid].write().load(&sim_lock.read(), tid, nt, &mol_of, &bonded_of);
                 }
             }
         };
