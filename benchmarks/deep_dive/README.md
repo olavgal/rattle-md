@@ -298,6 +298,7 @@ On the fast CPUs, the multiplications are the limit, and each correction of an e
 | Salt water, 5054 sites | 3262 → 3129 (−4 %) | 7250 → 6527 (−10 %) | 974 → 933 (−4 %) | 521 → 498 (−4 %) | 382 → 357 (−6 %) |
 
 LJ does not change. The error of the force is also smaller: 6 × 10<sup>−12</sup> for $\alpha r_c = 3.12$ (in units of $q_iq_j\alpha^2$), and 1.4 × 10<sup>−10</sup> with `P8/Q8`. If $\alpha r_c$ is larger than approximately 3.3, the error can be larger than 5 × 10<sup>−11</sup>. Then the engine uses `P8/Q8` as before. Data: [`results/285_f64_ewald.txt`](results/285_f64_ewald.txt).
+
 ### The Ewald force in `cluster-f32`
 
 On a fast CPU, the multiplications are the limit of the water kernel: 124 to 144 of them for each pair of clusters. Two changes decrease this number to 88 to 105:
@@ -366,7 +367,7 @@ The lists contain the same pairs in the same sequence, and with one thread the r
 
 For LJ with 4000 atoms and 24 threads, the time before (42 µs) is 8 % longer than before the change of the Ewald force (39 µs). This system has no charges, and we do not know the cause. After the changes, the time is 35 µs.
 
-We also tested a third change: after a sort, all threads copied the new clusters into the arrays of the engine, and not only thread 0. LJ with 32 000 atoms was up to 3 % faster with 8 threads. But with 24 threads, the small systems were 2 to 10 % slower. The code does not contain this change.
+We also tested a third change: after a sort, all threads copied the new clusters into the arrays of the engine, and not only thread 0. LJ with 32 000 atoms was up to 3 % faster with 8 threads. But with 24 threads, the small systems were 2 to 10 % slower. The code does not contain this change, because [a different division of this work](#the-waits-between-24-threads) is faster for all systems.
 
 Data: [`results/285_outer_list.txt`](results/285_outer_list.txt).
 
@@ -383,12 +384,13 @@ We measured the drift of the total energy of 3000 SPC/E atoms in simulations of 
 | The same, without SETTLE of the velocities in most steps | −6.5 ± 0.5 | 12 |
 | The function `P5/Q5` for all pairs | −0.7 ± 0.3 | 36 |
 | **The polynomials for all pairs (the engine now)** | −0.9 ± 0.4 | 36 |
+| The same, with `--precision mixed` | 0.0 ± 0.15 | 36 |
 
 - **The cause**: `cluster-f32` had two functions for the force of a pair with charges. The pairs in one cluster, and the pairs near exclusions, used `P5/Q5`. All other pairs used the polynomials. The two functions have an error below 10<sup>−6</sup>, but their errors are not the same.
 - **Why this changes the energy**: two atoms are near each other when a sort puts them into one cluster, and the distance is usually larger when a subsequent sort separates them. Thus the energy of the pair changes from one function to the other at a short distance, and back at a longer distance. The mean of the two changes is not zero.
 - **The correction**: all force kernels now use one function (`ChargedPair` in [`cluster.rt`](../../md/src/cluster.rt)). The same function for all pairs is more important than a small error.
 - SETTLE of the velocities has no effect on the drift.
-- **The value that stays**: with one function, the drift is approximately 5 times smaller, but it is not zero. It is the same for the two functions. Thus it has a different cause in `f32`, which we do not know.
+- **The value that stays**: with one function, the drift is approximately 5 times smaller, but it is not zero. It is the same for the two functions. Its cause is the `f32` positions, and not the forces: with `--precision mixed`, the positions are in `f64` and the forces in `f32`, and the drift is 0.0 ± 0.15 (36 simulations).
 - The drift was small: −4.4 kJ/mol for each ns is 6 × 10<sup>−4</sup> $k_BT$ for each ns and atom. In `cluster-f64`, in `md_gpu` and in `md_cuda`, all pairs have the same function.
 
 Time for each step in µs, before → after the correction:
@@ -414,6 +416,41 @@ Data: [`results/285_drift.txt`](results/285_drift.txt).
 | Slab, SPC/E, 24 000 atoms | 9871 → 9073 (−8 %) | 18672 → 18162 (−3 %) | 1379 → 1225 (−11 %) | 977 → 911 (−7 %) |
 | Slab, SPC/E, 3000 atoms | 975 → 868 (−11 %) | 1899 → 1823 (−4 %) | 183 → 156 (−15 %) | 142 → 129 (−9 %) |
 | Salt water, 5054 sites | 1509 → 1329 (−12 %) | 3032 → 2867 (−5 %) | 255 → 224 (−12 %) | 181 → 161 (−11 %) |
+
+### The waits between 24 threads
+
+With 24 threads, a step of LJ with 32 000 atoms had a time of 184 µs, but the pair forces were only 107 µs of it. The other time was for waits, for the sort, and for data that go from the cache of one CPU to that of a different CPU. Five changes decrease it:
+
+1. **The barrier.** At a barrier, each thread waits for all other threads, and a step has 4 to 13 of them. Before, all threads changed one counter, and the value that the threads read during the wait was in the same cache line. Now a thread gets a signal from only 5 other threads, and each signal has its cache line. In a test with only barriers, the time of one barrier decreases from 2.1 to 0.4 µs with 24 threads, and from 0.8 to 0.2 µs with 8. In the engine, the gain is smaller, because the threads do not come to a barrier at the same time.
+2. **The counters of the work.** A thread without more work looks for the work of other threads. Before, each of these tests changed a counter of the other thread. Now the thread only reads the counter, if there is no more work. Before, thread 0 set the counters of all threads to zero. Now each thread does this for its counters.
+3. **One barrier less.** The barrier at the start of each step was necessary only when the thermostat changes the velocities.
+4. **The sort.** After a sort, thread 0 copied the new clusters of all threads into the arrays of the engine. Now each thread writes its clusters, and they stay in the cache of its CPU. Thread 0 only exchanges the arrays.
+5. **The force arrays.** At the start of the pair forces, each thread set its force arrays to zero. These data are in the caches of other CPUs, thus the thread waited for them: 17 to 23 µs for this system. Now a thread sets a block of 8 clusters to zero immediately before its first use, and the CPU calculates during the wait. In a step that makes a new inner list, the thread sets all blocks to zero at the start, as before. Without this exception, the thread must read the full outer list one more time, and the steps were 1 to 4 % slower with 4 threads.
+
+With `--deterministic yes`, all results have the same bits as before. The change of the memory use is less than 2 MB. Time for each step in µs, before → after:
+
+| System | `f32`, 8 threads | `f32`, 24 threads | `f64`, 8 threads | `f64`, 24 threads |
+|---|---:|---:|---:|---:|
+| LJ, 4000 atoms | 37.0 → 35.2 (−5 %) | 34.0 → 28.5 (−16 %) | 76.8 → 73.7 (−4 %) | 63.7 → 53.4 (−16 %) |
+| LJ, 32 000 atoms | 232 → 229 (−1 %) | 185 → 170 (−8 %) | 522 → 529 (+1 %) | 378 → 359 (−5 %) |
+| LJ, 108 000 atoms | 765 → 762 (0 %) | 573 → 550 (−4 %) | 1833 → 1859 (+1 %) | 1350 → 1340 (−1 %) |
+| SPC/E, 3000 atoms | 143 → 143 (0 %) | 109 → 105 (−4 %) | 339 → 343 (+1 %) | 244 → 234 (−4 %) |
+| SPC/E, 24 000 atoms | 1025 → 1012 (−1 %) | 709 → 698 (−1 %) | 2630 → 2609 (−1 %) | 1713 → 1703 (−1 %) |
+| Slab, SPC/E, 3000 atoms | 155 → 155 (0 %) | 127 → 123 (−3 %) | 364 → 363 (0 %) | 275 → 265 (−3 %) |
+| Slab, SPC/E, 24 000 atoms | 1163 → 1152 (−1 %) | 853 → 841 (−1 %) | 3242 → 3254 (0 %) | 2287 → 2270 (−1 %) |
+| Salt water, 5054 sites | 224 → 218 (−3 %) | 160 → 155 (−3 %) | 528 → 523 (−1 %) | 358 → 344 (−4 %) |
+
+The time does not change (−1 to +1 %) for `cluster-f32` with 4 threads, and for the two engines with 1 thread.
+
+For LJ with 32 000 atoms and 24 threads, changes 1 to 3 give 1 to 2 % of the gain, the sort 3 %, and the force arrays 4 %. For LJ with 4000 atoms, changes 1 to 3 give most of it.
+
+**Tests without a gain.** The code does not contain these changes:
+
+- The sum of the forces of one thread after the other, and not of one block after the other: the small systems were 1 to 14 % slower.
+- Smaller blocks of the FFT, for a better division between 5 to 7 threads: −1 to +3 %.
+- Different buffers of the two pair lists for 24 threads: the defaults are the best ones.
+
+Data: [`results/285_threads.txt`](results/285_threads.txt).
 
 ### The stack of the SIMD kernels
 

@@ -2,7 +2,7 @@
 
 Time for each MD step on a Core Ultra 9 285 (8 P-cores and 16 E-cores) and an RTX 5070. The start states, the cutoffs, the time steps and the PME grids are the same for the two programs. The tests ran as SLURM jobs with the full computer, and no other program used the GPU or the CPUs.
 
-GROMACS has many options with an effect on its speed. [`compare.py`](compare.py) first tries them with one run each, and then measures the three fastest ones again. The tables give the shortest time of 3 runs. For Rattle, the CPU and GPU times are from a later version and later tests on the same computer. For GROMACS, there are two or three tests with the same program and the same options, and the tables give the shortest time of all tests. In the last test, the script used the first runs of an earlier test (`TRIALS`).
+GROMACS has many options with an effect on its speed. [`compare.py`](compare.py) first tries them with one run each, and then measures the three fastest ones again. The tables give the shortest time of 3 runs. For Rattle, the CPU and GPU times are from a later version and later tests on the same computer. For GROMACS, there are two to four tests with the same program and the same options, and the tables give the shortest time of all tests. In the last test, the script used the first runs of an earlier test (`TRIALS`). That test measured the two programs on the CPU one after the other. The times of GROMACS were the same as before within 1 % for 21 of 26 measurements. The other five were 1 to 4 % longer.
 
 | | Setup |
 |---|---|
@@ -41,36 +41,36 @@ GROMACS has many options with an effect on its speed. [`compare.py`](compare.py)
 
 | System | Threads | Rattle | Rattle, `--list-move` | GROMACS `md` | GROMACS `md-vv` | GROMACS / Rattle | Options of GROMACS |
 |---|---:|---:|---:|---:|---:|---:|---|
-| LJ, 4,000 atoms | 8 | 37.3 | 34.3 | 39.4 | 40.2 | 1.06 | `nstlist` 20, 8 ranks |
-| LJ, 4,000 atoms | 24 | 34.6 | 33.1 | 33.1 | 33.8 | 0.96 | `nstlist` 20, 24 ranks |
-| LJ, 32,000 atoms | 8 | 239 | 216 | 242 | 244 | 1.02 | `nstlist` 20, 8 ranks |
-| LJ, 32,000 atoms | 24 | 190 | 174 | 184 | 186 | 0.97 | `nstlist` 10, 24 ranks |
-| Hot LJ, 4,000 atoms | 4 | 75.1 | 68.0 | 82.5 | 84.5 | 1.10 | `nstlist` 10, 4 ranks |
-| Hot LJ, 4,000 atoms | 8 | 45.7 | 40.0 | 48.8 | 49.2 | 1.07 | `nstlist` 20, 8 ranks |
-| Hot LJ, 4,000 atoms | 24 | 39.6 | 36.9 | 39.2 | 39.9 | 0.99 | `nstlist` 20, 24 ranks |
-| Hot LJ, 32,000 atoms | 4 | 532 | 477 | 560 | 555 | 1.04 | `nstlist` 20, 4 ranks |
-| Hot LJ, 32,000 atoms | 8 | 292 | 260 | 295 | 292 | 1.00 | `nstlist` 20, 8 ranks |
-| Hot LJ, 32,000 atoms | 24 | 228 | 206 | 209 | 211 | 0.91 | `nstlist` 10, 24 ranks |
-| Water, 3,000 atoms | 8 | 144 | 133 | 158 | 161 | 1.09 | `nstlist` 20, 8 ranks with 2 for PME |
-| Water, 3,000 atoms | 24 | 115 | 108 | 107 | 108 | 0.93 | `nstlist` 20, 24 ranks with 6 for PME |
-| Water, 24,000 atoms | 8 | 1,044 | 976 | 1,072 | 1,075 | 1.03 | `nstlist` 20, 8 ranks |
-| Water, 24,000 atoms | 24 | 723 | 686 | 693 | 702 | 0.96 | `nstlist` 20, 24 ranks without PME ranks |
-| Cold water, 3,000 atoms | 4 | 236 | 221 | 274 | 285 | 1.16 | `nstlist` 20, 4 ranks with 1 for PME |
-| Cold water, 3,000 atoms | 8 | 139 | 131 | 147 | 150 | 1.06 | `nstlist` 20, 8 ranks with 2 for PME |
-| Cold water, 3,000 atoms | 24 | 109 | 111 | 103 | 106 | 0.94 | `nstlist` 20, 24 ranks with 6 for PME |
-| Salt water, 5,054 sites | 4 | 388 | 348 | 513 | 532 | 1.32 | `nstlist` 20, 4 ranks |
-| Salt water, 5,054 sites | 8 | 222 | 202 | 303 | 314 | 1.37 | `nstlist` 20, 8 ranks |
-| Salt water, 5,054 sites | 24 | 166 | 159 | 197 | 202 | 1.19 | `nstlist` 20, 24 ranks |
-| Water slab, 3,000 atoms | 4 | 272 | 264 | 370 | 376 | 1.36 | `nstlist` 20, 4 ranks with 1 for PME |
-| Water slab, 3,000 atoms | 8 | 157 | 152 | 275 | 276 | 1.75 | `nstlist` 20, 8 ranks without PME ranks |
-| Water slab, 3,000 atoms | 24 | 134 | 124 | 165 | 168 | 1.23 | `nstlist` 40, 24 ranks with 6 for PME |
-| Water slab, 24,000 atoms | 4 | 2,296 | 2,155 | 2,805 | 2,815 | 1.22 | `nstlist` 10, 4 ranks without PME ranks |
-| Water slab, 24,000 atoms | 8 | 1,214 | 1,142 | 1,753 | 1,743 | 1.44 | `nstlist` 20, 4 ranks |
-| Water slab, 24,000 atoms | 24 | 874 | 839 | 976 | 986 | 1.12 | `nstlist` 20, 24 ranks without PME ranks |
+| LJ, 4,000 atoms | 8 | 35.4 | 32.7 | 39.4 | 40.2 | 1.11 | `nstlist` 20, 8 ranks |
+| LJ, 4,000 atoms | 24 | 28.8 | 27.4 | 33.1 | 33.8 | 1.15 | `nstlist` 20, 24 ranks |
+| LJ, 32,000 atoms | 8 | 231 | 214 | 242 | 244 | 1.05 | `nstlist` 20, 8 ranks |
+| LJ, 32,000 atoms | 24 | 170 | 156 | 184 | 186 | 1.09 | `nstlist` 10, 24 ranks |
+| Hot LJ, 4,000 atoms | 4 | 74.4 | 66.3 | 82.5 | 83.5 | 1.11 | `nstlist` 10, 4 ranks |
+| Hot LJ, 4,000 atoms | 8 | 42.9 | 38.1 | 48.8 | 49.2 | 1.14 | `nstlist` 20, 8 ranks |
+| Hot LJ, 4,000 atoms | 24 | 33.5 | 30.9 | 39.1 | 39.9 | 1.17 | `nstlist` 20, 24 ranks |
+| Hot LJ, 32,000 atoms | 4 | 531 | 476 | 560 | 555 | 1.04 | `nstlist` 20, 4 ranks |
+| Hot LJ, 32,000 atoms | 8 | 285 | 256 | 294 | 292 | 1.03 | `nstlist` 20, 8 ranks |
+| Hot LJ, 32,000 atoms | 24 | 206 | 190 | 209 | 211 | 1.01 | `nstlist` 10, 24 ranks |
+| Water, 3,000 atoms | 8 | 142 | 134 | 157 | 158 | 1.11 | `nstlist` 20, 8 ranks with 2 for PME |
+| Water, 3,000 atoms | 24 | 105 | 102 | 107 | 108 | 1.02 | `nstlist` 20, 24 ranks with 6 for PME |
+| Water, 24,000 atoms | 8 | 1,039 | 972 | 1,072 | 1,072 | 1.03 | `nstlist` 20, 8 ranks |
+| Water, 24,000 atoms | 24 | 698 | 657 | 693 | 702 | 0.99 | `nstlist` 20, 24 ranks without PME ranks |
+| Cold water, 3,000 atoms | 4 | 236 | 220 | 274 | 285 | 1.16 | `nstlist` 20, 4 ranks with 1 for PME |
+| Cold water, 3,000 atoms | 8 | 136 | 131 | 147 | 150 | 1.08 | `nstlist` 20, 8 ranks with 2 for PME |
+| Cold water, 3,000 atoms | 24 | 102 | 98.6 | 103 | 106 | 1.01 | `nstlist` 20, 24 ranks with 6 for PME |
+| Salt water, 5,054 sites | 4 | 379 | 349 | 513 | 532 | 1.35 | `nstlist` 20, 4 ranks |
+| Salt water, 5,054 sites | 8 | 214 | 203 | 303 | 311 | 1.42 | `nstlist` 20, 8 ranks |
+| Salt water, 5,054 sites | 24 | 162 | 152 | 197 | 202 | 1.22 | `nstlist` 20, 24 ranks |
+| Water slab, 3,000 atoms | 4 | 267 | 258 | 370 | 368 | 1.38 | `nstlist` 20, 4 ranks with 1 for PME |
+| Water slab, 3,000 atoms | 8 | 155 | 147 | 275 | 276 | 1.77 | `nstlist` 20, 8 ranks without PME ranks |
+| Water slab, 3,000 atoms | 24 | 125 | 120 | 165 | 168 | 1.32 | `nstlist` 40, 24 ranks with 6 for PME |
+| Water slab, 24,000 atoms | 4 | 2,301 | 2,143 | 2,805 | 2,815 | 1.22 | `nstlist` 10, 4 ranks without PME ranks |
+| Water slab, 24,000 atoms | 8 | 1,213 | 1,127 | 1,753 | 1,733 | 1.43 | `nstlist` 20, 4 ranks |
+| Water slab, 24,000 atoms | 24 | 865 | 824 | 976 | 986 | 1.13 | `nstlist` 20, 24 ranks without PME ranks |
 
-- **8 cores**: Rattle is faster for 4,000 LJ atoms (`1.06x`), water with 3,000 atoms (`1.09x`), and the small slab (`1.75x`). It is also faster for the large slab (`1.44x`), cold water (`1.06x`), and 4,000 hot LJ atoms (`1.07x`). It is also faster for salt water (`1.37x`). The two have almost the same speed for 32,000 LJ atoms, water with 24,000 atoms, and 32,000 hot LJ atoms.
-- **24 cores**: Rattle is faster for the small slab (`1.23x`), the large slab (`1.12x`), and salt water (`1.19x`). GROMACS is faster for 4,000 LJ atoms (`1.05x`), 32,000 LJ atoms (`1.03x`), and water with 3,000 atoms (`1.08x`). It is also faster for water with 24,000 atoms (`1.04x`), cold water (`1.06x`), and 32,000 hot LJ atoms (`1.09x`). The two have almost the same speed for 4,000 hot LJ atoms.
-- **4 cores**: Rattle is faster for the small slab (`1.36x`), the large slab (`1.22x`), and cold water (`1.16x`). It is also faster for 4,000 hot LJ atoms (`1.10x`), 32,000 hot LJ atoms (`1.04x`), and salt water (`1.32x`).
+- **8 cores**: Rattle is faster for 4,000 LJ atoms (`1.11x`), 32,000 LJ atoms (`1.05x`), and water with 3,000 atoms (`1.11x`). It is also faster for water with 24,000 atoms (`1.03x`), the small slab (`1.77x`), and the large slab (`1.43x`). It is also faster for cold water (`1.08x`), 4,000 hot LJ atoms (`1.14x`), and salt water (`1.42x`). The two have almost the same speed for 32,000 hot LJ atoms.
+- **24 cores**: Rattle is faster for 4,000 LJ atoms (`1.15x`), 32,000 LJ atoms (`1.09x`), and the small slab (`1.32x`). It is also faster for the large slab (`1.13x`), 4,000 hot LJ atoms (`1.17x`), and salt water (`1.22x`). The two have almost the same speed for water with 3,000 atoms, water with 24,000 atoms, and cold water. They also have almost the same speed for 32,000 hot LJ atoms.
+- **4 cores**: Rattle is faster for the small slab (`1.38x`), the large slab (`1.22x`), and cold water (`1.16x`). It is also faster for 4,000 hot LJ atoms (`1.11x`), 32,000 hot LJ atoms (`1.04x`), and salt water (`1.35x`).
 
 Water is SPC/E with a cutoff of 0.9 nm. The slabs are in boxes of 1 × 1 × 3 with vapor on the two sides. Cold water has a temperature of 238 K. Hot LJ has $`T^{\ast} = 4`$ and $`\rho^{\ast} = 0.85`$, and the salt water has 2 mol/kg NaCl in TIP4P/2005 (Madrid-2019).
 
