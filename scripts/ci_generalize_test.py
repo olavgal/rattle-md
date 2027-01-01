@@ -18,6 +18,10 @@ sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from ci_cli_inputs import check_inputs  # noqa: E402
+from ci_gromacs_topologies import check_topologies  # noqa: E402
+from ci_input_sensitivity import check_sensitivity  # noqa: E402
+from ci_random_systems import CPU, KNOWN, check_systems  # noqa: E402
+from ci_size_limits import check_sizes, check_sources  # noqa: E402
 from gpu_devices import has_cuda_gpu, has_vulkan_gpu  # noqa: E402
 
 from rattle_md import (  # noqa: E402
@@ -553,7 +557,25 @@ def main() -> int:
         print(f"[PASS] Geometric combining (rel={geo_err:.2e}) & inline PairOverride (rel={ov_err:.2e}) verified")
 
         # 8. Examine inputs that must give the correct physics or an error.
-        check_inputs(rattle_bin, tmp_dir / "inputs", [name for name in gpus if name == "cuda" or gpu_compiled])
+        active = [name for name in gpus if name == "cuda" or gpu_compiled]
+        check_inputs(rattle_bin, tmp_dir / "inputs", active)
+
+        # 9. Each value of an input must have an effect, or there must be an error.
+        os.environ.update(env)
+        check_sensitivity(rattle_bin)
+
+        # 10. Random systems on all engines, and numbers of atoms near each limit in the GPU engines.
+        check_systems(rattle_bin, [*KNOWN, *range(24)], [*CPU, *active])
+        if os.environ.get("GMX_BIN") or shutil.which("gmx"):
+            check_topologies(rattle_bin, range(24))
+        else:
+            print("Topologies against GROMACS: NOT EXAMINED (set GMX_BIN)")
+        check_sources()
+        if active:
+            check_sizes(rattle_bin, active)
+        for name in ("vulkan", "cuda"):
+            if name not in active:
+                print(f"{name}: NOT EXAMINED with random systems and sizes (no GPU)")
 
         print("\nALL GENERALIZATION TESTS PASSED!")
         return 0

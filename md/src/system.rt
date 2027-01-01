@@ -1261,7 +1261,7 @@ pub fn forces_for_atoms_topology(
 mod tests {
     use super::*;
 
-    /// A start structure can have atoms outside the box. The pair list must find the same pairs.
+    /// In a start structure, an atom can be in a different periodic image. The pair list must find the same pairs.
     #[test]
     #[partial]
     fn atoms_outside_the_box_have_the_same_forces() {

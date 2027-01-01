@@ -164,6 +164,7 @@ class Simulation:
     precision: str | None = None
     threads: int = 0
     deterministic: bool = False
+    self_check: bool = True
     list_move: float = 1.0
     skin: float | None = None
     skin_outer: float | None = None
@@ -182,6 +183,7 @@ class Simulation:
             "backend": self.backend,
             "threads": int(self.threads),
             "deterministic": bool(self.deterministic),
+            "self_check": bool(self.self_check),
             "list_move": float(self.list_move),
         }
         if self.precision is not None:

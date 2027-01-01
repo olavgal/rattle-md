@@ -120,6 +120,8 @@ pub struct EngineSpec {
     pub threads: usize,
     pub deterministic: bool,
     pub list_move: f64,
+    /// Compares the forces with a different engine at the first and the last step.
+    pub self_check: bool,
     pub skin: Option<f64>,
     pub skin_outer: Option<f64>,
     pub skin_inner: Option<f64>,
@@ -136,6 +138,7 @@ impl Default for EngineSpec {
             threads: 0,
             deterministic: false,
             list_move: 1.0,
+            self_check: true,
             skin: None,
             skin_outer: None,
             skin_inner: None,
@@ -881,6 +884,7 @@ fn parse_engine(v: &Value, errs: &mut Vec<Diagnostic>) -> EngineSpec {
             "threads",
             "deterministic",
             "list_move",
+            "self_check",
             "skin",
             "skin_outer",
             "skin_inner",
@@ -932,6 +936,7 @@ fn parse_engine(v: &Value, errs: &mut Vec<Diagnostic>) -> EngineSpec {
     }
     out.threads = opt_usize(v, "threads", "$.engine.threads", 0, errs);
     out.deterministic = opt_bool(v, "deterministic", "$.engine.deterministic", false, errs);
+    out.self_check = opt_bool(v, "self_check", "$.engine.self_check", true, errs);
     if let Some(lm) = opt_f64(v, "list_move", "$.engine.list_move", errs) {
         if (1.0..=10.0).contains(&lm) {
             out.list_move = lm;

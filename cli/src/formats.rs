@@ -967,6 +967,14 @@ impl ForceFieldLib {
                     ));
                 }
                 // `gen-pairs`, `fudgeLJ` and `fudgeQQ` are for [ pairs ], and a molecule with pairs gives an error.
+                if cols.get(2).is_some_and(|c| !matches!(*c, "yes" | "no")) || cols.len() > 5 {
+                    return Err(format!(
+                        "{at}: expected `nbfunc comb-rule gen-pairs fudgeLJ fudgeQQ`, with gen-pairs yes or no"
+                    ));
+                }
+                for k in 3..cols.len() {
+                    num(k)?;
+                }
                 let comb_rule = match cols[1] {
                     "1" => 1,
                     "2" => 2,

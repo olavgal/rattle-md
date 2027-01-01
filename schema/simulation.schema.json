@@ -40,6 +40,11 @@
           "default": false,
           "description": "Bitwise reproducible parallel reduction order on CPU cluster engines."
         },
+        "self_check": {
+          "type": "boolean",
+          "default": true,
+          "description": "Calculates the forces of the first and the last step (and each 10 minutes) again with a different engine. If they are different, the simulation stops with an error."
+        },
         "list_move": {
           "type": "number",
           "minimum": 1.0,

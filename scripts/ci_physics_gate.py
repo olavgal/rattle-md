@@ -24,9 +24,9 @@ import gpu_devices
 
 F64 = ("nlist", "cluster-f64")
 BASE_ENGINES = (*F64, "cluster-f32", "cluster-f32-mixed")
-RULES = {"lj-spline": {"shift", "order", "axes", "sum", "turn", "step"}}
+RULES = {"lj-spline": {"shift", "image", "order", "axes", "sum", "turn", "step"}}
 for _name in ("spce", "spcfw", "tip4p2005-nacl"):
-    RULES[_name] = {"alpha", "shift", "order", "axes", "sum", "step"}
+    RULES[_name] = {"alpha", "shift", "image", "order", "axes", "sum", "step"}
 
 
 # The systems for the pair list check: atoms, a box for more than 65,536 cells, molecules, and molecules with ions.
@@ -57,7 +57,7 @@ def limits(case: str, engine: str, rule: str) -> tuple[float, float]:
         return 0.0, 1.2e-4 if case == "spcfw" else 4.0e-5
     if exact:
         return 0.0, 1.0e-9 if water else 1.0e-12
-    return 0.0, 1.0e-4 if rule in ("turn", "shift") else 1.0e-5
+    return 0.0, 1.0e-4 if rule in ("turn", "shift", "image") else 1.0e-5
 
 
 def check_lists(cmds: dict[str, list[str]], names: list[str]) -> bool:
@@ -80,7 +80,9 @@ def main() -> None:
     """Compile the tool and compare each value with its limits."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-gpu", action="store_true")
-    skip_gpu = parser.parse_args().skip_gpu
+    parser.add_argument("--only-sequences", action="store_true", help="Operate only `sequence_gate.rs`")
+    args = parser.parse_args()
+    skip_gpu = args.skip_gpu
     gpu = not skip_gpu and shutil.which("glslc") is not None and gpu_devices.has_vulkan_gpu()
     cuda = not skip_gpu and gpu_devices.has_cuda_gpu()
     for name, active in (("md_gpu", gpu), ("md_cuda", cuda)):
@@ -95,12 +97,18 @@ def main() -> None:
             flags += ["--cfg", "gpu", "--extern", f"md_gpu={tmp}/libmd_gpu.rlib", "-l", "vulkan"]
         if cuda:
             flags += ["--cfg", "cuda", "--extern", f"md_cuda={tmp}/libmd_cuda.rlib"]
+        # Random sequences of steps and reads (see `sequence_gate.rs`).
+        sequences = os.path.join(tmp, "sequence_gate")
+        subprocess.run(["rustc", *flags, "-L", tmp, os.path.join(SCRIPTS_DIR, "sequence_gate.rs"), "-o", sequences], check=True)
+        sequences_good = subprocess.run([sequences, os.path.join(tmp, "spv")]).returncode == 0
+        if args.only_sequences:
+            raise SystemExit(0 if sequences_good else "physics gate failed")
         subprocess.run(["rustc", *flags, os.path.join(SCRIPTS_DIR, "physics_gate.rs"), "-o", tool], check=True)
         res = subprocess.run([tool, os.path.join(tmp, "spv")], capture_output=True, text=True)
         lists_good = check_lists(cmds, [name for name in ("md_gpu", "md_cuda") if name in cmds])
     if res.returncode != 0:
         raise SystemExit(f"the tool stopped: {res.stderr}")
-    failed, found = not lists_good, set()
+    failed, found = not (lists_good and sequences_good), set()
     for line in sorted(res.stdout.splitlines()):
         case, engine, rule, value = line.split()
         found.add((case, engine, rule))

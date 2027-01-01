@@ -2,6 +2,8 @@
 """Examine incorrect inputs of `rattle`. Each of them must give the same physics as a correct input, or an error.
 
 Each test compares the energy with that of a correct input, or finds the code of an error. `ci_generalize_test.py` uses `check_inputs`.
+
+Usage: `ci_cli_inputs.py RATTLE [cuda,vulkan]`.
 """
 
 from __future__ import annotations
@@ -9,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -283,3 +287,8 @@ def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     if c.failed:
         raise AssertionError(f"{len(c.failed)} of {c.n} input cases failed: {'; '.join(c.failed)}")
     print(f"[PASS] {c.n} inputs give the correct physics or an error message")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="rattle_inputs_") as tmp:
+        check_inputs(Path(sys.argv[1]).resolve(), Path(tmp), sys.argv[2].split(",") if len(sys.argv) > 2 else [])

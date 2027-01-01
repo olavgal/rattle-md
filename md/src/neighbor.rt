@@ -61,7 +61,7 @@ impl CellGrid {
 
         self.atom_cell.clear();
         for i in 0..n {
-            // A start structure can have atoms outside the box.
+            // In a start structure, an atom can be in a different periodic image.
             self.atom_cell.push(cell_of(positions[i].wrap_box(box_len), inv_cell_len, cells));
         }
 

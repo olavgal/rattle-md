@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Compare all engines with `nlist` for random systems.
+
+Each system has a random model, ions, other molecules, atom types, box, cutoff and options. A test with a small number of systems does not
+find an error that occurs only for one set of these. For each system and each engine, there are two correct results:
+
+- The engine gives the same energies, positions and velocities as `nlist` after some steps.
+- `rattle` gives an error with a code from `REFUSED`. Then `auto` must operate on a CPU.
+
+Command: `ci_random_systems.py RATTLE [--first N] [--count N] [--engines cpu-f32,cuda]`. The number of a system gives its input again.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# If an engine cannot calculate a system, the error must have one of these codes.
+REFUSED = {"unsupported_gpu_topology", "invalid_integrator_backend", "invalid_precision_backend", "invalid_pme_every_backend"}
+# These systems found errors: a pair at the cutoff, atoms without LJ near molecules, and atoms in a different periodic image.
+KNOWN = (1371, 1873, 10350)
+CPU = ("cpu-f64", "cpu-f32", "mixed")
+# The largest permitted differences of the energies (relative), and of the positions and velocities relative to the movement in the steps.
+LIMITS = {"cpu-f64": (1e-9, 1e-7), "other": (3e-5, 2e-3)}
+
+
+def water(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
+    """Water, possibly with ions, with a molecule that is not water, or with LJ on hydrogen."""
+    model = r.choice(["spce", "spce", "spcfw", "tip4p2005"])
+    text = (ROOT / "models" / f"{model}.itp").read_text(encoding="utf-8")
+    words = [model]
+    include = ["water.itp"]
+    parts = [("SOL", r.randint(230, 420))]
+    if r.random() < 0.5:
+        include.append("ions.itp")
+        (folder / "ions.itp").write_text((ROOT / "models" / "madrid2019_nacl.itp").read_text(encoding="utf-8"), encoding="utf-8")
+        n = r.randint(1, 8)
+        parts += [("NA", n), ("CL", n)]
+        words.append(f"{2 * n} ions")
+    if r.random() < 0.15:
+        charge = r.choice([0.0, 0.25])
+        (folder / "solute.itp").write_text(
+            "[ atomtypes ]\nCA 12.0 0.0 A 0.34 0.36\nCB 15.0 0.0 A 0.375 0.815\n[ moleculetype ]\nSLT 3\n[ atoms ]\n"
+            f"1 CA 1 SLT C1 1 {charge} 13.0\n2 CB 1 SLT C2 1 {-charge} 15.0\n3 CB 1 SLT C3 1 0.0 15.0\n"
+            "[ bonds ]\n1 2 1 0.153 200000.0\n1 3 1 0.153 150000.0\n[ angles ]\n2 1 3 1 114.0 500.0\n[ exclusions ]\n1 2 3\n2 3\n",
+            encoding="utf-8",
+        )
+        include.append("solute.itp")
+        parts.append(("SLT", r.randint(1, 5)))
+        words.append("solute")
+    if r.random() < 0.1:
+        lines = text.splitlines()
+        k = next(i for i, x in enumerate(lines) if x.startswith("HW"))
+        lines[k] = " ".join([*lines[k].split()[:4], "0.040001", "0.192464"])
+        text = "\n".join(lines) + "\n"
+        words.append("LJ on H")
+    if r.random() < 0.1:
+        parts.reverse()
+        words.append("water last")
+    (folder / "water.itp").write_text(text, encoding="utf-8")
+    flexible = model == "spcfw" or "solute" in words
+    dt = 0.0005 if flexible else r.choice([0.001, 0.002])
+    spec = {
+        "units": "real",
+        "forcefield": {"potential": "lj-cut", "cutoff": round(r.uniform(0.7, 0.85), 3), "include": include},
+        "electrostatics": {"method": "pme", "rtol": r.choice([1e-4, 1e-5, 1e-6]), "fourier_spacing": r.choice([0.1, 0.12, 0.15])},
+        "system": {"density": round(r.uniform(0.85, 1.02), 3), "temperature": r.choice([280.0, 300.0, 350.0])},
+        "integrator": {"dt": dt},
+    }
+    spec["system"]["components"] = [{"molecule": a, "count": b} for a, b in parts]
+    return spec, words
+
+
+def atoms(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
+    """Atoms with 1 to 4 types in LJ units, possibly with charges, with a type without LJ, or with bonds."""
+    n_types = r.choice([1, 1, 2, 3, 4])
+    spline = n_types == 1 and r.random() < 0.3
+    charged = not spline and r.random() < 0.3
+    bonds = not spline and not charged and r.random() < 0.2
+    rule = r.choice([None, 2, 3])
+    lines, words = [], [f"{n_types} types"]
+    if rule:
+        lines += ["[ defaults ]", f"1 {rule} no 1.0 1.0"]
+    lines.append("[ atomtypes ]")
+    for k in range(n_types):
+        ghost = n_types > 1 and k == n_types - 1 and r.random() < 0.25
+        sigma, eps = (1.0, 1.0) if k == 0 else (round(r.uniform(0.8, 1.15), 3), 0.0 if ghost else round(r.uniform(0.3, 1.6), 3))
+        lines.append(f"T{k} 1.0 0.0 A {sigma} {eps}")
+        words += ["type without LJ"] if ghost else []
+    if n_types > 1 and r.random() < 0.4:
+        lines += ["[ nonbond_params ]", f"T0 T1 1 {round(r.uniform(0.8, 1.1), 3)} {round(r.uniform(0.3, 1.5), 3)}"]
+        words.append("pair values")
+    parts, n = [], r.randint(700, 2200)
+    # Charges without LJ come too near to each other.
+    charged &= "type without LJ" not in words
+    for k in range(n_types):
+        q = (0.0 if not charged else 0.4 * (-1) ** k) if n_types % 2 == 0 else 0.0
+        lines += ["[ moleculetype ]", f"M{k} 3", "[ atoms ]", f"1 T{k} 1 M{k} A 1 {q} {round(r.uniform(0.5, 3.0), 2)}"]
+        if bonds and k == 0:
+            lines += ["2 T0 1 M0 A 1 0.0 1.0", "[ bonds ]", "1 2 1 1.05 400.0", "[ exclusions ]", "1 2"]
+            words.append("bonds")
+        parts.append((f"M{k}", max(1, n // n_types)))
+    charged &= n_types % 2 == 0
+    (folder / "atoms.itp").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    density = round(r.uniform(0.15, 0.3) if bonds else r.uniform(0.3, 0.8), 3)
+    total = sum(b * (2 if bonds and a == "M0" else 1) for a, b in parts)
+    volume = total / density
+    # Sides with different lengths. Each must be longer than two times the cutoff and the skin.
+    ratio = [1.0, r.uniform(1.0, 1.3), r.choice([1.0, 1.2, 2.5])]
+    side = (volume / (ratio[0] * ratio[1] * ratio[2])) ** (1.0 / 3.0)
+    box = [round(max(7.4, side * x), 4) for x in ratio]
+    spec = {
+        "units": "lj",
+        "forcefield": {"potential": "lj-spline" if spline else "lj-cut", "include": ["atoms.itp"]},
+        "system": {"box": box, "temperature": round(r.uniform(0.7, 1.5), 2)},
+        "integrator": {"dt": r.choice([0.002, 0.004])},
+    }
+    spec["forcefield"]["cutoff"] = 2.5 if not spline else (26.0 / 7.0) ** (1.0 / 6.0) * 67.0 / 48.0
+    if charged:
+        spec["electrostatics"] = {"method": "pme", "coulomb_const": r.choice([1.0, 5.0])}
+        words.append("charges")
+    if spline:
+        words.append("spline")
+    spec["system"]["components"] = [{"molecule": a, "count": b} for a, b in parts]
+    return spec, words
+
+
+def make(number: int, folder: Path) -> tuple[dict, str]:
+    """The input of the system with this number. It is the same each time."""
+    r = random.Random(number)
+    spec, words = (water if r.random() < 0.6 else atoms)(r, folder)
+    integrator = spec["integrator"]
+    charged = "electrostatics" in spec
+    steps = 24
+    if charged and r.random() < 0.35:
+        every = r.choice([2, 4]) if integrator["dt"] * 4 <= 0.0085 or spec["units"] == "lj" else 2
+        spec["electrostatics"]["pme_every"] = every
+        words.append(f"PME each {every} steps")
+    every = spec.get("electrostatics", {}).get("pme_every", 1)
+    if r.random() < 0.4:
+        integrator["thermostat"] = {"type": "csvr", "every": 4, "tau": r.choice([0.02, 0.2])}
+        words.append("csvr")
+    integrator["comm_every"] = r.choice([0, 10, 100])
+    spec["system"]["seed"] = number
+    # A short equilibration. In a lattice, many errors of the forces cancel.
+    integrator["equil_steps"] = 200
+    integrator["steps"] = steps
+    spec["output"] = {"print_every": steps if steps % every == 0 else every, "write_final": "final.state"}
+    return spec, ", ".join(words)
+
+
+def run(binary: Path, folder: Path, spec: dict, engine: str) -> dict:
+    """The JSON output of `rattle` for one engine, with the last state."""
+    here = folder / engine
+    here.mkdir(exist_ok=True)
+    for file in folder.glob("*.itp"):
+        (here / file.name).write_text(file.read_text(encoding="utf-8"), encoding="utf-8")
+    spec = json.loads(json.dumps(spec))
+    spec["engine"] = {"backend": "cpu-f32" if engine == "mixed" else engine, "threads": 1}
+    if engine == "mixed":
+        spec["engine"]["precision"] = "mixed"
+    if engine in ("nlist", "all-pairs") and "electrostatics" in spec:
+        spec["electrostatics"].pop("pme_every", None)
+    (here / "spec.json").write_text(json.dumps(spec, indent=1), encoding="utf-8")
+    proc = subprocess.run([str(binary), "run", "spec.json", "--json"], cwd=here, capture_output=True, text=True, timeout=300)
+    try:
+        out = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "diagnostics": [{"code": "no JSON", "message": proc.stderr[-300:]}]}
+    if out.get("ok"):
+        lines = (here / "final.state").read_text(encoding="utf-8").splitlines()
+        out["state"] = [[float(x) for x in line.split()[:6]] for line in lines[1 : 1 + out["n_atoms"]]]
+    return out
+
+
+def difference(a: dict, b: dict, k: int, box: list[float], scale: float) -> float:
+    """The root mean square difference of the positions (`k` = 0) or velocities (`k` = 3), relative to `scale`."""
+    total = 0.0
+    for p, q in zip(a["state"], b["state"]):
+        for i in range(3):
+            d = p[k + i] - q[k + i]
+            if k == 0:
+                d -= box[i] * round(d / box[i])
+            total += d * d
+    return math.sqrt(total / len(a["state"])) / scale
+
+
+def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], str, int]:
+    """The errors of one system, its type, and the number of engines."""
+    failures, compared = [], 0
+    with tempfile.TemporaryDirectory(prefix="rattle_random_") as tmp:
+        folder = Path(tmp)
+        spec, words = make(number, folder)
+        # `nlist` calculates PME each step. Thus the test compares a system with `pme_every` with `cpu-f64`.
+        slow = spec.get("electrostatics", {}).get("pme_every", 1) > 1
+        want = run(binary, folder, spec, "cpu-f64" if slow else "nlist")
+        if not want.get("ok"):
+            # The random start structure is not always possible.
+            if {d["code"] for d in want["diagnostics"]} <= {"overlapping_atoms"} or "equilibration became unstable" in str(want):
+                return [], words, -1
+            return [f"the reference gives {want['diagnostics']}"], words, 0
+        dt = spec["integrator"]["dt"] * spec["integrator"]["steps"]
+        speed = math.sqrt(sum(v * v for s in want["state"] for v in s[3:]) / len(want["state"]))
+        energy = abs(want["final_pe"]) + want["mean_ke"]
+        refused = False
+        for engine in [e for e in engines if not (slow and e == "cpu-f64")]:
+            out = run(binary, folder, spec, engine)
+            if not out.get("ok"):
+                codes = {d["code"] for d in out["diagnostics"]}
+                refused |= codes <= REFUSED and engine not in CPU
+                if engine in CPU or not codes <= REFUSED:
+                    failures.append(f"{engine}: {out['diagnostics'][0]['code']}: {out['diagnostics'][0].get('message', '')[:300]}")
+                continue
+            compared += 1
+            low, move = LIMITS.get(engine, LIMITS["other"])
+            values = {
+                "energy": (abs(out["final_pe"] - want["final_pe"]) / energy, low),
+                "virial": (abs(out["final_virial"] - want["final_virial"]) / energy, 10 * low),
+                "temperature": (abs(out["final_temperature"] / want["final_temperature"] - 1.0), 10 * low),
+                "pressure": (abs(out["final_pressure"] - want["final_pressure"]) / (abs(want["final_pressure"]) + 1e3 * (spec["units"] == "real") + 1.0), 30 * low),
+                "positions": (difference(out, want, 0, want["box"], speed * dt), move),
+                "velocities": (difference(out, want, 3, want["box"], speed), move),
+            }
+            bad = [f"{k} {v:.1e} (limit {limit:.0e})" for k, (v, limit) in values.items() if not v <= limit]
+            if bad:
+                failures.append(f"{engine}: {', '.join(bad)}")
+        if refused and "auto" not in engines:
+            out = run(binary, folder, spec, "auto")
+            if not out.get("ok") or not out["backend"].startswith("cpu"):
+                failures.append(f"auto: {out.get('backend', out.get('diagnostics'))}")
+    return failures, words, compared
+
+
+def check_systems(binary: Path, numbers: list[int], engines: list[str], threads: int = 4) -> None:
+    """Examine all systems and stop with an error if one of them is incorrect."""
+    failed = compared = skipped = 0
+    with ThreadPoolExecutor(threads) as pool:
+        for number, (failures, words, n) in zip(numbers, pool.map(lambda k: examine(binary, k, engines), numbers)):
+            skipped += n < 0
+            compared += max(n, 0)
+            failed += bool(failures)
+            if failures or "-v" in sys.argv:
+                print(f"  system {number} ({words}): {'FAIL' if failures else 'PASS'}", flush=True)
+            for text in failures:
+                print(f"    {text}", flush=True)
+    if failed:
+        raise AssertionError(f"{failed} of {len(numbers)} random systems failed")
+    if skipped > 0.25 * len(numbers):
+        raise AssertionError(f"{skipped} of {len(numbers)} random systems have a start structure that is not possible")
+    print(f"[PASS] {len(numbers)} random systems ({skipped} not possible): {compared} comparisons of {', '.join(engines)}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--first", type=int, default=0)
+    parser.add_argument("--count", type=int, default=24)
+    parser.add_argument("--engines", default=",".join(CPU))
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("-v", action="store_true")
+    args = parser.parse_args()
+    os.environ.setdefault("RATTLE_MODELS_DIR", str(ROOT / "models"))
+    check_systems(args.binary.resolve(), [*(KNOWN if args.first == 0 else ()), *range(args.first, args.first + args.count)], args.engines.split(","), args.threads)
+
+
+if __name__ == "__main__":
+    main()

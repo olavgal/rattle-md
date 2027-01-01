@@ -10,6 +10,7 @@ The runner does nine stages in sequence:
 6. The script examines the memory access of the threads with `ci_threads.py`.
 7. The script compares energies with the values of NIST with `ci_nist_gate.py`.
 8. The script examines the `rattle` CLI, file formats, models, GPU pair tables and Python package with `ci_generalize_test.py`.
+   It also examines incorrect inputs, each value of an input, random systems, the limits for the number of atoms, and topologies against GROMACS.
 9. The script operates energy drift and speed checks against GROMACS with `ci_gromacs_gate.py`.
 """
 
@@ -65,6 +66,23 @@ def find_gmx_bin() -> str:
     raise RuntimeError("GROMACS binary not found; run scripts/setup_env.py or set GMX_BIN")
 
 
+# The parts that a stage cannot examine on this system, for example because there is no GPU.
+MISSING: list[str] = []
+
+
+def operate(command: list[str], env: dict[str, str] | None = None) -> None:
+    """Operate one stage, and keep each line of its output about a part without a test."""
+    env = {**(env or os.environ), "PYTHONUNBUFFERED": "1"}
+    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if "NOT EXAMINED" in line or "[SKIP]" in line:
+                MISSING.append(line.strip())
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, command)
+
+
 def main() -> None:
     """The function operates all local CI stages before you push the code."""
     parser = argparse.ArgumentParser(description="Operate the full CI suite locally.")
@@ -77,40 +95,36 @@ def main() -> None:
     args = parser.parse_args()
 
     print("=== [1/9] ci_check.py --check all (stdlib-only python3 -S) ===", flush=True)
-    subprocess.run(
-        [sys.executable, "-S", os.path.join(SCRIPTS, "ci_check.py"), "--check", "all"],
-        cwd=ROOT,
-        check=True,
-    )
+    operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_check.py"), "--check", "all"])
 
     print("\n=== [2/9] ASD-STE100 prose validation ===", flush=True)
     ste_py = find_ste_python()
-    subprocess.run(
-        [ste_py, os.path.join(SCRIPTS, "ste_check.py"), "--fail-on", "error", "--summary-only"],
-        cwd=ROOT,
-        check=True,
-    )
+    operate([ste_py, os.path.join(SCRIPTS, "ste_check.py"), "--fail-on", "error", "--summary-only"])
 
     if not args.skip_lammps:
         print("\n=== [3/9] LAMMPS force gate ===", flush=True)
-        subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_lammps_gate.py")], cwd=ROOT, check=True)
+        operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_lammps_gate.py")])
 
     if not args.skip_analysis:
         print("\n=== [4/9] Analysis, thermostat and infretis gate ===", flush=True)
         extra = ["--skip-infretis"] if args.skip_infretis else []
-        subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_analysis_gate.py"), *extra], cwd=ROOT, check=True)
+        operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_analysis_gate.py"), *extra])
 
     print("\n=== [5/9] Physics gate ===", flush=True)
-    subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_physics_gate.py")], cwd=ROOT, check=True)
+    operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_physics_gate.py")])
 
     print("\n=== [6/9] Thread check ===", flush=True)
-    subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_threads.py")], cwd=ROOT, check=True)
+    operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_threads.py")])
 
     print("\n=== [7/9] NIST gate ===", flush=True)
-    subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_nist_gate.py")], cwd=ROOT, check=True)
+    operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_nist_gate.py")])
 
     print("\n=== [8/9] Generalized CLI, formats and Python gate ===", flush=True)
-    subprocess.run([sys.executable, "-S", os.path.join(SCRIPTS, "ci_generalize_test.py")], cwd=ROOT, check=True)
+    try:
+        gmx_env = dict(os.environ, GMX_BIN=find_gmx_bin())
+    except RuntimeError:
+        gmx_env = dict(os.environ)
+    operate([sys.executable, "-S", os.path.join(SCRIPTS, "ci_generalize_test.py")], gmx_env)
 
     if not args.skip_gromacs:
         print("\n=== [9/9] GROMACS energy-drift and speed gate ===", flush=True)
@@ -124,9 +138,14 @@ def main() -> None:
         ]
         if args.threads > 0:
             cmd.extend(["--threads", str(args.threads)])
-        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+        operate(cmd, env)
 
+    for name in ("gromacs", "lammps", "analysis", "infretis"):
+        if getattr(args, f"skip_{name}"):
+            MISSING.append(f"{name}: NOT EXAMINED (--skip-{name})")
     print("\nALL LOCAL CI CHECKS PASSED!", flush=True)
+    if MISSING:
+        print(f"But {len(MISSING)} parts were not examined:\n  " + "\n  ".join(MISSING), flush=True)
 
 
 if __name__ == "__main__":

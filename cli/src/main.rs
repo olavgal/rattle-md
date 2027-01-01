@@ -8,11 +8,13 @@
 //! - `rattle features` — print the engines in this program.
 
 mod builder;
+mod engines;
 mod formats;
 mod parse;
 mod spec;
 
 use builder::{BuiltSimulation, build_simulation, snapshot_structure};
+use engines::{ClusterF32, ClusterF64, Difference, Engine, Scalar, compare};
 use formats::{CoordFormat, read_structure, write_structure};
 use md::analysis::{AnalysisConfig, Cylinder, Recorder, Sphere};
 use md::{
@@ -37,6 +39,9 @@ use std::time::Instant;
 /// The longest time between two calculations of PME for molecules. With 12 fs, the energy of rigid water increases.
 const MAX_PME_INTERVAL_PS: f64 = 0.0085;
 
+/// The time between two checks of the forces in a long simulation.
+const CHECK_SECONDS: u64 = 600;
+
 const EMBEDDED_SCHEMA: &str = include_str!("../../schema/simulation.schema.json");
 
 struct RunSummary {
@@ -59,6 +64,11 @@ struct RunSummary {
     ns_per_day: Option<f64>,
     final_pe: f64,
     final_virial: f64,
+    final_temp: f64,
+    final_press: f64,
+    /// The comparison with a different engine at the first and the last step. An error at the first step stops the simulation.
+    start_check: Option<Difference>,
+    end_check: Result<Option<Difference>, String>,
 }
 
 fn usage() {
@@ -900,7 +910,12 @@ fn cmd_run(args: &[String]) -> i32 {
     ) {
         Ok(s) => s,
         Err(msg) => {
-            print_diagnostics(&[Diagnostic::new("runtime_error", "$", msg, None)], as_json);
+            let code = if msg.starts_with("the engines ") {
+                "engine_check_failed"
+            } else {
+                "runtime_error"
+            };
+            print_diagnostics(&[Diagnostic::new(code, "$", msg, None)], as_json);
             return 1;
         }
     };
@@ -946,6 +961,22 @@ fn cmd_run(args: &[String]) -> i32 {
             );
             return 1;
         }
+    }
+
+    // The files have the state at the end, which helps to find the cause. But the results are not correct.
+    if let Err(msg) = summary.end_check {
+        let hint =
+            "Do not use the results. Use the backend 'cpu-f64', and send us the input.".to_string();
+        print_diagnostics(
+            &[Diagnostic::new(
+                "engine_check_failed",
+                "$.engine.backend",
+                msg,
+                Some(hint),
+            )],
+            as_json,
+        );
+        return 1;
     }
 
     if as_json {
@@ -1101,356 +1132,209 @@ fn run_engine(
             .map_err(|e| format!("write '{}': {e}", path.display()))
     };
 
+    let mut engine = make_engine(
+        backend,
+        spec,
+        &built.system,
+        bath.take(),
+        threads,
+        [skin, skin_outer, skin_inner],
+    )?;
+    if !matches!(backend, Backend::AllPairs) {
+        // This system has only the start state now. Without its pair list, it uses less memory.
+        built.system.set_neighbor_list(Some(skin));
+    }
+    let name = engine.name();
+    let m0 = engine.metrics()?;
+    let e0 = m0.total_energy;
+    let half = |m: StepMetrics, engine: &mut dyn Engine, system: &md::System| {
+        let forces = engine.step_forces()?;
+        Ok::<_, String>(system.half_step_metrics(
+            m,
+            kick,
+            &engine.positions(),
+            &engine.velocities(),
+            &forces,
+        ))
+    };
+    let half0 = half(m0, &mut *engine, &built.system)?;
+    if !as_json {
+        print_step(0, 0.0, half0);
+    }
+    check_stable(0, half0)?;
+    let self_check = spec.engine.self_check;
+    let mut start_check = None;
+    if self_check {
+        start_check = compare(&built.system, &*engine, &m0, 0)?;
+    }
+    let mut sums = [0.0_f64; 5];
+    let mut n_samples = 0usize;
+    let mut max_abs_de = 0.0_f64;
+    let mut last_metrics = m0;
+    let mut last_half = half0;
+    if sample_every > 0 {
+        rec.sample(0, &engine.positions(), &engine.velocities());
+    }
+    let t0 = Instant::now();
+    let mut last_check = Instant::now();
+    let mut done = 0usize;
+    while done < last {
+        let next = if engine.energy_each_step() {
+            done + 1
+        } else {
+            next_stop(done, last, &[print_every, sample_every, traj_every])
+        };
+        let row = next % print_every == 0 || next == last;
+        let metrics = engine.advance(next - done, row)?;
+        done = next;
+        if sample_every > 0 && done % sample_every == 0 {
+            rec.sample(done, &engine.positions(), &engine.velocities());
+        }
+        if traj_every > 0 && done % traj_every == 0 {
+            append_traj(done, &engine.positions(), &engine.velocities(), &built.meta)?;
+        }
+        let Some(m_full) = metrics else { continue };
+        max_abs_de = max_abs_de.max((m_full.total_energy - engine.bath_energy() - e0).abs());
+        last_metrics = m_full;
+        let m = half(m_full, &mut *engine, &built.system)?;
+        last_half = m;
+        sums[0] += m.kinetic_energy;
+        sums[1] += m.potential_energy;
+        sums[2] += m.temperature;
+        sums[3] += m.pressure;
+        sums[4] += m_full.temperature;
+        n_samples += 1;
+        if row && !as_json {
+            print_step(done, (done as f64) * p.dt, m);
+        }
+        check_stable(done, m)?;
+        // A long simulation must not continue for hours after an error.
+        let examine = self_check && spec.engine.list_move == 1.0;
+        if examine && row && done < last && last_check.elapsed().as_secs() >= CHECK_SECONDS {
+            compare(&built.system, &*engine, &m_full, done)?;
+            last_check = Instant::now();
+        }
+    }
+    let wall_s = t0.elapsed().as_secs_f64();
+    // With `list_move` above 1, the list possibly does not have all pairs. This is the decision of the user.
+    let mut end_check = Ok(None);
+    if self_check && done > 0 && spec.engine.list_move == 1.0 {
+        end_check = compare(&built.system, &*engine, &last_metrics, done);
+    }
+    let momentum = engine.momentum();
+    built
+        .system
+        .set_positions_and_velocities(engine.positions(), engine.velocities());
+    let mut summary = make_summary(
+        name,
+        real_units,
+        built.system.len(),
+        built.system.n_dof(),
+        done,
+        p.dt,
+        sums,
+        n_samples,
+        half0,
+        e0,
+        max_abs_de,
+        momentum,
+        wall_s,
+        last_metrics.potential_energy,
+        last_metrics.virial,
+    );
+    summary.final_temp = last_half.temperature;
+    summary.final_press = last_half.pressure;
+    summary.start_check = start_check;
+    summary.end_check = end_check;
+    Ok(summary)
+}
+
+/// Makes the engine for `backend` from the start state, with all options of the specification.
+fn make_engine(
+    backend: Backend,
+    spec: &SimulationSpec,
+    system: &md::System,
+    bath: Option<Csvr>,
+    threads: usize,
+    [skin, skin_outer, skin_inner]: [f64; 3],
+) -> Result<Box<dyn Engine>, String> {
+    let pme_every = spec.electrostatics.pme_every;
+    let comm_every = spec.integrator.comm_every;
+    let two_stage = (spec.integrator.kind == IntegratorKind::TwoStage).then(|| {
+        let lambda = spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA);
+        Integrator::TwoStage { lambda }
+    });
+    #[cfg(any(gpu, cuda))]
+    let (gpu_skin, nstlist) = {
+        let t = system.topology();
+        let molecules = t.is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
+        let usual = match (spec.units, molecules) {
+            (Units::Real, true) => 0.14,
+            (Units::Real, false) => 0.15,
+            _ => 0.45,
+        };
+        let rigid = t.is_some_and(|t| t.has_settle());
+        (spec.engine.skin.unwrap_or(usual), if rigid { 2 } else { 4 })
+    };
+    // The two GPU engines have the same functions, but no common type.
+    #[cfg(any(gpu, cuda))]
+    macro_rules! configure {
+        ($gpu:ident) => {
+            if let Some(i) = two_stage {
+                $gpu.set_integrator(i)?;
+            }
+            if pme_every > 1 {
+                $gpu.set_pme_every(pme_every)?;
+            }
+            $gpu.set_comm_every(comm_every);
+            $gpu.set_list_move(spec.engine.list_move);
+            if let Some(b) = bath {
+                $gpu.set_thermostat(b)?;
+            }
+        };
+    }
     match backend {
         Backend::CpuF32 => {
-            let mut cl = ClusterSystemF32::from_system(&built.system, skin_outer, skin_inner);
-            if spec.engine.precision == Precision::Mixed {
-                cl = cl.with_mixed_precision(&built.system);
+            let mut cl = ClusterSystemF32::from_system(system, skin_outer, skin_inner);
+            let mixed = spec.engine.precision == Precision::Mixed;
+            if mixed {
+                cl = cl.with_mixed_precision(system);
+            }
+            if let Some(i) = two_stage {
+                cl.set_integrator(i);
             }
             cl.set_deterministic(spec.engine.deterministic);
-            cl.set_comm_every(spec.integrator.comm_every);
+            cl.set_comm_every(comm_every);
             cl.set_list_move(spec.engine.list_move);
-            if spec.integrator.kind == IntegratorKind::TwoStage {
-                cl.set_integrator(Integrator::TwoStage {
-                    lambda: spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA),
-                });
-            }
-            if spec.electrostatics.pme_every > 1 {
-                cl.set_pme_every(spec.electrostatics.pme_every)?;
-            }
-            built.system.set_neighbor_list(Some(skin));
-            if let Some(b) = bath.take() {
+            cl.set_pme_every(pme_every)?;
+            if let Some(b) = bath {
                 cl.set_thermostat(b);
             }
-            let m0 = cl.metrics();
-            let e0 = m0.total_energy;
-            let half0 = built.system.half_step_metrics(
-                m0,
-                kick,
-                &cl.positions_by_original_id(),
-                &cl.velocities_by_original_id(),
-                &cl.step_forces_by_original_id(),
-            );
-            if !as_json {
-                print_step(0, 0.0, half0);
-            }
-            check_stable(0, half0)?;
-            let mut sums = [0.0_f64; 5];
-            let mut n_samples = 0usize;
-            let mut max_abs_de = 0.0_f64;
-            let mut last_pe = m0.potential_energy;
-            let mut last_vir = m0.virial;
-            if sample_every > 0 {
-                rec.sample(
-                    0,
-                    &cl.positions_by_original_id(),
-                    &cl.velocities_by_original_id(),
-                );
-            }
-            let t0 = Instant::now();
-            let mut done = 0usize;
-            while done < last {
-                let next = next_stop(done, last, &[print_every, sample_every, traj_every]);
-                let row = next % print_every == 0 || next == last;
-                let metrics = if row {
-                    Some(cl.run_nve_parallel(next - done, threads))
-                } else {
-                    cl.advance(next - done, threads);
-                    None
-                };
-                done = next;
-                if sample_every > 0 && done % sample_every == 0 {
-                    rec.sample(
-                        done,
-                        &cl.positions_by_original_id(),
-                        &cl.velocities_by_original_id(),
-                    );
-                }
-                if traj_every > 0 && done % traj_every == 0 {
-                    append_traj(
-                        done,
-                        &cl.positions_by_original_id(),
-                        &cl.velocities_by_original_id(),
-                        &built.meta,
-                    )?;
-                }
-                if let Some(m_full) = metrics {
-                    let q = cl.bath_energy().unwrap_or(0.0);
-                    max_abs_de = max_abs_de.max((m_full.total_energy - q - e0).abs());
-                    last_pe = m_full.potential_energy;
-                    last_vir = m_full.virial;
-                    let m = built.system.half_step_metrics(
-                        m_full,
-                        kick,
-                        &cl.positions_by_original_id(),
-                        &cl.velocities_by_original_id(),
-                        &cl.step_forces_by_original_id(),
-                    );
-                    sums[0] += m.kinetic_energy;
-                    sums[1] += m.potential_energy;
-                    sums[2] += m.temperature;
-                    sums[3] += m.pressure;
-                    sums[4] += m_full.temperature;
-                    n_samples += 1;
-                    if !as_json {
-                        print_step(done, (done as f64) * p.dt, m);
-                    }
-                    check_stable(done, m)?;
-                }
-            }
-            let wall_s = t0.elapsed().as_secs_f64();
-            let mom = cl.total_momentum().norm();
-            built.system.set_positions_and_velocities(
-                cl.positions_by_original_id(),
-                cl.velocities_by_original_id(),
-            );
-            Ok(make_summary(
-                if cl.is_mixed_precision() {
-                    "cpu-f32-mixed".to_string()
-                } else {
-                    "cpu-f32".to_string()
-                },
-                real_units,
-                built.system.len(),
-                built.system.n_dof(),
-                done,
-                p.dt,
-                sums,
-                n_samples,
-                half0,
-                e0,
-                max_abs_de,
-                mom,
-                wall_s,
-                last_pe,
-                last_vir,
-            ))
+            Ok(Box::new(ClusterF32 {
+                system: cl,
+                threads,
+                name: if mixed { "cpu-f32-mixed" } else { "cpu-f32" },
+            }))
         }
         Backend::CpuF64 => {
-            let mut cl = ClusterSystemF64::from_system(&built.system, skin_outer, skin_inner);
+            let mut cl = ClusterSystemF64::from_system(system, skin_outer, skin_inner);
             cl.set_deterministic(spec.engine.deterministic);
-            cl.set_comm_every(spec.integrator.comm_every);
+            cl.set_comm_every(comm_every);
             cl.set_list_move(spec.engine.list_move);
-            if spec.electrostatics.pme_every > 1 {
-                cl.set_pme_every(spec.electrostatics.pme_every)?;
-            }
-            built.system.set_neighbor_list(Some(skin));
-            if let Some(b) = bath.take() {
+            cl.set_pme_every(pme_every)?;
+            if let Some(b) = bath {
                 cl.set_thermostat(b);
             }
-            let m0 = cl.metrics();
-            let e0 = m0.total_energy;
-            let half0 = built.system.half_step_metrics(
-                m0,
-                kick,
-                &cl.positions_by_original_id(),
-                &cl.velocities_by_original_id(),
-                &cl.step_forces_by_original_id(),
-            );
-            if !as_json {
-                print_step(0, 0.0, half0);
-            }
-            check_stable(0, half0)?;
-            let mut sums = [0.0_f64; 5];
-            let mut n_samples = 0usize;
-            let mut max_abs_de = 0.0_f64;
-            let mut last_pe = m0.potential_energy;
-            let mut last_vir = m0.virial;
-            if sample_every > 0 {
-                rec.sample(
-                    0,
-                    &cl.positions_by_original_id(),
-                    &cl.velocities_by_original_id(),
-                );
-            }
-            let t0 = Instant::now();
-            let mut done = 0usize;
-            while done < last {
-                let next = next_stop(done, last, &[print_every, sample_every, traj_every]);
-                let row = next % print_every == 0 || next == last;
-                let metrics = if row {
-                    Some(cl.run_nve_parallel(next - done, threads))
-                } else {
-                    cl.advance(next - done, threads);
-                    None
-                };
-                done = next;
-                if sample_every > 0 && done % sample_every == 0 {
-                    rec.sample(
-                        done,
-                        &cl.positions_by_original_id(),
-                        &cl.velocities_by_original_id(),
-                    );
-                }
-                if traj_every > 0 && done % traj_every == 0 {
-                    append_traj(
-                        done,
-                        &cl.positions_by_original_id(),
-                        &cl.velocities_by_original_id(),
-                        &built.meta,
-                    )?;
-                }
-                if let Some(m_full) = metrics {
-                    let q = cl.bath_energy().unwrap_or(0.0);
-                    max_abs_de = max_abs_de.max((m_full.total_energy - q - e0).abs());
-                    last_pe = m_full.potential_energy;
-                    last_vir = m_full.virial;
-                    let m = built.system.half_step_metrics(
-                        m_full,
-                        kick,
-                        &cl.positions_by_original_id(),
-                        &cl.velocities_by_original_id(),
-                        &cl.step_forces_by_original_id(),
-                    );
-                    sums[0] += m.kinetic_energy;
-                    sums[1] += m.potential_energy;
-                    sums[2] += m.temperature;
-                    sums[3] += m.pressure;
-                    sums[4] += m_full.temperature;
-                    n_samples += 1;
-                    if !as_json {
-                        print_step(done, (done as f64) * p.dt, m);
-                    }
-                    check_stable(done, m)?;
-                }
-            }
-            let wall_s = t0.elapsed().as_secs_f64();
-            let mom = cl.total_momentum().norm();
-            built.system.set_positions_and_velocities(
-                cl.positions_by_original_id(),
-                cl.velocities_by_original_id(),
-            );
-            Ok(make_summary(
-                "cpu-f64".to_string(),
-                real_units,
-                built.system.len(),
-                built.system.n_dof(),
-                done,
-                p.dt,
-                sums,
-                n_samples,
-                half0,
-                e0,
-                max_abs_de,
-                mom,
-                wall_s,
-                last_pe,
-                last_vir,
-            ))
+            Ok(Box::new(ClusterF64 {
+                system: cl,
+                threads,
+                name: "cpu-f64",
+            }))
         }
         Backend::Nlist | Backend::AllPairs => {
-            let (pe0, vir_pairs) = built.system.compute_forces();
-            let vir0 = vir_pairs + built.system.constraint_virial();
-            let ke0 = built.system.kinetic_energy();
-            let t0_val = built.system.instantaneous_temperature();
-            let p0 = if built.system.topology().is_some() {
-                ((2.0 * ke0 + vir0) / (3.0 * p.volume())) * built.system.pressure_scale()
-            } else {
-                ((built.system.len() as f64) * t0_val + vir0 / 3.0) / p.volume()
-            };
-            let m0 = StepMetrics {
-                kinetic_energy: ke0,
-                potential_energy: pe0,
-                total_energy: ke0 + pe0,
-                temperature: t0_val,
-                pressure: p0,
-                virial: vir0,
-            };
-            let half0 = built.system.half_step_metrics(
-                m0,
-                kick,
-                built.system.positions(),
-                built.system.velocities(),
-                built.system.forces(),
-            );
-            if !as_json {
-                print_step(0, 0.0, half0);
-            }
-            check_stable(0, half0)?;
-            let e0 = m0.total_energy;
-            let mut sums = [0.0_f64; 5];
-            let mut n_samples = 0usize;
-            let mut max_abs_de = 0.0_f64;
-            let mut last_pe = pe0;
-            let mut last_vir = vir0;
-            if sample_every > 0 {
-                rec.sample(0, built.system.positions(), built.system.velocities());
-            }
-            let t_start = Instant::now();
-            for step in 1..=last {
-                let m_full = built.system.step_velocity_verlet();
-                if spec.integrator.comm_every > 0 && step % spec.integrator.comm_every == 0 {
-                    built.system.zero_momentum();
-                }
-                let q = bath.map_or(0.0, |b| b.q_bath());
-                max_abs_de = max_abs_de.max((m_full.total_energy - q - e0).abs());
-                last_pe = m_full.potential_energy;
-                last_vir = m_full.virial;
-                let m = built.system.half_step_metrics(
-                    m_full,
-                    kick,
-                    built.system.positions(),
-                    built.system.velocities(),
-                    built.system.forces(),
-                );
-                sums[0] += m.kinetic_energy;
-                sums[1] += m.potential_energy;
-                sums[2] += m.temperature;
-                sums[3] += m.pressure;
-                sums[4] += m_full.temperature;
-                n_samples += 1;
-                if sample_every > 0 && step % sample_every == 0 {
-                    rec.sample(step, built.system.positions(), built.system.velocities());
-                }
-                if traj_every > 0 && step % traj_every == 0 {
-                    append_traj(
-                        step,
-                        built.system.positions(),
-                        built.system.velocities(),
-                        &built.meta,
-                    )?;
-                }
-                if !as_json && (step % print_every == 0 || step == last) {
-                    print_step(step, (step as f64) * p.dt, m);
-                }
-                check_stable(step, m)?;
-                if let Some(b) = bath.as_mut()
-                    && let Some(draw) = b.tick()
-                {
-                    let ke = built.system.kinetic_energy();
-                    let extra = built
-                        .system
-                        .half_step_terms(
-                            b.kick(),
-                            built.system.positions(),
-                            built.system.velocities(),
-                            built.system.forces(),
-                        )
-                        .0;
-                    built
-                        .system
-                        .scale_velocities(draw.half_step_factor(ke, extra));
-                    b.add_heat(ke, built.system.kinetic_energy());
-                }
-            }
-            let wall_s = t_start.elapsed().as_secs_f64();
-            Ok(make_summary(
-                backend_name(backend).to_string(),
-                real_units,
-                built.system.len(),
-                built.system.n_dof(),
-                last,
-                p.dt,
-                sums,
-                n_samples,
-                half0,
-                e0,
-                max_abs_de,
-                built.system.total_momentum().norm(),
-                wall_s,
-                last_pe,
-                last_vir,
-            ))
+            let list = (backend == Backend::Nlist).then_some(skin);
+            let name = backend_name(backend);
+            Ok(Box::new(Scalar::new(system, list, bath, comm_every, name)))
         }
         #[cfg(gpu)]
         Backend::Vulkan | Backend::Gpu => {
@@ -1458,125 +1342,15 @@ fn run_engine(
                 "cannot find compiled SPIR-V shaders (set engine.spv_dir or RATTLE_SPV_DIR)"
                     .to_string()
             })?;
-            let is_water = built
-                .system
-                .topology()
-                .is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
-            let gpu_skin = spec.engine.skin.unwrap_or(if real_units {
-                if is_water { 0.14 } else { 0.15 }
-            } else {
-                0.45
-            });
-            let is_rigid = built.system.topology().is_some_and(|t| t.has_settle());
-            let nstlist = if is_rigid { 2 } else { 4 };
+            let index = spec.engine.gpu_index;
             let mut gpu = VulkanMdSystem::from_system_on_device(
-                &built.system,
-                &spv_dir,
-                gpu_skin,
-                nstlist,
-                50,
-                spec.engine.gpu_index,
-                0,
+                system, &spv_dir, gpu_skin, nstlist, 50, index, 0,
             )?;
-            if spec.integrator.kind == IntegratorKind::TwoStage {
-                gpu.set_integrator(Integrator::TwoStage {
-                    lambda: spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA),
-                })?;
-            }
-            if spec.electrostatics.pme_every > 1 {
-                gpu.set_pme_every(spec.electrostatics.pme_every)?;
-            }
-            gpu.set_comm_every(spec.integrator.comm_every);
-            gpu.set_list_move(spec.engine.list_move);
-            if let Some(b) = bath.take() {
-                gpu.set_thermostat(b)?;
-            }
-            let m0 = gpu.metrics();
-            let e0 = m0.total_energy;
-            let half0 = built.system.half_step_metrics(
-                m0,
-                kick,
-                &gpu.positions(),
-                &gpu.velocities(),
-                &gpu.step_forces()?,
-            );
-            if !as_json {
-                print_step(0, 0.0, half0);
-            }
-            check_stable(0, half0)?;
-            let mut sums = [0.0_f64; 5];
-            let mut n_samples = 0usize;
-            let mut max_abs_de = 0.0_f64;
-            let mut last_pe = m0.potential_energy;
-            let mut last_vir = m0.virial;
-            if sample_every > 0 {
-                rec.sample(0, &gpu.positions(), &gpu.velocities());
-            }
-            let t0 = Instant::now();
-            let mut done = 0usize;
-            while done < last {
-                let next = next_stop(done, last, &[print_every, sample_every, traj_every]);
-                let row = next % print_every == 0 || next == last;
-                gpu.advance(next - done, row)?;
-                done = next;
-                if sample_every > 0 && done % sample_every == 0 {
-                    rec.sample(done, &gpu.positions(), &gpu.velocities());
-                }
-                if traj_every > 0 && done % traj_every == 0 {
-                    append_traj(done, &gpu.positions(), &gpu.velocities(), &built.meta)?;
-                }
-                if row {
-                    let m_full = gpu.metrics();
-                    let q = if spec.integrator.thermostat.csvr {
-                        gpu.bath_energy()
-                    } else {
-                        0.0
-                    };
-                    max_abs_de = max_abs_de.max((m_full.total_energy - q - e0).abs());
-                    last_pe = m_full.potential_energy;
-                    last_vir = m_full.virial;
-                    let m = built.system.half_step_metrics(
-                        m_full,
-                        kick,
-                        &gpu.positions(),
-                        &gpu.velocities(),
-                        &gpu.step_forces()?,
-                    );
-                    sums[0] += m.kinetic_energy;
-                    sums[1] += m.potential_energy;
-                    sums[2] += m.temperature;
-                    sums[3] += m.pressure;
-                    sums[4] += m_full.temperature;
-                    n_samples += 1;
-                    if !as_json {
-                        print_step(done, (done as f64) * p.dt, m);
-                    }
-                    check_stable(done, m)?;
-                }
-            }
-            let wall_s = t0.elapsed().as_secs_f64();
-            let mom = gpu.total_momentum().norm();
-            let dev = gpu.device_name().to_string();
-            built
-                .system
-                .set_positions_and_velocities(gpu.positions(), gpu.velocities());
-            Ok(make_summary(
-                format!("vulkan ({dev})"),
-                real_units,
-                built.system.len(),
-                built.system.n_dof(),
-                done,
-                p.dt,
-                sums,
-                n_samples,
-                half0,
-                e0,
-                max_abs_de,
-                mom,
-                wall_s,
-                last_pe,
-                last_vir,
-            ))
+            configure!(gpu);
+            Ok(Box::new(engines::Vulkan {
+                system: gpu,
+                thermostat: bath.is_some(),
+            }))
         }
         #[cfg(not(gpu))]
         Backend::Vulkan | Backend::Gpu => {
@@ -1584,128 +1358,18 @@ fn run_engine(
         }
         #[cfg(cuda)]
         Backend::Cuda => {
-            let is_water = built
-                .system
-                .topology()
-                .is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
-            let gpu_skin = spec.engine.skin.unwrap_or(if real_units {
-                if is_water { 0.14 } else { 0.15 }
-            } else {
-                0.45
-            });
-            let is_rigid = built.system.topology().is_some_and(|t| t.has_settle());
-            let nstlist = if is_rigid { 2 } else { 4 };
-            let mut gpu = CudaMdSystem::from_system_on_device(
-                &built.system,
-                gpu_skin,
-                nstlist,
-                50,
-                spec.engine.gpu_index,
-                0,
-            )?;
-            if spec.integrator.kind == IntegratorKind::TwoStage {
-                gpu.set_integrator(Integrator::TwoStage {
-                    lambda: spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA),
-                })?;
-            }
-            if spec.electrostatics.pme_every > 1 {
-                gpu.set_pme_every(spec.electrostatics.pme_every)?;
-            }
-            gpu.set_comm_every(spec.integrator.comm_every);
-            gpu.set_list_move(spec.engine.list_move);
-            if let Some(b) = bath.take() {
-                gpu.set_thermostat(b)?;
-            }
-            let m0 = gpu.metrics();
-            let e0 = m0.total_energy;
-            let half0 = built.system.half_step_metrics(
-                m0,
-                kick,
-                &gpu.positions(),
-                &gpu.velocities(),
-                &gpu.step_forces()?,
-            );
-            if !as_json {
-                print_step(0, 0.0, half0);
-            }
-            check_stable(0, half0)?;
-            let mut sums = [0.0_f64; 5];
-            let mut n_samples = 0usize;
-            let mut max_abs_de = 0.0_f64;
-            let mut last_pe = m0.potential_energy;
-            let mut last_vir = m0.virial;
-            if sample_every > 0 {
-                rec.sample(0, &gpu.positions(), &gpu.velocities());
-            }
-            let t0 = Instant::now();
-            let mut done = 0usize;
-            while done < last {
-                let next = next_stop(done, last, &[print_every, sample_every, traj_every]);
-                let row = next % print_every == 0 || next == last;
-                gpu.advance(next - done, row)?;
-                done = next;
-                if sample_every > 0 && done % sample_every == 0 {
-                    rec.sample(done, &gpu.positions(), &gpu.velocities());
-                }
-                if traj_every > 0 && done % traj_every == 0 {
-                    append_traj(done, &gpu.positions(), &gpu.velocities(), &built.meta)?;
-                }
-                if row {
-                    let m_full = gpu.metrics();
-                    let q = if spec.integrator.thermostat.csvr {
-                        gpu.bath_energy()
-                    } else {
-                        0.0
-                    };
-                    max_abs_de = max_abs_de.max((m_full.total_energy - q - e0).abs());
-                    last_pe = m_full.potential_energy;
-                    last_vir = m_full.virial;
-                    let m = built.system.half_step_metrics(
-                        m_full,
-                        kick,
-                        &gpu.positions(),
-                        &gpu.velocities(),
-                        &gpu.step_forces()?,
-                    );
-                    sums[0] += m.kinetic_energy;
-                    sums[1] += m.potential_energy;
-                    sums[2] += m.temperature;
-                    sums[3] += m.pressure;
-                    sums[4] += m_full.temperature;
-                    n_samples += 1;
-                    if !as_json {
-                        print_step(done, (done as f64) * p.dt, m);
-                    }
-                    check_stable(done, m)?;
-                }
-            }
-            let wall_s = t0.elapsed().as_secs_f64();
-            let mom = gpu.total_momentum().norm();
-            let dev = gpu.device_name().to_string();
-            built
-                .system
-                .set_positions_and_velocities(gpu.positions(), gpu.velocities());
-            Ok(make_summary(
-                format!("cuda ({dev})"),
-                real_units,
-                built.system.len(),
-                built.system.n_dof(),
-                done,
-                p.dt,
-                sums,
-                n_samples,
-                half0,
-                e0,
-                max_abs_de,
-                mom,
-                wall_s,
-                last_pe,
-                last_vir,
-            ))
+            let index = spec.engine.gpu_index;
+            let mut gpu =
+                CudaMdSystem::from_system_on_device(system, gpu_skin, nstlist, 50, index, 0)?;
+            configure!(gpu);
+            Ok(Box::new(engines::Cuda {
+                system: gpu,
+                thermostat: bath.is_some(),
+            }))
         }
         #[cfg(not(cuda))]
         Backend::Cuda => Err("CUDA GPU support is not enabled in this binary".to_string()),
-        Backend::Auto => unreachable!(),
+        Backend::Auto => Err("internal error: unresolved auto backend".to_string()),
     }
 }
 
@@ -1775,6 +1439,10 @@ fn make_summary(
         ns_per_day,
         final_pe,
         final_virial,
+        final_temp: m0.temperature,
+        final_press: m0.pressure,
+        start_check: None,
+        end_check: Ok(None),
     }
 }
 
@@ -1817,6 +1485,8 @@ fn print_summary_json(s: &RunSummary, built: &BuiltSimulation) {
         ("mean_t_full", s.mean_t_full),
         ("final_pe", s.final_pe),
         ("final_virial", s.final_virial),
+        ("final_temperature", s.final_temp),
+        ("final_pressure", s.final_press),
         ("max_rel_energy_drift", s.max_rel_drift),
         ("momentum_norm", s.momentum_norm),
         ("wall_s", s.wall_s),
@@ -1827,6 +1497,17 @@ fn print_summary_json(s: &RunSummary, built: &BuiltSimulation) {
             out.push_str(&format!(",\"{name}\":{value:.12e}"));
         } else {
             out.push_str(&format!(",\"{name}\":null"));
+        }
+    }
+    for (name, check) in [
+        ("start_check", s.start_check),
+        ("end_check", s.end_check.as_ref().ok().copied().flatten()),
+    ] {
+        if let Some(d) = check {
+            out.push_str(&format!(
+                ",\"{name}\":{{\"energy\":{:.3e},\"virial\":{:.3e},\"force\":{:.3e},\"atom\":{},\"atom_force\":{:.3e}}}",
+                d.energy, d.virial, d.force, d.atom + 1, d.atom_force
+            ));
         }
     }
     if let Some(nsd) = s.ns_per_day {

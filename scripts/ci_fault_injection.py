@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Put known errors back into a copy of the code, and make sure that the tests find each of them.
+
+Each item of `FAULTS` was an error in this code, or is a small difference that gives the same type of error. If you correct an error, add it
+here. If a test does not find it, make the test better first.
+
+Command: `ci_fault_injection.py [NAME ...] [--jobs N]`. Without a GPU, the script does not examine the errors of the GPU engines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from gpu_devices import has_cuda_gpu, has_vulkan_gpu  # noqa: E402
+
+FOLDERS = ("benchmarks", "cli", "cuda", "gpu", "md", "models", "python", "schema", "scripts", "sim")
+# The command of each test. `{rattle}` is the binary with the error. All commands are the same as in the usual checks.
+TESTS = {
+    "random": "ci_random_systems.py {rattle} --count 24 --engines {engines}",
+    "sensitivity": "ci_input_sensitivity.py {rattle}",
+    "inputs": "ci_cli_inputs.py {rattle}",
+    "sizes": "ci_size_limits.py {rattle} {engines}",
+    "limits": "ci_size_limits.py",
+    "topologies": "ci_gromacs_topologies.py {rattle}",
+    "sequences": "ci_physics_gate.py --only-sequences",
+}
+
+
+@dataclass
+class Fault:
+    name: str
+    test: str
+    # The file, the correct code, the code with the error, and how many times the correct code occurs.
+    changes: list[tuple[str, str, str, int]]
+    gpu: str = ""
+    engines: str = "cpu-f64,cpu-f32,mixed"
+
+
+CLUSTER, TOPOLOGY, KERNELS, CUDA = "md/src/cluster.rt", "md/src/topology.rt", "cuda/src/kernels.cu", "cuda/src/cuda_md.rs"
+OLD = "`cache_pme_forces` calculates them again when necessary.\n        self.pme_fx.clear();\n"
+WAIT = "        // `cuMemcpyDtoH` does not wait for the kernels in the stream.\n        self.sync_stream()?;\n"
+TWO_STAGE = "self.integrator.kind == IntegratorKind::TwoStage\n                && !(gpu || backend == Backend::CpuF32)"
+FAULTS = [
+    Fault("atoms-without-lj", "random", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)]),
+    Fault(
+        "old-pme-forces",
+        "sequences",
+        [(CLUSTER, "            self.pme_fx.clear();\n            self.force_pme_scale", "            self.force_pme_scale", 2), (CLUSTER, OLD, "\n", 2)],
+    ),
+    Fault("log-without-all-of-pme", "sequences", [(CLUSTER, "let more = self.pme_scale() - self.force_pme_scale;", "let more = 0.0;", 1)]),
+    Fault("atoms-outside-the-box", "random", [("md/src/neighbor.rt", "cell_of(positions[i].wrap_box(box_len), ", "cell_of(positions[i], ", 1)]),
+    Fault("masses-of-the-types", "sensitivity", [("cli/src/builder.rs", "topo.set_masses(masses);", "let _ = masses;", 1)]),
+    Fault("combination-rule", "topologies", [("cli/src/formats.rs", '"3" => 3,', '"3" => 2,', 1)]),
+    Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
+    Fault("option-without-effect", "inputs", [("cli/src/spec.rs", TWO_STAGE, "false", 1)]),
+    Fault("new-limit", "limits", [(CUDA, "use_water_mol || n_items <= 16_384;", "use_water_mol || n_items <= 50_000;", 1)]),
+    Fault("cuda-ions-and-3-sites", "random", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
+    Fault("vulkan-ions-and-3-sites", "random", [("gpu/shaders/water_nb_u16.comp", "if (SITES == 3u || is_ion(", "if (is_ion(", 1)], "vulkan", "vulkan"),
+    Fault("gpu-accepts-all-molecules", "random", [(TOPOLOGY, "        let rigid = !self.settles.is_empty();\n        let n_atoms", "        if !charges.is_empty() {\n            return Ok(());\n        }\n        let rigid = !self.settles.is_empty();\n        let n_atoms", 1)], "cuda", "cuda"),
+    Fault("cuda-200000-atoms", "sizes", [(KERNELS, "float4 last = (drift_dt > 0.0f) ? pq : sorted_pos_q[s];", "float4 last = pq;", 1)], "cuda", "cuda"),
+    Fault("cuda-old-host-copy", "sequences", [(CUDA, "let valid = self.state_valid.replace(false);", "let valid = self.state_valid.get();", 1)], "cuda"),
+    Fault("cuda-read-too-early", "sequences", [(CUDA, WAIT, "", 1)], "cuda"),
+]
+
+
+def examine(fault: Fault, folder: Path) -> str:
+    """Empty if the test finds the error. If not, the cause."""
+    here = folder / fault.name
+    here.mkdir()
+    for name in FOLDERS:
+        shutil.copytree(ROOT / name, here / name, ignore=shutil.ignore_patterns("__pycache__", "*.png", "results"))
+    for file, good, bad, count in fault.changes:
+        path = here / file
+        text = path.read_text(encoding="utf-8")
+        if text.count(good) != count:
+            return f"the correct text occurs {text.count(good)} times in {file}, and {count} times are necessary. Correct `FAULTS`"
+        path.write_text(text.replace(good, bad), encoding="utf-8")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "RATTLE_MODELS_DIR": str(here / "models"), "PYTHONPATH": str(here / "python")}
+    command = TESTS[fault.test]
+    if "{rattle}" in command:
+        gpu = fault.gpu == "vulkan"
+        code = f"from rattle_md.runner import build_rattle; build_rattle({str(here / 'build')!r}, gpu={gpu}, cuda={fault.gpu == 'cuda'})"
+        built = subprocess.run([sys.executable, "-c", code], cwd=here, env=env, capture_output=True, text=True)
+        if built.returncode != 0:
+            return f"the code with the fault does not compile: {built.stderr[-600:]}"
+        env["RATTLE_SPV_DIR"] = str(here / "build" / "spv")
+    words = command.format(rattle=here / "build" / "rattle", engines=fault.engines).split()
+    done = subprocess.run([sys.executable, str(here / "scripts" / words[0]), *words[1:]], cwd=here, env=env, capture_output=True, text=True)
+    output = done.stdout + done.stderr
+    (folder / f"{fault.name}.log").write_text(output, encoding="utf-8")
+    shutil.rmtree(here)
+    if done.returncode == 0:
+        return "the test passes with this fault"
+    if "AssertionError" not in output and "gate failed" not in output:
+        return f"the test stopped for a different reason: {output[-400:]}"
+    return ""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("names", nargs="*")
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args()
+    found = {"cuda": has_cuda_gpu(), "vulkan": has_vulkan_gpu() and shutil.which("glslc") is not None}
+    chosen = [f for f in FAULTS if not args.names or f.name in args.names]
+    work = [f for f in chosen if not f.gpu or found[f.gpu]]
+    for fault in chosen:
+        if fault not in work:
+            print(f"  {fault.name:<28} NOT EXAMINED (no {fault.gpu} GPU)")
+    missed = 0
+    with tempfile.TemporaryDirectory(prefix="rattle_faults_") as tmp, ThreadPoolExecutor(args.jobs) as pool:
+        for fault, reason in zip(work, pool.map(lambda f: examine(f, Path(tmp)), work)):
+            missed += bool(reason)
+            print(f"  {fault.name:<28} {'NOT FOUND: ' + reason if reason else f'found by `{TESTS[fault.test].split()[0]}`'}", flush=True)
+    if missed:
+        raise SystemExit(f"the tests do not find {missed} of {len(work)} faults")
+    print(f"[PASS] The tests find all {len(work)} faults")
+
+
+if __name__ == "__main__":
+    main()
