@@ -405,31 +405,80 @@ def main() -> int:
             f"(rel={err_pe:.2e}), NVE drift={r_ka_nl.max_rel_energy_drift:.2e}"
         )
 
-        # Test GPU `TYPED_LJ` when a Vulkan GPU is available on this host.
-        if gpu_compiled:
+        # Compare CPU cluster engines (`cpu-f32` and `cpu-f64`) on neutral binary LJ mixture.
+        for cpu_bk, tol in [("cpu-f64", 1e-10), ("cpu-f32", 2e-4)]:
+            r_ka_cl = Simulation(
+                units="lj", cutoff=2.5, dt=0.005, steps=50, include=["kob_andersen.itp"],
+                structure=ka_state, components={"A": 205, "B": 51},
+                backend=cpu_bk, threads=2, comm_every=0,
+            ).run(binary=rattle_bin)
+            assert rel_err(r_ka_cl.final_pe, r_ka_nl.final_pe) < tol, (
+                f"{cpu_bk} KA mismatch vs nlist: {r_ka_cl.final_pe} vs {r_ka_nl.final_pe}"
+            )
+            assert r_ka_cl.max_rel_energy_drift < 5e-3
+            print(f"[PASS] {cpu_bk} TYPED_LJ Kob-Andersen: PE_rel={rel_err(r_ka_cl.final_pe, r_ka_nl.final_pe):.2e}")
+
+        # Equilibrate a 512-molecule SPC/E box at dt=0.002 ps for Two-Stage + RESPA PME checks across CPU, Vulkan, and CUDA.
+        spce_ts_state = tmp_dir / "spce512_eq.state"
+        Simulation(
+            units="real", cutoff=0.75, dt=0.002, equil_steps=50, steps=0,
+            include=["spce.itp"], components={"SOL": 512}, density=0.997, temperature=300.0,
+            backend="cpu-f32", threads=2, write_final=spce_ts_state,
+        ).run(binary=rattle_bin)
+        r_w_cpu = Simulation(
+            units="real", cutoff=0.75, dt=0.004, steps=20,
+            include=["spce.itp"], structure=spce_ts_state, components={"SOL": 512},
+            integrator="two-stage", electrostatics=Electrostatics(method="pme", pme_every=2),
+            backend="cpu-f32", threads=2, comm_every=0,
+        ).run(binary=rattle_bin)
+        assert r_w_cpu.ok and r_w_cpu.max_rel_energy_drift < 1e-3, (
+            f"cpu-f32 two-stage + pme_every=2 drift too high: {r_w_cpu.max_rel_energy_drift}"
+        )
+        print(f"[PASS] CPU-F32 TwoStage + pme_every=2: SPC/E drift={r_w_cpu.max_rel_energy_drift:.2e}")
+
+        # Test Vulkan AND CUDA GPU `TYPED_LJ`, `two-stage`, and `pme_every=2` when available.
+        for gpu_bk, extra_kw in [
+            ("vulkan", {"spv_dir": tmp_dir / "spv"} if gpu_compiled else None),
+            ("cuda", {}),
+        ]:
+            if extra_kw is None:
+                continue
             try:
                 r_ka_gpu0 = Simulation(
                     units="lj", cutoff=2.5, dt=0.005, steps=0, include=["kob_andersen.itp"],
                     structure=ka_state, components={"A": 205, "B": 51},
-                    backend="gpu", spv_dir=tmp_dir / "spv",
+                    backend=gpu_bk, **extra_kw,
                 ).run(binary=rattle_bin)
                 r_ka_gpu50 = Simulation(
                     units="lj", cutoff=2.5, dt=0.005, steps=50, include=["kob_andersen.itp"],
                     structure=ka_state, components={"A": 205, "B": 51},
-                    backend="gpu", spv_dir=tmp_dir / "spv", comm_every=0,
+                    backend=gpu_bk, comm_every=0, **extra_kw,
                 ).run(binary=rattle_bin)
                 gpu_pe_err = rel_err(r_ka_gpu0.final_pe, pe_py)
                 gpu_vir_err = rel_err(r_ka_gpu0.final_virial, vir_py)
                 assert gpu_pe_err < 1e-5 and gpu_vir_err < 1e-5, (
-                    f"GPU TYPED_LJ mismatch: pe_err={gpu_pe_err:.3e}, vir_err={gpu_vir_err:.3e}"
+                    f"{gpu_bk} TYPED_LJ mismatch: pe_err={gpu_pe_err:.3e}, vir_err={gpu_vir_err:.3e}"
                 )
                 assert r_ka_gpu50.max_rel_energy_drift < 5e-3
+                # Also examine Two-Stage + RESPA PME (`pme_every=2`) through `rattle` on rigid SPC/E.
+                r_w_gpu = Simulation(
+                    units="real", cutoff=0.75, dt=0.004, steps=20,
+                    include=["spce.itp"], structure=spce_ts_state, components={"SOL": 512},
+                    integrator="two-stage", electrostatics=Electrostatics(method="pme", pme_every=2),
+                    backend=gpu_bk, comm_every=0, **extra_kw,
+                ).run(binary=rattle_bin)
+                assert r_w_gpu.ok and r_w_gpu.max_rel_energy_drift < 1e-3, (
+                    f"{gpu_bk} two-stage + pme_every=2 drift too high: {r_w_gpu.max_rel_energy_drift}"
+                )
+                assert rel_err(r_w_gpu.e0, r_w_cpu.e0) < 1e-4, (
+                    f"{gpu_bk} vs cpu-f32 e0 mismatch: {r_w_gpu.e0} vs {r_w_cpu.e0}"
+                )
                 print(
-                    f"[PASS] GPU TYPED_LJ Kob-Andersen ({r_ka_gpu0.backend}): "
-                    f"PE_rel={gpu_pe_err:.2e}, vir_rel={gpu_vir_err:.2e}, 50-step NVE drift={r_ka_gpu50.max_rel_energy_drift:.2e}"
+                    f"[PASS] {gpu_bk.upper()} TYPED_LJ + TwoStage + pme_every=2 ({r_ka_gpu0.backend}): "
+                    f"KA PE_rel={gpu_pe_err:.2e}, SPC/E TS+RESPA drift={r_w_gpu.max_rel_energy_drift:.2e}"
                 )
             except RuntimeError as exc:
-                print(f"[SKIP] No active Vulkan GPU device on this host ({exc})")
+                print(f"[SKIP] No active {gpu_bk} GPU device on this host ({exc})")
 
         # 7. Examine `geometric` pair values, `Species`, `PairOverride`, and `CSVR` through Python.
         geo_state = tmp_dir / "geo.state"

@@ -20,8 +20,16 @@ if SCRIPTS_DIR not in sys.path:
 
 import ci_check
 
-# LJ, rigid and flexible water, water with four sites, ions, the thermostat, and two stages in each step, for the two engines.
-TESTS = ["cluster_f32_and_f64_parallel_match", "two_stage_parallel", "all_engines_are_equal", "salt_water", "mixed_precision"]
+# LJ, neutral mixtures, rigid and flexible water, water with four sites, ions, the thermostat, r-RESPA PME, and two stages in each step.
+TESTS = [
+    "cluster_f32_and_f64_parallel_match",
+    "cluster_engines_match_scalar_on_neutral_binary_lj_mixture",
+    "respa_pme_every_2_conserves_energy_and_matches_serial_parallel",
+    "two_stage_parallel",
+    "all_engines_are_equal",
+    "salt_water",
+    "mixed_precision",
+]
 # The FFT reads the charges of all threads after this barrier.
 NECESSARY = "// Phase 2a"
 

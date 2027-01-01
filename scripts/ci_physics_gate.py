@@ -7,6 +7,7 @@ Usage: `ci_physics_gate.py [--skip-gpu]`.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import shutil
 import subprocess
@@ -21,10 +22,24 @@ import ci_analysis_gate
 import ci_check
 
 F64 = ("nlist", "cluster-f64")
-ENGINES = (*F64, "cluster-f32", "cluster-f32-mixed", "md_gpu")
+BASE_ENGINES = (*F64, "cluster-f32", "cluster-f32-mixed")
 RULES = {"lj-spline": {"shift", "order", "axes", "sum", "turn", "step"}}
 for _name in ("spce", "spcfw", "tip4p2005-nacl"):
     RULES[_name] = {"alpha", "shift", "order", "axes", "sum", "step"}
+
+
+def has_cuda_gpu() -> bool:
+    """Give `True` when `libcuda.so.1` and a minimum of one CUDA device are available."""
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        if lib.cuInit(0) != 0:
+            return False
+        count = ctypes.c_int(0)
+        if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            return False
+        return count.value > 0
+    except OSError:
+        return False
 
 
 def limits(case: str, engine: str, rule: str) -> tuple[float, float]:
@@ -53,14 +68,18 @@ def main() -> None:
     """Compile the tool and compare each value with its limits."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-gpu", action="store_true")
-    gpu = not parser.parse_args().skip_gpu and shutil.which("glslc") is not None
+    skip_gpu = parser.parse_args().skip_gpu
+    gpu = not skip_gpu and shutil.which("glslc") is not None
+    cuda = not skip_gpu and has_cuda_gpu()
     with tempfile.TemporaryDirectory(prefix="rattle_physics_") as tmp:
-        ci_analysis_gate.compile_all(tmp, gpu=gpu)
+        ci_analysis_gate.compile_all(tmp, gpu=gpu, cuda=cuda)
         tool = os.path.join(tmp, "physics_gate")
         flags = ["--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", *ci_check.rustc_target_flags(), "-A", "warnings"]
         flags += ["--extern", f"md={tmp}/libmd.rlib"]
         if gpu:
             flags += ["--cfg", "gpu", "--extern", f"md_gpu={tmp}/libmd_gpu.rlib", "-l", "vulkan"]
+        if cuda:
+            flags += ["--cfg", "cuda", "--extern", f"md_cuda={tmp}/libmd_cuda.rlib"]
         subprocess.run(["rustc", *flags, os.path.join(SCRIPTS_DIR, "physics_gate.rs"), "-o", tool], check=True)
         res = subprocess.run([tool, os.path.join(tmp, "spv")], capture_output=True, text=True)
     if res.returncode != 0:
@@ -74,12 +93,13 @@ def main() -> None:
         failed |= not good
         print(f"  {case:<15} {engine:<18} {rule:<8} {float(value):.2e} (limit {f'{low} to {high}' if low else f'{high:.0e}'})  {'PASS' if good else 'FAIL'}")
     # A test without a result is also an error.
+    active = list(BASE_ENGINES) + (["md_gpu"] if gpu else []) + (["md_cuda"] if cuda else [])
     for case, rules in RULES.items():
-        for engine in ENGINES if gpu else ENGINES[:-1]:
+        for engine in active:
             more = {"reverse"} if engine in F64 else set()
             if case == "spce" and engine == "cluster-f64":
                 more |= {"rotation"}
-            if case == "tip4p2005-nacl" and engine in ("cluster-f32", "md_gpu"):
+            if case == "tip4p2005-nacl" and engine in ("cluster-f32", "md_gpu", "md_cuda"):
                 more |= {"rotation", "ions"}
             for rule in rules | more:
                 skipped = engine == "nlist" and rule == "step" and case != "lj-spline"

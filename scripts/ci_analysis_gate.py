@@ -45,8 +45,8 @@ STRAIN, NODES = 0.02, 192
 SPLINE = ["--potential", "lj-spline", "--equil", "0"]
 
 
-def compile_all(tmp: str, gpu: bool) -> dict[str, list[str]]:
-    """Compile `md_sim` and `md_gpu`. The result is the command for each engine."""
+def compile_all(tmp: str, gpu: bool, cuda: bool = False) -> dict[str, list[str]]:
+    """Compile `md_sim`, `md_gpu`, and `md_cuda`. The result is the command for each engine."""
     md_rs, sim_rs = ci_check.stage_rust_sources(os.path.join(tmp, "src"), use_real_simd=False)
     flags = ["--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", *ci_check.rustc_target_flags(), "-A", "warnings"]
     lib, sim, gpu_bin = (os.path.join(tmp, name) for name in ("libmd.rlib", "md_sim", "md_gpu"))
@@ -66,6 +66,13 @@ def compile_all(tmp: str, gpu: bool) -> dict[str, list[str]]:
         subprocess.run([*base, "--crate-type=lib", "--crate-name=md_gpu", os.path.join(src, "lib.rs"), "-o", lib_gpu, "-l", "vulkan"], check=True)
         subprocess.run([*base, "--extern", f"md_gpu={lib_gpu}", os.path.join(src, "main.rs"), "-o", gpu_bin, "-l", "vulkan"], check=True)
         cmds.update({name: [gpu_bin, "--spv-dir", spv, *args] for name, args in ENGINES.items() if name.startswith("md_gpu")})
+    if cuda:
+        lib_cuda, cuda_bin = os.path.join(tmp, "libmd_cuda.rlib"), os.path.join(tmp, "md_cuda")
+        src = os.path.join(ROOT, "cuda", "src")
+        base = ["rustc", *flags, "--extern", f"md={lib}"]
+        subprocess.run([*base, "--crate-type=lib", "--crate-name=md_cuda", os.path.join(src, "lib.rs"), "-o", lib_cuda], check=True)
+        subprocess.run([*base, "--extern", f"md_cuda={lib_cuda}", os.path.join(src, "main.rs"), "-o", cuda_bin], check=True)
+        cmds["md_cuda"] = [cuda_bin]
     return cmds
 
 

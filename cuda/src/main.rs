@@ -1,0 +1,1214 @@
+//! The `md_cuda` CLI executable operates the molecular dynamics engine on an NVIDIA CUDA GPU.
+
+use md::units::{Energy, Length, Mass, Time};
+use md::{
+    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, Integrator,
+    KE_KJ_NM_MOL_E2, PairWork, PmeParams, Prepared, Recorder, SimParams, StepMetrics, System,
+    TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, WaterModel, alternating_charges, box_label, next_stop,
+    parse_box, parse_grid, parse_state_header, select_water_charges, state_file,
+};
+use md_cuda::{CudaMdSystem, CudaProfile};
+use std::fs;
+use std::io::Write;
+use std::sync::{Mutex, mpsc};
+use std::time::Instant;
+
+struct Config {
+    water: Option<WaterModel>,
+    ion_pairs: usize,
+    dump_final: Option<String>,
+    molecules_side: usize,
+    cells: usize,
+    density: f64,
+    density_set: bool,
+    temperature: f64,
+    temp_set: bool,
+    dt: f64,
+    dt_set: bool,
+    cutoff: f64,
+    cutoff_set: bool,
+    lj_spline: bool,
+    equil_steps: usize,
+    prod_steps: usize,
+    tau: f64,
+    tau_set: bool,
+    print_every: usize,
+    load_state: Option<String>,
+    skin: f64,
+    skin_set: bool,
+    nstlist: usize,
+    list_move: f64,
+    check_list: usize,
+    batch_steps: usize,
+    seed: u64,
+    charge: f64,
+    coulomb_const: f64,
+    coulomb_const_set: bool,
+    pme_alpha: Option<f64>,
+    pme_grid: Option<[usize; 3]>,
+    box_len: Option<Vec3>,
+    pme_rtol: f64,
+    gpu_index: Option<usize>,
+    validate: bool,
+    profile: bool,
+    profile_split: bool,
+    no_graph: bool,
+    state_charges: bool,
+    comm_every: usize,
+    csvr: bool,
+    analysis: AnalysisConfig,
+    analysis_gpu: bool,
+    reverse_velocities: bool,
+    tau_t: Option<f64>,
+    tcouple_every: usize,
+    two_stage: bool,
+    lambda: f64,
+    pme_every: usize,
+}
+
+impl Config {
+    fn defaults() -> Config {
+        Config {
+            water: None,
+            ion_pairs: 0,
+            dump_final: None,
+            molecules_side: 8,
+            cells: 10,
+            density: 0.7,
+            density_set: false,
+            temperature: 2.0,
+            temp_set: false,
+            dt: 0.005,
+            dt_set: false,
+            cutoff: 2.5,
+            cutoff_set: false,
+            lj_spline: false,
+            equil_steps: 50,
+            prod_steps: 1000,
+            tau: 0.5,
+            tau_set: false,
+            print_every: 1000,
+            load_state: None,
+            skin: 0.45,
+            skin_set: false,
+            nstlist: 0,
+            list_move: 1.0,
+            check_list: 0,
+            batch_steps: 50,
+            seed: 42,
+            charge: 0.0,
+            coulomb_const: 1.0,
+            coulomb_const_set: false,
+            pme_alpha: None,
+            pme_grid: None,
+            box_len: None,
+            pme_rtol: DEFAULT_PME_RTOL,
+            gpu_index: None,
+            validate: false,
+            profile: false,
+            profile_split: false,
+            no_graph: false,
+            state_charges: false,
+            comm_every: 100,
+            csvr: false,
+            analysis: AnalysisConfig::new(),
+            analysis_gpu: false,
+            reverse_velocities: false,
+            tau_t: None,
+            tcouple_every: 10,
+            two_stage: false,
+            lambda: TWO_STAGE_MIN_ERROR_LAMBDA,
+            pme_every: 1,
+        }
+    }
+}
+
+fn load_state_file(
+    path: &str,
+    dt_override: Option<f64>,
+    scalar_forces: bool,
+) -> Result<(System, Vec<f64>), String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next().ok_or("empty state file")?;
+    let (n, params) = parse_state_header(header, dt_override)?;
+
+    let mut pos = Vec::with_capacity(n);
+    let mut vel = Vec::with_capacity(n);
+    let mut charges = Vec::with_capacity(n);
+    for line in lines {
+        let c: Vec<&str> = line.split_whitespace().collect();
+        if c.len() < 6 {
+            return Err("short atom row".to_string());
+        }
+        let px: f64 = c[0].parse().map_err(|_| "bad px")?;
+        let py: f64 = c[1].parse().map_err(|_| "bad py")?;
+        let pz: f64 = c[2].parse().map_err(|_| "bad pz")?;
+        let vx: f64 = c[3].parse().map_err(|_| "bad vx")?;
+        let vy: f64 = c[4].parse().map_err(|_| "bad vy")?;
+        let vz: f64 = c[5].parse().map_err(|_| "bad vz")?;
+        let q: f64 = if c.len() >= 10 {
+            c[9].parse().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        pos.push(Vec3::new(px, py, pz));
+        vel.push(Vec3::new(vx, vy, vz));
+        charges.push(q);
+    }
+    if pos.len() != n {
+        return Err(format!("expected {n} atoms, got {}", pos.len()));
+    }
+    let sys = if scalar_forces {
+        System::from_state(pos, vel, params)
+    } else {
+        System::from_state_without_forces(pos, vel, params)
+    };
+    Ok((sys, charges))
+}
+
+fn parse_args() -> Result<Config, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut cfg = Config::defaults();
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if flag == "--validate" {
+            cfg.validate = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--profile" {
+            cfg.profile = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--profile-split" {
+            cfg.profile = true;
+            cfg.profile_split = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--no-graph" {
+            cfg.no_graph = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--reverse-velocities" {
+            cfg.reverse_velocities = true;
+            i += 1;
+            continue;
+        }
+        if cfg.analysis.set_switch(flag) {
+            i += 1;
+            continue;
+        }
+        if flag == "--state-charges" {
+            cfg.state_charges = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        let val = args[i + 1].as_str();
+        if cfg.analysis.set_option(flag, val)? {
+            i += 2;
+            continue;
+        }
+        match flag {
+            "--dump-final" => cfg.dump_final = Some(val.to_string()),
+            "--nacl" => cfg.ion_pairs = val.parse().map_err(|_| "bad --nacl")?,
+            "--water" => {
+                cfg.water = Some(
+                    WaterModel::from_name(val).ok_or_else(|| format!("unknown --water: {val}"))?,
+                )
+            }
+            "--molecules-side" => {
+                cfg.molecules_side = val.parse().map_err(|_| "bad --molecules-side")?
+            }
+            "--cells" => cfg.cells = val.parse().map_err(|_| "bad --cells")?,
+            "--density" => {
+                cfg.density = val.parse().map_err(|_| "bad --density")?;
+                cfg.density_set = true;
+            }
+            "--temp" => {
+                cfg.temperature = val.parse().map_err(|_| "bad --temp")?;
+                cfg.temp_set = true;
+            }
+            "--dt" => {
+                cfg.dt = val.parse().map_err(|_| "bad --dt")?;
+                cfg.dt_set = true;
+            }
+            "--potential" => {
+                cfg.lj_spline = match val {
+                    "lj-cut" => false,
+                    "lj-spline" => true,
+                    other => return Err(format!("unknown --potential: {other}")),
+                };
+            }
+            "--cutoff" => {
+                cfg.cutoff = val.parse().map_err(|_| "bad --cutoff")?;
+                cfg.cutoff_set = true;
+            }
+            "--equil" => cfg.equil_steps = val.parse().map_err(|_| "bad --equil")?,
+            "--steps" => cfg.prod_steps = val.parse().map_err(|_| "bad --steps")?,
+            "--tau" => {
+                cfg.tau = val.parse().map_err(|_| "bad --tau")?;
+                cfg.tau_set = true;
+            }
+            "--print-every" => cfg.print_every = val.parse().map_err(|_| "bad --print-every")?,
+            "--comm-every" => cfg.comm_every = val.parse().map_err(|_| "bad --comm-every")?,
+            "--thermostat" => {
+                cfg.csvr = match val {
+                    "none" => false,
+                    "csvr" => true,
+                    other => return Err(format!("unknown --thermostat: {other}")),
+                };
+            }
+            "--integrator" => {
+                cfg.two_stage = match val {
+                    "velocity-verlet" => false,
+                    "two-stage" => true,
+                    other => return Err(format!("unknown --integrator: {other}")),
+                };
+            }
+            "--lambda" => cfg.lambda = val.parse().map_err(|_| "bad --lambda")?,
+            "--pme-every" => cfg.pme_every = val.parse().map_err(|_| "bad --pme-every")?,
+            "--tau-t" => cfg.tau_t = Some(val.parse().map_err(|_| "bad --tau-t".to_string())?),
+            "--tcouple-every" => {
+                cfg.tcouple_every = val.parse().map_err(|_| "bad --tcouple-every".to_string())?
+            }
+            "--load-state" => cfg.load_state = Some(val.to_string()),
+            "--analysis-pairs" => {
+                cfg.analysis_gpu = match val {
+                    "gpu" => true,
+                    "cpu" => false,
+                    other => return Err(format!("unknown --analysis-pairs: {other}")),
+                }
+            }
+            "--skin" => {
+                cfg.skin = val.parse().map_err(|_| "bad --skin")?;
+                cfg.skin_set = true;
+            }
+            "--check-list" => cfg.check_list = val.parse().map_err(|_| "bad --check-list")?,
+            "--list-move" => {
+                cfg.list_move = val.parse().map_err(|_| "bad --list-move")?;
+                if !(1.0..=10.0).contains(&cfg.list_move) {
+                    return Err("--list-move must be from 1 to 10".to_string());
+                }
+            }
+            "--nstlist" => cfg.nstlist = val.parse().map_err(|_| "bad --nstlist")?,
+            "--batch" => cfg.batch_steps = val.parse().map_err(|_| "bad --batch")?,
+            "--seed" => cfg.seed = val.parse().map_err(|_| "bad --seed")?,
+            "--charge" => cfg.charge = val.parse().map_err(|_| "bad --charge")?,
+            "--coulomb-const" => {
+                cfg.coulomb_const = val.parse().map_err(|_| "bad --coulomb-const")?;
+                cfg.coulomb_const_set = true;
+            }
+            "--pme-alpha" => cfg.pme_alpha = Some(val.parse().map_err(|_| "bad --pme-alpha")?),
+            "--pme-grid" => cfg.pme_grid = Some(parse_grid(val)?),
+            "--box" => cfg.box_len = Some(parse_box(val)?),
+            "--pme-rtol" => cfg.pme_rtol = val.parse().map_err(|_| "bad --pme-rtol")?,
+            "--gpu-index" => cfg.gpu_index = Some(val.parse().map_err(|_| "bad --gpu-index")?),
+            other => return Err(format!("unknown option: {other}")),
+        }
+        i += 2;
+    }
+    if cfg.lj_spline && (cfg.water.is_some() || cfg.charge != 0.0 || cfg.cutoff_set) {
+        return Err(
+            "--potential lj-spline is not possible with --water, --charge or --cutoff".to_string(),
+        );
+    }
+    if cfg.ion_pairs > 0 && !matches!(cfg.water, Some(WaterModel::Tip4p2005)) {
+        return Err("--nacl needs --water tip4p2005".to_string());
+    }
+    if let Some(model) = cfg.water {
+        let spec = model.spec();
+        if !cfg.density_set {
+            cfg.density = 0.997;
+        }
+        if !cfg.temp_set {
+            cfg.temperature = 300.0;
+        }
+        if !cfg.cutoff_set {
+            cfg.cutoff = 1.0;
+        }
+        if !cfg.dt_set {
+            cfg.dt = if spec.rigid { 0.002 } else { 0.0005 };
+        }
+        if !cfg.tau_set {
+            cfg.tau = 0.1;
+        }
+        if !cfg.skin_set {
+            cfg.skin = if spec.rigid { 0.08 } else { 0.045 };
+        }
+        if !cfg.coulomb_const_set {
+            cfg.coulomb_const = KE_KJ_NM_MOL_E2;
+        }
+    }
+    if cfg.print_every == 0 {
+        cfg.print_every = 1;
+    }
+    if cfg.csvr
+        && !(cfg.tcouple_every > 0
+            && cfg.temperature > 0.0
+            && cfg.tau_t.is_none_or(|t| t.is_finite() && t > 0.0))
+    {
+        return Err(
+            "--thermostat csvr needs --temp, --tau-t and --tcouple-every above zero".to_string(),
+        );
+    }
+    Ok(cfg)
+}
+
+fn stop_if_unstable(step: usize, m: StepMetrics) {
+    if !m.total_energy.is_finite() || m.temperature > 1.0e7 {
+        eprintln!(
+            "step {step}: the simulation is not stable (energy {}). Use a smaller --dt, or a start state without atoms that touch",
+            m.total_energy
+        );
+        std::process::exit(1);
+    }
+}
+
+fn print_row(
+    phase: &str,
+    step: usize,
+    time: f64,
+    m: StepMetrics,
+    p_norm: f64,
+    t_full: f64,
+    extra: &[f64],
+) {
+    print!(
+        "{phase:<5} {step:>6} {time:>8.3} {ke:>13.6} {pe:>13.6} {etot:>13.6} {temp:>9.5} {press:>10.5} {p:>10.2e} {t_full:>10.5}",
+        ke = m.kinetic_energy,
+        pe = m.potential_energy,
+        etot = m.total_energy,
+        temp = m.temperature,
+        press = m.pressure,
+        p = p_norm,
+    );
+    for x in extra {
+        print!(" {x:>13.6}");
+    }
+    println!();
+    stop_if_unstable(step, m);
+}
+
+fn pair_params(cfg: &Config, p: &SimParams) -> Result<Option<SimParams>, String> {
+    let params = if cfg.lj_spline {
+        SimParams::lj_spline(
+            Time(p.dt),
+            p.box_len,
+            Length(p.sigma),
+            Energy(p.epsilon),
+            Mass(p.mass),
+        )
+    } else if cfg.water.is_none() && cfg.cutoff_set {
+        SimParams::new(
+            Time(p.dt),
+            p.box_len,
+            Length(cfg.cutoff),
+            Length(p.sigma),
+            Energy(p.epsilon),
+            Mass(p.mass),
+        )
+    } else {
+        return Ok(None);
+    };
+    params.map(Some).map_err(|e| e.describe().to_string())
+}
+
+fn extra_columns(e_tot: f64, q_bath: Option<f64>, tensor: Option<[f64; 3]>) -> Vec<f64> {
+    let bath = q_bath.map(|q| [q, e_tot - q]);
+    bath.iter()
+        .flatten()
+        .chain(tensor.iter().flatten())
+        .copied()
+        .collect()
+}
+
+fn or_exit<T>(r: Result<T, String>) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
+struct Shot {
+    done: usize,
+    pos: Vec<Vec3>,
+    vel: Vec<Vec3>,
+    work: Option<PairWork>,
+    first: Option<Prepared>,
+}
+
+fn take_shot(
+    rec: &Mutex<Recorder>,
+    every: [usize; 2],
+    done: usize,
+    gpu: &CudaMdSystem,
+    on_gpu: bool,
+) -> Option<Shot> {
+    let [sample, frame] = every.map(|n| n > 0 && done.is_multiple_of(n));
+    let frame = frame && done > 0;
+    if !sample && !frame {
+        return None;
+    }
+    let start = Instant::now();
+    let (pos, vel) = (gpu.positions(), gpu.velocities());
+    let mut shot = Shot {
+        done,
+        pos,
+        vel,
+        work: None,
+        first: None,
+    };
+    if sample && on_gpu {
+        let mut rec = rec.lock().unwrap();
+        shot.first = rec.prepare(&shot.pos, &shot.vel);
+        let frame = shot.first.as_ref().and_then(|p| p.frame());
+        shot.work = frame.map(|fr| or_exit(gpu.analysis_pairs(fr)));
+        rec.add_seconds(start.elapsed().as_secs_f64());
+    } else if sample {
+        shot.work = Some(PairWork {
+            sums: None,
+            forces: gpu.forces(),
+        });
+    }
+    Some(shot)
+}
+
+fn record(rec: &mut Recorder, shot: Shot) -> bool {
+    let start = Instant::now();
+    let Shot {
+        done,
+        pos,
+        vel,
+        work,
+        first,
+    } = shot;
+    let [sample, frame] = rec.due(done);
+    if let (true, Some(path)) = (frame, rec.traj()) {
+        let bytes = rec.frame(&pos, &vel);
+        let file = fs::OpenOptions::new().append(true).open(path);
+        or_exit(
+            file.and_then(|mut f| f.write_all(&bytes))
+                .map_err(|e| format!("--traj '{path}': {e}")),
+        );
+    }
+    let mut stop = false;
+    if let (true, Some(first)) = (sample, first.or_else(|| rec.prepare(&pos, &vel))) {
+        stop = rec.complete(done, &pos, &vel, first, work);
+    }
+    rec.add_seconds(start.elapsed().as_secs_f64());
+    stop
+}
+
+fn log_tensor(rec: &Mutex<Recorder>, gpu: &CudaMdSystem, on_gpu: bool) -> Option<[f64; 3]> {
+    let mut rec = rec.lock().unwrap();
+    let work = rec
+        .tensor_frame()
+        .filter(|_| on_gpu)
+        .map(|fr| or_exit(gpu.analysis_pairs(&fr)));
+    rec.log_tensor_with(&gpu.positions(), &gpu.velocities(), work)
+}
+
+fn start_recorder(
+    cfg: &AnalysisConfig,
+    system: &System,
+    threads: usize,
+    print_every: usize,
+) -> Recorder {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let rec = or_exit(Recorder::new(
+        cfg,
+        system,
+        if threads == 0 { cores } else { threads },
+        print_every,
+    ));
+    if let Some(path) = rec.traj() {
+        or_exit(fs::write(path, []).map_err(|e| format!("--traj '{path}': {e}")));
+    }
+    rec
+}
+
+fn finish_recorder(rec: &Recorder) {
+    let (summary, files) = rec.finish();
+    for (path, contents) in files {
+        or_exit(fs::write(&path, contents).map_err(|e| format!("write '{path}': {e}")));
+    }
+    print!("{summary}");
+}
+
+fn main() {
+    let mut cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let dt_override = if cfg.dt_set { Some(cfg.dt) } else { None };
+    let scalar_forces = cfg.equil_steps > 0;
+    let (mut system, loaded_charges) = match &cfg.load_state {
+        Some(path) => load_state_file(path, dt_override, scalar_forces).unwrap_or_else(|e| {
+            eprintln!("failed to load state '{path}': {e}");
+            std::process::exit(1);
+        }),
+        None => match cfg.water {
+            Some(model) => {
+                let s = System::solution_box(
+                    model,
+                    cfg.molecules_side,
+                    cfg.ion_pairs,
+                    cfg.density,
+                    cfg.temperature,
+                    cfg.dt,
+                    cfg.cutoff,
+                    cfg.seed,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("water_box error: {}", e.describe());
+                    std::process::exit(1);
+                });
+                let q = s.charges().to_vec();
+                (s, q)
+            }
+            None => {
+                let s =
+                    System::fcc_lattice(cfg.cells, cfg.density, cfg.temperature, cfg.dt, cfg.seed)
+                        .unwrap_or_else(|e| {
+                            eprintln!("fcc_lattice error: {}", e.describe());
+                            std::process::exit(1);
+                        });
+                (s, Vec::new())
+            }
+        },
+    };
+
+    if let Some(l) = cfg.box_len {
+        let sites = cfg.water.map_or(1, |w| w.spec().sites());
+        let n_mol = system.len().saturating_sub(2 * cfg.ion_pairs) / sites;
+        if system.enlarge_box(l, sites, n_mol).is_err() {
+            eprintln!(
+                "error: each side of --box must be zero or not less than the side of the box ({})",
+                box_label(system.params().box_len)
+            );
+            std::process::exit(1);
+        }
+        if scalar_forces {
+            let _ = system.compute_forces();
+        }
+    }
+
+    let has_charges = loaded_charges.iter().any(|&q| q != 0.0);
+    match pair_params(&cfg, system.params()) {
+        Ok(Some(params)) => {
+            if params.spline.is_some() && has_charges {
+                eprintln!("error: --potential lj-spline is not possible with charges");
+                std::process::exit(1);
+            }
+            system.set_pair_params(params);
+            if scalar_forces {
+                let _ = system.compute_forces();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("invalid pair potential: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    if let Some(model) = cfg.water {
+        let p = *system.params();
+        let mut pme = PmeParams::auto_spacing(
+            p.box_len,
+            p.cutoff,
+            cfg.pme_rtol,
+            cfg.coulomb_const,
+            DEFAULT_FOURIER_SPACING_NM,
+        );
+        if let Some(a) = cfg.pme_alpha {
+            pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const);
+        }
+        if let Some(g) = cfg.pme_grid {
+            pme = PmeParams::new(pme.alpha, g, cfg.coulomb_const);
+        }
+        if system.topology().is_none() {
+            let sites = model.spec().sites();
+            if system.len() < 2 * cfg.ion_pairs
+                || !(system.len() - 2 * cfg.ion_pairs).is_multiple_of(sites)
+            {
+                eprintln!(
+                    "error: the number of atoms is not correct for this water model and number of ions"
+                );
+                std::process::exit(1);
+            }
+            let n_mol = (system.len() - 2 * cfg.ion_pairs) / sites;
+            let (topo, q_def) = model.build_solution(n_mol, cfg.ion_pairs, p.cutoff);
+            let q_state = if loaded_charges.iter().any(|&v| v != 0.0) {
+                Some(loaded_charges)
+            } else {
+                None
+            };
+            let q = select_water_charges(q_def, q_state, cfg.state_charges).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if scalar_forces {
+                system.set_topology_and_pme(topo, q, pme);
+            } else {
+                system.install_topology_and_pme(topo, q, pme);
+            }
+        } else if cfg.pme_alpha.is_some() || cfg.pme_grid.is_some() || cfg.box_len.is_some() {
+            let q = system.charges().to_vec();
+            let topo = system.topology().unwrap().clone();
+            if scalar_forces {
+                system.set_topology_and_pme(topo, q, pme);
+            } else {
+                system.install_topology_and_pme(topo, q, pme);
+            }
+        }
+    } else {
+        let has_loaded_q = loaded_charges.iter().any(|&q| q != 0.0);
+        if cfg.charge != 0.0 || has_loaded_q {
+            let p = *system.params();
+            let q = if has_loaded_q {
+                loaded_charges
+            } else {
+                alternating_charges(system.len(), cfg.charge)
+            };
+            let mut pme = PmeParams::auto(p.box_len, p.cutoff, cfg.pme_rtol, cfg.coulomb_const);
+            if let Some(a) = cfg.pme_alpha {
+                pme = PmeParams::new(a, pme.grid_n, cfg.coulomb_const);
+            }
+            if let Some(g) = cfg.pme_grid {
+                pme = PmeParams::new(pme.alpha, g, cfg.coulomb_const);
+            }
+            if scalar_forces {
+                system.set_charges_and_pme(q, pme);
+            } else {
+                system.install_charges_and_pme(q, pme);
+            }
+        }
+    }
+
+    if cfg.reverse_velocities {
+        system.scale_velocities(-1.0);
+    }
+    for _ in 0..cfg.equil_steps {
+        let _ = system.step_velocity_verlet();
+        system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
+    }
+
+    let (cpu_pe0, cpu_vir0, cpu_f0) = if cfg.validate {
+        let (pe, vir) = system.compute_forces();
+        (
+            pe,
+            vir + system.constraint_virial(),
+            system.forces().to_vec(),
+        )
+    } else {
+        (0.0, 0.0, Vec::new())
+    };
+
+    let small = system.len() / cfg.water.map_or(1, |w| w.spec().sites()) <= 4000;
+    if !cfg.skin_set && small {
+        cfg.skin *= 1.4;
+    }
+    if cfg.nstlist == 0 {
+        cfg.nstlist = match cfg.water {
+            Some(w) if w.spec().rigid => 1 + small as usize,
+            _ => 2 + 2 * small as usize,
+        };
+    }
+
+    if cfg.two_stage {
+        cfg.analysis.half_step = false;
+    }
+
+    let rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
+    let sums = rec.bins().map_or(0, |fr| CudaMdSystem::analysis_sums(&fr));
+    let mut gpu = CudaMdSystem::from_system_on_device(
+        &system,
+        cfg.skin,
+        cfg.nstlist,
+        cfg.batch_steps,
+        cfg.gpu_index,
+        sums,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("CUDA GPU init failed: {e}");
+        std::process::exit(1);
+    });
+    if cfg.no_graph {
+        gpu.set_use_graphs(false);
+    }
+    if cfg.two_stage {
+        or_exit(gpu.set_integrator(Integrator::TwoStage { lambda: cfg.lambda }));
+    }
+    if cfg.pme_every > 1 {
+        or_exit(gpu.set_pme_every(cfg.pme_every));
+    }
+
+    let p = *system.params();
+    let (maj, min) = gpu.compute_capability();
+    let mode = if cfg.no_graph { "stream" } else { "CUDA-Graph" };
+    println!(
+        "# CUDA GPU MD ({}, sm_{}{}, {}) | N={} L={} rc={:.3} dt={} skin={:.3} nstlist={}",
+        gpu.device_name(),
+        maj,
+        min,
+        mode,
+        system.len(),
+        box_label(p.box_len),
+        p.cutoff,
+        p.dt,
+        cfg.skin,
+        cfg.nstlist,
+    );
+
+    let m0 = gpu.metrics();
+    if cfg.validate {
+        let gf0 = gpu.forces();
+        let mut sq_err = 0.0_f64;
+        let mut sq_ref = 0.0_f64;
+        for i in 0..system.len() {
+            let d = gf0[i] - cpu_f0[i];
+            sq_err += d.norm_sq();
+            sq_ref += cpu_f0[i].norm_sq();
+        }
+        let f_rel_rms = (sq_err / sq_ref.max(1e-30)).sqrt();
+        let pe_rel = (m0.potential_energy - cpu_pe0).abs() / cpu_pe0.abs().max(1.0);
+        let vir_rel = (m0.virial - cpu_vir0).abs() / cpu_vir0.abs().max(1.0);
+        println!(
+            "# VALIDATE step-0 vs CPU f64: PE_gpu={:.6} PE_cpu={:.6} (rel={:.3e}) vir_rel={:.3e} force_rel_rms={:.3e}",
+            m0.potential_energy, cpu_pe0, pe_rel, vir_rel, f_rel_rms
+        );
+        check_steps(&mut system, &cfg).unwrap_or_else(|e| {
+            eprintln!("validation failed: {e}");
+            std::process::exit(1);
+        });
+    }
+
+    if cfg.check_list > 0 {
+        check_list(&mut gpu, system.len(), p.box_len, p.cutoff, cfg.check_list).unwrap_or_else(
+            |e| {
+                eprintln!("pair list check failed: {e}");
+                std::process::exit(1);
+            },
+        );
+        return;
+    }
+
+    if cfg.validate {
+        let pos = gpu.positions();
+        if let Some(first) = rec.prepare(&pos, &gpu.velocities())
+            && let Some(fr) = first.frame()
+            && let Some(sums) = or_exit(gpu.analysis_pairs(fr)).sums
+            && let Some((error, largest)) = rec.compare_pairs(&pos, fr, &sums)
+        {
+            println!(
+                "# VALIDATE analysis pairs, CUDA vs CPU f64: largest error of a sum={error:.3e}, largest sum={largest:.3e}"
+            );
+        }
+    }
+
+    let kick = if cfg.analysis.half_step {
+        0.5 * p.dt
+    } else {
+        0.0
+    };
+    if cfg.csvr {
+        let tau_t = cfg
+            .tau_t
+            .unwrap_or(if cfg.water.is_some() { 0.1 } else { 0.5 });
+        println!(
+            "# Thermostat csvr: T={} tau={} every {} steps; the last two columns are Q_bath and E_tot - Q_bath",
+            cfg.temperature, tau_t, cfg.tcouple_every
+        );
+        let bath = Csvr::for_system(
+            &system,
+            cfg.temperature,
+            tau_t,
+            cfg.tcouple_every,
+            cfg.comm_every,
+            cfg.seed,
+        )
+        .with_half_steps(kick);
+        gpu.set_thermostat(bath).unwrap_or_else(|e| {
+            eprintln!("GPU thermostat failed: {e}");
+            std::process::exit(1);
+        });
+    }
+    let [sample_every, traj_every] = rec.intervals();
+    gpu.set_comm_every(cfg.comm_every);
+    gpu.set_list_move(cfg.list_move);
+    let rec = Mutex::new(rec);
+    let half = |m: StepMetrics, gpu: &CudaMdSystem| {
+        system.half_step_metrics(m, kick, &gpu.positions(), &gpu.velocities(), &gpu.forces())
+    };
+    print_row(
+        "NVE",
+        0,
+        0.0,
+        half(m0, &gpu),
+        gpu.total_momentum().norm(),
+        m0.temperature,
+        &extra_columns(
+            m0.total_energy,
+            cfg.csvr.then_some(0.0),
+            log_tensor(&rec, &gpu, cfg.analysis_gpu),
+        ),
+    );
+    let e0 = m0.total_energy;
+    if cfg.profile {
+        gpu.enable_profiling(cfg.profile_split).unwrap_or_else(|e| {
+            eprintln!("CUDA profile failed: {e}");
+            std::process::exit(1);
+        });
+    }
+    let t_start = Instant::now();
+    let mut done = 0usize;
+    let mut max_abs_de = 0.0_f64;
+    let mut sums = [0.0_f64; 5];
+    let mut n_samples = 0_usize;
+    let mut last = cfg.prod_steps;
+    let wait = cfg.analysis.stop_lambda.is_some();
+    std::thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel::<Shot>(1);
+        if !wait {
+            let rec = &rec;
+            scope.spawn(move || {
+                for shot in receive {
+                    record(&mut rec.lock().unwrap(), shot);
+                }
+            });
+        }
+        let give = |shot: Option<Shot>| match shot {
+            Some(s) if wait => record(&mut rec.lock().unwrap(), s),
+            Some(s) => {
+                or_exit(send.send(s).map_err(|e| format!("analysis: {e}")));
+                false
+            }
+            None => false,
+        };
+        if give(take_shot(
+            &rec,
+            [sample_every, traj_every],
+            0,
+            &gpu,
+            cfg.analysis_gpu,
+        )) {
+            last = 0;
+        }
+        while done < last {
+            let next = next_stop(done, last, &[cfg.print_every, sample_every, traj_every]);
+            let row = next.is_multiple_of(cfg.print_every) || next == last;
+            gpu.advance(next - done, row).unwrap_or_else(|e| {
+                eprintln!("CUDA GPU advance failed: {e}");
+                std::process::exit(1);
+            });
+            done = next;
+            if give(take_shot(
+                &rec,
+                [sample_every, traj_every],
+                done,
+                &gpu,
+                cfg.analysis_gpu,
+            )) {
+                last = done;
+            }
+            if !row && done != last {
+                continue;
+            }
+            if !row {
+                or_exit(gpu.evaluate_forces_and_metrics(false));
+            }
+            let m_last = gpu.metrics();
+            let t_full = m_last.temperature;
+            let m_last = half(m_last, &gpu);
+            sums[0] += m_last.kinetic_energy;
+            sums[1] += m_last.potential_energy;
+            sums[2] += m_last.temperature;
+            sums[3] += m_last.pressure;
+            sums[4] += t_full;
+            n_samples += 1;
+            let q = cfg.csvr.then(|| gpu.bath_energy());
+            let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
+            if de > max_abs_de {
+                max_abs_de = de;
+            }
+            print_row(
+                "NVE",
+                done,
+                (done as f64) * p.dt,
+                m_last,
+                gpu.total_momentum().norm(),
+                t_full,
+                &extra_columns(
+                    m_last.total_energy,
+                    q,
+                    log_tensor(&rec, &gpu, cfg.analysis_gpu),
+                ),
+            );
+        }
+    });
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    finish_recorder(&rec.lock().unwrap());
+    if let Some(path) = &cfg.dump_final {
+        system.set_positions_and_velocities(gpu.positions(), gpu.velocities());
+        or_exit(
+            fs::write(path, state_file(&mut system)).map_err(|e| format!("write '{path}': {e}")),
+        );
+    }
+
+    if cfg.validate
+        && let Some(model) = cfg.water
+    {
+        let spec = model.spec();
+        if spec.rigid {
+            let pos = gpu.positions();
+            let mut max_oh = 0.0_f64;
+            let mut max_hh = 0.0_f64;
+            for m in 0..((system.len() - 2 * cfg.ion_pairs) / spec.sites()) {
+                let io = spec.sites() * m;
+                let (i1, i2) = (io + 1, io + 2);
+                max_oh =
+                    max_oh.max(((pos[i1] - pos[io]).min_image(p.box_len).norm() - spec.r_oh).abs());
+                max_oh =
+                    max_oh.max(((pos[i2] - pos[io]).min_image(p.box_len).norm() - spec.r_oh).abs());
+                max_hh =
+                    max_hh.max(((pos[i2] - pos[i1]).min_image(p.box_len).norm() - spec.d_hh).abs());
+            }
+            println!(
+                "# VALIDATE SETTLE geometry: max|dOH-r0|={max_oh:.3e} nm max|dHH-d0|={max_hh:.3e} nm"
+            );
+        }
+    }
+
+    if done > 0 {
+        let rel_drift = max_abs_de / e0.abs().max(1.0);
+        println!();
+        println!(
+            "# NVE summary ({} steps, means of {} samples): <KE*>={:.6} <PE*>={:.6} <T*>={:.5} <P*>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.6} <T_full*>={:.5}",
+            done,
+            n_samples,
+            sums[0] / n_samples as f64,
+            sums[1] / n_samples as f64,
+            sums[2] / n_samples as f64,
+            sums[3] / n_samples as f64,
+            rel_drift,
+            gpu.total_momentum().norm(),
+            elapsed_s,
+            sums[4] / n_samples as f64,
+        );
+    }
+    if let Ok((lists, n)) = gpu.list_stats() {
+        let limit = if cfg.list_move > 1.0 {
+            " for the limit of --list-move, thus pairs near the cutoff can be missing"
+        } else {
+            ""
+        };
+        println!("# Pair list: {n} steps, {lists} new lists, 0 errors{limit}");
+    }
+    if let Some(prof) = gpu.profile() {
+        print_profile(&prof, elapsed_s, done);
+    }
+}
+
+fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
+    const STEPS: usize = 3;
+    const MAX_POSITION: f64 = 2.0e-6;
+    const MAX_VELOCITY: f64 = 1.0e-3;
+    const MAX_VIRIAL: f64 = 1.0e-3;
+
+    let mut gpu = CudaMdSystem::from_system_on_device(
+        system,
+        cfg.skin,
+        cfg.nstlist,
+        cfg.batch_steps,
+        cfg.gpu_index,
+        0,
+    )?;
+    if cfg.no_graph {
+        gpu.set_use_graphs(false);
+    }
+    if cfg.two_stage {
+        or_exit(gpu.set_integrator(Integrator::TwoStage { lambda: cfg.lambda }));
+    }
+    if cfg.pme_every > 1 {
+        or_exit(gpu.set_pme_every(cfg.pme_every));
+    }
+    let m_gpu = gpu.run_nve(STEPS)?;
+    let v0 = system.velocities().to_vec();
+    let mut m_cpu = system.step_velocity_verlet();
+    for _ in 1..STEPS {
+        m_cpu = system.step_velocity_verlet();
+    }
+
+    let box_len = system.params().box_len;
+    let (r, v) = (gpu.positions(), gpu.velocities());
+    let (mut max_dr, mut sq_dv, mut sq_change) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..system.len() {
+        let dr = (r[i] - system.positions()[i]).min_image(box_len).norm();
+        max_dr = if dr.is_nan() {
+            f64::INFINITY
+        } else {
+            max_dr.max(dr)
+        };
+        if system.mass_of(i) > 0.0 {
+            sq_dv += (v[i] - system.velocities()[i]).norm_sq();
+            sq_change += (system.velocities()[i] - v0[i]).norm_sq();
+        }
+    }
+    let dv = (sq_dv / sq_change.max(1e-30)).sqrt();
+    let dvir = (m_gpu.virial - m_cpu.virial).abs() / m_cpu.virial.abs().max(m_cpu.kinetic_energy);
+    println!(
+        "# VALIDATE step-{STEPS} vs CPU f64: max|dr|={max_dr:.3e} velocity_change_rel_rms={dv:.3e} vir_rel={dvir:.3e}"
+    );
+    let max_position = MAX_POSITION * box_len.x.max(box_len.y).max(box_len.z);
+    if max_dr < max_position && dv < MAX_VELOCITY && dvir < MAX_VIRIAL {
+        Ok(())
+    } else {
+        Err(format!(
+            "the CUDA GPU and the CPU are different after {STEPS} steps (limits: position {:.1e}, velocity {MAX_VELOCITY:.0e}, virial {MAX_VIRIAL:.0e})",
+            max_position
+        ))
+    }
+}
+
+fn check_list(
+    gpu: &mut CudaMdSystem,
+    n_atoms: usize,
+    box_len: Vec3,
+    cutoff: f64,
+    steps: usize,
+) -> Result<(), String> {
+    let mut list = gpu.neighbor_list()?;
+    let n = list.len();
+    let sites = n_atoms / n;
+    let reach = cutoff + if sites > 1 { 0.35 } else { 0.0 };
+    let sides = [box_len.x, box_len.y, box_len.z];
+    let nc = sides.map(|l| match (l / reach) as usize {
+        nc if nc < 3 => 1,
+        nc => nc,
+    });
+    let (center_w, r_center) = gpu.list_center();
+    let mut calculated = 0u64;
+    let (mut pairs, mut missed, mut double, mut entries) = (0u64, 0u64, 0u64, 0u64);
+    let mut wraps = 0u64;
+    let mut before = gpu.positions();
+    for k in 0..steps {
+        if 2 * k >= steps {
+            gpu.run_nve(6)?;
+            list = gpu.neighbor_list()?;
+            before = gpu.positions();
+        }
+        let lists = gpu.list_stats()?.0;
+        gpu.run_nve(1)?;
+        let after = gpu.neighbor_list()?;
+        if gpu.list_before_forces() && gpu.list_stats()?.0 != lists {
+            list = after.clone();
+        }
+        let pos = gpu.positions();
+        for i in 0..n_atoms {
+            let d = pos[i] - before[i];
+            wraps += (d.norm() > 0.5 * box_len.smallest()) as u64;
+        }
+        let cell = |p: Vec3| {
+            let r = [p.x, p.y, p.z];
+            [0, 1, 2].map(|a| {
+                (((r[a] / sides[a]).rem_euclid(1.0) * nc[a] as f64) as usize).min(nc[a] - 1)
+            })
+        };
+        let mut cells = vec![Vec::new(); nc[0] * nc[1] * nc[2]];
+        for i in 0..n {
+            let c = cell(pos[sites * i]);
+            cells[(c[0] * nc[1] + c[1]) * nc[2] + c[2]].push(i);
+        }
+        let center = |i: usize| {
+            let o = pos[sites * i];
+            (1..sites).fold(o, |c, k| {
+                c + (pos[sites * i + k] - o).min_image(box_len) * center_w
+            })
+        };
+        let mut seen = vec![0u32; n];
+        for i in 0..n {
+            for &j in &list[i] {
+                seen[j as usize] += 1;
+                double += (seen[j as usize] > 1 || j as usize == i) as u64;
+            }
+            entries += list[i].len() as u64;
+            let c = cell(pos[sites * i]);
+            let near_cells: Vec<usize> = (0..27)
+                .map(|k| [k / 9, k / 3 % 3, k % 3])
+                .filter(|d| (0..3).all(|x| nc[x] >= 3 || d[x] == 1))
+                .map(|d| (0..3).fold(0, |a, x| a * nc[x] + (c[x] + d[x] + nc[x] - 1) % nc[x]))
+                .collect();
+            for j in near_cells.iter().flat_map(|&c| cells[c].iter().copied()) {
+                if j == i {
+                    continue;
+                }
+                let far = (pos[sites * i] - pos[sites * j]).min_image(box_len).norm();
+                if far > reach {
+                    continue;
+                }
+                let near = (0..sites * sites)
+                    .filter(|k| {
+                        let d = pos[sites * i + k / sites] - pos[sites * j + k % sites];
+                        d.min_image(box_len).norm_sq() < cutoff * cutoff
+                    })
+                    .count();
+                pairs += near as u64;
+                let d = (center(i) - center(j)).min_image(box_len);
+                calculated += (d.norm() < r_center) as u64 * (sites * sites) as u64;
+                let near = near > 0;
+                missed += (near && seen[j] == 0) as u64;
+            }
+            for &j in &list[i] {
+                seen[j as usize] = 0;
+            }
+        }
+        before = pos;
+        list = after;
+    }
+    let lists = gpu.list_stats()?.0;
+    let hit = 100.0 * pairs as f64 / calculated.max(1) as f64;
+    println!(
+        "# LIST CHECK {steps} examined steps, {n} items: {pairs} site pairs in the cut-off ({hit:.1} % of the calculated pairs), {entries} list entries, {missed} missed, {double} double, {wraps} boundary wraps, {lists} new lists"
+    );
+    if missed + double > 0 {
+        return Err(format!("{missed} missed pairs, {double} double pairs"));
+    }
+    Ok(())
+}
+
+fn print_profile(prof: &CudaProfile, wall_s: f64, steps: usize) {
+    let gpu_us: f64 = prof.parts.iter().map(|p| p.1).sum();
+    let wall_us = 1.0e6 * wall_s / (steps.max(1) as f64);
+    println!();
+    println!("# CUDA GPU profile ({} steps, CUDA events)", prof.steps);
+    println!(
+        "# {:<36} {:>10} {:>7} {:>8}",
+        "part", "us/step", "share", "times"
+    );
+    for &(label, us, n) in &prof.parts {
+        println!(
+            "# {label:<36} {us:>10.2} {:>6.1}% {n:>8}",
+            100.0 * us / gpu_us.max(1e-30)
+        );
+    }
+    println!("# {:<36} {gpu_us:>10.2}", "sum of the GPU parts");
+    println!("# {:<36} {wall_us:>10.2}", "wall time per step (with host)");
+    println!(
+        "# {:<36} {:>10.2}",
+        "host and gaps (wall minus GPU)",
+        wall_us - gpu_us
+    );
+}

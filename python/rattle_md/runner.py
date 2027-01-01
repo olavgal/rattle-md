@@ -78,8 +78,8 @@ def find_rattle(binary: str | Path | None = None) -> Path | None:
     return Path(found) if found else None
 
 
-def build_rattle(out_dir: str | Path | None = None, gpu: bool = False) -> Path:
-    """Compile `libmd.rlib` (plus `libmd_gpu.rlib` and SPIR-V shaders if `gpu=True`) and `rattle`."""
+def build_rattle(out_dir: str | Path | None = None, gpu: bool = False, cuda: bool = True) -> Path:
+    """Compile `libmd.rlib` (plus zero-dependency `libmd_cuda.rlib` if `cuda=True`, and `libmd_gpu.rlib` + SPIR-V shaders if `gpu=True`) and `rattle`."""
     root = _repo_root()
     build_dir = Path(out_dir) if out_dir is not None else (root / "build")
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -113,6 +113,23 @@ def build_rattle(out_dir: str | Path | None = None, gpu: bool = False) -> Path:
         "-o",
         str(rattle_bin),
     ]
+    if cuda and (root / "cuda" / "src" / "lib.rs").is_file():
+        libcuda = build_dir / "libmd_cuda.rlib"
+        subprocess.run(
+            [
+                "rustc",
+                *flags,
+                "--crate-type=lib",
+                "--crate-name=md_cuda",
+                "--extern",
+                f"md={libmd}",
+                str(root / "cuda" / "src" / "lib.rs"),
+                "-o",
+                str(libcuda),
+            ],
+            check=True,
+        )
+        cmd.extend(["--cfg", "cuda", "--extern", f"md_cuda={libcuda}"])
     if gpu:
         libgpu = build_dir / "libmd_gpu.rlib"
         subprocess.run(

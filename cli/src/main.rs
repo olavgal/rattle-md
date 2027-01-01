@@ -19,6 +19,8 @@ use md::{
     DEFAULT_SKIN_OUTER_NM, Integrator, StepMetrics, TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, box_label,
     grid_label, next_stop, parse_box, state_file,
 };
+#[cfg(cuda)]
+use md_cuda::{CudaMdSystem, is_cuda_available};
 #[cfg(gpu)]
 use md_gpu::VulkanMdSystem;
 use parse::{parse_document, write_json_string};
@@ -61,7 +63,7 @@ fn usage() {
     eprintln!("Subcommands:");
     eprintln!("  run <spec.toml|spec.json>    Validate and run a declarative simulation");
     eprintln!(
-        "      --backend KIND           Override engine.backend (auto|cpu-f32|cpu-f64|nlist|all-pairs|gpu)"
+        "      --backend KIND           Override engine.backend (auto|cpu-f32|cpu-f64|nlist|all-pairs|gpu|vulkan|cuda)"
     );
     eprintln!("      --steps N                Override integrator.steps");
     eprintln!("      --equil N                Override integrator.equil_steps");
@@ -296,11 +298,9 @@ fn backend_name(b: Backend) -> &'static str {
         Backend::Nlist => "nlist",
         Backend::AllPairs => "all-pairs",
         Backend::Gpu => "gpu",
+        Backend::Vulkan => "vulkan",
+        Backend::Cuda => "cuda",
     }
-}
-
-fn needs_typed_lj_without_coulomb(built: &BuiltSimulation) -> bool {
-    !built.has_coulomb && built.system.topology().is_some_and(|t| t.n_types() > 1)
 }
 
 fn is_gpu_compatible(built: &BuiltSimulation) -> Result<(), String> {
@@ -315,7 +315,7 @@ fn is_gpu_compatible(built: &BuiltSimulation) -> Result<(), String> {
         }
         if t.n_types() > 8 {
             return Err(format!(
-                "Vulkan GPU pair table supports up to 8 atom types, got {}",
+                "GPU pair table supports up to 8 atom types, got {}",
                 t.n_types()
             ));
         }
@@ -330,50 +330,57 @@ fn resolve_backend(
     spec: &SimulationSpec,
     built: &BuiltSimulation,
 ) -> Result<Backend, Vec<Diagnostic>> {
-    let neutral_mix = needs_typed_lj_without_coulomb(built);
     match spec.engine.backend {
         Backend::Auto => {
-            #[cfg(gpu)]
-            {
-                if spec.integrator.kind != IntegratorKind::TwoStage
-                    && spec.engine.precision == Precision::F32
-                    && is_gpu_compatible(built).is_ok()
-                    && find_spv_dir(spec.engine.spv_dir.as_deref()).is_some()
-                {
-                    return Ok(Backend::Gpu);
+            if spec.engine.precision == Precision::F32 && is_gpu_compatible(built).is_ok() {
+                #[cfg(cuda)]
+                if spec.engine.spv_dir.is_none() && is_cuda_available() {
+                    return Ok(Backend::Cuda);
+                }
+                #[cfg(gpu)]
+                if find_spv_dir(spec.engine.spv_dir.as_deref()).is_some() {
+                    return Ok(Backend::Vulkan);
                 }
             }
-            if neutral_mix {
-                Ok(Backend::Nlist)
-            } else if spec.engine.precision == Precision::F64 {
+            if spec.engine.precision == Precision::F64 {
                 Ok(Backend::CpuF64)
             } else {
                 Ok(Backend::CpuF32)
             }
         }
-        Backend::CpuF32 => {
-            if neutral_mix {
-                return Err(vec![Diagnostic::new(
-                    "unsupported_backend_topology",
-                    "$.engine.backend",
-                    "neutral multi-species Lennard-Jones mixtures use backend 'nlist', 'all-pairs', or 'gpu'",
-                    Some("Set engine.backend = \"auto\", \"nlist\", or \"gpu\".".to_string()),
-                )]);
-            }
-            Ok(Backend::CpuF32)
-        }
-        Backend::CpuF64 => {
-            if neutral_mix {
-                return Err(vec![Diagnostic::new(
-                    "unsupported_backend_topology",
-                    "$.engine.backend",
-                    "neutral multi-species Lennard-Jones mixtures use backend 'nlist', 'all-pairs', or 'gpu'",
-                    Some("Set engine.backend = \"auto\", \"nlist\", or \"gpu\".".to_string()),
-                )]);
-            }
-            Ok(Backend::CpuF64)
-        }
+        Backend::CpuF32 => Ok(Backend::CpuF32),
+        Backend::CpuF64 => Ok(Backend::CpuF64),
         Backend::Gpu => {
+            if let Err(msg) = is_gpu_compatible(built) {
+                return Err(vec![Diagnostic::new(
+                    "unsupported_gpu_topology",
+                    "$.engine.backend",
+                    msg,
+                    Some(
+                        "Use engine.backend = \"cpu-f32\", \"cpu-f64\", or \"nlist\".".to_string(),
+                    ),
+                )]);
+            }
+            #[cfg(cuda)]
+            if spec.engine.spv_dir.is_none() && is_cuda_available() {
+                return Ok(Backend::Cuda);
+            }
+            #[cfg(gpu)]
+            {
+                return Ok(Backend::Vulkan);
+            }
+            #[cfg(not(gpu))]
+            Err(vec![Diagnostic::new(
+                "gpu_not_compiled",
+                "$.engine.backend",
+                "this `rattle` binary has no available GPU backend",
+                Some(
+                    "Rebuild `rattle` with `--cfg cuda` and/or `--cfg gpu -l vulkan`, or select a CPU backend."
+                        .to_string(),
+                ),
+            )])
+        }
+        Backend::Vulkan => {
             #[cfg(not(gpu))]
             {
                 let _ = is_gpu_compatible;
@@ -382,7 +389,7 @@ fn resolve_backend(
                     "$.engine.backend",
                     "this `rattle` binary was compiled without Vulkan GPU support",
                     Some(
-                        "Rebuild `rattle` with `--cfg gpu -l vulkan`, or select a CPU backend."
+                        "Rebuild `rattle` with `--cfg gpu -l vulkan`, or select another backend."
                             .to_string(),
                     ),
                 )]);
@@ -400,7 +407,44 @@ fn resolve_backend(
                         ),
                     )]);
                 }
-                Ok(Backend::Gpu)
+                Ok(Backend::Vulkan)
+            }
+        }
+        Backend::Cuda => {
+            #[cfg(not(cuda))]
+            {
+                return Err(vec![Diagnostic::new(
+                    "cuda_not_compiled",
+                    "$.engine.backend",
+                    "this `rattle` binary was compiled without CUDA GPU support",
+                    Some(
+                        "Rebuild `rattle` with `--cfg cuda`, or select `vulkan` or a CPU backend."
+                            .to_string(),
+                    ),
+                )]);
+            }
+            #[cfg(cuda)]
+            {
+                if let Err(msg) = is_gpu_compatible(built) {
+                    return Err(vec![Diagnostic::new(
+                        "unsupported_gpu_topology",
+                        "$.engine.backend",
+                        msg,
+                        Some(
+                            "Use engine.backend = \"cpu-f32\", \"cpu-f64\", or \"nlist\"."
+                                .to_string(),
+                        ),
+                    )]);
+                }
+                if !is_cuda_available() {
+                    return Err(vec![Diagnostic::new(
+                        "cuda_unavailable",
+                        "$.engine.backend",
+                        "no CUDA driver/NVRTC runtime or NVIDIA GPU detected on this host",
+                        Some("Use engine.backend = \"vulkan\" or a CPU backend.".to_string()),
+                    )]);
+                }
+                Ok(Backend::Cuda)
             }
         }
         other => Ok(other),
@@ -468,6 +512,8 @@ fn cmd_run(args: &[String]) -> i32 {
                     "nlist" => Backend::Nlist,
                     "all-pairs" => Backend::AllPairs,
                     "gpu" => Backend::Gpu,
+                    "vulkan" => Backend::Vulkan,
+                    "cuda" => Backend::Cuda,
                     other => {
                         eprintln!("error: unknown --backend '{other}'");
                         return 2;
@@ -857,6 +903,9 @@ fn run_engine(
                     lambda: spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA),
                 });
             }
+            if spec.electrostatics.pme_every > 1 {
+                cl.set_pme_every(spec.electrostatics.pme_every)?;
+            }
             built.system.set_neighbor_list(Some(skin));
             if let Some(b) = bath.take() {
                 cl.set_thermostat(b);
@@ -969,6 +1018,9 @@ fn run_engine(
             cl.set_deterministic(spec.engine.deterministic);
             cl.set_comm_every(spec.integrator.comm_every);
             cl.set_list_move(spec.engine.list_move);
+            if spec.electrostatics.pme_every > 1 {
+                cl.set_pme_every(spec.electrostatics.pme_every)?;
+            }
             built.system.set_neighbor_list(Some(skin));
             if let Some(b) = bath.take() {
                 cl.set_thermostat(b);
@@ -1186,7 +1238,7 @@ fn run_engine(
             ))
         }
         #[cfg(gpu)]
-        Backend::Gpu => {
+        Backend::Vulkan | Backend::Gpu => {
             let spv_dir = find_spv_dir(spec.engine.spv_dir.as_deref()).ok_or_else(|| {
                 "cannot find compiled SPIR-V shaders (set engine.spv_dir or RATTLE_SPV_DIR)"
                     .to_string()
@@ -1211,6 +1263,14 @@ fn run_engine(
                 spec.engine.gpu_index,
                 0,
             )?;
+            if spec.integrator.kind == IntegratorKind::TwoStage {
+                gpu.set_integrator(Integrator::TwoStage {
+                    lambda: spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA),
+                })?;
+            }
+            if spec.electrostatics.pme_every > 1 {
+                gpu.set_pme_every(spec.electrostatics.pme_every)?;
+            }
             gpu.set_comm_every(spec.integrator.comm_every);
             gpu.set_list_move(spec.engine.list_move);
             if let Some(b) = bath.take() {
@@ -1285,7 +1345,7 @@ fn run_engine(
                 .system
                 .set_positions_and_velocities(gpu.positions(), gpu.velocities());
             Ok(make_summary(
-                format!("gpu ({dev})"),
+                format!("vulkan ({dev})"),
                 real_units,
                 built.system.len(),
                 built.system.n_dof(),
@@ -1303,7 +1363,131 @@ fn run_engine(
             ))
         }
         #[cfg(not(gpu))]
-        Backend::Gpu => Err("Vulkan GPU support is not enabled in this binary".to_string()),
+        Backend::Vulkan | Backend::Gpu => {
+            Err("Vulkan GPU support is not enabled in this binary".to_string())
+        }
+        #[cfg(cuda)]
+        Backend::Cuda => {
+            let is_water = built
+                .system
+                .topology()
+                .is_some_and(|t| t.has_settle() || !t.bonds.is_empty());
+            let gpu_skin = spec.engine.skin.unwrap_or(if real_units {
+                if is_water { 0.14 } else { 0.15 }
+            } else {
+                0.45
+            });
+            let is_rigid = built.system.topology().is_some_and(|t| t.has_settle());
+            let nstlist = if is_rigid { 2 } else { 4 };
+            let mut gpu = CudaMdSystem::from_system_on_device(
+                &built.system,
+                gpu_skin,
+                nstlist,
+                50,
+                spec.engine.gpu_index,
+                0,
+            )?;
+            if spec.integrator.kind == IntegratorKind::TwoStage {
+                gpu.set_integrator(Integrator::TwoStage {
+                    lambda: spec.integrator.lambda.unwrap_or(TWO_STAGE_MIN_ERROR_LAMBDA),
+                })?;
+            }
+            if spec.electrostatics.pme_every > 1 {
+                gpu.set_pme_every(spec.electrostatics.pme_every)?;
+            }
+            gpu.set_comm_every(spec.integrator.comm_every);
+            gpu.set_list_move(spec.engine.list_move);
+            if let Some(b) = bath.take() {
+                gpu.set_thermostat(b)?;
+            }
+            let m0 = gpu.metrics();
+            let e0 = m0.total_energy;
+            let half0 = built.system.half_step_metrics(
+                m0,
+                kick,
+                &gpu.positions(),
+                &gpu.velocities(),
+                &gpu.forces(),
+            );
+            if !as_json {
+                print_step(0, 0.0, half0);
+            }
+            let mut sums = [0.0_f64; 5];
+            let mut n_samples = 0usize;
+            let mut max_abs_de = 0.0_f64;
+            let mut last_pe = m0.potential_energy;
+            let mut last_vir = m0.virial;
+            if sample_every > 0 {
+                rec.sample(0, &gpu.positions(), &gpu.velocities());
+            }
+            let t0 = Instant::now();
+            let mut done = 0usize;
+            while done < last {
+                let next = next_stop(done, last, &[print_every, sample_every, traj_every]);
+                let row = next % print_every == 0 || next == last;
+                gpu.advance(next - done, row)?;
+                done = next;
+                if sample_every > 0 && done % sample_every == 0 {
+                    rec.sample(done, &gpu.positions(), &gpu.velocities());
+                }
+                if traj_every > 0 && done % traj_every == 0 {
+                    append_traj(done, &gpu.positions(), &gpu.velocities(), &built.meta)?;
+                }
+                if row {
+                    let m_full = gpu.metrics();
+                    let q = if spec.integrator.thermostat.csvr {
+                        gpu.bath_energy()
+                    } else {
+                        0.0
+                    };
+                    max_abs_de = max_abs_de.max((m_full.total_energy - q - e0).abs());
+                    last_pe = m_full.potential_energy;
+                    last_vir = m_full.virial;
+                    let m = built.system.half_step_metrics(
+                        m_full,
+                        kick,
+                        &gpu.positions(),
+                        &gpu.velocities(),
+                        &gpu.forces(),
+                    );
+                    sums[0] += m.kinetic_energy;
+                    sums[1] += m.potential_energy;
+                    sums[2] += m.temperature;
+                    sums[3] += m.pressure;
+                    sums[4] += m_full.temperature;
+                    n_samples += 1;
+                    if !as_json {
+                        print_step(done, (done as f64) * p.dt, m);
+                    }
+                    check_stable(done, m)?;
+                }
+            }
+            let wall_s = t0.elapsed().as_secs_f64();
+            let mom = gpu.total_momentum().norm();
+            let dev = gpu.device_name().to_string();
+            built
+                .system
+                .set_positions_and_velocities(gpu.positions(), gpu.velocities());
+            Ok(make_summary(
+                format!("cuda ({dev})"),
+                real_units,
+                built.system.len(),
+                built.system.n_dof(),
+                done,
+                p.dt,
+                sums,
+                n_samples,
+                half0,
+                e0,
+                max_abs_de,
+                mom,
+                wall_s,
+                last_pe,
+                last_vir,
+            ))
+        }
+        #[cfg(not(cuda))]
+        Backend::Cuda => Err("CUDA GPU support is not enabled in this binary".to_string()),
         Backend::Auto => unreachable!(),
     }
 }

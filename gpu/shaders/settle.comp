@@ -24,12 +24,14 @@ layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
 
 layout(push_constant) uniform PC {
     uint n_items;
-    // Mode `0`: half-step velocity integration, drift and SETTLE positions.
-    // Mode `1`: half-step velocity integration and SETTLE velocities.
+    // Mode `0`: velocity half step, drift and SETTLE positions.
+    // Mode `1`: velocity half step and SETTLE velocities.
     // Mode `2`: Mode `1` of the step before, then Mode `0`. One pass does the two parts, because the result for a molecule is not related to the other molecules.
     uint mode;
     uint compute_vir; // Value `1` on output steps.
-    float dt;         // The time step of the drift. SETTLE uses the same value.
+    float pre_kick_dt;
+    float post_kick_dt;
+    float drift_dt;   // The time step of the drift. SETTLE uses the same value.
     float inv_mo;
     float inv_mh;
     float d_oh2; // The square of the oxygen-hydrogen distance.
@@ -83,15 +85,17 @@ void add_constraint(Bonds q, vec3 l, inout vec3 dv[3]) {
 void move_water(uint io) {
     vec3 v[3];
     vec3 r[3];
-    vec3 kick[3];
+    vec3 f_atom[3];
+    float im[3];
     for (uint k = 0u; k < 3u; k++) {
         vec4 vm = vel_im[io + k];
         v[k] = vm.xyz;
+        im[k] = vm.w;
         r[k] = pos_q[io + k].xyz;
         vec3 f = force_pe[io + k].xyz;
         // Move the PME force on the virtual site `M` to the three atoms.
         if (SITES == 4u) f += ((k == 0u) ? 1.0 - 2.0 * VSITE_A : VSITE_A) * force_pe[io + 3u].xyz;
-        kick[k] = f * (0.5 * pc.dt * vm.w);
+        f_atom[k] = f;
     }
     Bonds q;
     q.a = min_image(r[1] - r[0]);
@@ -100,7 +104,11 @@ void move_water(uint io) {
 
     if (pc.mode != 0u) {
         // Half-step velocity integration. Then the constraint forces remove the relative velocity along each bond.
-        vec3 dv[3] = kick;
+        vec3 dv[3] = vec3[3](
+            f_atom[0] * (pc.pre_kick_dt * im[0]),
+            f_atom[1] * (pc.pre_kick_dt * im[1]),
+            f_atom[2] * (pc.pre_kick_dt * im[2])
+        );
         vec3 wa = (v[1] - v[0]) + (dv[1] - dv[0]);
         vec3 wb = (v[2] - v[0]) + (dv[2] - dv[0]);
         vec3 l = newton(q, q, vec3(dot(q.a, wa), dot(q.b, wb), dot(q.c, wb - wa)));
@@ -122,9 +130,14 @@ void move_water(uint io) {
 
     // Half-step velocity integration, then the drift with constraints. The equations use the displacements from the bonds at the start of the step.
     // These displacements are small, thus their `f32` errors are much smaller than the rounding of the positions.
-    vec3 dv[3] = kick;
-    vec3 ua = pc.dt * ((v[1] - v[0]) + (dv[1] - dv[0]));
-    vec3 ub = pc.dt * ((v[2] - v[0]) + (dv[2] - dv[0]));
+    float k_dt = (pc.mode == 1u) ? pc.pre_kick_dt : pc.post_kick_dt;
+    vec3 dv[3] = vec3[3](
+        f_atom[0] * (k_dt * im[0]),
+        f_atom[1] * (k_dt * im[1]),
+        f_atom[2] * (k_dt * im[2])
+    );
+    vec3 ua = pc.drift_dt * ((v[1] - v[0]) + (dv[1] - dv[0]));
+    vec3 ub = pc.drift_dt * ((v[2] - v[0]) + (dv[2] - dv[0]));
     vec3 e0 = 0.5 * vec3(dot(q.a, q.a) - pc.d_oh2, dot(q.b, q.b) - pc.d_oh2, dot(q.c, q.c) - pc.d_hh2);
     vec3 l = vec3(0.0);
     for (uint it = 0u; it < 4u; it++) {
@@ -138,7 +151,7 @@ void move_water(uint io) {
         vec3 f = e0 + vec3(dot(q.a, da), dot(q.b, db), dot(q.c, dc)) + 0.5 * vec3(dot(da, da), dot(db, db), dot(dc, dc));
         l += newton(q, n, f);
     }
-    add_constraint(q, l / pc.dt, dv);
+    add_constraint(q, l / pc.drift_dt, dv);
     if (pc.mode == 1u) {
         // The thermostat uses the kinetic energy of `dv` (see `rigid_water_ma2` in `md/src/topology.rt`). There is no drift in this mode.
         old_pos_vir[io].x = 0.5 * (dot(dv[0], dv[0]) / pc.inv_mo + (dot(dv[1], dv[1]) + dot(dv[2], dv[2])) / pc.inv_mh);
@@ -147,7 +160,7 @@ void move_water(uint io) {
     }
     for (uint k = 0u; k < 3u; k++) {
         v[k] += dv[k];
-        r[k] += pc.dt * v[k];
+        r[k] += pc.drift_dt * v[k];
         vel_im[io + k].xyz = v[k];
         pos_q[io + k].xyz = r[k];
         // This pass is the first pass of the step. The subsequent passes add to the virial. The host adds the constraint virial.
@@ -161,7 +174,7 @@ void move_water(uint io) {
 
 // The same modes for an ion, which has no constraints.
 void move_ion(uint i) {
-    float kick = (pc.mode == 2u) ? pc.dt : 0.5 * pc.dt;
+    float kick = (pc.mode == 2u) ? (pc.pre_kick_dt + pc.post_kick_dt) : ((pc.mode == 1u) ? pc.pre_kick_dt : pc.post_kick_dt);
     vec3 v = vel_im[i].xyz + force_pe[i].xyz * (kick * vel_im[i].w);
     vel_im[i].xyz = v;
     if (pc.mode == 1u) {
@@ -171,7 +184,7 @@ void move_ion(uint i) {
         vec3 l = BOX;
         vec3 p = pos_q[i].xyz;
         p += l * (vec3(lessThan(p, vec3(0.0))) - vec3(greaterThanEqual(p, l)));
-        pos_q[i].xyz = p + v * pc.dt;
+        pos_q[i].xyz = p + v * pc.drift_dt;
         if (pc.compute_vir != 0u) old_pos_vir[i].w = 0.0;
     }
 }

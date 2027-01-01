@@ -1,8 +1,8 @@
 #version 450
-// Each workgroup has 4 subgroups of 32 adjacent sorted atoms (128 threads):
-// - 32 adjacent sorted atoms on the X-axis give fully coalesced access to `nlist_idx`.
-// - 4 parallel lanes with neighbor stride on the Y-axis keep the GPU full at `N = 4,000`.
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+// Each workgroup has 128 threads:
+// - Small systems (`ROW_MAJOR_NLIST != 0`): 16 atoms with 8 lanes each, coalesced row-layout `nlist_idx`.
+// - Large systems (`ROW_MAJOR_NLIST == 0`): 32 adjacent sorted atoms with 4 lanes each, coalesced column-layout `nlist_idx`.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 // The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
 layout(constant_id = 6) const float BOX_X = 1.0;
@@ -25,6 +25,7 @@ layout(std430, set = 0, binding = 18) readonly buffer LjTable { vec4 lj_table[];
 layout(push_constant) uniform PC {
     uint n_atoms;
     uint n_pad;
+    uint max_nbr;
     uint flags; // Bit 0: `has_coul`, bit 1: `water_lj`, bit 3: `add_vir`.
     float rc2;
     float c6;
@@ -67,32 +68,36 @@ layout(constant_id = 35) const float EC13 = 0.0;
 layout(constant_id = 36) const float EC14 = 0.0;
 // `1`: read Lennard-Jones parameters from `lj_table` by atom type.
 layout(constant_id = 44) const uint TYPED_LJ = 0u;
+layout(constant_id = 48) const uint ROW_MAJOR_NLIST = 0u;
+layout(constant_id = 49) const float EWALD_R2_SCALE = 1.0;
 
-shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe`.
+shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe` (used when `ROW_MAJOR_NLIST == 0`).
 shared float s_vir[4][32];
 
-// One step of the polynomial, from the last value `EC` to the first. The compiler removes the steps that `EWALD_DEG` does not use.
-#define EWALD_TERM(n, c) if (EWALD_DEG == n) y = c; else if (EWALD_DEG > n) y = fma(y, x, c);
+#define EC_OR0(n, c) ((EWALD_DEG >= (n)) ? (c) : 0.0)
+float ewald_poly_x(float x) {
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float x8 = x4 * x4;
+    float p01 = fma(EC_OR0(1u, EC1), x, EC_OR0(0u, EC0));
+    float p23 = fma(EC_OR0(3u, EC3), x, EC_OR0(2u, EC2));
+    float p45 = fma(EC_OR0(5u, EC5), x, EC_OR0(4u, EC4));
+    float p67 = fma(EC_OR0(7u, EC7), x, EC_OR0(6u, EC6));
+    float p89 = fma(EC_OR0(9u, EC9), x, EC_OR0(8u, EC8));
+    float p1011 = fma(EC_OR0(11u, EC11), x, EC_OR0(10u, EC10));
+    float p1213 = fma(EC_OR0(13u, EC13), x, EC_OR0(12u, EC12));
+    float q03 = fma(p23, x2, p01);
+    float q47 = fma(p67, x2, p45);
+    float q811 = fma(p1011, x2, p89);
+    float q1214 = fma(EC_OR0(14u, EC14), x2, p1213);
+    float lo = fma(q47, x4, q03);
+    float hi = fma(q1214, x4, q811);
+    return fma(hi, x8, lo);
+}
+
 float ewald_fcorr(float v) {
     if (EWALD_DEG != 0u) {
-        float x = fma(v, EWALD_SCALE, -1.0);
-        float y = 0.0;
-        EWALD_TERM(14u, EC14)
-        EWALD_TERM(13u, EC13)
-        EWALD_TERM(12u, EC12)
-        EWALD_TERM(11u, EC11)
-        EWALD_TERM(10u, EC10)
-        EWALD_TERM(9u, EC9)
-        EWALD_TERM(8u, EC8)
-        EWALD_TERM(7u, EC7)
-        EWALD_TERM(6u, EC6)
-        EWALD_TERM(5u, EC5)
-        EWALD_TERM(4u, EC4)
-        EWALD_TERM(3u, EC3)
-        EWALD_TERM(2u, EC2)
-        EWALD_TERM(1u, EC1)
-        EWALD_TERM(0u, EC0)
-        return y;
+        return ewald_poly_x(fma(v, EWALD_SCALE, -1.0));
     }
     v = min(v, 1.0);
     float v2 = v * v;
@@ -108,6 +113,13 @@ float ewald_fcorr(float v) {
     return num / den;
 }
 
+float ewald_fcorr_r2(float r2) {
+    if (EWALD_DEG != 0u) {
+        return ewald_poly_x(fma(r2, EWALD_R2_SCALE, -1.0));
+    }
+    return ewald_fcorr(r2 * pc.alpha2_div16);
+}
+
 float ewald_ecorr(float v) {
     v = min(v, 1.0);
     float num = fma(fma(fma(fma(fma(2.070915, v, 18.87232), v, 16.389282), v, 13.685803), v, 3.1391468), v, 1.128379);
@@ -116,16 +128,17 @@ float ewald_ecorr(float v) {
 }
 
 void main() {
-    uint lx = gl_LocalInvocationID.x;
-    uint ly = gl_LocalInvocationID.y;
-    uint s = gl_WorkGroupID.x * 32u + lx;
+    uint id = gl_LocalInvocationID.x;
+    uint lx = (ROW_MAJOR_NLIST != 0u) ? (id >> 3u) : (id & 31u);
+    uint ly = (ROW_MAJOR_NLIST != 0u) ? (id & 7u) : (id >> 5u);
+    uint stride_k = (ROW_MAJOR_NLIST != 0u) ? 8u : 4u;
+    uint s = gl_WorkGroupID.x * ((ROW_MAJOR_NLIST != 0u) ? 16u : 32u) + lx;
 
     vec3 fi = vec3(0.0);
     float pe = 0.0;
     float vir = 0.0;
     bool valid = s < pc.n_atoms;
     bool has_coul = (pc.flags & 1u) != 0u;
-    bool water_lj = (pc.flags & 2u) != 0u;
     const bool calc_e = ENERGY != 0u;
 
     if (valid) {
@@ -134,10 +147,11 @@ void main() {
         float qi_ke = piq.w * pc.coul_ke;
         uint ti = TYPED_LJ != 0u ? sorted_meta[s].y : 0u;
         uint cnt = nlist_count[s];
+        uint row_base = s * pc.max_nbr;
 
         if (!has_coul) {
-            for (uint k = ly; k < cnt; k += 4u) {
-                uint j = nlist_idx[k * pc.n_pad + s];
+            for (uint k = ly; k < cnt; k += stride_k) {
+                uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[row_base + k] : nlist_idx[k * pc.n_pad + s];
                 vec3 dr = pi - sorted_pos_q[j].xyz;
                 dr -= BOX * round(dr * INV_BOX);
                 float r2 = dot(dr, dr);
@@ -174,8 +188,8 @@ void main() {
                 }
             }
         } else {
-            for (uint k = ly; k < cnt; k += 4u) {
-                uint j = nlist_idx[k * pc.n_pad + s];
+            for (uint k = ly; k < cnt; k += stride_k) {
+                uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[row_base + k] : nlist_idx[k * pc.n_pad + s];
                 vec4 pjq = sorted_pos_q[j];
                 vec3 dr = pi - pjq.xyz;
                 dr -= BOX * round(dr * INV_BOX);
@@ -183,8 +197,8 @@ void main() {
                 if (r2 < pc.rc2) {
                     float inv_r = inversesqrt(r2);
                     float inv_r2 = inv_r * inv_r;
-                    float v = r2 * pc.alpha2_div16;
-                    float fc = fma(-pc.alpha3, ewald_fcorr(v), inv_r * inv_r2);
+                    float fcorr = calc_e ? ewald_fcorr(r2 * pc.alpha2_div16) : ewald_fcorr_r2(r2);
+                    float fc = fma(-pc.alpha3, fcorr, inv_r * inv_r2);
                     float qq = qi_ke * pjq.w;
                     float fs_c = qq * fc;
                     float inv_r6 = inv_r2 * inv_r2 * inv_r2;
@@ -205,7 +219,7 @@ void main() {
                     float fs = fs_c + w * inv_r2;
                     fi += dr * fs;
                     if (calc_e) {
-                        pe += qq * fma(-pc.alpha, ewald_ecorr(v), inv_r)
+                        pe += qq * fma(-pc.alpha, ewald_ecorr(r2 * pc.alpha2_div16), inv_r)
                             + fma(inv_r6, fma(e12, inv_r6, -e6), -vshift);
                         vir += fs_c * r2 + w;
                     }
@@ -214,22 +228,60 @@ void main() {
         }
     }
 
-    s_fp[ly][lx] = vec4(fi, pe);
-    if (calc_e) {
-        s_vir[ly][lx] = vir;
-    }
-    barrier();
-
-    if (ly == 0u && valid) {
-        vec4 fp_sum = s_fp[0][lx] + s_fp[1][lx] + s_fp[2][lx] + s_fp[3][lx];
-        uint orig_i = sorted_meta[s].x;
-        force_pe[orig_i] = vec4(fp_sum.xyz, 0.5 * fp_sum.w);
+    if (ROW_MAJOR_NLIST != 0u) {
+        uint row_id = id >> 5u;
+        uint col_id = id & 31u;
+        s_fp[row_id][col_id] = vec4(fi, pe);
         if (calc_e) {
-            float v_sum = s_vir[0][lx] + s_vir[1][lx] + s_vir[2][lx] + s_vir[3][lx];
-            if ((pc.flags & 8u) != 0u) {
-                old_pos_vir[orig_i].w += 0.5 * v_sum;
-            } else {
-                old_pos_vir[orig_i].w = 0.5 * v_sum;
+            s_vir[row_id][col_id] = vir;
+        }
+        barrier();
+        if (ly < 4u) {
+            uint base = (lx << 3u) + ly;
+            uint b_r = base >> 5u;
+            uint b_c = base & 31u;
+            uint o_r = (base + 4u) >> 5u;
+            uint o_c = (base + 4u) & 31u;
+            s_fp[b_r][b_c] += s_fp[o_r][o_c];
+            if (calc_e) {
+                s_vir[b_r][b_c] += s_vir[o_r][o_c];
+            }
+        }
+        barrier();
+        if (ly == 0u && valid) {
+            uint base = lx << 3u;
+            uint r = base >> 5u;
+            uint c = base & 31u;
+            vec4 fp_sum = s_fp[r][c] + s_fp[r][c + 1u] + s_fp[r][c + 2u] + s_fp[r][c + 3u];
+            uint orig_i = sorted_meta[s].x;
+            force_pe[orig_i] = vec4(fp_sum.xyz, calc_e ? 0.5 * fp_sum.w : 0.0);
+            if (calc_e) {
+                float v_sum = s_vir[r][c] + s_vir[r][c + 1u] + s_vir[r][c + 2u] + s_vir[r][c + 3u];
+                if ((pc.flags & 8u) != 0u) {
+                    old_pos_vir[orig_i].w += 0.5 * v_sum;
+                } else {
+                    old_pos_vir[orig_i].w = 0.5 * v_sum;
+                }
+            }
+        }
+    } else {
+        s_fp[ly][lx] = vec4(fi, pe);
+        if (calc_e) {
+            s_vir[ly][lx] = vir;
+        }
+        barrier();
+
+        if (ly == 0u && valid) {
+            vec4 fp_sum = s_fp[0][lx] + s_fp[1][lx] + s_fp[2][lx] + s_fp[3][lx];
+            uint orig_i = sorted_meta[s].x;
+            force_pe[orig_i] = vec4(fp_sum.xyz, calc_e ? 0.5 * fp_sum.w : 0.0);
+            if (calc_e) {
+                float v_sum = s_vir[0][lx] + s_vir[1][lx] + s_vir[2][lx] + s_vir[3][lx];
+                if ((pc.flags & 8u) != 0u) {
+                    old_pos_vir[orig_i].w += 0.5 * v_sum;
+                } else {
+                    old_pos_vir[orig_i].w = 0.5 * v_sum;
+                }
             }
         }
     }

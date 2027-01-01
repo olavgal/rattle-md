@@ -64,6 +64,7 @@ struct Config {
     skin_inner_set: bool,
     list_move: f64,
     pme_threads: usize,
+    pme_every: usize,
     engine: EngineKind,
     seed: u64,
     charge: f64,
@@ -125,6 +126,7 @@ impl Config {
             skin_inner_set: false,
             list_move: 1.0,
             pme_threads: 0,
+            pme_every: 1,
             engine: EngineKind::ClusterF32,
             seed: 42,
             charge: 0.0,
@@ -165,6 +167,7 @@ fn usage() {
     eprintln!("  --tau TAU         Berendsen thermostat coupling time (default: 0.5 / 0.1 ps)");
     eprintln!("  --print-every K   Log observables every K steps (default: 100)");
     eprintln!("  --pme-threads K   Threads of the cluster engines that start with the PME part (default: 0 = from the work)");
+    eprintln!("  --pme-every N     Symplectic r-RESPA PME reciprocal interval in force stages (default: 1 = every stage)");
     eprintln!("  --list-move F     Use the cluster lists until the atoms move F times the exact limit (default: 1, exact lists)");
     eprintln!("  --comm-every N    Remove the velocity of the center of mass every N steps, as GROMACS");
     eprintln!("                    comm-mode = Linear (default: 100, as GROMACS nstcomm; 0 = no removal)");
@@ -311,6 +314,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--print-every" => cfg.print_every = val.parse().map_err(|_| format!("invalid --print-every: {val}"))?,
             "--pme-threads" => cfg.pme_threads = val.parse().map_err(|_| format!("invalid --pme-threads: {val}"))?,
+            "--pme-every" => cfg.pme_every = val.parse().map_err(|_| format!("invalid --pme-every: {val}"))?,
             "--list-move" => {
                 cfg.list_move = val.parse().map_err(|_| format!("invalid --list-move: {val}"))?;
                 if !(cfg.list_move >= 1.0 && cfg.list_move <= 10.0) {
@@ -427,6 +431,15 @@ fn parse_args() -> Result<Config, String> {
     }
     if cfg.list_move != 1.0 && !matches!(cfg.engine, EngineKind::ClusterF32 | EngineKind::ClusterF64) {
         return Err("--list-move needs --engine cluster-f32 or cluster-f64".to_string());
+    }
+    if cfg.pme_every == 0 {
+        return Err("--pme-every must be at least 1".to_string());
+    }
+    if cfg.pme_every > 1 && !matches!(cfg.engine, EngineKind::ClusterF32 | EngineKind::ClusterF64) {
+        return Err("--pme-every > 1 needs --engine cluster-f32 or cluster-f64".to_string());
+    }
+    if cfg.two_stage && cfg.pme_every > 1 && !cfg.pme_every.is_multiple_of(2) {
+        return Err(format!("--integrator two-stage with --pme-every > 1 needs an even --pme-every: {}", cfg.pme_every));
     }
     if cfg.lambda_set && !cfg.two_stage {
         return Err("--lambda needs --integrator two-stage".to_string());
@@ -694,6 +707,43 @@ fn finish_recorder(rec: &Recorder) {
         or_exit(fs::write(&path, contents).map_err(|e| format!("write '{path}': {e}")));
     }
     print!("{summary}");
+}
+
+/// Sets cluster engine options and optional thermostat before the NVE loop.
+fn configure_cluster_f32(cl: &mut ClusterSystemF32, cfg: &Config, bath: Option<Csvr>)
+    ensures keep_n { cl.new.n ≡ cl.old.n }
+    ensures keep_clusters { cl.new.n_jclusters ≡ cl.old.n_jclusters }
+    ensures keep_ids { cl.new.orig_id ≡ cl.old.orig_id }
+    ensures keep_slots { cl.new.atom_slot ≡ cl.old.atom_slot }
+{
+    cl.set_deterministic(cfg.deterministic);
+    cl.set_comm_every(cfg.comm_every);
+    cl.set_list_move(cfg.list_move);
+    cl.set_pme_threads(cfg.pme_threads);
+    if cfg.two_stage {
+        cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
+    }
+    let _ = cl.set_pme_every(cfg.pme_every);
+    if let Some(b) = bath {
+        cl.set_thermostat(b);
+    }
+}
+
+/// Sets cluster engine options and optional thermostat before the NVE loop.
+fn configure_cluster_f64(cl: &mut ClusterSystemF64, cfg: &Config, bath: Option<Csvr>)
+    ensures keep_n { cl.new.n ≡ cl.old.n }
+    ensures keep_clusters { cl.new.n_clusters ≡ cl.old.n_clusters }
+    ensures keep_ids { cl.new.orig_id ≡ cl.old.orig_id }
+    ensures keep_slots { cl.new.atom_slot ≡ cl.old.atom_slot }
+{
+    cl.set_deterministic(cfg.deterministic);
+    cl.set_comm_every(cfg.comm_every);
+    cl.set_list_move(cfg.list_move);
+    cl.set_pme_threads(cfg.pme_threads);
+    let _ = cl.set_pme_every(cfg.pme_every);
+    if let Some(b) = bath {
+        cl.set_thermostat(b);
+    }
 }
 
 fn main() {
@@ -968,19 +1018,10 @@ fn main() {
             if cfg.mixed {
                 cl = cl.with_mixed_precision(&system);
             }
-            cl.set_deterministic(cfg.deterministic);
-            cl.set_comm_every(cfg.comm_every);
-            cl.set_list_move(cfg.list_move);
-            cl.set_pme_threads(cfg.pme_threads);
-            if cfg.two_stage {
-                cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
-            }
+            configure_cluster_f32(&mut cl, &cfg, bath);
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
-            if let Some(b) = bath {
-                cl.set_thermostat(b);
-            }
             let m0_c = cl.metrics();
             let half = |m: StepMetrics, cl: &ClusterSystemF32| system.half_step_metrics(m, kick, &cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
             print_row("NVE", 0, 0.0, half(m0_c, &cl), cl.total_momentum().norm(), m0_c.temperature, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
@@ -1068,16 +1109,10 @@ fn main() {
         }
         EngineKind::ClusterF64 => {
             let mut cl = ClusterSystemF64::from_system(&system, cfg.skin_outer, cfg.skin_inner);
-            cl.set_deterministic(cfg.deterministic);
-            cl.set_comm_every(cfg.comm_every);
-            cl.set_list_move(cfg.list_move);
-            cl.set_pme_threads(cfg.pme_threads);
+            configure_cluster_f64(&mut cl, &cfg, bath);
             // The cluster engine does not use the pair list of the scalar system. Release this pair list.
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
-            if let Some(b) = bath {
-                cl.set_thermostat(b);
-            }
             let m0_c = cl.metrics();
             let half = |m: StepMetrics, cl: &ClusterSystemF64| system.half_step_metrics(m, kick, &cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
             print_row("NVE", 0, 0.0, half(m0_c, &cl), cl.total_momentum().norm(), m0_c.temperature, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));

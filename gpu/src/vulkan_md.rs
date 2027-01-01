@@ -12,8 +12,8 @@
 
 use crate::vulkan_sys::*;
 use md::{
-    Csvr, CsvrDraw, Frame, LjSpline, PairWork, PmeParams, SettleParams, StepMetrics, Sums, System,
-    Vec3, rigid_water_constraint_virial,
+    Csvr, CsvrDraw, Frame, Integrator, LjSpline, PairWork, PmeParams, SettleParams, StepMetrics,
+    Sums, System, Vec3, rigid_water_constraint_virial,
 };
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -48,12 +48,10 @@ fn vk_check(res: VkResult, what: &str) -> Result<(), String> {
 
 /// The lanes for each item (molecule or atom) of the neighbor list and the water forces, as `log2`.
 ///
-/// The number of lanes is the smallest value `2^l` from 4 to 32 that gives `2^18` threads or more.
-/// A small system thus has sufficient threads for the full GPU. On two NVIDIA GPUs, this value gives a time
-/// in 2 % of the best time for 1,000 to 27,000 water molecules.
+/// The number of lanes is the smallest value `2^l` from 4 up to 32 that gives `2^16` threads or more.
 fn lanes_log2(n_items: usize) -> u32 {
     let mut l = 2u32;
-    while l < 5 && (n_items << l) < (1 << 18) {
+    while l < 5 && (n_items << l) < (1 << 16) {
         l += 1;
     }
     l
@@ -213,6 +211,10 @@ struct Merged {
     packed: bool,
     /// `water_step.comp` of the next step calculates the PME forces from the grid.
     gather_later: bool,
+    /// If `true`, evaluates reciprocal PME during this stage (always `true` when `pme_every == 1`).
+    run_pme: bool,
+    /// Multiplier for `pme_gather` when `!gather_later` (`1.0` for standard PME, `pme_scale` for RESPA).
+    gather_scale: f32,
 }
 
 /// Push constants of `sync_sorted_pos.comp`. With `drift_dt = 0`, the atoms do not move.
@@ -262,7 +264,7 @@ struct PcListState {
 #[derive(Clone, Copy)]
 struct PcWaterNb {
     n_items: u32,
-    n_items_pad: u32,
+    max_nbr: u32,
     flags: u32,
     rc2: f32,
     r2_center_max: f32,
@@ -286,6 +288,7 @@ struct PcWaterNb {
 struct PcNbForces {
     n_atoms: u32,
     n_pad: u32,
+    max_nbr: u32,
     flags: u32,
     rc2: f32,
     c6: f32,
@@ -308,6 +311,7 @@ struct PcNbForces {
 struct PcAnalysisPairs {
     n_atoms: u32,
     n_pad: u32,
+    max_nbr: u32,
     n_slab: u32,
     n_shell: u32,
     n_ring: u32,
@@ -370,6 +374,7 @@ struct PcPmeFft {
 #[derive(Clone, Copy)]
 struct PcPmeGather {
     n_atoms: u32,
+    scale: f32,
 }
 
 #[repr(C)]
@@ -434,7 +439,9 @@ struct PcSettle {
     n_items: u32,
     mode: u32,
     compute_vir: u32,
-    dt: f32,
+    pre_kick_dt: f32,
+    post_kick_dt: f32,
+    drift_dt: f32,
     inv_mo: f32,
     inv_mh: f32,
     d_oh2: f32,
@@ -447,7 +454,9 @@ struct PcWaterStep {
     n_items: u32,
     mode: u32,
     compute_vir: u32,
-    dt: f32,
+    pre_kick_dt: f32,
+    post_kick_dt: f32,
+    drift_dt: f32,
     inv_mo: f32,
     inv_mh: f32,
     d_oh2: f32,
@@ -456,6 +465,7 @@ struct PcWaterStep {
     steps_check: f32,
     move_max: f32,
     q_fixed_scale: f32,
+    gather_scale: f32,
 }
 
 /// The largest `n` of `x^n` in the polynomial of the shaders for the Ewald force.
@@ -522,6 +532,7 @@ pub struct VulkanMdSystem {
     n_items: usize,
     n_items_pad: usize,
     use_water_mol: bool,
+    row_major_nlist: bool,
     n_cells: usize,
     n_blocks: usize,
     block_base: usize,
@@ -540,6 +551,10 @@ pub struct VulkanMdSystem {
     comm_steps: usize,
     // The thermostat. The GPU keeps the energy from the heat bath.
     bath: Option<Csvr>,
+    integrator: Integrator,
+    pme_every: usize,
+    pme_sub_counter: usize,
+    force_has_pme: bool,
     // Lanes for each item in `nlist_build` and `water_nb` (`1 << lanes_log2`).
     lanes_log2: u32,
     // Lanes for each item in the passes that make the lists.
@@ -1050,6 +1065,15 @@ impl VulkanMdSystem {
                     props.max_compute_shared_memory_size(),
                 )
             };
+            let row_major_nlist = use_water_mol || n_items <= 16_384;
+            let lanes_water = lanes_log2(n_items);
+            let lanes_list = if use_water_mol {
+                lanes_water
+            } else if row_major_nlist {
+                3u32
+            } else {
+                lanes_log2(n_items)
+            };
             // The shared memory of `pme_fft_plane.comp`: one `64 x 65` plane and 512 energy entries, 8 bytes each.
             let fft_plane =
                 has_coul && pme_k[0] <= 64 && pme_k[1] <= 64 && max_shared >= (64 * 65 + 512) * 8;
@@ -1487,6 +1511,12 @@ impl VulkanMdSystem {
                 fft[0].2,
                 // `TYPED_LJ`
                 typed_lj as u32,
+                // Spherical Z-axis cell widths, row-layout pair list flag, and fused Ewald `r^2 -> x` scale.
+                ((box_len.x / ncx as f64) as f32).to_bits(),
+                ((box_len.y / ncy as f64) as f32).to_bits(),
+                ((ncz as f64 / box_len.z) as f32).to_bits(),
+                row_major_nlist as u32,
+                ((2.0 / (cutoff * cutoff)) as f32).to_bits(),
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
@@ -1718,6 +1748,7 @@ impl VulkanMdSystem {
                 n_items,
                 n_items_pad,
                 use_water_mol,
+                row_major_nlist,
                 n_cells,
                 n_blocks,
                 block_base,
@@ -1730,8 +1761,12 @@ impl VulkanMdSystem {
                 comm_every: 0,
                 comm_steps: 0,
                 bath: None,
-                lanes_log2: lanes_log2(n_items),
-                lanes_list: lanes_log2(8 * n_items),
+                integrator: Integrator::VelocityVerlet,
+                pme_every: 1,
+                pme_sub_counter: 0,
+                force_has_pme: has_coul,
+                lanes_log2: lanes_water,
+                lanes_list,
                 box_len,
                 dt,
                 cutoff,
@@ -1826,8 +1861,8 @@ impl VulkanMdSystem {
                 self.device_name, self.timestamp_valid_bits, self.timestamp_period_ns
             ));
         }
-        // At most 16 timestamps for each step, and one at the start of each batch.
-        let capacity = (self.batch_steps * 20 + 8) as u32;
+        // At most 16 timestamps for each stage (up to 2 stages for each step), and one at the start of each batch.
+        let capacity = (self.batch_steps * 40 + 16) as u32;
         let ci = VkQueryPoolCreateInfo {
             sType: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             pNext: ptr::null(),
@@ -2271,6 +2306,7 @@ impl VulkanMdSystem {
     ) {
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let wg_mol = ((self.n_mol + 127) / 128) as u32;
+        let do_pme = self.has_coul && merged.run_pme;
 
         unsafe {
             // Stage A: sync sorted positions while PME charge spread operates at the same time.
@@ -2305,7 +2341,7 @@ impl VulkanMdSystem {
                         wg_atoms,
                     );
                 }
-                if self.has_coul {
+                if do_pme {
                     self.split_mark(if self.use_water_mol {
                         "water pack"
                     } else {
@@ -2320,8 +2356,8 @@ impl VulkanMdSystem {
                         wg_atoms,
                     );
                 }
-                self.mark(match (self.use_water_mol, self.has_coul) {
-                    _ if self.has_coul && self.profile_split() => "PME spread",
+                self.mark(match (self.use_water_mol, do_pme) {
+                    _ if do_pme && self.profile_split() => "PME spread",
                     (true, true) => "water pack + PME spread",
                     (true, false) => "water pack",
                     (false, true) => "position sync + PME spread",
@@ -2380,7 +2416,7 @@ impl VulkanMdSystem {
                     &self.p_water_nb[compute_energy as usize],
                     &PcWaterNb {
                         n_items: self.n_items as u32,
-                        n_items_pad: self.n_items_pad as u32,
+                        max_nbr: self.max_nbr as u32,
                         flags,
                         rc2: (self.cutoff * self.cutoff) as f32,
                         r2_center_max: r_center * r_center,
@@ -2401,12 +2437,17 @@ impl VulkanMdSystem {
                     wg_water_nb,
                 );
             } else {
-                let wg_nb = ((self.n_atoms + 31) / 32) as u32;
+                let wg_nb = if self.row_major_nlist {
+                    self.n_atoms.div_ceil(16) as u32
+                } else {
+                    self.n_atoms.div_ceil(32) as u32
+                };
                 self.dispatch(
                     &self.p_nb_forces[compute_energy as usize],
                     &PcNbForces {
                         n_atoms: self.n_atoms as u32,
                         n_pad: self.n_pad as u32,
+                        max_nbr: self.max_nbr as u32,
                         flags,
                         rc2: (self.cutoff * self.cutoff) as f32,
                         c6: self.c6,
@@ -2430,7 +2471,7 @@ impl VulkanMdSystem {
             if !early {
                 self.examine_moves((list == Some(false)) as u32);
             }
-            if self.has_coul {
+            if do_pme {
                 self.split_mark("pair forces");
                 self.dispatch_2d(
                     &self.p_pme_fft[0],
@@ -2444,9 +2485,9 @@ impl VulkanMdSystem {
                     gy_modes[0],
                 );
             }
-            self.mark(if self.has_coul && self.profile_split() {
+            self.mark(if do_pme && self.profile_split() {
                 "FFT pass 0"
-            } else if self.has_coul {
+            } else if do_pme {
                 "pair forces + FFT pass 0"
             } else {
                 "pair forces"
@@ -2492,7 +2533,7 @@ impl VulkanMdSystem {
                     wg_mol,
                 );
             }
-            if self.has_coul {
+            if do_pme {
                 if run_bonded {
                     self.split_mark("bonds and exclusions");
                 }
@@ -2548,6 +2589,7 @@ impl VulkanMdSystem {
                         &self.p_pme_gather,
                         &PcPmeGather {
                             n_atoms: self.n_atoms as u32,
+                            scale: merged.gather_scale,
                         },
                         wg_atoms,
                     );
@@ -2563,14 +2605,98 @@ impl VulkanMdSystem {
         }
     }
 
-    /// Push constants of `settle.comp`. SETTLE must use the same time step as the drift of the `f32` positions (`dt_f32`).
-    /// A different value gives an energy drift.
-    fn settle_pc(&self, mode: u32, compute_vir: bool, dt_f32: f32) -> PcSettle {
+    /// Evaluates only reciprocal PME (spread + FFT + gather) when an output step is in a RESPA macro-step.
+    unsafe fn record_pme_only(&self, compute_energy: bool, gather_scale: f32) {
+        let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
+        let [kx, ky, _] = self.pme_k.map(|k| k as u32);
+        let kh = self.pme_kh as u32;
+        let gx_modes = [kx, kh, kh, kh, ky];
+        let gy_modes = [
+            ky.div_ceil(16),
+            kx.div_ceil(8),
+            ky.div_ceil(8),
+            kx.div_ceil(8),
+            kx.div_ceil(16),
+        ];
+        unsafe {
+            self.dispatch(
+                &self.p_pme_spread,
+                &PcPmeSpread {
+                    n_atoms: self.n_atoms as u32,
+                    q_fixed_scale: Q_FIXED_SCALE,
+                },
+                wg_atoms,
+            );
+            self.barrier_compute();
+            self.dispatch_2d(
+                &self.p_pme_fft[0],
+                &PcPmeFft {
+                    compute_energy: 0,
+                    inv_q_fixed: INV_Q_FIXED_SCALE,
+                    pairs: 0,
+                    ev_offset: self.pme_ev_offset as u32,
+                },
+                gx_modes[0],
+                gy_modes[0],
+            );
+            self.barrier_compute();
+            if self.fft_plane {
+                self.dispatch(
+                    &self.p_pme_fft_plane,
+                    &PcPmeFftPlane {
+                        n_ev: gy_modes[2],
+                        compute_energy: compute_energy as u32,
+                        ev_offset: self.pme_ev_offset as u32,
+                    },
+                    kh,
+                );
+                self.barrier_compute();
+            }
+            let modes: &[u32] = if self.fft_plane { &[4] } else { &[1, 2, 3, 4] };
+            for &mode in modes {
+                self.dispatch_2d(
+                    &self.p_pme_fft[mode as usize],
+                    &PcPmeFft {
+                        compute_energy: if compute_energy && mode == 2 { 1 } else { 0 },
+                        inv_q_fixed: INV_Q_FIXED_SCALE,
+                        pairs: 0,
+                        ev_offset: self.pme_ev_offset as u32,
+                    },
+                    gx_modes[mode as usize],
+                    gy_modes[mode as usize],
+                );
+                self.barrier_compute();
+            }
+            if gather_scale != 0.0 {
+                self.dispatch(
+                    &self.p_pme_gather,
+                    &PcPmeGather {
+                        n_atoms: self.n_atoms as u32,
+                        scale: gather_scale,
+                    },
+                    wg_atoms,
+                );
+                self.barrier_compute();
+            }
+        }
+    }
+
+    /// Push constants of `settle.comp`. SETTLE must use the same time step as the drift of the `f32` positions.
+    fn settle_pc(
+        &self,
+        mode: u32,
+        compute_vir: bool,
+        pre_kick_dt: f32,
+        post_kick_dt: f32,
+        drift_dt: f32,
+    ) -> PcSettle {
         PcSettle {
             n_items: self.n_items as u32,
             mode,
             compute_vir: compute_vir as u32,
-            dt: dt_f32,
+            pre_kick_dt,
+            post_kick_dt,
+            drift_dt,
             inv_mo: (1.0 / self.m_o) as f32,
             inv_mh: (1.0 / self.m_h) as f32,
             d_oh2: (self.d_oh * self.d_oh) as f32,
@@ -2882,9 +3008,19 @@ impl VulkanMdSystem {
         self.state_valid.set(false);
         unsafe {
             self.begin_cmd()?;
-            self.record_forces(Some(true), true, add_vir, Merged::default());
+            self.record_forces(
+                Some(true),
+                true,
+                add_vir,
+                Merged {
+                    run_pme: self.has_coul,
+                    gather_scale: 1.0,
+                    ..Merged::default()
+                },
+            );
             self.submit_and_wait()?;
         }
+        self.force_has_pme = self.has_coul;
         Ok(self.read_metrics())
     }
 
@@ -2918,10 +3054,19 @@ impl VulkanMdSystem {
         let cnt = self.download_buf::<u32>(10, 0, n)?;
         let idx = self.download_buf::<u32>(11, 0, self.n_items_pad * self.max_nbr)?;
         let mut out = vec![Vec::new(); n];
-        for s in 0..n {
-            out[meta[s][0] as usize] = (0..cnt[s] as usize)
-                .map(|k| meta[idx[k * self.n_items_pad + s] as usize][0])
-                .collect();
+        if self.row_major_nlist {
+            for s in 0..n {
+                let base = s * self.max_nbr;
+                out[meta[s][0] as usize] = (0..cnt[s] as usize)
+                    .map(|k| meta[idx[base + k] as usize][0])
+                    .collect();
+            }
+        } else {
+            for s in 0..n {
+                out[meta[s][0] as usize] = (0..cnt[s] as usize)
+                    .map(|k| meta[idx[k * self.n_items_pad + s] as usize][0])
+                    .collect();
+            }
         }
         Ok(out)
     }
@@ -2946,6 +3091,7 @@ impl VulkanMdSystem {
         let pc = PcAnalysisPairs {
             n_atoms: self.n_atoms as u32,
             n_pad: self.n_pad as u32,
+            max_nbr: self.max_nbr as u32,
             n_slab: fr.n_slab as u32,
             n_shell: fr.n_shell as u32,
             n_ring: fr.n_ring as u32,
@@ -3118,6 +3264,65 @@ impl VulkanMdSystem {
         self.move_max *= factor.max(1.0);
     }
 
+    /// Sets the symplectic time integrator (`VelocityVerlet` or `TwoStage { lambda }`).
+    pub fn set_integrator(&mut self, integrator: Integrator) -> Result<(), String> {
+        if let Integrator::TwoStage { lambda } = integrator {
+            if !lambda.is_finite() || lambda <= 0.0 || lambda >= 0.5 {
+                return Err(format!(
+                    "two-stage lambda must be in (0, 0.5), got {lambda}"
+                ));
+            }
+            if self.pme_every > 1 && !self.pme_every.is_multiple_of(2) {
+                return Err(format!(
+                    "two-stage with pme_every > 1 requires an even pme_every, got {}",
+                    self.pme_every
+                ));
+            }
+        }
+        self.integrator = integrator;
+        Ok(())
+    }
+
+    /// Sets the symplectic r-RESPA PME reciprocal interval (`1` = each force stage; `2` = each 2 stages).
+    pub fn set_pme_every(&mut self, every: usize) -> Result<(), String> {
+        if every == 0 {
+            return Err("pme_every must be at least 1".to_string());
+        }
+        if matches!(self.integrator, Integrator::TwoStage { .. })
+            && every > 1
+            && !every.is_multiple_of(2)
+        {
+            return Err(format!(
+                "two-stage with pme_every > 1 requires an even pme_every, got {every}"
+            ));
+        }
+        self.pme_every = every;
+        Ok(())
+    }
+
+    fn step_plan(&self) -> (usize, f32, f32, f32) {
+        let dt_f32 = self.dt as f32;
+        match self.integrator {
+            Integrator::VelocityVerlet => (1, 0.5 * dt_f32, 0.0, dt_f32),
+            Integrator::TwoStage { lambda } => (
+                2,
+                (lambda * self.dt) as f32,
+                ((1.0 - 2.0 * lambda) * self.dt) as f32,
+                0.5 * dt_f32,
+            ),
+        }
+    }
+
+    fn pme_scale(&self) -> f32 {
+        if self.pme_every <= 1 {
+            return 1.0;
+        }
+        match self.integrator {
+            Integrator::VelocityVerlet => self.pme_every as f32,
+            Integrator::TwoStage { lambda } => (self.pme_every as f64 / (4.0 * lambda)) as f32,
+        }
+    }
+
     /// The GPU removes the velocity of the center of mass each `every` steps. With zero, it does not remove it.
     pub fn set_comm_every(&mut self, every: usize) {
         (self.comm_every, self.comm_steps) = (every, 0);
@@ -3146,8 +3351,8 @@ impl VulkanMdSystem {
         Ok(self.read_metrics())
     }
 
-    /// Operates the Velocity-Verlet NVE loop for `steps` steps on the GPU, with `batch_steps` steps in each Vulkan submission. Then
-    /// the positions, velocities and forces are for the same step. Without `energy`, `metrics` does not give correct values.
+    /// Operates the symplectic NVE loop (Velocity-Verlet or Two-Stage, with optional r-RESPA PME) for `steps` steps.
+    /// Each Vulkan submission holds `batch_steps` steps.
     pub fn advance(&mut self, steps: usize, energy: bool) -> Result<(), String> {
         if steps == 0 {
             return Ok(());
@@ -3155,15 +3360,15 @@ impl VulkanMdSystem {
         self.state_valid.set(false);
         let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let wg_items = self.n_items.div_ceil(128) as u32;
-        let dt_f32 = self.dt as f32;
-        let hdt_f32 = 0.5 * dt_f32;
+        let (stages, open, mid, drift) = self.step_plan();
+        let pme_every = if self.has_coul { self.pme_every } else { 1 };
+        let pme_scale = self.pme_scale();
 
         // Each batch has its command buffer slot. The host records batch `k + 1` while the GPU operates batch `k`.
-        // The last barrier of a batch keeps the sequence of the GPU work between the two command buffers.
         let mut in_flight: [Option<usize>; 2] = [None, None];
         let mut slot = 0usize;
         let mut done = 0usize;
-        // `true` if the velocities are at a full step. After the thermostat, a step starts as the first step.
+        // `true` if the velocities are at a full step. After the thermostat or COM removal, a step starts as the first step.
         let mut full_step = true;
         while done < steps {
             let batch = (steps - done).min(self.batch_steps);
@@ -3177,138 +3382,245 @@ impl VulkanMdSystem {
                 self.profile_begin(slot);
                 for b in 0..batch {
                     let s_global = done + b + 1;
-                    let is_first = full_step;
-                    let is_last = s_global == steps;
+                    let is_last_step = s_global == steps;
                     let draw = self.bath.as_mut().and_then(|b| b.tick());
                     self.comm_steps += 1;
                     let comm = self.comm_every > 0 && self.comm_steps == self.comm_every;
                     if comm {
                         self.comm_steps = 0;
                     }
-                    full_step = is_last || draw.is_some() || comm;
-                    let with_energy = is_last && energy;
-                    self.step_counter += 1;
-                    let check = (self.step_counter % self.nstlist == 0).then_some(false);
+                    let will_close = is_last_step || draw.is_some() || comm;
 
-                    self.list_pass(false);
-                    if self.is_rigid {
-                        // One pass for each molecule does SETTLE velocities of the step before, then the half-step velocity integration,
-                        // the drift and SETTLE positions. The first step of `run_nve` does not do the SETTLE velocities part.
-                        let mode = if is_first { 0 } else { 2 };
-                        // For water with PME, this pass also does the PME gather, the list positions and the PME spread. The option
-                        // `split` of the profile uses one pass for each part.
-                        let water_step = self.p_water_step.as_ref().filter(|_| {
-                            self.has_coul && self.use_water_mol && !self.profile_split()
-                        });
-                        let merged = water_step.is_some();
-                        if let Some(p_water_step) = water_step {
-                            let s = self.settle_pc(mode, with_energy, dt_f32);
-                            self.dispatch(
-                                p_water_step,
-                                &PcWaterStep {
-                                    n_items: s.n_items,
-                                    mode: s.mode,
-                                    compute_vir: s.compute_vir,
-                                    dt: s.dt,
-                                    inv_mo: s.inv_mo,
-                                    inv_mh: s.inv_mh,
-                                    d_oh2: s.d_oh2,
-                                    d_hh2: s.d_hh2,
-                                    center_w: self.center_w as f32,
-                                    steps_check: self.steps_check(),
-                                    move_max: self.move_max as f32,
-                                    q_fixed_scale: Q_FIXED_SCALE,
-                                },
-                                self.n_items.div_ceil(32) as u32,
-                            );
-                            self.mark("water step: PME gather, SETTLE, list positions, PME spread");
-                        } else {
-                            self.dispatch(
-                                &self.p_settle,
-                                &self.settle_pc(mode, with_energy, dt_f32),
-                                wg_items,
-                            );
-                            self.mark(if is_first {
-                                "kick, drift, SETTLE positions"
-                            } else {
-                                "SETTLE, kick, drift"
+                    for st in 0..stages {
+                        let is_first = full_step;
+                        let is_last_stage = st + 1 == stages;
+                        let close_here = is_last_stage && will_close;
+                        let with_energy = is_last_step && is_last_stage && energy;
+                        let start_is_pme =
+                            self.has_coul && (self.pme_sub_counter.is_multiple_of(pme_every));
+                        self.pme_sub_counter += 1;
+                        let end_is_pme =
+                            self.has_coul && (self.pme_sub_counter.is_multiple_of(pme_every));
+                        self.step_counter += 1;
+                        let check = (self.step_counter % self.nstlist == 0).then_some(false);
+
+                        self.list_pass(false);
+                        if self.is_rigid {
+                            let water_step = self.p_water_step.as_ref().filter(|_| {
+                                self.has_coul && self.use_water_mol && !self.profile_split()
                             });
-                        }
-                        self.barrier_compute();
+                            let merged = water_step.is_some();
+                            let (mode, pre_k, post_k) = if st == 0 {
+                                (if is_first { 0u32 } else { 2u32 }, open, open)
+                            } else {
+                                (if merged { 3u32 } else { 0u32 }, 0.0_f32, mid)
+                            };
+                            let start_gather = if is_first {
+                                if !self.has_coul || pme_every == 1 {
+                                    0.0_f32
+                                } else {
+                                    let want = if start_is_pme { pme_scale } else { 0.0 };
+                                    let have = if self.force_has_pme { 1.0 } else { 0.0 };
+                                    want - have
+                                }
+                            } else if merged && start_is_pme {
+                                pme_scale
+                            } else {
+                                0.0_f32
+                            };
 
-                        self.record_forces(
-                            check,
-                            with_energy,
-                            with_energy,
-                            Merged {
-                                packed: merged,
-                                gather_later: merged && !full_step,
-                                ..Merged::default()
-                            },
-                        );
-                        if is_last {
-                            self.list_passes_until(LIST_PASSES, false);
-                        }
-
-                        if full_step {
-                            self.dispatch(
-                                &self.p_settle,
-                                &self.settle_pc(1, with_energy, dt_f32),
-                                wg_items,
-                            );
-                            self.mark("SETTLE velocities");
+                            if let Some(p_water_step) = water_step {
+                                let s = self.settle_pc(mode, with_energy, pre_k, post_k, drift);
+                                self.dispatch(
+                                    p_water_step,
+                                    &PcWaterStep {
+                                        n_items: s.n_items,
+                                        mode: s.mode,
+                                        compute_vir: s.compute_vir,
+                                        pre_kick_dt: s.pre_kick_dt,
+                                        post_kick_dt: s.post_kick_dt,
+                                        drift_dt: s.drift_dt,
+                                        inv_mo: s.inv_mo,
+                                        inv_mh: s.inv_mh,
+                                        d_oh2: s.d_oh2,
+                                        d_hh2: s.d_hh2,
+                                        center_w: self.center_w as f32,
+                                        steps_check: self.steps_check(),
+                                        move_max: self.move_max as f32,
+                                        q_fixed_scale: if end_is_pme { Q_FIXED_SCALE } else { 0.0 },
+                                        gather_scale: start_gather,
+                                    },
+                                    self.n_items.div_ceil(32) as u32,
+                                );
+                                self.mark(
+                                    "water step: PME gather, SETTLE, list positions, PME spread",
+                                );
+                            } else {
+                                if is_first && start_gather != 0.0 {
+                                    self.dispatch(
+                                        &self.p_pme_gather,
+                                        &PcPmeGather {
+                                            n_atoms: self.n_atoms as u32,
+                                            scale: start_gather,
+                                        },
+                                        wg_atoms,
+                                    );
+                                    self.barrier_compute();
+                                }
+                                self.dispatch(
+                                    &self.p_settle,
+                                    &self.settle_pc(mode, with_energy, pre_k, post_k, drift),
+                                    wg_items,
+                                );
+                                self.mark(if is_first {
+                                    "kick, drift, SETTLE positions"
+                                } else {
+                                    "SETTLE, kick, drift"
+                                });
+                            }
                             self.barrier_compute();
-                        }
-                    } else {
-                        let kdt = if is_first { hdt_f32 } else { dt_f32 };
-                        // For atoms without charges, the first pass of the forces also moves the atoms.
-                        let merged = !self.has_coul
-                            && !self.use_water_mol
-                            && self.n_atoms <= MERGE_ATOMS_MAX;
-                        if !merged {
-                            self.dispatch(
-                                &self.p_vv_step,
-                                &PcVvStep {
-                                    n_atoms: self.n_atoms as u32,
-                                    mode: 0,
-                                    save_old: 0,
-                                    kick_dt: kdt,
-                                    drift_dt: dt_f32,
+
+                            self.record_forces(
+                                check,
+                                with_energy,
+                                with_energy,
+                                Merged {
+                                    packed: merged,
+                                    gather_later: merged && !close_here,
+                                    run_pme: end_is_pme,
+                                    gather_scale: if end_is_pme { pme_scale } else { 0.0 },
+                                    ..Merged::default()
                                 },
-                                wg_atoms,
                             );
-                            self.mark("kick + drift");
-                            self.barrier_compute();
-                        }
+                            if is_last_step && is_last_stage {
+                                self.list_passes_until(LIST_PASSES, false);
+                            }
 
-                        self.record_forces(
-                            check,
-                            with_energy,
-                            false,
-                            Merged {
-                                step: merged.then_some((kdt, dt_f32)),
-                                ..Merged::default()
-                            },
-                        );
-                        if is_last {
-                            self.list_passes_until(LIST_PASSES, false);
-                        }
+                            if close_here {
+                                self.dispatch(
+                                    &self.p_settle,
+                                    &self.settle_pc(1, with_energy, open, open, drift),
+                                    wg_items,
+                                );
+                                self.mark("SETTLE velocities");
+                                self.barrier_compute();
+                                if self.has_coul && pme_every > 1 {
+                                    if end_is_pme {
+                                        self.dispatch(
+                                            &self.p_pme_gather,
+                                            &PcPmeGather {
+                                                n_atoms: self.n_atoms as u32,
+                                                scale: 1.0 - pme_scale,
+                                            },
+                                            wg_atoms,
+                                        );
+                                        self.barrier_compute();
+                                        self.force_has_pme = true;
+                                    } else if with_energy {
+                                        self.record_pme_only(true, 1.0);
+                                        self.force_has_pme = true;
+                                    } else {
+                                        self.force_has_pme = false;
+                                    }
+                                } else {
+                                    self.force_has_pme = self.has_coul;
+                                }
+                            }
+                        } else {
+                            let kdt = if st == 0 {
+                                if is_first { open } else { 2.0 * open }
+                            } else {
+                                mid
+                            };
+                            if is_first && self.has_coul && pme_every > 1 {
+                                let want = if start_is_pme { pme_scale } else { 0.0 };
+                                let have = if self.force_has_pme { 1.0 } else { 0.0 };
+                                let delta = want - have;
+                                if delta != 0.0 {
+                                    self.dispatch(
+                                        &self.p_pme_gather,
+                                        &PcPmeGather {
+                                            n_atoms: self.n_atoms as u32,
+                                            scale: delta,
+                                        },
+                                        wg_atoms,
+                                    );
+                                    self.barrier_compute();
+                                }
+                            }
+                            // For atoms without charges, the first pass of the forces also moves the atoms.
+                            let merged = !self.has_coul
+                                && !self.use_water_mol
+                                && self.n_atoms <= MERGE_ATOMS_MAX;
+                            if !merged {
+                                self.dispatch(
+                                    &self.p_vv_step,
+                                    &PcVvStep {
+                                        n_atoms: self.n_atoms as u32,
+                                        mode: 0,
+                                        save_old: 0,
+                                        kick_dt: kdt,
+                                        drift_dt: drift,
+                                    },
+                                    wg_atoms,
+                                );
+                                self.mark("kick + drift");
+                                self.barrier_compute();
+                            }
 
-                        if full_step {
-                            self.dispatch(
-                                &self.p_vv_step,
-                                &PcVvStep {
-                                    n_atoms: self.n_atoms as u32,
-                                    mode: 1,
-                                    save_old: 0,
-                                    kick_dt: hdt_f32,
-                                    drift_dt: 0.0,
+                            self.record_forces(
+                                check,
+                                with_energy,
+                                false,
+                                Merged {
+                                    step: merged.then_some((kdt, drift)),
+                                    run_pme: end_is_pme,
+                                    gather_scale: if end_is_pme { pme_scale } else { 0.0 },
+                                    ..Merged::default()
                                 },
-                                wg_atoms,
                             );
-                            self.mark("final half kick");
-                            self.barrier_compute();
+                            if is_last_step && is_last_stage {
+                                self.list_passes_until(LIST_PASSES, false);
+                            }
+
+                            if close_here {
+                                self.dispatch(
+                                    &self.p_vv_step,
+                                    &PcVvStep {
+                                        n_atoms: self.n_atoms as u32,
+                                        mode: 1,
+                                        save_old: 0,
+                                        kick_dt: open,
+                                        drift_dt: 0.0,
+                                    },
+                                    wg_atoms,
+                                );
+                                self.mark("final half kick");
+                                self.barrier_compute();
+                                if self.has_coul && pme_every > 1 {
+                                    if end_is_pme {
+                                        self.dispatch(
+                                            &self.p_pme_gather,
+                                            &PcPmeGather {
+                                                n_atoms: self.n_atoms as u32,
+                                                scale: 1.0 - pme_scale,
+                                            },
+                                            wg_atoms,
+                                        );
+                                        self.barrier_compute();
+                                        self.force_has_pme = true;
+                                    } else if with_energy {
+                                        self.record_pme_only(true, 1.0);
+                                        self.force_has_pme = true;
+                                    } else {
+                                        self.force_has_pme = false;
+                                    }
+                                } else {
+                                    self.force_has_pme = self.has_coul;
+                                }
+                            }
                         }
+                        full_step = close_here;
                     }
                     if let Some(d) = draw {
                         self.thermostat_passes(d, wg_atoms);

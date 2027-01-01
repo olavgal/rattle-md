@@ -3,9 +3,9 @@
 
 The script does nine checks:
 
-1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
+1. `style`: Examine `rustfmt` alignment (`gpu/src/*.rs`, `cuda/src/*.rs`, and `cli/src/*.rs`), Clippy warnings, AnTT static parity, Python syntax (`py_compile`), and UTF-8 file lines.
 2. `antt`: Examine `md/specs` and `md/proofs` with the `antt` binary. The script does not do this check when the `antt` binary or the Rattle toolchain source is not available.
-3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md` and `md_gpu` binaries, and validate all SPIR-V shaders.
+3. `typecheck`: Compile `md/src/simd_ops.rt` with nightly `rustc`, compile stable `md`, `md_gpu`, `md_cuda`, and `rattle` binaries, and validate all SPIR-V shaders.
 4. `consistency`: Examine the `unsafe` boundary, Vulkan ABI, SIMD shim parity, `README.md` links, CLI flags, water model parameters, and deterministic output.
 5. `trust`: Make sure that `strip_rattle` only removes annotations. Compare each operation of the AVX2 and FMA shim with scalar code (`scripts/simd_parity.rs`).
 6. `test`: Operate all unit tests in the `md` crate.
@@ -241,6 +241,8 @@ def check_file_hygiene() -> list[str]:
         "sim/BUILD.bazel",
         "gpu/src/*.rs",
         "gpu/shaders/*.comp",
+        "cuda/src/*.rs",
+        "cuda/src/*.cu",
         "cli/src/*.rs",
         "python/rattle_md/*.py",
         "scripts/*.py",
@@ -292,11 +294,12 @@ def do_style(build_dir: str) -> None:
         py_compile.compile(pf, cfile=os.path.join(build_dir, f"check_{idx}.pyc"), doraise=True)
     print(f"  Python syntax check ({len(py_files)} files): OK")
 
-    # Step 3: The script validates `rustfmt` output on `gpu/src/*.rs` and `cli/src/*.rs`.
+    # Step 3: The script validates `rustfmt` output on `gpu/src/*.rs`, `cuda/src/*.rs`, and `cli/src/*.rs`.
     gpu_rs = sorted(glob.glob(os.path.join(ROOT, "gpu", "src", "*.rs")))
+    cuda_rs = sorted(glob.glob(os.path.join(ROOT, "cuda", "src", "*.rs")))
     cli_rs = sorted(glob.glob(os.path.join(ROOT, "cli", "src", "*.rs")))
-    run(["rustfmt", "--edition", "2024", "--check", *gpu_rs, *cli_rs])
-    print("  rustfmt --check (gpu/src/*.rs + cli/src/*.rs): OK")
+    run(["rustfmt", "--edition", "2024", "--check", *gpu_rs, *cuda_rs, *cli_rs])
+    print("  rustfmt --check (gpu/src/*.rs + cuda/src/*.rs + cli/src/*.rs): OK")
 
     # Step 4: The script examines static parity of AnTT specs and proofs.
     antt_errs = check_antt_static()
@@ -312,6 +315,8 @@ def do_style(build_dir: str) -> None:
     bin_sim = os.path.join(build_dir, "md_sim_clippy")
     lib_gpu = os.path.join(build_dir, "libmd_gpu_clippy.rlib")
     bin_gpu = os.path.join(build_dir, "md_gpu_clippy")
+    lib_cuda = os.path.join(build_dir, "libmd_cuda_clippy.rlib")
+    bin_cuda = os.path.join(build_dir, "md_cuda_clippy")
     bin_cli = os.path.join(build_dir, "rattle_clippy")
 
     clippy_flags = [
@@ -329,6 +334,17 @@ def do_style(build_dir: str) -> None:
     clippy = find_clippy_driver()
     run([clippy, *clippy_flags, "--crate-type=lib", "--crate-name=md", md_lib, "-o", lib_md])
     run([clippy, *clippy_flags, "--extern", f"md={lib_md}", sim_main, "-o", bin_sim])
+    run([
+        clippy, *clippy_flags, "--crate-type=lib", "--crate-name=md_cuda",
+        "--extern", f"md={lib_md}", os.path.join(ROOT, "cuda", "src", "lib.rs"),
+        "-o", lib_cuda,
+    ])
+    run([
+        clippy, *clippy_flags,
+        "--extern", f"md={lib_md}", "--extern", f"md_cuda={lib_cuda}",
+        os.path.join(ROOT, "cuda", "src", "main.rs"),
+        "-o", bin_cuda,
+    ])
     if shutil.which("glslc") or os.path.exists("/usr/lib/libvulkan.so") or os.path.exists("/usr/lib/x86_64-linux-gnu/libvulkan.so"):
         run([
             clippy, *clippy_flags, "--crate-type=lib", "--crate-name=md_gpu",
@@ -342,15 +358,15 @@ def do_style(build_dir: str) -> None:
             "-o", bin_gpu, "-l", "vulkan",
         ])
         run([
-            clippy, *clippy_flags, "--cfg", "gpu",
-            "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}",
+            clippy, *clippy_flags, "--cfg", "gpu", "--cfg", "cuda",
+            "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}", "--extern", f"md_cuda={lib_cuda}",
             os.path.join(ROOT, "cli", "src", "main.rs"),
             "-o", bin_cli, "-l", "vulkan",
         ])
     else:
         run([
-            clippy, *clippy_flags,
-            "--extern", f"md={lib_md}",
+            clippy, *clippy_flags, "--cfg", "cuda",
+            "--extern", f"md={lib_md}", "--extern", f"md_cuda={lib_cuda}",
             os.path.join(ROOT, "cli", "src", "main.rs"),
             "-o", bin_cli,
         ])
@@ -567,9 +583,11 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
         run(["spirv-val", spv])
     print(f"  Vulkan GLSL -> SPIR-V compile + spirv-val ({len(shaders)} shaders): OK")
 
-    # 4. Stable `rustc` compiles the `md_gpu` Vulkan crate, `md_gpu`, and `rattle` binaries.
+    # 4. Stable `rustc` compiles the `md_gpu` Vulkan crate, the `md_cuda` CUDA crate, and `rattle`.
     lib_gpu = os.path.join(s_dir, "libmd_gpu.rlib")
     bin_gpu = os.path.join(s_dir, "md_gpu")
+    lib_cuda = os.path.join(s_dir, "libmd_cuda.rlib")
+    bin_cuda = os.path.join(s_dir, "md_cuda")
     bin_cli = os.path.join(s_dir, "rattle")
     run([
         "rustc", *flags, "--crate-type=lib", "--crate-name=md_gpu",
@@ -582,11 +600,22 @@ def do_typecheck(build_dir: str) -> tuple[str, str]:
         "-o", bin_gpu, "-l", "vulkan",
     ])
     run([
-        "rustc", *flags, "--cfg", "gpu", "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}",
+        "rustc", *flags, "--crate-type=lib", "--crate-name=md_cuda",
+        "--extern", f"md={lib_md}", os.path.join(ROOT, "cuda", "src", "lib.rs"),
+        "-o", lib_cuda,
+    ])
+    run([
+        "rustc", *flags, "--extern", f"md={lib_md}", "--extern", f"md_cuda={lib_cuda}",
+        os.path.join(ROOT, "cuda", "src", "main.rs"),
+        "-o", bin_cuda,
+    ])
+    run([
+        "rustc", *flags, "--cfg", "gpu", "--cfg", "cuda",
+        "--extern", f"md={lib_md}", "--extern", f"md_gpu={lib_gpu}", "--extern", f"md_cuda={lib_cuda}",
         os.path.join(ROOT, "cli", "src", "main.rs"),
         "-o", bin_cli, "-l", "vulkan",
     ])
-    print("  Vulkan GPU crate build (libmd_gpu + md_gpu + rattle): OK")
+    print("  GPU crates build (libmd_gpu + md_gpu + libmd_cuda + md_cuda + rattle): OK")
     return lib_md, bin_sim
 
 
@@ -697,6 +726,7 @@ def do_energy_tests(build_dir: str, md_sim: str | None = None) -> None:
         ("Coulomb+PME 256 cl-f32 (2t)",  "coul",  ["--engine", "cluster-f32", "--pme-grid", "24", "--threads", "2"],               500,  50, 2.0e-3, 1.0e-3, 1.0e-1,  1.0e-4),
         ("SPC/E 216 H2O cl-f64 (1t)",    "spce",  ["--water", "spce", "--cutoff", "0.75", "--pme-grid", "24", "--engine", "cluster-f64"], 500, 50, 5.0e-4, 5.0e-3, 2.0, 0.0),
         ("SPC/E 216 H2O cl-f32 (2t)",    "spce",  ["--water", "spce", "--cutoff", "0.75", "--pme-grid", "24", "--engine", "cluster-f32", "--threads", "2"], 500, 50, 1.0e-3, 1.0e-2, 2.0, 1.0e-4),
+        ("SPC/E 216 cl-f32 TS+pme2 (2t)", "spce", ["--water", "spce", "--cutoff", "0.75", "--pme-grid", "24", "--dt", "0.004", "--integrator", "two-stage", "--pme-every", "2", "--engine", "cluster-f32", "--threads", "2"], 250, 25, 1.5e-3, 1.5e-2, 2.0, 1.0e-4),
         ("SPC/Fw 216 H2O cl-f64 (1t)",   "spcfw", ["--water", "spcfw", "--cutoff", "0.75", "--pme-grid", "24", "--engine", "cluster-f64"], 500, 50, 5.0e-4, 1.0e-2, 2.0, 0.0),
         ("SPC/Fw 216 H2O cl-f32 (2t)",   "spcfw", ["--water", "spcfw", "--cutoff", "0.75", "--pme-grid", "24", "--engine", "cluster-f32", "--threads", "2"], 500, 50, 1.0e-3, 2.0e-2, 2.0, 1.0e-4),
     ]
@@ -855,13 +885,17 @@ def strip_rust_comments_and_strings(src: str) -> str:
 
 
 def check_zero_unsafe_boundary() -> list[str]:
-    """Make sure `md/src` and `sim/src` Rattle files do not contain `unsafe`."""
+    """Make sure `md/src`, `sim/src`, and `cli/src` files do not contain `unsafe`."""
     errors: list[str] = []
-    files = sorted(glob.glob(os.path.join(ROOT, "md", "src", "*.rt")) + glob.glob(os.path.join(ROOT, "sim", "src", "*.rt")))
+    files = sorted(
+        glob.glob(os.path.join(ROOT, "md", "src", "*.rt"))
+        + glob.glob(os.path.join(ROOT, "sim", "src", "*.rt"))
+        + glob.glob(os.path.join(ROOT, "cli", "src", "*.rs"))
+    )
     for path in files:
         cleaned = strip_rust_comments_and_strings(open(path, encoding="utf-8").read())
         if re.search(r"\bunsafe\b", cleaned):
-            errors.append(f"{os.path.relpath(path, ROOT)}: forbidden unsafe block outside gpu/")
+            errors.append(f"{os.path.relpath(path, ROOT)}: forbidden unsafe block outside gpu/ and cuda/")
     return errors
 
 
@@ -1072,10 +1106,12 @@ def check_modules_docs_and_cli() -> list[str]:
 
     sim_src = open(os.path.join(ROOT, "sim", "src", "main.rt"), encoding="utf-8").read()
     gpu_src = open(os.path.join(ROOT, "gpu", "src", "main.rs"), encoding="utf-8").read()
-    # `md_sim` and `md_gpu` use the same parser for the flags of the analysis.
+    cuda_src = open(os.path.join(ROOT, "cuda", "src", "main.rs"), encoding="utf-8").read()
+    # `md_sim`, `md_gpu`, and `md_cuda` use the same parser for the flags of the analysis.
     ana_src = open(os.path.join(ROOT, "md", "src", "analysis.rt"), encoding="utf-8").read()
     sim_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', sim_src + ana_src))
     gpu_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', gpu_src + ana_src))
+    cuda_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', cuda_src + ana_src))
     for line in readme.splitlines():
         s = line.strip()
         if s.startswith("md_sim "):
@@ -1086,6 +1122,10 @@ def check_modules_docs_and_cli() -> list[str]:
             for flag in re.findall(r"--[a-z][a-z0-9-]*", s):
                 if flag not in gpu_flags:
                     errors.append(f"README.md: `md_gpu` uses unknown flag `{flag}`")
+        elif s.startswith("md_cuda "):
+            for flag in re.findall(r"--[a-z][a-z0-9-]*", s):
+                if flag not in cuda_flags:
+                    errors.append(f"README.md: `md_cuda` uses unknown flag `{flag}`")
 
     # Step 3: The checker examines regex parity for `strip_rattle` across benchmark scripts.
     sample = (
@@ -1197,7 +1237,7 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
     print("\n=== [CONSISTENCY] Zero-unsafe, Vulkan ABI, SIMD shim, water models, docs & determinism ===", flush=True)
 
     checks = [
-        ("Zero-unsafe boundary (md/src + sim/src)", check_zero_unsafe_boundary),
+        ("Zero-unsafe boundary (md/src + sim/src + cli/src)", check_zero_unsafe_boundary),
         ("Vulkan shader <-> Rust ABI parity (16 shaders)", check_vulkan_shader_abi),
         ("simd_ops.rt <-> AVX2 shim API parity", check_simd_shim_parity),
         ("shared.rt <-> lock-free shim API parity", check_shared_parity),

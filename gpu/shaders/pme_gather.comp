@@ -17,6 +17,7 @@ layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { vec2 pme_fft_a[]
 
 layout(push_constant) uniform PC {
     uint n_atoms;
+    float scale;
 } pc;
 
 void bspline4_wd(float f, out float w[4], out float dw[4]) {
@@ -98,5 +99,5 @@ void main() {
     // `kf * INV_BOX` is the number of grid points for one unit of length.
     vec3 fac = -q * (kf * INV_BOX);
     vec3 df = vec3(dot(fxv, wzv), dot(fyv, wzv), dot(fzv, dwzv)) * fac;
-    force_pe[i].xyz += df;
+    force_pe[i].xyz += pc.scale * df;
 }

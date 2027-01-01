@@ -37,6 +37,8 @@ enum Engine {
     Mixed,
     #[cfg(gpu)]
     Gpu,
+    #[cfg(cuda)]
+    Cuda,
 }
 
 /// The potential energy, the virial and the forces.
@@ -125,6 +127,18 @@ impl Case {
                     f,
                 }
             }
+            #[cfg(cuda)]
+            Engine::Cuda => {
+                let mut c = self.cuda(&s);
+                let m = c.evaluate_forces_and_metrics(false).expect("the CUDA engine stopped");
+                let f = c.forces();
+                let _ = s.compute_forces();
+                Result3 {
+                    u: m.potential_energy,
+                    w: m.virial + s.constraint_virial(),
+                    f,
+                }
+            }
         }
     }
 
@@ -133,6 +147,12 @@ impl Case {
         let spv = std::path::PathBuf::from(std::env::args().nth(1).expect("the folder of the shaders is necessary"));
         let skin = if self.water.is_some() { 0.08 } else { 0.45 };
         md_gpu::VulkanMdSystem::from_system_on_device(s, &spv, skin, 1, 50, None, 0).expect("the GPU engine did not start")
+    }
+
+    #[cfg(cuda)]
+    fn cuda(&self, s: &System) -> md_cuda::CudaMdSystem {
+        let skin = if self.water.is_some() { 0.08 } else { 0.45 };
+        md_cuda::CudaMdSystem::from_system_on_device(s, skin, 1, 50, None, 0).expect("the CUDA engine did not start")
     }
 
     /// The positions and velocities after `steps` steps.
@@ -184,6 +204,13 @@ impl Case {
                     .map(|_| c.run_nve(every).expect("the GPU engine stopped").total_energy)
                     .collect()
             }
+            #[cfg(cuda)]
+            Engine::Cuda => {
+                let mut c = self.cuda(&s);
+                (0..n)
+                    .map(|_| c.run_nve(every).expect("the CUDA engine stopped").total_energy)
+                    .collect()
+            }
         }
     }
 }
@@ -208,6 +235,18 @@ impl Case {
                 Box::new(move |n| {
                     if n > 0 {
                         c.advance(n, false).expect("the GPU engine stopped");
+                    }
+                    c.positions()
+                })
+            }
+            #[cfg(cuda)]
+            Engine::Cuda => {
+                let mut c = self.cuda(&s);
+                c.set_thermostat(bath).expect("the CUDA engine has no thermostat");
+                c.set_comm_every(100);
+                Box::new(move |n| {
+                    if n > 0 {
+                        c.advance(n, false).expect("the CUDA engine stopped");
                     }
                     c.positions()
                 })
@@ -460,6 +499,8 @@ fn main() {
         ("cluster-f32-mixed", Engine::Mixed),
         #[cfg(gpu)]
         ("md_gpu", Engine::Gpu),
+        #[cfg(cuda)]
+        ("md_cuda", Engine::Cuda),
     ];
     std::thread::scope(|s| {
         for make in [

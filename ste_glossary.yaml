@@ -225,6 +225,8 @@ technical_nouns:
   - Ewald
   - PME
   - SPME
+  - RESPA
+  - r-RESPA
   - SETTLE
   - RATTLE
   - SHAKE

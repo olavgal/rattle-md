@@ -19,9 +19,9 @@
       "properties": {
         "backend": {
           "type": "string",
-          "enum": ["auto", "cpu-f32", "cpu-f64", "nlist", "all-pairs", "gpu"],
+          "enum": ["auto", "cpu-f32", "cpu-f64", "nlist", "all-pairs", "gpu", "vulkan", "cuda"],
           "default": "auto",
-          "description": "Compute backend. `auto` selects Vulkan GPU when compiled with GPU support and compatible, otherwise `cpu-f32`."
+          "description": "Compute backend. `auto` selects CUDA on NVIDIA GPUs when available, otherwise Vulkan GPU when available, otherwise `cpu-f32`. Both `vulkan` and `cuda` are first-class backends."
         },
         "precision": {
           "type": "string",
@@ -65,7 +65,7 @@
         "gpu_index": {
           "type": "integer",
           "minimum": 0,
-          "description": "Optional Vulkan physical device index."
+          "description": "Optional GPU device index (Vulkan or CUDA)."
         },
         "spv_dir": {
           "type": "string",
@@ -183,6 +183,12 @@
           "type": "number",
           "exclusiveMinimum": 0.0,
           "description": "Optional explicit Coulomb constant (defaults to `138.93545764438198` for `real` and `1.0` for `lj`)."
+        },
+        "pme_every": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Symplectic r-RESPA PME reciprocal interval in force stages (`1` = every stage; `2` = every 2 stages). Must be even when `pme_every > 1` with `integrator.type = \"two-stage\"`."
         }
       }
     },

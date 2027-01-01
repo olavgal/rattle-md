@@ -2,7 +2,7 @@
 
 > **LLM information**: `LLM` systems wrote the code, scripts, and `Markdown` files in this project with direction from persons. The primary systems are `Claude Opus` (`Claude Code`) and `Gemini` (`Antigravity`), and each new `git commit` records the system with an `Assisted-by:` line. Tests, `AnTT` proofs (where noted), and tests that compare with `LAMMPS` and `GROMACS` examine the output.
 
-The molecular dynamics simulator uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle is not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on a portable GPU backend in **Vulkan 1.1+** (`gpu/`).
+The molecular dynamics simulator uses [Rattle](https://github.com/anthropics/rattle) source code with contracts and proofs. This code is not `Rust` code: see [Rattle is not Rust](#rattle-is-not-rust). The simulator operates on multiple CPU cores (`--threads N`) and on GPUs. It includes a portable backend in **Vulkan 1.1+** (`gpu/`) and a native NVIDIA backend in **CUDA** (`cuda/`). **Vulkan (`gpu/`) stays a primary backend for all new functions** on NVIDIA, AMD, and Intel Arc GPUs. `cuda/` is a different NVIDIA backend and does not replace Vulkan.
 
 ## Rattle is not Rust
 
@@ -24,7 +24,7 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
 
 - **Lennard-Jones 12-6**: The truncated LJ potential is zero at the cutoff and uses Lorentz-Berthelot pair tables for each atom type. The simulator uses dimensionless LJ units or physical GROMACS and OpenMM units (`nm, ps, u, kJ/mol, e, K, bar`).
 - **Lennard-Jones/spline** (`--potential lj-spline`): The potential of `Hafskjold et al. 2019` is the LJ potential for $r < r_s = (26/7)^{1/6}\sigma$ and a cubic spline for $r_s \le r < r_c = \frac{67}{48}r_s$. The potential and the force are zero at $r_c \approx 1.737\sigma$, thus the energy has no constant part. All engines and `md_gpu` have this potential, for atoms without charges. The forces agree with LAMMPS `lj/cubic` ([`scripts/ci_lammps_gate.py`](scripts/ci_lammps_gate.py)).
-- **Electrostatics (PME)**: An order-4 Cardinal B-spline spreads and gathers charges on padded grids with 8-wide SIMD. The 3D R2C and C2R FFT (`md/src/pme.rt`) uses L1-fused mixed-radix stages (`8, 4, 2, 3, 5`). Branchless rational minimax approximations (`P5/Q5` in `f32`, `P8/Q8` in `f64`) calculate Ewald real-space forces and energy.
+- **Electrostatics (PME)**: An order-4 Cardinal B-spline spreads and gathers charges on padded grids with 8-wide SIMD. The 3D R2C and C2R FFT (`md/src/pme.rt`) uses L1-fused mixed-radix stages (`8, 4, 2, 3, 5`). Branchless rational minimax approximations (`P5/Q5` in `f32`, `P8/Q8` in `f64`) calculate Ewald real-space forces and energy. With `--pme-every N` (symplectic r-RESPA), CPU (`cluster-f32`, `cluster-f64`), Vulkan (`md_gpu`), and CUDA (`md_cuda`) engines evaluate the reciprocal-space FFT one time each `N` force stages.
 - **Bonds and Constraints** ([`md/src/topology.rt`](md/src/topology.rt)): Topology modules calculate harmonic forces, rigid constraints, and intramolecular exclusions.
   - Harmonic bonds have potential $V_b(r) = \frac{1}{2}k_b(r - r_0)^2$, and harmonic angles have potential $V_\theta(\theta) = \frac{1}{2}k_\theta(\theta - \theta_0)^2$.
   - Analytical **SETTLE** (Miyamoto-Kollman) constraints hold bond lengths, and **RATTLE** constraints hold velocities with accurate virials. The CPU uses 4-wide `f64` SIMD. The GPU calculates the three constraint forces of each molecule in `f32` with the Newton method.
@@ -34,20 +34,21 @@ Thus the fast binary does not have a proof. Its source code has a proof, but the
   - Flexible models use harmonic bonds and angles ($\Delta t = 0.5\text{ fs}$): `spcfw`, `spce-flex`, and `tip3p-flex`.
   - Rigid 4-site models have a virtual site `M` without mass: `tip4p2005`, `tip4pice`, and `opc`. All engines simulate these models. Each molecule has 4 rows in a state file (`O`, `H1`, `H2`, `M`).
 - **Salt Water** (`--water tip4p2005 --nacl N`): `N` pairs of sodium and chloride ions with the `Madrid-2019` parameters and TIP4P/2005 water. A table gives the Lennard-Jones parameters of each pair of atom types. In a state file, the ions come after the water molecules (all `Na`, then all `Cl`).
-- **Boundary Conditions and Integration**: The periodic box has a different length along each axis if necessary. The simulator uses the minimum-image convention. The integrator is the symplectic **Velocity-Verlet** method (NVE), with optional Berendsen NVT equilibration. The thermostat `--thermostat csvr` (`Bussi, Donadio and Parrinello 2007`) gives the canonical distribution, and the energy minus the heat stays constant. With `--box Lx,Ly,Lz`, the atoms go into the center of a larger box, for example for a liquid slab. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
+- **Boundary conditions and integration**: The periodic box has a different length along each axis if necessary. The simulator uses the minimum-image convention. The default integrator is the symplectic **Velocity-Verlet** method (NVE), with optional Berendsen NVT equilibration. The symplectic **two-stage** integrator (`--integrator two-stage`, two force stages in each step, $\Delta t = 4\text{ fs}$ for rigid water) operates on CPU (`cluster-f32`), Vulkan (`md_gpu`), and CUDA (`md_cuda`). The thermostat `--thermostat csvr` (`Bussi, Donadio and Parrinello 2007`) gives the canonical distribution, and the energy minus the heat stays constant. With `--box Lx,Ly,Lz`, the atoms go into the center of a larger box, for example for a liquid slab. Deterministic SplitMix64 and Box-Muller functions initialize velocities, and the CLI reads or writes full-precision states and `.xyz` trajectories.
 - **Analysis during the simulation**: For Lennard-Jones atoms, `--sample-every M` measures the pressure tensor, surface waves, and the largest cluster or cavity. It also measures the profiles of slabs, spheres and cylinders. With `--widom N`, test insertions give the chemical potential of the box, and of each part of the profiles of slabs and spheres. All pressures use the straight contour of `Irving and Kirkwood`. Steps without a sample do no analysis. For molecules, only the pressure tensor (`--pressure-tensor`, in `bar`) is available. [`tools/infretis`](tools/infretis/rattle_engine.py) connects `md_sim` with `infretis`.
-- **Analysis with `md_gpu`**: The CPU does the analysis in `f64` while the GPU calculates the subsequent steps. Thus the analysis increases the time of a simulation only if the CPU is slower than the GPU. With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f32`, and the CPU has less work. `--validate` gives the difference between the two methods.
+- **Analysis on GPU (`md_gpu` and `md_cuda`)**: The CPU does the analysis in `f64` while the GPU calculates the subsequent steps. Thus the analysis increases the time of a simulation only if the CPU is slower than the GPU. With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f32`, and the CPU has less work. `--validate` gives the difference between the GPU and CPU `f64` engines.
 
 ## Simulation backends
 
 | Backend | Files | Precision | Highlights |
 |---|---|---|---|
-| `cluster-f32` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt), [`md/src/pme.rt`](md/src/pme.rt) | `f32` SIMD (`V8`) | Two-level fused **NBN 4x8** cluster engine, O-first water lane packing, 4-wide `f64` SIMD SETTLE, persistent `std::thread::scope` + `SpinBarrier` dynamic `AtomicUsize` work-stealing across hybrid P/E cores, parallel outer rebuilds, parallel SETTLE, and sparse X-slab parallel 3D PME FFT. |
-| `cluster-f64` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt) | `f64` SIMD (`V4`) | Two-level fused **NBN 4x4** cluster engine in pure double precision with multi-core worker pool. |
+| `cluster-f32` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt), [`md/src/pme.rt`](md/src/pme.rt) | `f32` SIMD (`V8`) | Two-level fused **NBN 4x8** cluster engine, neutral multi-species pair tables, O-first water lane packing, 4-wide `f64` SIMD SETTLE, two-stage integrator, symplectic r-RESPA PME (`--pme-every`), persistent `std::thread::scope` + `SpinBarrier` dynamic `AtomicUsize` work-stealing across hybrid P/E cores, parallel outer rebuilds, parallel SETTLE, and sparse X-slab parallel 3D PME FFT. |
+| `cluster-f64` (CPU 1–N cores) | [`md/src/cluster.rt`](md/src/cluster.rt) | `f64` SIMD (`V4`) | Two-level fused **NBN 4x4** cluster engine in pure double precision with multi-core worker pool, neutral multi-species pair tables, and symplectic r-RESPA PME. |
 | `nlist` / `all-pairs` (CPU) | [`md/src/system.rt`](md/src/system.rt), [`md/src/neighbor.rt`](md/src/neighbor.rt) | `f64` scalar | Full Verlet neighbor list and $O(N^2)$ reference solver. |
-| **Vulkan 1.1+ GPU** (`md_gpu`) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` | 100% GPU-resident NVE loop with multi-step command-buffer batching (zero per-step CPU↔GPU copies): GPU cell-list + transposed-SoA Verlet neighbor list, 4-way subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z 8-pencil coalesced tiled mixed-radix Stockham 3D PME FFT (overlapped with nonbonded/bonded kernels and zero-on-read charge grid), and `f32` constraints of rigid water. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
+| **Vulkan 1.1+ GPU** (`md_gpu`, first-class portable backend) | [`gpu/src/`](gpu/src/), [`gpu/shaders/`](gpu/shaders/) | `f32` | First-class portable GPU backend for NVIDIA, AMD, and Intel Arc (all new GPU features go here). 100% GPU-resident NVE loop with multi-step command-buffer batching: GPU cell-list + row-major/SoA Verlet neighbor list, subgroup-split `nb_forces` & 3x3 molecule-level `water_nb`, half-complex Z coalesced tiled mixed-radix Stockham 3D PME FFT, two-stage integrator, symplectic r-RESPA PME, and `f32` constraints of rigid water. Zero external Rust crates (thin `libvulkan.so.1` FFI isolated in `gpu/`). |
+| **CUDA GPU** (`md_cuda`, native NVIDIA backend) | [`cuda/src/`](cuda/src/) | `f32` | Native zero-dependency NVIDIA backend (`dlopen` of `libcuda.so.1` and `libnvrtc.so`, compiles without a CUDA SDK). Runtime NVRTC JIT for the active GPU architecture, warp-ballot cell neighbor lists, warp-shuffle `water_nb`, dynamic shared-memory fused plane PME FFT up to `96x96`, CUDA Graph `WHILE`/`IF` step loops, two-stage integrator, and symplectic r-RESPA PME. Zero external Rust crates (FFI isolated in `cuda/`). |
 
-Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd_ops.rt`](md/src/simd_ops.rt). All `md/src/*.rt` files and `sim/src/main.rt` contain zero `unsafe` code. The two shims for `rustc` contain `unsafe` code.
+Portable CPU SIMD operations (`V8`, `M8`, `V4`, `M4`, `F4`) are in [`md/src/simd_ops.rt`](md/src/simd_ops.rt). All `md/src/*.rt`, `sim/src/main.rt`, and `cli/src/*.rs` files contain zero `unsafe` code. The two shims for `rustc`, `gpu/`, and `cuda/` contain `unsafe` code.
 
 ## Input files, standard formats, and Python
 
@@ -55,7 +56,8 @@ The `rattle` binary ([`cli/src/`](cli/src/main.rs)) operates simulations from `T
 
 - **Standard structure formats**: Read and write GROMACS `.gro`, `PDB` `.pdb`, `.xyz`, Extended `XYZ` `.extxyz`, and full-precision `.state` files. `rattle convert` changes files between these formats.
 - **Standard force-field files**: Read GROMACS `.itp` and `.top` files (`[ atomtypes ]`, `[ nonbond_params ]`, `[ moleculetype ]`, `[ atoms ]`, `[ bonds ]`, `[ angles ]`, `[ settles ]`, `[ virtual_sites3 ]`, `[ exclusions ]`, `[ molecules ]`). Standard models are in [`models/`](models/README.md), and example files are in [`examples/specs/`](examples/specs/spce.toml).
-- **Mixtures on GPU and CPU**: Set atom types, `lorentz-berthelot` or `geometric` pair values, and pair overrides. The `Vulkan` GPU engine (`gpu/shaders/nb_forces.comp`) calculates forces for up to 8 atom types with a device pair table.
+- **Mixtures on GPU and CPU**: Set atom types, `lorentz-berthelot` or `geometric` pair values, and pair overrides. The `cluster-f32`, `cluster-f64`, Vulkan (`gpu/`), and CUDA (`cuda/`) engines calculate neutral pair forces for multiple atom types (up to 8 atom types on GPU).
+- **Backends and integrators**: Select `engine.backend` as `auto`, `cpu-f32`, `cpu-f64`, `nlist`, `all-pairs`, `gpu`, `vulkan`, or `cuda`. Select `integrator.type` as `velocity-verlet` or `two-stage`, and select `electrostatics.pme_every` for symplectic r-RESPA PME.
 - **Checks before a simulation**: `rattle check <spec> --json` examines syntax, format limits, box and cutoff limits, total charge, and overlapping atoms, and writes `JSON` diagnostics.
 - **Python interface**: [`python/rattle_md/`](python/rattle_md/__init__.py) uses standard Python only. The package compiles and operates `rattle`, reads and writes `.gro`, `.pdb`, and `.xyz` structures, and gives `JSON` results.
 
@@ -63,8 +65,10 @@ The `rattle` binary ([`cli/src/`](cli/src/main.rs)) operates simulations from `T
 # Examine a specification and show the calculated parameters
 rattle check examples/specs/spce.toml --json
 
-# Operate a simulation from an input file (CPU or Vulkan GPU)
+# Operate a simulation from an input file (CPU, Vulkan GPU, or CUDA GPU)
 rattle run examples/specs/kob_andersen.toml --json
+rattle run examples/specs/spce.toml --backend vulkan --json
+rattle run examples/specs/spce.toml --backend cuda --json
 
 # Change coordinate formats
 rattle convert final.gro final.pdb --units real
@@ -159,7 +163,7 @@ GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README
   - Rigid `SPC/E` water (`1k` molecules) gives `PE_rel = 5.2e-7`, `vir_rel = 1.7e-5`, `F_rms = 3.5e-6`, SETTLE `max|dOH - r0| = 3.1e-7 nm`, and `|dE/E0| = 6.8e-5`.
   - Flexible `SPC/Fw` water (`1k` molecules) gives `PE_rel = 4.0e-9`, `vir_rel = 7.9e-6`, `F_rms = 5.0e-6`, and `|dE/E0| = 4.8e-5`. These results use the file `benchmarks/master/states/spcfw1000_e1.state`. A file with full `f64` positions gives `F_rms = 4.8e-5`. The GPU uses `f32` positions, and this small change has a large effect on the forces of the bonds.
 - **Kinetic energy at half steps**: The temperature, the pressure and the thermostat use the mean kinetic energy of the two adjacent half steps (`Jung, Kobayashi and Sugita 2018`). This value is necessary for the virial theorem, and GROMACS `md` uses the same temperature. The last column `T_full` comes from the velocities at the full step. For rigid water at 2 fs, it is approximately 2.5 K lower. The column `E_tot` uses the kinetic energy at the full step, because the potential energy is from the same time. Thus `E_tot` is not `KE + PE`. `--kinetic full` gives the values at the full step. The two-stage integrator always uses them.
-- **Test suite**: The `md` crate includes 69 unit tests. Many of them are for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, PME, and water. One test compares the 4-site water models with `all-pairs`, and the forces with the derivative of the energy. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread. One test makes sure that the cluster engines give the same bits when the scalar system does not calculate the start forces. One test makes sure that the state of a cluster engine, in the atom sequence of the start state, is the start state. One test makes sure that the charges of a water state file agree with the water model. Other tests examine the analysis, the thermostat, the units (`md/src/units.rt`), and salt water. `scripts/ci_physics_gate.py` examines the forces, the energies, and the time step of all engines.
+- **Test suite**: The `md` crate includes 72 unit tests. Many of them are for `erfc`, mixed-radix FFT, real-space Ewald forces, virials, and finite differences. Other tests validate harmonic bonds, harmonic angles, SETTLE PBC invariants, and rigid or flexible water NVE energy. Parallel tests also validate parity between `1` and `4` threads for LJ, neutral binary LJ mixtures, PME, r-RESPA PME (`pme_every = 2`), and water. One test compares the 4-site water models with `all-pairs`, and the forces with the derivative of the energy. Three tests validate the two-stage integrator. One two-stage step with `lambda = 0.25` gives the same bits as two velocity Verlet steps of half the length (LJ). For rigid water, the energy fluctuation is smaller than with velocity Verlet when the two integrators calculate the forces the same number of times. The results with 4 threads agree with the results with 1 thread. One test makes sure that the cluster engines give the same bits when the scalar system does not calculate the start forces. One test makes sure that the state of a cluster engine, in the atom sequence of the start state, is the start state. One test makes sure that the charges of a water state file agree with the water model. Other tests examine the analysis, the thermostat, the units (`md/src/units.rt`), and salt water. `scripts/ci_physics_gate.py` examines the forces, the energies, and the time step of all engines (CPU, Vulkan, and CUDA).
 
 ### 5. Stress tests
 
@@ -224,8 +228,8 @@ md_sim --water tip4p2005 --nacl 45 --molecules-side 11 --density 1.072 --equil 1
 # 1,000 flexible SPC/Fw water molecules on all CPU cores
 md_sim --water spcfw --molecules-side 10 --equil 200 --steps 1000 --engine cluster-f32 --threads 0
 
-# 1,000 rigid SPC/E water molecules with the two-stage integrator at 4 fs (two force calculations in each step; cluster-f32 only)
-md_sim --water spce --molecules-side 10 --equil 200 --steps 500 --dt 0.004 --integrator two-stage --engine cluster-f32 --threads 0
+# 1,000 rigid SPC/E water molecules with the two-stage integrator at 4 fs and symplectic r-RESPA PME (every 2 stages)
+md_sim --water spce --molecules-side 10 --equil 200 --steps 500 --dt 0.004 --integrator two-stage --pme-every 2 --engine cluster-f32 --threads 0
 
 # 1,000 rigid SPC/E water molecules for 1 ns without removal of the velocity of the center of mass (as GROMACS comm-mode = None; the default --comm-every 100 is as GROMACS comm-mode = Linear)
 md_sim --water spce --molecules-side 10 --equil 200 --steps 500000 --comm-every 0 --engine cluster-f32 --threads 0
@@ -239,8 +243,14 @@ md_sim --water spce --molecules-side 10 --equil 200 --steps 1000 --engine cluste
 # 8,000 rigid SPC/E water molecules (24,000 atoms) on Vulkan GPU. The program compares the forces and 3 steps with the CPU f64 engine
 md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
 
-# The same, with the GPU time of each part of the step (Vulkan timestamps before each barrier)
-md_gpu --water spce --molecules-side 20 --equil 50 --steps 1000 --profile
+# The same on Vulkan GPU with the two-stage integrator at 4 fs and symplectic r-RESPA PME
+md_gpu --water spce --molecules-side 20 --equil 50 --steps 500 --dt 0.004 --integrator two-stage --pme-every 2 --profile
+
+# 8,000 rigid SPC/E water molecules on NVIDIA CUDA GPU (zero build-time CUDA SDK, runtime NVRTC + CUDA graphs)
+md_cuda --water spce --molecules-side 20 --equil 50 --steps 1000 --validate
+
+# The same on NVIDIA CUDA GPU with the two-stage integrator at 4 fs and symplectic r-RESPA PME
+md_cuda --water spce --molecules-side 20 --equil 50 --steps 500 --dt 0.004 --integrator two-stage --pme-every 2 --profile
 
 # Make the tool environments in .tools/ one time: STE checker, GROMACS, LAMMPS and OpenMM (versions in env/)
 python3 scripts/setup_env.py
@@ -282,7 +292,7 @@ The `analysis.rt`, `csvr.rt`, `input.rt`, `params.rt`, `pme.rt`, `potential.rt`,
 ### Limits of Rattle and AnTT
 
 - **Physics and precision**: There is no proof of the forces, the energy, the PME error, or SETTLE. The tests and benchmarks compare these results with GROMACS, OpenMM, and LAMMPS. A proof of these results in floating point is possible with AnTT, but it is too much work for this project.
-- **The GPU**: You cannot use Rattle for this part. The `gpu/src/` files are `Rust` code with `unsafe` Vulkan functions, and the `gpu/shaders/` files are `GLSL`. Rattle cannot compile code for a GPU. In Rattle, the contract of each C function is an axiom without a proof. Thus no proof can apply to a shader or to the Vulkan software. The `--validate` option compares the forces and three steps with `cluster-f64`. The `--check-list` option compares the pair list with all pairs.
+- **The GPU**: You cannot use Rattle for this part. The `gpu/src/` and `cuda/src/` files are `Rust` code with `unsafe` FFI functions, `gpu/shaders/` contains `GLSL`, and `cuda/src/kernels.cu` contains `CUDA` kernels. Rattle cannot compile code for a GPU. In Rattle, the contract of each C function is an axiom without a proof. Thus no proof can apply to a shader, a CUDA kernel, or the GPU host code. The `--validate` option compares the forces and three steps with `cluster-f64`. The `--check-list` option compares the pair list with all pairs.
 - **AVX2 and FMA instructions**: Rattle does not have `core::arch`. Thus the AVX2 and FMA shim is `Rust` code with `unsafe` code, and it has no proof.
 - **Threads without locks**: The `rustc` procedure replaces `md/src/shared.rt` with `md/shim/shared.rs`. This shim is `Rust` code with `unsafe` code, and it has no proof. `scripts/ci_threads.py` examines it with `ThreadSanitizer`.
 - **Files and speed**: The proof does not apply to the data in files (`allows = no_claim`), the time, or the quantity of memory.
@@ -294,6 +304,6 @@ The `analysis.rt`, `csvr.rt`, `input.rt`, `params.rt`, `pme.rt`, `potential.rt`,
 The proofs do not include these parts. An error in one of these parts can give incorrect results, although all proofs are correct:
 
 1. **The `rustc` procedure**: `rustc`, the script that removes the contracts, the AVX2 and FMA shim, and `md/shim/shared.rs`. The `trust` check compares the tokens of each source file before and after the script. It also compares each SIMD shim operation with scalar code. `scripts/ci_threads.py` examines `md/shim/shared.rs` with `ThreadSanitizer`. Most operations give the same bits. These operations are different. The `rcp` and `rsqrt` operations have a difference of at most 3 and 4 ULP, because they use an estimate from the CPU. The sums add the lanes in a different sequence. For `min` and `max`, a `NaN` or two zeros with different signs can give the other input value.
-2. **The Vulkan code** in `gpu/`: only numerical tests examine it.
+2. **The GPU code** in `gpu/` (Vulkan) and `cuda/` (CUDA): only numerical tests examine it.
 3. **The tools**: the AnTT proof checker, the first stage of the Rattle compiler, and its models of the CPU and Linux. The `README` of Rattle tells you: `Research preview. Not maintained`. The Rattle [list of known problems](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) tells you that the first stage of the compiler can compile some code incorrectly.
 4. **The contracts**: a proof shows only the properties in the contract. Read the files in `md/specs/`.

@@ -1096,6 +1096,20 @@ fn clamp_skins(rc: f64, box_len: Vec3, req_outer: f64, req_inner: f64) -> (f64, 
     (so, si)
 }
 
+fn add_scaled_f32(scale: f32, src: &[F32x8], dst: &mut [F32x8]) {
+    let sv = V8::splat(scale);
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d = F32x8(V8::from_array(s.0).fmadd(sv, V8::from_array(d.0)).to_array());
+    }
+}
+
+fn add_scaled_f64(scale: f64, src: &[F64x4], dst: &mut [F64x4]) {
+    let sv = V4::splat(scale);
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d = F64x4(V4::from_array(s.0).fmadd(sv, V4::from_array(d.0)).to_array());
+    }
+}
+
 // =========================================================================
 // Engine 1: NBN 4x8 (`f32` 8-wide SIMD with two-stage fused prune and force)
 // =========================================================================
@@ -1115,6 +1129,13 @@ pub struct ClusterSystemF32 {
     list_move: f64,
     /// The number of threads for the PME part of a step. 0: the engine selects it.
     pme_threads: usize,
+    /// Interval of symplectic r-RESPA PME in force stages (1 = each stage).
+    pme_every: usize,
+    pme_sub_counter: usize,
+    force_pme_scale: f32,
+    pme_fx: Vec<F32x8>,
+    pme_fy: Vec<F32x8>,
+    pme_fz: Vec<F32x8>,
 
     n_jclusters: usize,
     x: Vec<F32x8>,
@@ -1453,6 +1474,12 @@ impl ClusterSystemF32 {
             skin_inner,
             list_move: 1.0,
             pme_threads: 0,
+            pme_every: 1,
+            pme_sub_counter: 0,
+            force_pme_scale: if has_coulomb { 1.0 } else { 0.0 },
+            pme_fx: Vec::new(),
+            pme_fy: Vec::new(),
+            pme_fz: Vec::new(),
             n_jclusters: 0,
             x: Vec::new(),
             y: Vec::new(),
@@ -1579,6 +1606,13 @@ impl ClusterSystemF32 {
         self.fill_master(&by_id);
         self.rebuild_outer();
         self.eval_forces_no_energy(2);
+        self.force_pme_scale = if self.has_coulomb { 1.0 } else { 0.0 };
+        self.pme_fx.clear();
+        self.pme_fy.clear();
+        self.pme_fz.clear();
+        if self.pme_every > 1 && self.has_coulomb {
+            self.cache_pme_forces();
+        }
         self
     }
 
@@ -1591,6 +1625,106 @@ impl ClusterSystemF32 {
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
         self.pme_threads = n;
+    }
+
+    /// Sets the symplectic r-RESPA PME reciprocal interval (`1` = each force stage).
+    pub fn set_pme_every(&mut self, every: usize) -> Result<(), String>
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if every == 0 {
+            return Err("pme_every must be at least 1".to_string());
+        }
+        if matches!(self.integrator, Integrator::TwoStage { .. }) && every > 1 && !every.is_multiple_of(2) {
+            return Err(format!("two-stage with pme_every > 1 requires an even pme_every, got {every}"));
+        }
+        self.pme_every = every;
+        if self.has_coulomb && every > 1 && self.pme_fx.len() != self.n_jclusters {
+            self.cache_pme_forces();
+        }
+        Ok(())
+    }
+
+    pub fn pme_every(&self) -> usize {
+        self.pme_every
+    }
+
+    fn pme_scale(&self) -> f32 {
+        if self.pme_every <= 1 {
+            return 1.0;
+        }
+        match self.integrator {
+            Integrator::VelocityVerlet => self.pme_every as f32,
+            Integrator::TwoStage { lambda } => (self.pme_every as f64 / (4.0 * lambda)) as f32,
+        }
+    }
+
+    /// Evaluates reciprocal PME forces into `pme_fx/fy/fz` (with virtual sites spread) at these coordinates.
+    fn cache_pme_forces(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let nc = self.n_jclusters;
+        self.pme_fx.clear();
+        self.pme_fy.clear();
+        self.pme_fz.clear();
+        self.pme_fx.resize(nc, F32x8([0.0; 8]));
+        self.pme_fy.resize(nc, F32x8([0.0; 8]));
+        self.pme_fz.resize(nc, F32x8([0.0; 8]));
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let _ = grid.compute_clusters_f32(
+                &self.x, &self.y, &self.z, &self.q,
+                &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz, false,
+            );
+        }
+        Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot,
+            &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
+        );
+    }
+
+    /// Scales the reciprocal PME forces in `self.fx/fy/fz` from `force_pme_scale` to `target_scale` with `pme_fx/fy/fz`.
+    fn adjust_pme_force_scale(&mut self, target_scale: f32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if !self.has_coulomb || self.force_pme_scale == target_scale {
+            return;
+        }
+        let delta = target_scale - self.force_pme_scale;
+        add_scaled_f32(delta, &self.pme_fx, &mut self.fx);
+        add_scaled_f32(delta, &self.pme_fy, &mut self.fy);
+        add_scaled_f32(delta, &self.pme_fz, &mut self.fz);
+        self.force_pme_scale = target_scale;
+    }
+
+    /// Makes sure that `self.fx/fy/fz` holds the RESPA force necessary for the next half step at `self.pme_sub_counter`.
+    fn prepare_respa_start(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if !self.has_coulomb || self.pme_every <= 1 {
+            return;
+        }
+        let want = if self.pme_sub_counter.is_multiple_of(self.pme_every) {
+            self.pme_scale()
+        } else {
+            0.0
+        };
+        if want != self.force_pme_scale {
+            if self.pme_fx.len() != self.n_jclusters {
+                self.cache_pme_forces();
+            }
+            self.adjust_pme_force_scale(want);
+        }
     }
 
     fn pme_threads_of(&self, nt: usize) -> usize {
@@ -2688,10 +2822,16 @@ impl ClusterSystemF32 {
         (V8::from_array(self.row_c6[k].0), V8::from_array(self.row_c12[k].0))
     }
 
-    /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion).
+    /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion or mixture atom type).
     #[inline]
     fn other_lj(&self, t: u8) -> bool {
-        self.lj_table && t != self.lj_type_id && self.lj_pair(t, t).1 > 0.0
+        if !self.lj_table || t == self.lj_type_id || (t as usize) >= self.lj_nt {
+            return false;
+        }
+        (0..self.lj_nt).any(|j| {
+            let (c6, c12) = self.lj_pair(t, j as u8);
+            c12 > 0.0 || c6 != 0.0
+        })
     }
 
     /// The LJ values between each lane of cluster `jc` and the lane at the offset `k`.
@@ -2728,7 +2868,7 @@ impl ClusterSystemF32 {
             let q_ke = if COUL { q.mul(ke_v) } else { zero_v };
             let c6j = if WATER_LJ { V8::from_array(self.c6_j[jc].0) } else { c6_v };
             let c12j = if WATER_LJ { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-            let lj_is_o = if WATER_LJ { c6j.gt(zero_v) } else { rc2_v.gt(zero_v) };
+            let lj_is_o = if WATER_LJ { c12j.gt(zero_v) } else { rc2_v.gt(zero_v) };
             let rows = WATER_LJ && self.lj_table && (self.i_n_lj[2 * jc] == 5 || self.i_n_lj[2 * jc + 1] == 5);
             let sm = if use_smask { self.self_mask[jc] } else { [0xFFu8; 4] };
             let mut fx = zero_v;
@@ -2754,7 +2894,7 @@ impl ClusterSystemF32 {
                             let (c6p, c12p) = self.lj_rot(jc, $k);
                             inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
                         } else if WATER_LJ {
-                            let oo_mask = lj_is_o.and(c6j.rotate_left::<$k>().gt(zero_v));
+                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
                             oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
                         } else {
                             inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
@@ -2766,7 +2906,15 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero(r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        let fs_lj = if rows {
+                            let (c6p, c12p) = self.lj_rot(jc, $k);
+                            inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
+                        } else if WATER_LJ {
+                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
+                            oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
+                        } else {
+                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        };
                         if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                     };
                     let dfx = dx.mul(fs);
@@ -2799,7 +2947,7 @@ impl ClusterSystemF32 {
                         let (c6p, c12p) = self.lj_rot(jc, 4);
                         inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
                     } else if WATER_LJ {
-                        let oo_mask = lj_is_o.and(c6j.rotate_left::<4>().gt(zero_v));
+                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
                         oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
                     } else {
                         inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
@@ -2811,7 +2959,15 @@ impl ClusterSystemF32 {
                 } else {
                     let inv_r2 = mask.mask_zero(r2.rcp());
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                    let fs_lj = if rows {
+                        let (c6p, c12p) = self.lj_rot(jc, 4);
+                        inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
+                    } else if WATER_LJ {
+                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
+                        oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
+                    } else {
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    };
                     if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                 };
                 fx = dx.fmadd(fs, fx);
@@ -3177,6 +3333,26 @@ impl ClusterSystemF32 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
+        self.eval_forces_no_energy_respa(action, self.has_coulomb, 1.0);
+    }
+
+    /// Moves `self.pme_sub_counter` forward by one stage and gives `true` if reciprocal PME operates at the end of this stage.
+    fn next_respa_is_pme(&mut self, pme_every: usize) -> bool
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.pme_sub_counter += 1;
+        self.has_coulomb && self.pme_sub_counter.is_multiple_of(pme_every)
+    }
+
+    fn eval_fast_forces_no_energy(&mut self, action: u8)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
         if self.has_coulomb && self.water_lj {
             self.kernel_self_no_energy::<true, true, false>();
             if action == 2 {
@@ -3185,13 +3361,6 @@ impl ClusterSystemF32 {
                 self.kernel_fused_prune_and_force::<true, true, false>(false);
             } else {
                 self.kernel_inter_no_energy::<true, true, false>();
-            }
-            self.kernel_excl_tiles_no_energy();
-            self.eval_bonded_and_exclusions_no_energy();
-            if let Some(grid) = self.pme_grid.as_mut() {
-                let _ = grid.compute_clusters_f32(
-                    &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz, false,
-                );
             }
         } else if self.has_coulomb {
             self.kernel_self_no_energy::<true, false, false>();
@@ -3202,42 +3371,89 @@ impl ClusterSystemF32 {
             } else {
                 self.kernel_inter_no_energy::<true, false, false>();
             }
-            self.kernel_excl_tiles_no_energy();
-            self.eval_bonded_and_exclusions_no_energy();
-            if let Some(grid) = self.pme_grid.as_mut() {
-                let _ = grid.compute_clusters_f32(
-                    &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz, false,
-                );
+        } else if self.water_lj {
+            self.kernel_self_no_energy::<false, true, false>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<false, true, false>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<false, true, false>(false);
+            } else {
+                self.kernel_inter_no_energy::<false, true, false>();
+            }
+        } else if self.params.spline.is_some() {
+            self.kernel_self_no_energy::<false, false, true>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<false, false, true>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<false, false, true>(false);
+            } else {
+                self.kernel_inter_no_energy::<false, false, true>();
             }
         } else {
-            if self.params.spline.is_some() {
-                self.kernel_self_no_energy::<false, false, true>();
-            } else {
-                self.kernel_self_no_energy::<false, false, false>();
-            }
+            self.kernel_self_no_energy::<false, false, false>();
             if action == 2 {
-                if self.params.spline.is_some() {
-                    self.kernel_fused_prune_and_force::<false, false, true>(true);
-                } else {
-                    self.kernel_fused_prune_and_force::<false, false, false>(true);
-                }
+                self.kernel_fused_prune_and_force::<false, false, false>(true);
             } else if action == 1 {
-                if self.params.spline.is_some() {
-                    self.kernel_fused_prune_and_force::<false, false, true>(false);
-                } else {
-                    self.kernel_fused_prune_and_force::<false, false, false>(false);
-                }
+                self.kernel_fused_prune_and_force::<false, false, false>(false);
             } else {
-                if self.params.spline.is_some() {
-                    self.kernel_inter_no_energy::<false, false, true>();
-                } else {
-                    self.kernel_inter_no_energy::<false, false, false>();
-                }
+                self.kernel_inter_no_energy::<false, false, false>();
             }
-            self.kernel_excl_tiles_no_energy();
-            self.eval_bonded_and_exclusions_no_energy();
         }
-        self.spread_virtual_sites();
+        self.kernel_excl_tiles_no_energy();
+        self.eval_bonded_and_exclusions_no_energy();
+    }
+
+    fn eval_pme_and_vsites_no_energy(&mut self, run_pme: bool, pme_scale: f32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if self.has_coulomb && run_pme {
+            if pme_scale == 1.0 {
+                if let Some(grid) = self.pme_grid.as_mut() {
+                    let _ = grid.compute_clusters_f32(
+                        &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz, false,
+                    );
+                }
+                self.spread_virtual_sites();
+            } else {
+                self.spread_virtual_sites();
+                self.cache_pme_forces();
+                add_scaled_f32(pme_scale, &self.pme_fx, &mut self.fx);
+                add_scaled_f32(pme_scale, &self.pme_fy, &mut self.fy);
+                add_scaled_f32(pme_scale, &self.pme_fz, &mut self.fz);
+            }
+            self.force_pme_scale = pme_scale;
+        } else {
+            self.spread_virtual_sites();
+            self.force_pme_scale = 0.0;
+        }
+    }
+
+    fn eval_forces_no_energy_respa(&mut self, action: u8, run_pme: bool, pme_scale: f32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.eval_fast_forces_no_energy(action);
+        self.eval_pme_and_vsites_no_energy(run_pme, pme_scale);
+    }
+
+    /// Moves `self.pme_sub_counter` forward by one stage and evaluates internal forces for one serial stage.
+    fn eval_forces_serial_step(&mut self, action: u8, pme_every: usize, pme_scale: f32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let end_is_pme = self.next_respa_is_pme(pme_every);
+        if self.pme_every <= 1 {
+            self.eval_forces_no_energy(action);
+        } else {
+            self.eval_forces_no_energy_respa(action, end_is_pme, pme_scale);
+        }
     }
 
     /// Adds the forces of the pairs in the clusters `own`, the slabs `slabs` of the inner list and the exclusion tiles `tiles` to `f`.
@@ -3495,7 +3711,67 @@ impl ClusterSystemF32 {
             vir += w_rec;
         }
         self.spread_virtual_sites();
+        self.force_pme_scale = if self.has_coulomb { 1.0 } else { 0.0 };
         (pe, vir)
+    }
+
+    /// Evaluates forces, energy, and virial on the last RESPA step, with `self.fx/fy/fz` scaled by `respa_scale`
+    /// and `1.0 * F_pme` cached in `self.pme_fx/fy/fz`.
+    fn compute_forces_with_energy_respa(&mut self, respa_scale: f32) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let (mut pe, mut vir) = self.energy_of_pairs();
+        let (e_b, w_b) = self.eval_bonded_and_exclusions();
+        pe += e_b;
+        vir += w_b;
+        self.spread_virtual_sites();
+        let nc = self.n_jclusters;
+        self.pme_fx.clear();
+        self.pme_fy.clear();
+        self.pme_fz.clear();
+        self.pme_fx.resize(nc, F32x8([0.0; 8]));
+        self.pme_fy.resize(nc, F32x8([0.0; 8]));
+        self.pme_fz.resize(nc, F32x8([0.0; 8]));
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let (e_rec, w_rec) = grid.compute_clusters_f32(
+                &self.x, &self.y, &self.z, &self.q,
+                &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz, true,
+            );
+            pe += e_rec;
+            vir += w_rec;
+        }
+        Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot,
+            &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
+        );
+        if respa_scale != 0.0 {
+            add_scaled_f32(respa_scale, &self.pme_fx, &mut self.fx);
+            add_scaled_f32(respa_scale, &self.pme_fy, &mut self.fy);
+            add_scaled_f32(respa_scale, &self.pme_fz, &mut self.fz);
+        }
+        self.force_pme_scale = respa_scale;
+        (pe, vir)
+    }
+
+    /// Moves `self.pme_sub_counter` forward by one stage and evaluates forces and energy on the last stage.
+    fn compute_forces_last_step(&mut self, pme_every: usize, pme_scale: f32) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let end_is_pme = self.next_respa_is_pme(pme_every);
+        if self.pme_every <= 1 {
+            self.compute_forces_with_energy()
+        } else if !self.energy {
+            self.eval_forces_no_energy_respa(0, end_is_pme, pme_scale);
+            (f64::NAN, f64::NAN)
+        } else {
+            self.compute_forces_with_energy_respa(if end_is_pme { pme_scale } else { 0.0 })
+        }
     }
 
     /// The position of the atom in `slot`: the `f64` position with mixed precision, or the `f32` position.
@@ -3530,6 +3806,33 @@ impl ClusterSystemF32 {
         }
     }
 
+    /// Moves the forces on all virtual sites in `(fx, fy, fz)` to the atoms of their molecules.
+    fn spread_virtual_sites_into(
+        topology: Option<&Topology>,
+        atom_slot: &[usize],
+        fx: &mut [F32x8],
+        fy: &mut [F32x8],
+        fz: &mut [F32x8],
+    ) {
+        let Some(topo) = topology else { return };
+        for v in &topo.vsites {
+            let sm = atom_slot[v.m];
+            let (c, l) = (sm >> 3, sm & 7);
+            let f_m = Vec3::new(fx[c].0[l] as f64, fy[c].0[l] as f64, fz[c].0[l] as f64);
+            fx[c].0[l] = 0.0;
+            fy[c].0[l] = 0.0;
+            fz[c].0[l] = 0.0;
+            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
+            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+                let slot = atom_slot[atom];
+                let (c, l) = (slot >> 3, slot & 7);
+                fx[c].0[l] += f.x as f32;
+                fy[c].0[l] += f.y as f32;
+                fz[c].0[l] += f.z as f32;
+            }
+        }
+    }
+
     /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
     fn spread_virtual_sites(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
@@ -3537,23 +3840,10 @@ impl ClusterSystemF32 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
-        let Some(topo) = self.topology.as_ref() else { return };
-        for v in &topo.vsites {
-            let sm = self.atom_slot[v.m];
-            let (c, l) = (sm >> 3, sm & 7);
-            let f_m = Vec3::new(self.fx[c].0[l] as f64, self.fy[c].0[l] as f64, self.fz[c].0[l] as f64);
-            self.fx[c].0[l] = 0.0;
-            self.fy[c].0[l] = 0.0;
-            self.fz[c].0[l] = 0.0;
-            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
-            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
-                let slot = self.atom_slot[atom];
-                let (c, l) = (slot >> 3, slot & 7);
-                self.fx[c].0[l] += f.x as f32;
-                self.fy[c].0[l] += f.y as f32;
-                self.fz[c].0[l] += f.z as f32;
-            }
-        }
+        Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot,
+            &mut self.fx, &mut self.fy, &mut self.fz,
+        );
     }
 
     fn build_metrics(&self, ke: f64, pe: f64, vir: f64) -> StepMetrics {
@@ -4222,6 +4512,7 @@ impl ClusterSystemF32 {
         // A different value gives an energy drift.
         let plan = StepPlan::new(self.integrator, self.params.dt as f32);
         let n_sub = steps * plan.stages;
+        self.prepare_respa_start();
         self.run_substeps_serial(plan, 1, n_sub)
     }
 
@@ -4280,11 +4571,17 @@ impl ClusterSystemF32 {
     {
         if has_settle {
             self.end_step(open, true);
+            if self.has_coulomb && self.pme_every > 1 && self.energy {
+                self.adjust_pme_force_scale(1.0);
+            }
             let ke = self.kinetic_energy();
             return self.build_metrics(ke, pe, vir_raw + self.constraint_virial());
         }
         let ke = self.kick_kinetic_energy(open);
         let ke = if self.thermostat_step(0.0) { self.kinetic_energy() } else { ke };
+        if self.has_coulomb && self.pme_every > 1 && self.energy {
+            self.adjust_pme_force_scale(1.0);
+        }
         self.build_metrics(ke, pe, vir_raw)
     }
 
@@ -4298,6 +4595,8 @@ impl ClusterSystemF32 {
             Some(t) => t.has_settle(),
             None => false,
         };
+        let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
+        let pme_scale = self.pme_scale();
         'substeps: for s in s_first..=n_sub {
             let action = if has_settle {
                 self.kick_then_drift_rigid(plan.pre_kick(s, false), plan.drift);
@@ -4310,7 +4609,7 @@ impl ClusterSystemF32 {
                 if action == 2 {
                     self.rebuild_outer();
                 }
-                self.eval_forces_no_energy(action);
+                self.eval_forces_serial_step(action, pme_every, pme_scale);
                 if plan.ends_step(s) {
                     self.end_step(plan.open, has_settle);
                 }
@@ -4321,7 +4620,7 @@ impl ClusterSystemF32 {
                 } else if action == 1 {
                     self.prune_inner_list(false);
                 }
-                let (pe, vir_raw) = self.compute_forces_with_energy();
+                let (pe, vir_raw) = self.compute_forces_last_step(pme_every, pme_scale);
                 return self.end_last_step(plan.open, has_settle, pe, vir_raw);
             }
         }
@@ -4332,6 +4631,7 @@ impl ClusterSystemF32 {
     // Parallel simulation across multiple CPU cores (`std::thread::scope` and `SpinBarrier`, zero `unsafe`)
     // -------------------------------------------------------------------------
 
+    #[inline(never)]
     fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         jc_start: usize,
@@ -4359,7 +4659,7 @@ impl ClusterSystemF32 {
             let q_ke = if COUL { q.mul(ke_v) } else { zero_v };
             let c6j = if WATER_LJ { V8::from_array(self.c6_j[jc].0) } else { c6_v };
             let c12j = if WATER_LJ { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-            let lj_is_o = if WATER_LJ { c6j.gt(zero_v) } else { rc2_v.gt(zero_v) };
+            let lj_is_o = if WATER_LJ { c12j.gt(zero_v) } else { rc2_v.gt(zero_v) };
             let rows = WATER_LJ && self.lj_table && (self.i_n_lj[2 * jc] == 5 || self.i_n_lj[2 * jc + 1] == 5);
             let sm = if use_smask { self.self_mask[jc] } else { [0xFFu8; 4] };
             let mut fx = V8::from_array(out_fx[jc].0);
@@ -4385,7 +4685,7 @@ impl ClusterSystemF32 {
                             let (c6p, c12p) = self.lj_rot(jc, $k);
                             inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
                         } else if WATER_LJ {
-                            let oo_mask = lj_is_o.and(c6j.rotate_left::<$k>().gt(zero_v));
+                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
                             oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
                         } else {
                             inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
@@ -4397,7 +4697,15 @@ impl ClusterSystemF32 {
                     } else {
                         let inv_r2 = mask.mask_zero(r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        let fs_lj = if rows {
+                            let (c6p, c12p) = self.lj_rot(jc, $k);
+                            inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
+                        } else if WATER_LJ {
+                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
+                            oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
+                        } else {
+                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                        };
                         if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                     };
                     let dfx = dx.mul(fs);
@@ -4429,7 +4737,7 @@ impl ClusterSystemF32 {
                         let (c6p, c12p) = self.lj_rot(jc, 4);
                         inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
                     } else if WATER_LJ {
-                        let oo_mask = lj_is_o.and(c6j.rotate_left::<4>().gt(zero_v));
+                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
                         oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
                     } else {
                         inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
@@ -4441,7 +4749,15 @@ impl ClusterSystemF32 {
                 } else {
                     let inv_r2 = mask.mask_zero(r2.rcp());
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                    let fs_lj = if rows {
+                        let (c6p, c12p) = self.lj_rot(jc, 4);
+                        inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
+                    } else if WATER_LJ {
+                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
+                        oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
+                    } else {
+                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
+                    };
                     if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
                 };
                 fx = dx.fmadd(fs, fx);
@@ -4589,6 +4905,27 @@ impl ClusterSystemF32 {
                     $fzj = dz.fnmadd(fs, $fzj);
                 };
             }
+            macro_rules! fin_lj_typed {
+                ($rows:expr, $do_lj:expr, $jc:ident, $xj:ident, $yj:ident, $zj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                    if $do_lj {
+                        let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                        let dx = V8::splat($xi).sub($xj);
+                        let dy = V8::splat($yi).sub($yj);
+                        let dz = V8::splat($zi).sub($zj);
+                        let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
+                        let mask = r2.lt(rc2_v);
+                        let inv_r2 = mask.mask_zero(r2.rcp());
+                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+                        let fs = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
+                        $fxi = dx.fmadd(fs, $fxi);
+                        $fyi = dy.fmadd(fs, $fyi);
+                        $fzi = dz.fmadd(fs, $fzi);
+                        $fxj = dx.fnmadd(fs, $fxj);
+                        $fyj = dy.fnmadd(fs, $fyj);
+                        $fzj = dz.fnmadd(fs, $fzj);
+                    }
+                };
+            }
             macro_rules! run_mt_slab {
                 ($n_lj:expr, $rows:expr, $q:expr) => {
                     for p in (js as usize)..(je as usize) {
@@ -4626,6 +4963,19 @@ impl ClusterSystemF32 {
                             fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, $n_lj > 1, fxi1, fyi1, fzi1);
                             fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, $n_lj > 2, fxi2, fyi2, fzi2);
                             fin_c!($rows, $q, jc, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, $n_lj > 3, fxi3, fyi3, fzi3);
+                            out_fx[jc] = F32x8(fxj.to_array());
+                            out_fy[jc] = F32x8(fyj.to_array());
+                            out_fz[jc] = F32x8(fzj.to_array());
+                        } else if WATER_LJ {
+                            let c6j = if $n_lj > 0 { V8::from_array(self.c6_j[jc].0) } else { c6_v };
+                            let c12j = if $n_lj > 0 { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+                            let mut fxj = V8::from_array(out_fx[jc].0);
+                            let mut fyj = V8::from_array(out_fy[jc].0);
+                            let mut fzj = V8::from_array(out_fz[jc].0);
+                            fin_lj_typed!($rows, $n_lj > 0, jc, xj, yj, zj, c6j, c12j, fxj, fyj, fzj, 0, xi0, yi0, zi0, fxi0, fyi0, fzi0);
+                            fin_lj_typed!($rows, $n_lj > 1, jc, xj, yj, zj, c6j, c12j, fxj, fyj, fzj, 1, xi1, yi1, zi1, fxi1, fyi1, fzi1);
+                            fin_lj_typed!($rows, $n_lj > 2, jc, xj, yj, zj, c6j, c12j, fxj, fyj, fzj, 2, xi2, yi2, zi2, fxi2, fyi2, fzi2);
+                            fin_lj_typed!($rows, $n_lj > 3, jc, xj, yj, zj, c6j, c12j, fxj, fyj, fzj, 3, xi3, yi3, zi3, fxi3, fyi3, fzi3);
                             out_fx[jc] = F32x8(fxj.to_array());
                             out_fy[jc] = F32x8(fyj.to_array());
                             out_fz[jc] = F32x8(fzj.to_array());
@@ -5663,6 +6013,10 @@ impl ClusterSystemF32 {
         let drift_f64 = plan.drift as f64;
         let has_coul = self.has_coulomb;
         let water_lj = self.water_lj;
+        let pme_every = if has_coul { self.pme_every } else { 1 };
+        let pme_scale = self.pme_scale();
+        self.prepare_respa_start();
+        let pme_sub0 = self.pme_sub_counter;
         let n_settles = match self.topology.as_ref() {
             Some(t) => t.settles.len(),
             None => 0,
@@ -5804,6 +6158,12 @@ impl ClusterSystemF32 {
                     sim.take_velocities(&parts);
                     sim.take_forces(&parts);
                     sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+                    sim.pme_sub_counter = pme_sub0 + sub - 1;
+                    sim.force_pme_scale = if has_coul && sim.pme_sub_counter.is_multiple_of(pme_every) {
+                        pme_scale
+                    } else {
+                        0.0
+                    };
                     let m = sim.run_substeps_serial(plan, sub, n_sub);
                     *final_metrics.write() = Some(m);
                     break;
@@ -5996,7 +6356,8 @@ impl ClusterSystemF32 {
 
                     // The first `n_pme` threads do the PME part and then help the other threads with the pairs.
                     // Phase 1e: Parallel PME charge spread into active X-slabs.
-                    if has_coul && tid < n_pme {
+                    let end_is_pme = has_coul && (pme_sub0 + sub).is_multiple_of(pme_every);
+                    if end_is_pme && tid < n_pme {
                         let pme = sim.pme_grid.as_ref().unwrap();
                         let sp_chunk = ((nc + 2 * n_pme - 1) / (2 * n_pme)).max(16);
                         {
@@ -6131,6 +6492,12 @@ impl ClusterSystemF32 {
                                         &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc],
                                         &r_slices, &mut w.fx[jc], &mut w.fy[jc], &mut w.fz[jc],
                                     );
+                                    if pme_scale != 1.0 {
+                                        let sv = V8::splat(pme_scale);
+                                        w.fx[jc] = F32x8(V8::from_array(w.fx[jc].0).mul(sv).to_array());
+                                        w.fy[jc] = F32x8(V8::from_array(w.fy[jc].0).mul(sv).to_array());
+                                        w.fz[jc] = F32x8(V8::from_array(w.fz[jc].0).mul(sv).to_array());
+                                    }
                                 }
                             }
                         }
@@ -6148,6 +6515,8 @@ impl ClusterSystemF32 {
                                 sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             } else if has_coul {
                                 sim.kernel_self_range_into::<true, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                            } else if water_lj {
+                                sim.kernel_self_range_into::<false, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             } else {
                                 if sim.params.spline.is_some() {
                                     sim.kernel_self_range_into::<false, false, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
@@ -6168,6 +6537,8 @@ impl ClusterSystemF32 {
                                     sim.kernel_inter_range_into::<true, true, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else if has_coul {
                                     sim.kernel_inter_range_into::<true, false, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
+                                } else if water_lj {
+                                    sim.kernel_inter_range_into::<false, true, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else {
                                     if sim.params.spline.is_some() {
                                         sim.kernel_inter_range_into::<false, false, true>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
@@ -6191,6 +6562,8 @@ impl ClusterSystemF32 {
                                     sim.kernel_prune_range_into::<true, true, false>(s, e, compact, w);
                                 } else if has_coul {
                                     sim.kernel_prune_range_into::<true, false, false>(s, e, compact, w);
+                                } else if water_lj {
+                                    sim.kernel_prune_range_into::<false, true, false>(s, e, compact, w);
                                 } else {
                                     if sim.params.spline.is_some() {
                                         sim.kernel_prune_range_into::<false, false, true>(s, e, compact, w);
@@ -6388,6 +6761,12 @@ impl ClusterSystemF32 {
 
         if quiet {
             self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+            self.pme_sub_counter = pme_sub0 + n_sub;
+            self.force_pme_scale = if has_coul && self.pme_sub_counter.is_multiple_of(pme_every) {
+                pme_scale
+            } else {
+                0.0
+            };
         }
         // The threads use the engine through a lock. The proof does not see the values in a lock, thus the code examines them again.
         assert!(self.n == n_atoms, "the number of atoms is different after the parallel steps");
@@ -6420,6 +6799,13 @@ pub struct ClusterSystemF64 {
     list_move: f64,
     /// The number of threads for the PME part of a step. 0: the engine selects it.
     pme_threads: usize,
+    /// Interval of symplectic r-RESPA PME in force stages (1 = each stage).
+    pme_every: usize,
+    pme_sub_counter: usize,
+    force_pme_scale: f64,
+    pme_fx: Vec<F64x4>,
+    pme_fy: Vec<F64x4>,
+    pme_fz: Vec<F64x4>,
 
     n_clusters: usize,
     x: Vec<F64x4>,
@@ -6531,6 +6917,109 @@ impl ClusterSystemF64 {
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
         self.pme_threads = n;
+    }
+
+    /// Sets the symplectic r-RESPA PME reciprocal interval (`1` = each step).
+    pub fn set_pme_every(&mut self, every: usize) -> Result<(), String>
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if every == 0 {
+            return Err("pme_every must be at least 1".to_string());
+        }
+        self.pme_every = every;
+        if self.has_coulomb && every > 1 && self.pme_fx.len() != self.n_clusters {
+            self.cache_pme_forces();
+        }
+        Ok(())
+    }
+
+    pub fn pme_every(&self) -> usize {
+        self.pme_every
+    }
+
+    fn pme_scale(&self) -> f64 {
+        if self.pme_every <= 1 { 1.0 } else { self.pme_every as f64 }
+    }
+
+    /// Evaluates reciprocal PME forces into `pme_fx/fy/fz` (with virtual sites spread) at these coordinates.
+    fn cache_pme_forces(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let nc = self.n_clusters;
+        self.pme_fx.clear();
+        self.pme_fy.clear();
+        self.pme_fz.clear();
+        self.pme_fx.resize(nc, F64x4([0.0; 4]));
+        self.pme_fy.resize(nc, F64x4([0.0; 4]));
+        self.pme_fz.resize(nc, F64x4([0.0; 4]));
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let _ = grid.compute_clusters_f64(
+                &self.x, &self.y, &self.z, &self.q,
+                &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
+            );
+        }
+        Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot,
+            &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
+        );
+    }
+
+    /// Scales the reciprocal PME forces in `self.fx/fy/fz` from `force_pme_scale` to `target_scale` with `pme_fx/fy/fz`.
+    fn adjust_pme_force_scale(&mut self, target_scale: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if !self.has_coulomb || self.force_pme_scale == target_scale {
+            return;
+        }
+        let delta = target_scale - self.force_pme_scale;
+        add_scaled_f64(delta, &self.pme_fx, &mut self.fx);
+        add_scaled_f64(delta, &self.pme_fy, &mut self.fy);
+        add_scaled_f64(delta, &self.pme_fz, &mut self.fz);
+        self.force_pme_scale = target_scale;
+    }
+
+    /// Puts physical `1.0 * F_pme` back after the last RESPA half step when `energy` is active.
+    fn finish_respa_physical(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if self.has_coulomb && self.pme_every > 1 && self.energy {
+            self.adjust_pme_force_scale(1.0);
+        }
+    }
+
+    /// Makes sure that `self.fx/fy/fz` holds the RESPA force necessary for the next half step at `self.pme_sub_counter`.
+    fn prepare_respa_start(&mut self)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if !self.has_coulomb || self.pme_every <= 1 {
+            return;
+        }
+        let want = if self.pme_sub_counter.is_multiple_of(self.pme_every) {
+            self.pme_scale()
+        } else {
+            0.0
+        };
+        if want != self.force_pme_scale {
+            if self.pme_fx.len() != self.n_clusters {
+                self.cache_pme_forces();
+            }
+            self.adjust_pme_force_scale(want);
+        }
     }
 
     fn pme_threads_of(&self, nt: usize) -> usize {
@@ -6679,6 +7168,12 @@ impl ClusterSystemF64 {
             skin_inner,
             list_move: 1.0,
             pme_threads: 0,
+            pme_every: 1,
+            pme_sub_counter: 0,
+            force_pme_scale: if has_coulomb { 1.0 } else { 0.0 },
+            pme_fx: Vec::new(),
+            pme_fy: Vec::new(),
+            pme_fz: Vec::new(),
             n_clusters: 0,
             x: Vec::new(), y: Vec::new(), z: Vec::new(),
             ref_outer_x: Vec::new(), ref_outer_y: Vec::new(), ref_outer_z: Vec::new(),
@@ -7410,10 +7905,16 @@ impl ClusterSystemF64 {
         (V4::from_array(self.row_c6[k].0), V4::from_array(self.row_c12[k].0))
     }
 
-    /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion).
+    /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion or mixture atom type).
     #[inline]
     fn other_lj(&self, t: u8) -> bool {
-        self.lj_table && t != self.lj_type_id && self.lj_pair(t, t).1 > 0.0
+        if !self.lj_table || t == self.lj_type_id || (t as usize) >= self.lj_nt {
+            return false;
+        }
+        (0..self.lj_nt).any(|j| {
+            let (c6, c12) = self.lj_pair(t, j as u8);
+            c12 > 0.0 || c6 != 0.0
+        })
     }
 
     fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
@@ -7555,11 +8056,13 @@ impl ClusterSystemF64 {
                         } else {
                             fs_coul
                         }
-                    } else {
+                    } else if !WATER_LJ || $has_lj {
                         let inv_r2 = mask.mask_zero(one_v.div($r2));
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                         let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
                         if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
+                    } else {
+                        zero_v
                     };
                     $fxi = $dx.fmadd(fs, $fxi);
                     $fyi = $dy.fmadd(fs, $fyi);
@@ -7723,11 +8226,13 @@ impl ClusterSystemF64 {
                         } else {
                             fs_coul
                         }
-                    } else {
+                    } else if !WATER_LJ || $has_lj {
                         let inv_r2 = mask.mask_zero(one_v.div(r2));
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                         let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
                         if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
+                    } else {
+                        zero_v
                     };
                     $fxi = dx.fmadd(fs, $fxi);
                     $fyi = dy.fmadd(fs, $fyi);
@@ -7959,6 +8464,15 @@ impl ClusterSystemF64 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
+        self.eval_forces_no_energy_respa(action, self.has_coulomb, 1.0);
+    }
+
+    fn eval_fast_forces_no_energy(&mut self, action: u8)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
         if self.has_coulomb && self.water_lj {
             self.kernel_self_no_energy::<true, true, false>();
             if action == 2 {
@@ -7967,13 +8481,6 @@ impl ClusterSystemF64 {
                 self.kernel_fused_prune_and_force::<true, true, false>(false);
             } else {
                 self.kernel_inter_no_energy::<true, true, false>();
-            }
-            self.kernel_excl_tiles_no_energy();
-            let _ = self.eval_bonded_and_exclusions();
-            if let Some(grid) = self.pme_grid.as_mut() {
-                let _ = grid.compute_clusters_f64(
-                    &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz,
-                );
             }
         } else if self.has_coulomb {
             self.kernel_self_no_energy::<true, false, false>();
@@ -7984,42 +8491,88 @@ impl ClusterSystemF64 {
             } else {
                 self.kernel_inter_no_energy::<true, false, false>();
             }
-            self.kernel_excl_tiles_no_energy();
-            let _ = self.eval_bonded_and_exclusions();
-            if let Some(grid) = self.pme_grid.as_mut() {
-                let _ = grid.compute_clusters_f64(
-                    &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz,
-                );
+        } else if self.water_lj {
+            self.kernel_self_no_energy::<false, true, false>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<false, true, false>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<false, true, false>(false);
+            } else {
+                self.kernel_inter_no_energy::<false, true, false>();
+            }
+        } else if self.params.spline.is_some() {
+            self.kernel_self_no_energy::<false, false, true>();
+            if action == 2 {
+                self.kernel_fused_prune_and_force::<false, false, true>(true);
+            } else if action == 1 {
+                self.kernel_fused_prune_and_force::<false, false, true>(false);
+            } else {
+                self.kernel_inter_no_energy::<false, false, true>();
             }
         } else {
-            if self.params.spline.is_some() {
-                self.kernel_self_no_energy::<false, false, true>();
-            } else {
-                self.kernel_self_no_energy::<false, false, false>();
-            }
+            self.kernel_self_no_energy::<false, false, false>();
             if action == 2 {
-                if self.params.spline.is_some() {
-                    self.kernel_fused_prune_and_force::<false, false, true>(true);
-                } else {
-                    self.kernel_fused_prune_and_force::<false, false, false>(true);
-                }
+                self.kernel_fused_prune_and_force::<false, false, false>(true);
             } else if action == 1 {
-                if self.params.spline.is_some() {
-                    self.kernel_fused_prune_and_force::<false, false, true>(false);
-                } else {
-                    self.kernel_fused_prune_and_force::<false, false, false>(false);
-                }
+                self.kernel_fused_prune_and_force::<false, false, false>(false);
             } else {
-                if self.params.spline.is_some() {
-                    self.kernel_inter_no_energy::<false, false, true>();
-                } else {
-                    self.kernel_inter_no_energy::<false, false, false>();
-                }
+                self.kernel_inter_no_energy::<false, false, false>();
             }
-            self.kernel_excl_tiles_no_energy();
-            let _ = self.eval_bonded_and_exclusions();
         }
-        self.spread_virtual_sites();
+        self.kernel_excl_tiles_no_energy();
+        let _ = self.eval_bonded_and_exclusions();
+    }
+
+    fn eval_pme_and_vsites_no_energy(&mut self, run_pme: bool, pme_scale: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if self.has_coulomb && run_pme {
+            if pme_scale == 1.0 {
+                if let Some(grid) = self.pme_grid.as_mut() {
+                    let _ = grid.compute_clusters_f64(
+                        &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz,
+                    );
+                }
+                self.spread_virtual_sites();
+            } else {
+                self.spread_virtual_sites();
+                self.cache_pme_forces();
+                add_scaled_f64(pme_scale, &self.pme_fx, &mut self.fx);
+                add_scaled_f64(pme_scale, &self.pme_fy, &mut self.fy);
+                add_scaled_f64(pme_scale, &self.pme_fz, &mut self.fz);
+            }
+            self.force_pme_scale = pme_scale;
+        } else {
+            self.spread_virtual_sites();
+            self.force_pme_scale = 0.0;
+        }
+    }
+
+    fn eval_forces_no_energy_respa(&mut self, action: u8, run_pme: bool, pme_scale: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.eval_fast_forces_no_energy(action);
+        self.eval_pme_and_vsites_no_energy(run_pme, pme_scale);
+    }
+
+    /// Evaluates internal forces for one serial step with `self.pme_every`.
+    fn eval_forces_serial_step(&mut self, action: u8, end_is_pme: bool, pme_scale: f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if self.pme_every <= 1 {
+            self.eval_forces_no_energy(action);
+        } else {
+            self.eval_forces_no_energy_respa(action, end_is_pme, pme_scale);
+        }
     }
 
     /// Adds the forces of the pairs in the clusters `own`, the slabs `slabs` of the inner list and the exclusion tiles `tiles` to `f`.
@@ -8247,7 +8800,66 @@ impl ClusterSystemF64 {
             vir += w_rec;
         }
         self.spread_virtual_sites();
+        self.force_pme_scale = if self.has_coulomb { 1.0 } else { 0.0 };
         (pe, vir)
+    }
+
+    /// Evaluates forces, energy, and virial on the last RESPA step, with `self.fx/fy/fz` scaled by `respa_scale`
+    /// and `1.0 * F_pme` cached in `self.pme_fx/fy/fz`.
+    fn compute_forces_with_energy_respa(&mut self, respa_scale: f64) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let (mut pe, mut vir) = self.energy_of_pairs();
+        let (e_b, w_b) = self.eval_bonded_and_exclusions();
+        pe += e_b;
+        vir += w_b;
+        self.spread_virtual_sites();
+        let nc = self.n_clusters;
+        self.pme_fx.clear();
+        self.pme_fy.clear();
+        self.pme_fz.clear();
+        self.pme_fx.resize(nc, F64x4([0.0; 4]));
+        self.pme_fy.resize(nc, F64x4([0.0; 4]));
+        self.pme_fz.resize(nc, F64x4([0.0; 4]));
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let (e_rec, w_rec) = grid.compute_clusters_f64(
+                &self.x, &self.y, &self.z, &self.q,
+                &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
+            );
+            pe += e_rec;
+            vir += w_rec;
+        }
+        Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot,
+            &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
+        );
+        if respa_scale != 0.0 {
+            add_scaled_f64(respa_scale, &self.pme_fx, &mut self.fx);
+            add_scaled_f64(respa_scale, &self.pme_fy, &mut self.fy);
+            add_scaled_f64(respa_scale, &self.pme_fz, &mut self.fz);
+        }
+        self.force_pme_scale = respa_scale;
+        (pe, vir)
+    }
+
+    /// Evaluates forces and (when `self.energy` is active) energy and virial on the last step with `self.pme_every`.
+    fn compute_forces_last_step(&mut self, end_is_pme: bool, pme_scale: f64) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        if self.pme_every <= 1 {
+            self.compute_forces_with_energy()
+        } else if !self.energy {
+            self.eval_forces_no_energy_respa(0, end_is_pme, pme_scale);
+            (f64::NAN, f64::NAN)
+        } else {
+            self.compute_forces_with_energy_respa(if end_is_pme { pme_scale } else { 0.0 })
+        }
     }
 
     /// The position of the atom in `slot`.
@@ -8281,6 +8893,29 @@ impl ClusterSystemF64 {
         }
     }
 
+    /// Moves the forces on all virtual sites in `(fx, fy, fz)` to the atoms of their molecules.
+    fn spread_virtual_sites_into(
+        topology: Option<&Topology>,
+        atom_slot: &[usize],
+        fx: &mut [F64x4],
+        fy: &mut [F64x4],
+        fz: &mut [F64x4],
+    ) {
+        let Some(topo) = topology else { return };
+        for v in &topo.vsites {
+            let sm = atom_slot[v.m];
+            let (c, l) = (sm >> 2, sm & 3);
+            let f_m = Vec3::new(fx[c].0[l], fy[c].0[l], fz[c].0[l]);
+            fx[c].0[l] = 0.0; fy[c].0[l] = 0.0; fz[c].0[l] = 0.0;
+            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
+            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+                let slot = atom_slot[atom];
+                let (c, l) = (slot >> 2, slot & 3);
+                fx[c].0[l] += f.x; fy[c].0[l] += f.y; fz[c].0[l] += f.z;
+            }
+        }
+    }
+
     /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
     fn spread_virtual_sites(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
@@ -8288,19 +8923,10 @@ impl ClusterSystemF64 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
-        let Some(topo) = self.topology.as_ref() else { return };
-        for v in &topo.vsites {
-            let sm = self.atom_slot[v.m];
-            let (c, l) = (sm >> 2, sm & 3);
-            let f_m = Vec3::new(self.fx[c].0[l], self.fy[c].0[l], self.fz[c].0[l]);
-            self.fx[c].0[l] = 0.0; self.fy[c].0[l] = 0.0; self.fz[c].0[l] = 0.0;
-            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
-            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
-                let slot = self.atom_slot[atom];
-                let (c, l) = (slot >> 2, slot & 3);
-                self.fx[c].0[l] += f.x; self.fy[c].0[l] += f.y; self.fz[c].0[l] += f.z;
-            }
-        }
+        Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot,
+            &mut self.fx, &mut self.fy, &mut self.fz,
+        );
     }
 
     pub fn kinetic_energy(&self) -> f64 {
@@ -8598,6 +9224,9 @@ impl ClusterSystemF64 {
             Some(t) => t.has_settle(),
             None => false,
         };
+        let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
+        let pme_scale = self.pme_scale();
+        self.prepare_respa_start();
 
         if has_settle {
             let hdt_v = V4::splat(hdt);
@@ -8622,12 +9251,14 @@ impl ClusterSystemF64 {
 
                 self.apply_settle_positions(dt);
                 let action = self.check_displacement();
+                self.pme_sub_counter += 1;
+                let end_is_pme = self.has_coulomb && self.pme_sub_counter.is_multiple_of(pme_every);
 
                 if step < steps {
                     if action == 2 {
                         self.rebuild_outer();
                     }
-                    self.eval_forces_no_energy(action);
+                    self.eval_forces_serial_step(action, end_is_pme, pme_scale);
                     'rigid_kick: for c in 0..self.n_clusters {
                         let h = hdt_v.mul(V4::from_array(self.inv_m[c].0));
                         self.vx[c] = F64x4(V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0)).to_array());
@@ -8651,7 +9282,7 @@ impl ClusterSystemF64 {
                             self.kernel_fused_prune_and_force::<false, false, false>(false);
                         }
                     }
-                    let (pe, vir_raw) = self.compute_forces_with_energy();
+                    let (pe, vir_raw) = self.compute_forces_last_step(end_is_pme, pme_scale);
                     'rigid_last_kick: for c in 0..self.n_clusters {
                         let h = hdt_v.mul(V4::from_array(self.inv_m[c].0));
                         self.vx[c] = F64x4(V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0)).to_array());
@@ -8660,6 +9291,7 @@ impl ClusterSystemF64 {
                     }
                     self.apply_settle_velocities();
                     self.thermostat_step(0.0);
+                    self.finish_respa_physical();
                     let ke = self.kinetic_energy();
                     return self.build_metrics(ke, pe, vir_raw + self.constraint_virial());
                 }
@@ -8670,12 +9302,14 @@ impl ClusterSystemF64 {
         'steps: for step in 1..=steps {
             let kick_dt = if step == 1 || self.full_step { hdt } else { dt };
             let action = self.kick_drift(kick_dt, dt);
+            self.pme_sub_counter += 1;
+            let end_is_pme = self.has_coulomb && self.pme_sub_counter.is_multiple_of(pme_every);
 
             if step < steps {
                 if action == 2 {
                     self.rebuild_outer();
                 }
-                self.eval_forces_no_energy(action);
+                self.eval_forces_serial_step(action, end_is_pme, pme_scale);
                 self.thermostat_step(hdt);
             } else {
                 if action == 2 {
@@ -8692,7 +9326,7 @@ impl ClusterSystemF64 {
                         self.kernel_fused_prune_and_force::<false, false, false>(false);
                     }
                 }
-                let (pe, vir) = self.compute_forces_with_energy();
+                let (pe, vir) = self.compute_forces_last_step(end_is_pme, pme_scale);
                 let mut ke2 = 0.0_f64;
                 'last_kick: for c in 0..self.n_clusters {
                     'last_kick_lane: for k in 0..4 {
@@ -8710,6 +9344,7 @@ impl ClusterSystemF64 {
                     }
                 }
                 let ke = if self.thermostat_step(0.0) { self.kinetic_energy() } else { 0.5 * ke2 };
+                self.finish_respa_physical();
                 return self.build_metrics(ke, pe, vir);
             }
         }
@@ -8721,6 +9356,7 @@ impl ClusterSystemF64 {
     // ---------------------------------------------------------------------------------------------
 
     /// Adds the forces of the pairs in each cluster `s..e` (as `kernel_self_no_energy`) into `fx`, `fy`, `fz`.
+    #[inline(never)]
     fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
         s: usize,
@@ -9022,6 +9658,10 @@ impl ClusterSystemF64 {
         let hdt = 0.5 * dt;
         let has_coul = self.has_coulomb;
         let water_lj = self.water_lj;
+        let pme_every = if has_coul { self.pme_every } else { 1 };
+        let pme_scale = self.pme_scale();
+        self.prepare_respa_start();
+        let pme_sub0 = self.pme_sub_counter;
         let has_settle = match self.topology.as_ref() {
             Some(t) => t.has_settle(),
             None => false,
@@ -9245,7 +9885,13 @@ impl ClusterSystemF64 {
                                 sim.kernel_fused_prune_and_force::<false, false, false>(false);
                             }
                         }
-                        let (pe, vir_raw) = sim.compute_forces_with_energy();
+                        let end_is_pme = has_coul && (pme_sub0 + step).is_multiple_of(pme_every);
+                        sim.pme_sub_counter = pme_sub0 + step;
+                        let (pe, vir_raw) = if pme_every <= 1 {
+                            sim.compute_forces_with_energy()
+                        } else {
+                            sim.compute_forces_with_energy_respa(if end_is_pme { pme_scale } else { 0.0 })
+                        };
                         if has_settle {
                             for c in 0..sim.n_clusters {
                                 let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
@@ -9255,6 +9901,9 @@ impl ClusterSystemF64 {
                             }
                             sim.apply_settle_velocities();
                             sim.thermostat_step(0.0);
+                            if has_coul && pme_every > 1 {
+                                sim.adjust_pme_force_scale(1.0);
+                            }
                             let ke = sim.kinetic_energy();
                             *final_metrics.write() = Some(sim.build_metrics(ke, pe, vir_raw + sim.constraint_virial()));
                         } else {
@@ -9273,6 +9922,9 @@ impl ClusterSystemF64 {
                                 }
                             }
                             let ke = if sim.thermostat_step(0.0) { sim.kinetic_energy() } else { 0.5 * ke2 };
+                            if has_coul && pme_every > 1 {
+                                sim.adjust_pme_force_scale(1.0);
+                            }
                             *final_metrics.write() = Some(sim.build_metrics(ke, pe, vir_raw));
                         }
                         break;
@@ -9387,7 +10039,8 @@ impl ClusterSystemF64 {
 
                 // PME: spread, three FFT passes, and gather into `workers[tid]`. The first `n_pme` threads do this part and then help the
                 // other threads with the pairs.
-                if has_pme && tid < n_pme {
+                let end_is_pme = has_pme && (pme_sub0 + step).is_multiple_of(pme_every);
+                if end_is_pme && tid < n_pme {
                     {
                         let sim = sim_lock.read();
                         let pme = sim.pme_grid.as_ref().unwrap();
@@ -9524,6 +10177,12 @@ impl ClusterSystemF64 {
                                     &sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], &r_slices,
                                     &mut w.fx[c], &mut w.fy[c], &mut w.fz[c],
                                 );
+                                if pme_scale != 1.0 {
+                                    let sv = V4::splat(pme_scale);
+                                    w.fx[c] = F64x4(V4::from_array(w.fx[c].0).mul(sv).to_array());
+                                    w.fy[c] = F64x4(V4::from_array(w.fy[c].0).mul(sv).to_array());
+                                    w.fz[c] = F64x4(V4::from_array(w.fz[c].0).mul(sv).to_array());
+                                }
                             }
                         }
                     }
@@ -9596,12 +10255,12 @@ impl ClusterSystemF64 {
                                                 let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                                                 inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
                                             } else { fs_coul }
-                                        } else {
+                                        } else if $hlj {
                                             let inv_r2 = mask.mask_zero(one_v.div(r2));
                                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                                             let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
                                             if $spline { spline.fs(r2, mask, fs_lj) } else { fs_lj }
-                                        };
+                                        } else { zero_v };
                                         $fxi = dx.fmadd(fs, $fxi); $fyi = dy.fmadd(fs, $fyi); $fzi = dz.fmadd(fs, $fzi);
                                         $fxj = dx.fnmadd(fs, $fxj); $fyj = dy.fnmadd(fs, $fyj); $fzj = dz.fnmadd(fs, $fzj);
                                     };
@@ -9702,12 +10361,12 @@ impl ClusterSystemF64 {
                                                 let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                                                 inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
                                             } else { fs_coul }
-                                        } else {
+                                        } else if $hlj {
                                             let inv_r2 = mask.mask_zero(one_v.div($r2));
                                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                                             let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
                                             if $spline { spline.fs($r2, mask, fs_lj) } else { fs_lj }
-                                        };
+                                        } else { zero_v };
                                         $fxi = $dx.fmadd(fs, $fxi); $fyi = $dy.fmadd(fs, $fyi); $fzi = $dz.fmadd(fs, $fzi);
                                         $fxj = $dx.fnmadd(fs, $fxj); $fyj = $dy.fnmadd(fs, $fyj); $fzj = $dz.fnmadd(fs, $fzj);
                                     };
@@ -9806,6 +10465,8 @@ impl ClusterSystemF64 {
                             sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else if has_coul {
                             sim.kernel_self_range_into::<true, false, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
+                        } else if water_lj {
+                            sim.kernel_self_range_into::<false, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else {
                             if sim.params.spline.is_some() {
                                 sim.kernel_self_range_into::<false, false, true>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
@@ -9976,6 +10637,12 @@ impl ClusterSystemF64 {
 
         if quiet {
             self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+            self.pme_sub_counter = pme_sub0 + steps;
+            self.force_pme_scale = if has_coul && self.pme_sub_counter.is_multiple_of(pme_every) {
+                pme_scale
+            } else {
+                0.0
+            };
         }
         // The threads use the engine through a lock. The proof does not see the values in a lock, thus the code examines them again.
         assert!(self.n == n_atoms, "the number of atoms is different after the parallel steps");
@@ -11217,5 +11884,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[partial]
+    fn cluster_engines_match_scalar_on_neutral_binary_lj_mixture() {
+        use crate::topology::{AtomType, Topology};
+
+        // Binary 80/20 LJ mixture (`Kob-Andersen` pair table, zero charges).
+        let mut sys = System::fcc_lattice(5, 1.2, 1.0, 0.0025, 71).ok().unwrap();
+        let n = sys.len();
+        let n_b = n / 5;
+        let types = vec![
+            AtomType { sigma: 1.0, epsilon: 1.0, mass: 1.0, label: "A" },
+            AtomType { sigma: 0.88, epsilon: 0.5, mass: 1.0, label: "B" },
+        ];
+        let mut atom_type_of = vec![0u8; n];
+        for i in 0..n_b {
+            atom_type_of[(i * 5) % n] = 1;
+        }
+        let rc = sys.params().cutoff;
+        let mut topo = Topology::new(types, atom_type_of, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), rc, 1.0, 1.0, "ka-80-20");
+        topo.set_lj_pair(0, 1, 0.80, 1.50, rc);
+        sys.set_topology(topo.clone());
+        for _ in 0..20 {
+            let _ = sys.step_velocity_verlet();
+        }
+        let mut ref_sys = System::from_state_without_forces(sys.positions().to_vec(), sys.velocities().to_vec(), *sys.params());
+        ref_sys.set_topology(topo);
+        let _ = ref_sys.compute_forces();
+        let mut m_ref = ref_sys.step_velocity_verlet();
+        for _ in 1..30 {
+            m_ref = ref_sys.step_velocity_verlet();
+        }
+
+        for threads in [1usize, 4] {
+            let mut c64 = ClusterSystemF64::from_system(&sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+            let m64 = c64.run_nve_parallel(30, threads);
+            let rel64 = (m64.total_energy - m_ref.total_energy).abs() / m_ref.total_energy.abs().max(1.0);
+            assert!(rel64 < 1.0e-9, "cluster-f64 ({threads}t) KA energy diff {rel64:.3e}");
+            let d64 = largest_distance(&c64.positions_by_original_id(), ref_sys.positions(), sys.params().box_len);
+            assert!(d64 < 1.0e-9, "cluster-f64 ({threads}t) KA pos diff {d64:.3e}");
+
+            let mut c32 = ClusterSystemF32::from_system(&sys, DEFAULT_SKIN_OUTER, DEFAULT_SKIN_INNER);
+            let m32 = c32.run_nve_parallel(30, threads);
+            let rel32 = (m32.total_energy - m_ref.total_energy).abs() / m_ref.total_energy.abs().max(1.0);
+            assert!(rel32 < 2.0e-4, "cluster-f32 ({threads}t) KA energy diff {rel32:.3e}");
+            let d32 = largest_distance(&c32.positions_by_original_id(), ref_sys.positions(), sys.params().box_len);
+            assert!(d32 < 1.0e-3, "cluster-f32 ({threads}t) KA pos diff {d32:.3e}");
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn respa_pme_every_2_conserves_energy_and_matches_serial_parallel() {
+        use crate::topology::WaterModel;
+
+        let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 43).ok().unwrap();
+        for _ in 0..80 {
+            let _ = sys.step_velocity_verlet();
+            sys.apply_berendsen_thermostat(300.0, 0.05);
+        }
+        sys.zero_momentum();
+        let l = sys.params().box_len;
+
+        // 1. ClusterSystemF32 VV (dt=0.002, pme_every=2) == TwoStage(lambda=0.25, dt=0.004, pme_every=2)
+        //    and serial (1 thread) == parallel (4 threads).
+        let mut vv1 = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        vv1.set_pme_every(2).unwrap();
+        let e0 = vv1.metrics().total_energy;
+        let m_vv1 = vv1.run_nve(40);
+
+        let mut vv4 = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        vv4.set_pme_every(2).unwrap();
+        let m_vv4 = vv4.run_nve_parallel(40, 4);
+
+        let mut ts4 = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        ts4.params.dt = 2.0 * vv1.params.dt;
+        ts4.set_integrator(Integrator::TwoStage { lambda: 0.25 });
+        ts4.set_pme_every(2).unwrap();
+        let m_ts4 = ts4.run_nve_parallel(20, 4);
+
+        assert!((m_vv1.total_energy - e0).abs() / e0.abs() < 3.0e-4, "F32 VV pe=2 drift");
+        assert!((m_vv1.total_energy - m_vv4.total_energy).abs() / e0.abs() < 2.0e-5, "F32 1t vs 4t pe=2");
+        assert!((m_vv1.total_energy - m_ts4.total_energy).abs() / e0.abs() < 2.0e-5, "F32 VV vs TS(0.25) pe=2");
+        assert!(largest_distance(&vv1.positions_by_original_id(), &ts4.positions_by_original_id(), l) < 2.0e-4);
+
+        // 2. ClusterSystemF64 VV (dt=0.002, pme_every=2): serial agrees with 4 threads and keeps constant energy.
+        let mut f64_1 = ClusterSystemF64::from_system(&sys, 0.16, 0.10);
+        f64_1.set_pme_every(2).unwrap();
+        let e0_64 = f64_1.metrics().total_energy;
+        let m64_1 = f64_1.run_nve(40);
+        let mut f64_4 = ClusterSystemF64::from_system(&sys, 0.16, 0.10);
+        f64_4.set_pme_every(2).unwrap();
+        let m64_4 = f64_4.run_nve_parallel(40, 4);
+        assert!((m64_1.total_energy - e0_64).abs() / e0_64.abs() < 3.0e-4, "F64 VV pe=2 drift");
+        assert!((m64_1.total_energy - m64_4.total_energy).abs() / e0_64.abs() < 1.0e-9, "F64 1t vs 4t pe=2");
+        assert!(largest_distance(&f64_1.positions_by_original_id(), &f64_4.positions_by_original_id(), l) < 1.0e-9);
     }
 }

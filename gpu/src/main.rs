@@ -2,10 +2,10 @@
 
 use md::units::{Energy, Length, Mass, Time};
 use md::{
-    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, KE_KJ_NM_MOL_E2, PairWork,
-    PmeParams, Prepared, Recorder, SimParams, StepMetrics, System, Vec3, WaterModel,
-    alternating_charges, box_label, next_stop, parse_box, parse_grid, parse_state_header,
-    select_water_charges, state_file,
+    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, Integrator,
+    KE_KJ_NM_MOL_E2, PairWork, PmeParams, Prepared, Recorder, SimParams, StepMetrics, System,
+    TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, WaterModel, alternating_charges, box_label, next_stop,
+    parse_box, parse_grid, parse_state_header, select_water_charges, state_file,
 };
 use md_gpu::{GpuProfile, VulkanMdSystem};
 use std::fs;
@@ -64,6 +64,9 @@ struct Config {
     reverse_velocities: bool,
     tau_t: Option<f64>,
     tcouple_every: usize,
+    two_stage: bool,
+    lambda: f64,
+    pme_every: usize,
 }
 
 impl Config {
@@ -116,6 +119,9 @@ impl Config {
             reverse_velocities: false,
             tau_t: None,
             tcouple_every: 10,
+            two_stage: false,
+            lambda: TWO_STAGE_MIN_ERROR_LAMBDA,
+            pme_every: 1,
         }
     }
 }
@@ -258,6 +264,15 @@ fn parse_args() -> Result<Config, String> {
                     other => return Err(format!("unknown --thermostat: {other}")),
                 };
             }
+            "--integrator" => {
+                cfg.two_stage = match val {
+                    "velocity-verlet" => false,
+                    "two-stage" => true,
+                    other => return Err(format!("unknown --integrator: {other}")),
+                };
+            }
+            "--lambda" => cfg.lambda = val.parse().map_err(|_| "bad --lambda")?,
+            "--pme-every" => cfg.pme_every = val.parse().map_err(|_| "bad --pme-every")?,
             "--tau-t" => cfg.tau_t = Some(val.parse().map_err(|_| "bad --tau-t".to_string())?),
             "--tcouple-every" => {
                 cfg.tcouple_every = val.parse().map_err(|_| "bad --tcouple-every".to_string())?
@@ -731,6 +746,10 @@ fn main() {
         };
     }
 
+    if cfg.two_stage {
+        cfg.analysis.half_step = false;
+    }
+
     let rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
     let sums = rec
         .bins()
@@ -748,6 +767,12 @@ fn main() {
         eprintln!("Vulkan GPU init failed: {e}");
         std::process::exit(1);
     });
+    if cfg.two_stage {
+        or_exit(gpu.set_integrator(Integrator::TwoStage { lambda: cfg.lambda }));
+    }
+    if cfg.pme_every > 1 {
+        or_exit(gpu.set_pme_every(cfg.pme_every));
+    }
 
     let p = *system.params();
     let mem_mode = if gpu.is_discrete() {

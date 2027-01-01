@@ -59,6 +59,8 @@ pub enum Backend {
     Nlist,
     AllPairs,
     Gpu,
+    Vulkan,
+    Cuda,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +177,7 @@ pub struct ElectrostaticsSpec {
     pub grid: Option<[usize; 3]>,
     pub fourier_spacing: f64,
     pub coulomb_const: Option<f64>,
+    pub pme_every: usize,
 }
 
 impl Default for ElectrostaticsSpec {
@@ -186,6 +189,7 @@ impl Default for ElectrostaticsSpec {
             grid: None,
             fourier_spacing: md::DEFAULT_FOURIER_SPACING_NM,
             coulomb_const: None,
+            pme_every: 1,
         }
     }
 }
@@ -451,13 +455,37 @@ impl SimulationSpec {
             ));
         }
         if integrator.kind == IntegratorKind::TwoStage
-            && !matches!(engine.backend, Backend::Auto | Backend::CpuF32)
+            && !matches!(
+                engine.backend,
+                Backend::Auto | Backend::CpuF32 | Backend::Gpu | Backend::Vulkan | Backend::Cuda
+            )
         {
             errs.push(Diagnostic::new(
                 "invalid_integrator_backend",
                 "$.integrator.type",
-                "the 'two-stage' integrator is only supported with backend 'cpu-f32'",
+                "the 'two-stage' integrator is supported on 'cpu-f32', 'vulkan', 'cuda', and 'gpu' backends",
                 None,
+            ));
+        }
+        if electrostatics.pme_every > 1
+            && matches!(engine.backend, Backend::Nlist | Backend::AllPairs)
+        {
+            errs.push(Diagnostic::new(
+                "invalid_pme_every_backend",
+                "$.electrostatics.pme_every",
+                "'pme_every > 1' is supported on 'cpu-f32', 'cpu-f64', 'vulkan', 'cuda', and 'gpu' backends",
+                None,
+            ));
+        }
+        if integrator.kind == IntegratorKind::TwoStage
+            && electrostatics.pme_every > 1
+            && !electrostatics.pme_every.is_multiple_of(2)
+        {
+            errs.push(Diagnostic::new(
+                "invalid_pme_every_two_stage",
+                "$.electrostatics.pme_every",
+                "two-stage integration with 'pme_every > 1' requires an even pme_every",
+                Some("Set electrostatics.pme_every = 2 (or 4).".to_string()),
             ));
         }
         if integrator.lambda.is_some() && integrator.kind != IntegratorKind::TwoStage {
@@ -746,12 +774,17 @@ fn parse_engine(v: &Value, errs: &mut Vec<Diagnostic>) -> EngineSpec {
             "nlist" => Backend::Nlist,
             "all-pairs" => Backend::AllPairs,
             "gpu" => Backend::Gpu,
+            "vulkan" => Backend::Vulkan,
+            "cuda" => Backend::Cuda,
             other => {
                 errs.push(Diagnostic::new(
                     "invalid_enum",
                     "$.engine.backend",
                     format!("unknown backend '{other}'"),
-                    Some("Use auto, cpu-f32, cpu-f64, nlist, all-pairs, or gpu.".to_string()),
+                    Some(
+                        "Use auto, cpu-f32, cpu-f64, nlist, all-pairs, gpu, vulkan, or cuda."
+                            .to_string(),
+                    ),
                 ));
                 Backend::Auto
             }
@@ -1020,6 +1053,7 @@ fn parse_electrostatics(v: &Value, errs: &mut Vec<Diagnostic>) -> Electrostatics
             "grid",
             "fourier_spacing",
             "coulomb_const",
+            "pme_every",
         ],
         errs,
     );
@@ -1129,6 +1163,19 @@ fn parse_electrostatics(v: &Value, errs: &mut Vec<Diagnostic>) -> Electrostatics
                 "invalid_range",
                 "$.electrostatics.coulomb_const",
                 "coulomb_const must be > 0",
+                None,
+            ));
+        }
+    }
+    if v.get("pme_every").is_some() {
+        let pe = opt_usize(v, "pme_every", "$.electrostatics.pme_every", 1, errs);
+        if pe >= 1 {
+            out.pme_every = pe;
+        } else {
+            errs.push(Diagnostic::new(
+                "invalid_range",
+                "$.electrostatics.pme_every",
+                "pme_every must be >= 1",
                 None,
             ));
         }

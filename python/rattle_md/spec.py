@@ -91,6 +91,7 @@ class Electrostatics:
     grid: list[int] | str = "auto"
     fourier_spacing: float = 0.12
     coulomb_const: float | None = None
+    pme_every: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -98,6 +99,7 @@ class Electrostatics:
             "rtol": float(self.rtol),
             "grid": self.grid,
             "fourier_spacing": float(self.fourier_spacing),
+            "pme_every": int(self.pme_every),
         }
         if self.alpha is not None:
             out["alpha"] = float(self.alpha)
