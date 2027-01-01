@@ -3,7 +3,7 @@
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 pub struct Shared<T>(UnsafeCell<T>);
 
@@ -26,6 +26,72 @@ impl<T> Shared<T> {
     pub fn write(&self) -> Writer<'_, T> {
         // SAFETY: only this thread uses the value in this part of the step.
         Writer(unsafe { &mut *self.0.get() })
+    }
+}
+
+/// A shared vector whose disjoint parts can change in parallel without locks.
+pub struct SharedBuf<T> {
+    vec: UnsafeCell<Vec<T>>,
+    base: AtomicPtr<T>,
+    len: AtomicUsize,
+}
+
+// SAFETY: a barrier separates writes from reads, and parallel `with_slice_mut` calls use disjoint ranges.
+unsafe impl<T: Send + Sync> Sync for SharedBuf<T> {}
+unsafe impl<T: Send> Send for SharedBuf<T> {}
+
+impl<T> SharedBuf<T> {
+    #[inline(always)]
+    pub fn from_vec(mut value: Vec<T>) -> SharedBuf<T> {
+        let base = value.as_mut_ptr();
+        let len = value.len();
+        SharedBuf {
+            vec: UnsafeCell::new(value),
+            base: AtomicPtr::new(base),
+            len: AtomicUsize::new(len),
+        }
+    }
+
+    #[inline(always)]
+    pub fn swap_vec(&self, other: &mut Vec<T>) {
+        self.with_vec_mut(|v| core::mem::swap(v, other));
+    }
+
+    #[inline(always)]
+    pub fn with_slice(&self, work: impl FnOnce(&[T])) {
+        // SAFETY: no thread changes the buffer in this part of the step.
+        let slice = unsafe {
+            core::slice::from_raw_parts(
+                self.base.load(Ordering::Relaxed),
+                self.len.load(Ordering::Relaxed),
+            )
+        };
+        work(slice);
+    }
+
+    #[inline(always)]
+    pub fn with_slice_mut(&self, lo: usize, hi: usize, work: impl FnOnce(&mut [T])) {
+        // SAFETY: each thread writes to a disjoint range `lo..hi` of the vector.
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(self.base.load(Ordering::Relaxed).add(lo), hi - lo)
+        };
+        work(slice);
+    }
+
+    #[inline(always)]
+    pub fn with_vec_mut(&self, work: impl FnOnce(&mut Vec<T>)) {
+        // SAFETY: only this thread uses the buffer in this part of the step.
+        let v = unsafe { &mut *self.vec.get() };
+        work(v);
+        self.base.store(v.as_mut_ptr(), Ordering::Relaxed);
+        self.len.store(v.len(), Ordering::Relaxed);
+    }
+}
+
+impl<T: Copy> SharedBuf<T> {
+    #[inline(always)]
+    pub fn resize_buf(&self, len: usize, value: T) {
+        self.with_vec_mut(|v| v.resize(len, value));
     }
 }
 

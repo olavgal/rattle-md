@@ -7,7 +7,8 @@
 
 #![dialect(Rust)]
 
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub struct Shared<T>(RwLock<T>);
 
@@ -32,6 +33,81 @@ impl<T> Shared<T> {
             Ok(guard) => guard,
             Err(_) => panic!("two threads change a shared value at the same time"),
         }
+    }
+}
+
+/// A shared vector with parts that threads change at the same time.
+/// A barrier is between write parts and read parts. This version makes sure that no thread reads a value while a different thread changes it.
+pub struct SharedBuf<T> {
+    data: Mutex<Vec<T>>,
+    readers: AtomicUsize,
+    writers: AtomicUsize,
+}
+
+impl<T> SharedBuf<T> {
+    #[partial]
+    pub fn from_vec(value: Vec<T>) -> SharedBuf<T> {
+        SharedBuf {
+            data: Mutex::new(value),
+            readers: AtomicUsize::new(0),
+            writers: AtomicUsize::new(0),
+        }
+    }
+
+    /// Replaces the vector with `other`. Only one thread uses this method between barriers.
+    #[partial]
+    pub fn swap_vec(&self, other: &mut Vec<T>) {
+        assert!(self.readers.load(Ordering::Acquire) == 0, "a thread swaps a shared buffer while a different thread reads it");
+        assert!(self.writers.fetch_add(1, Ordering::AcqRel) == 0, "two threads swap or change a shared buffer at the same time");
+        {
+            let mut guard = self.data.lock().unwrap();
+            core::mem::swap(&mut *guard, other);
+        }
+        self.writers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Gives a read slice of all values to `work`.
+    #[partial]
+    pub fn with_slice(&self, work: impl FnOnce(&[T])) {
+        assert!(self.writers.load(Ordering::Acquire) == 0, "a thread reads a shared buffer while a different thread changes it");
+        self.readers.fetch_add(1, Ordering::AcqRel);
+        {
+            let guard = self.data.lock().unwrap();
+            work(&guard);
+        }
+        self.readers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Gives a slice for `lo..hi` to `work` that sets the values. Each thread must use a different range.
+    #[partial]
+    pub fn with_slice_mut(&self, lo: usize, hi: usize, work: impl FnOnce(&mut [T])) {
+        assert!(self.readers.load(Ordering::Acquire) == 0, "a thread changes a shared buffer while a different thread reads it");
+        self.writers.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut guard = self.data.lock().unwrap();
+            work(&mut guard[lo..hi]);
+        }
+        self.writers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Gives write access to the full vector to `work`. Only one thread uses this method between barriers.
+    #[partial]
+    pub fn with_vec_mut(&self, work: impl FnOnce(&mut Vec<T>)) {
+        assert!(self.readers.load(Ordering::Acquire) == 0, "a thread changes a shared buffer while a different thread reads it");
+        assert!(self.writers.fetch_add(1, Ordering::AcqRel) == 0, "two threads change a shared buffer at the same time");
+        {
+            let mut guard = self.data.lock().unwrap();
+            work(&mut guard);
+        }
+        self.writers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl<T: Copy> SharedBuf<T> {
+    /// Changes the length of the buffer to `len`, with `value` for new items.
+    #[partial]
+    pub fn resize_buf(&self, len: usize, value: T) {
+        self.with_vec_mut(|v| v.resize(len, value));
     }
 }
 
