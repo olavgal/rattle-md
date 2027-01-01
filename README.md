@@ -89,14 +89,14 @@ These tests use a `Core Ultra 9 285` (8 `P-cores` and 16 `E-cores`) and an `RTX 
 
 | System | Rattle CUDA | Rattle Vulkan | CUDA, `--list-move` | GROMACS `md` | GROMACS `md`, 1 CPU thread | GROMACS / CUDA | GROMACS / Vulkan |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LJ, 4,000 atoms | 18.5 | **17.9** | 16.5 | 22.7 | 25.3 | `1.23x` | `1.27x` |
-| LJ, 32,000 atoms | 51.4 | **48.9** | 43.5 | 68.5 | 88.8 | `1.33x` | `1.40x` |
-| LJ, 108,000 atoms | **146** | 152 | 124 | 184 | 258 | `1.26x` | `1.21x` |
-| Water, 3,000 atoms | **25.5** | 30.3 | 24.7 | 40.2 | 40.2 | `1.58x` | `1.33x` |
-| Water, 24,000 atoms | **114** | 123 | 106 | 130 | 143 | `1.14x` | `1.05x` |
-| Water, 81,000 atoms | **344** | 363 | 328 | 364 | 446 | `1.06x` | `1.00x` |
-| Water slab, 3,000 atoms | **28.7** | 35.4 | 28.2 | 42.2 | 42.2 | `1.47x` | `1.19x` |
-| Water slab, 24,000 atoms | **130** | 144 | 125 | 154 | 163 | `1.18x` | `1.07x` |
+| LJ, 4,000 atoms | **15.9** | 17.9 | 13.9 | 22.7 | 25.3 | `1.43x` | `1.27x` |
+| LJ, 32,000 atoms | **45.6** | 48.9 | 37.8 | 68.5 | 88.8 | `1.50x` | `1.40x` |
+| LJ, 108,000 atoms | **109** | 123 | 93.5 | 184 | 258 | `1.69x` | `1.50x` |
+| Water, 3,000 atoms | **23.7** | 30.6 | 23.0 | 40.2 | 40.2 | `1.70x` | `1.31x` |
+| Water, 24,000 atoms | **88.6** | 107 | 81.5 | 130 | 143 | `1.46x` | `1.21x` |
+| Water, 81,000 atoms | **296** | 327 | 281 | 364 | 446 | `1.23x` | `1.11x` |
+| Water slab, 3,000 atoms | **26.8** | 35.3 | 26.2 | 42.2 | 42.2 | `1.57x` | `1.20x` |
+| Water slab, 24,000 atoms | **108** | 128 | 103 | 154 | 163 | `1.42x` | `1.20x` |
 
 **CPU (`Core Ultra 9 285`)**
 
@@ -109,8 +109,8 @@ These tests use a `Core Ultra 9 285` (8 `P-cores` and 16 `E-cores`) and an `RTX 
 | Water slab, 3,000 atoms | **157** | 152 | 275 | **134** | 124 | 165 |
 | Water slab, 24,000 atoms | **1,214** | 1,142 | 1,743 | **874** | 839 | 976 |
 
-- **GPU, CUDA**: Rattle is faster for 4,000 LJ atoms (`1.23x`), 32,000 LJ atoms (`1.33x`), and 108,000 LJ atoms (`1.26x`). It is also faster for water with 3,000 atoms (`1.58x`), water with 24,000 atoms (`1.14x`), and water with 81,000 atoms (`1.06x`). It is also faster for the small slab (`1.47x`) and the large slab (`1.18x`).
-- **GPU, Vulkan**: Rattle is faster for 4,000 LJ atoms (`1.27x`), 32,000 LJ atoms (`1.40x`), and 108,000 LJ atoms (`1.21x`). It is also faster for water with 3,000 atoms (`1.33x`), water with 24,000 atoms (`1.05x`), and the small slab (`1.19x`). It is also faster for the large slab (`1.07x`). The two have almost the same speed for water with 81,000 atoms.
+- **GPU, CUDA**: Rattle is faster for 4,000 LJ atoms (`1.43x`), 32,000 LJ atoms (`1.50x`), and 108,000 LJ atoms (`1.69x`). It is also faster for water with 3,000 atoms (`1.70x`), water with 24,000 atoms (`1.46x`), and water with 81,000 atoms (`1.23x`). It is also faster for the small slab (`1.57x`) and the large slab (`1.42x`).
+- **GPU, Vulkan**: Rattle is faster for 4,000 LJ atoms (`1.27x`), 32,000 LJ atoms (`1.40x`), and 108,000 LJ atoms (`1.50x`). It is also faster for water with 3,000 atoms (`1.31x`), water with 24,000 atoms (`1.21x`), and water with 81,000 atoms (`1.11x`). It is also faster for the small slab (`1.20x`) and the large slab (`1.20x`).
 - **CPU, 8 cores**: Rattle is faster for 4,000 LJ atoms (`1.06x`), water with 3,000 atoms (`1.09x`), and the small slab (`1.75x`). It is also faster for the large slab (`1.44x`). The two have almost the same speed for 32,000 LJ atoms and water with 24,000 atoms.
 - **CPU, 24 cores**: Rattle is faster for the small slab (`1.23x`) and the large slab (`1.12x`). GROMACS is faster for 4,000 LJ atoms (`1.05x`), 32,000 LJ atoms (`1.03x`), and water with 3,000 atoms (`1.08x`). It is also faster for water with 24,000 atoms (`1.04x`).
 
@@ -172,19 +172,19 @@ The [`stress` tests](benchmarks/master/README.md#stress-tests) use SPC/E water a
 
 | System | Rattle CPU `f32` | GROMACS CPU mixed | Rattle CUDA | Rattle Vulkan | GROMACS GPU `md` | OpenMM GPU single |
 |---|---:|---:|---:|---:|---:|---:|
-| SPC/E, 3,000 atoms, 238 K | **236** | 274 | **25.2** | 30.2 | 40.1 | 78.1 |
-| LJ, 4,000 atoms, $T^{\ast}=4$ | **75.1** | 82.5 | 24.3 | **22.2** | 25.3 | 62.5 |
-| LJ, 32,000 atoms, $T^{\ast}=4$ | **532** | 555 | 66.5 | **65.4** | 81.5 | 97.8 |
-| Slab, SPC/E, 3,000 atoms, $1\times1\times3$ box | **272** | 370 | **28.7** | 35.4 | 42.2 | 85.1 |
-| Slab, SPC/E, 24,000 atoms, $1\times1\times3$ box | **2,296** | 2,805 | **130** | 144 | 154 | 181 |
-| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **388** | 513 | **33.8** | 42.5 | 107 | 130 |
+| SPC/E, 3,000 atoms, 238 K | **236** | 274 | **23.5** | 30.6 | 40.1 | 78.1 |
+| LJ, 4,000 atoms, $T^{\ast}=4$ | **75.1** | 82.5 | **21.5** | 22.1 | 25.3 | 62.5 |
+| LJ, 32,000 atoms, $T^{\ast}=4$ | **532** | 555 | **59.5** | 65.4 | 81.5 | 97.8 |
+| Slab, SPC/E, 3,000 atoms, $1\times1\times3$ box | **272** | 370 | **26.8** | 35.3 | 42.2 | 85.1 |
+| Slab, SPC/E, 24,000 atoms, $1\times1\times3$ box | **2,296** | 2,805 | **108** | 128 | 154 | 181 |
+| 2 M NaCl, 5,054 sites, Madrid-2019 + TIP4P/2005 | **388** | 513 | **30.7** | 42.2 | 107 | 130 |
 
-- **GPU, CUDA**: Rattle is faster for cold water (`1.59x`), 4,000 hot LJ atoms (`1.04x`), and 32,000 hot LJ atoms (`1.23x`). It is also faster for the small slab (`1.47x`), the large slab (`1.18x`), and salt water (`3.17x`). OpenMM is slower than Rattle for these systems.
-- **GPU, Vulkan**: Rattle is faster for cold water (`1.33x`), 4,000 hot LJ atoms (`1.14x`), and 32,000 hot LJ atoms (`1.25x`). It is also faster for the small slab (`1.19x`), the large slab (`1.07x`), and salt water (`2.52x`).
+- **GPU, CUDA**: Rattle is faster for cold water (`1.71x`), 4,000 hot LJ atoms (`1.18x`), and 32,000 hot LJ atoms (`1.37x`). It is also faster for the small slab (`1.57x`), the large slab (`1.42x`), and salt water (`3.49x`). OpenMM is slower than Rattle for these systems.
+- **GPU, Vulkan**: Rattle is faster for cold water (`1.31x`), 4,000 hot LJ atoms (`1.14x`), and 32,000 hot LJ atoms (`1.25x`). It is also faster for the small slab (`1.20x`), the large slab (`1.20x`), and salt water (`2.54x`).
 - **CPU, 4 cores**: Rattle is faster for cold water (`1.16x`), 4,000 hot LJ atoms (`1.10x`), and 32,000 hot LJ atoms (`1.04x`). It is also faster for the small slab (`1.36x`), the large slab (`1.22x`), and salt water (`1.32x`).
 - **4-site water on the CPU**: Oxygen atoms and charges are in different clusters. The pair list does not contain the pairs of clusters that have no forces between them. This makes TIP4P/2005 and salt water 15 to 26 % faster.
 - **Rigid water on the GPU**: The constraints of rigid water use `f32` only, and there is no energy drift.
-- **Virtual sites**: For salt water on the GPU, Rattle is faster than GROMACS: `3.17x` with CUDA and `2.52x` with Vulkan. GROMACS cannot use `-update gpu` with virtual sites.
+- **Virtual sites**: For salt water on the GPU, Rattle is faster than GROMACS: `3.49x` with CUDA and `2.54x` with Vulkan. GROMACS cannot use `-update gpu` with virtual sites.
 - **Properties of salt water**: For the diffusion coefficients of water and ions, the difference from the known values of the model is 3 % or less. The [density and viscosity](benchmarks/master/README.md#density-diffusion-and-viscosity) also agree.
 - **The difference decreases**: Hot atoms move quickly, and thus Rattle must make a new pair list more frequently. For 32,000 LJ atoms on the GPU, the speed against OpenMM decreases from `1.58x` to `1.21x`.
 - **LJ and water in a full box on the CPU**: GROMACS is faster on 8 and 24 cores (see part 1). In an earlier test on 1 thread, GROMACS with its default buffer was also faster for hot LJ and rigid 3-site water. For 4-site water and salt water, it was `1.07x` faster.
