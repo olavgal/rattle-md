@@ -70,7 +70,8 @@ void main() {
     if (s < pc.n_atoms) {
         uint orig = (SORTED_LJ != 0u) ? s : sorted_meta[s].x;
         vec4 pq = pos_q[orig];
-        vec3 prev = (SORTED_LJ != 0u) ? pq.xyz : sorted_pos_q[s].xyz;
+        // Without the drift in this pass, `pos_q` contains the new positions. The last step then comes from `sorted_pos_q`.
+        vec3 prev = (SORTED_LJ != 0u && pc.drift_dt > 0.0) ? pq.xyz : sorted_pos_q[s].xyz;
         if (pc.drift_dt > 0.0) {
             vec4 vi = vel_im[orig];
             vec3 vn = vi.xyz + force_pe[orig].xyz * (pc.kick_dt * vi.w);

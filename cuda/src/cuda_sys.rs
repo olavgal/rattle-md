@@ -58,6 +58,9 @@ pub struct CUDA_KERNEL_NODE_PARAMS {
     pub sharedMemBytes: c_uint,
     pub kernelParams: *mut *mut c_void,
     pub extra: *mut *mut c_void,
+    /// These two values are only in version 2 of the structure, which `cuGraphAddKernelNode_v2` reads. Zero: use `func`.
+    pub kern: *mut c_void,
+    pub ctx: CUcontext,
 }
 
 #[repr(C)]

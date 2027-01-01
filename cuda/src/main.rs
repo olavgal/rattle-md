@@ -2,16 +2,20 @@
 
 use md::units::{Energy, Length, Mass, Time};
 use md::{
-    AnalysisConfig, Csvr, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL, Integrator,
-    KE_KJ_NM_MOL_E2, PairWork, PmeParams, Prepared, Recorder, SimParams, StepMetrics, System,
-    TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, WaterModel, alternating_charges, box_label, next_stop,
-    parse_box, parse_grid, parse_state_header, select_water_charges, state_file,
+    AnalysisConfig, ClusterSystemF32, ClusterSystemF64, Csvr, DEFAULT_FOURIER_SPACING_NM,
+    DEFAULT_PME_RTOL, Integrator, KE_KJ_NM_MOL_E2, PairWork, PmeParams, Prepared, Recorder,
+    SimParams, StepMetrics, System, TWO_STAGE_MIN_ERROR_LAMBDA, Vec3, WaterModel,
+    alternating_charges, box_label, next_stop, parse_box, parse_grid, parse_state_header,
+    select_water_charges, state_file,
 };
 use md_cuda::{CudaMdSystem, CudaProfile};
 use std::fs;
 use std::io::Write;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
+
+/// The longest time between two PME steps for water. With 12 fs, the energy of rigid water increases.
+const MAX_PME_INTERVAL_PS: f64 = 0.0085;
 
 struct Config {
     water: Option<WaterModel>,
@@ -39,7 +43,6 @@ struct Config {
     nstlist: usize,
     list_move: f64,
     check_list: usize,
-    batch_steps: usize,
     seed: u64,
     charge: f64,
     coulomb_const: f64,
@@ -94,7 +97,6 @@ impl Config {
             nstlist: 0,
             list_move: 1.0,
             check_list: 0,
-            batch_steps: 50,
             seed: 42,
             charge: 0.0,
             coulomb_const: 1.0,
@@ -299,7 +301,6 @@ fn parse_args() -> Result<Config, String> {
                 }
             }
             "--nstlist" => cfg.nstlist = val.parse().map_err(|_| "bad --nstlist")?,
-            "--batch" => cfg.batch_steps = val.parse().map_err(|_| "bad --batch")?,
             "--seed" => cfg.seed = val.parse().map_err(|_| "bad --seed")?,
             "--charge" => cfg.charge = val.parse().map_err(|_| "bad --charge")?,
             "--coulomb-const" => {
@@ -349,6 +350,48 @@ fn parse_args() -> Result<Config, String> {
     }
     if cfg.print_every == 0 {
         cfg.print_every = 1;
+    }
+    if cfg.pme_every == 0 {
+        return Err("--pme-every must be at least 1".to_string());
+    }
+    if cfg.pme_every > 1 {
+        if cfg.water.is_none() && cfg.charge == 0.0 && !cfg.state_charges {
+            return Err("--pme-every > 1 needs --water or --charge".to_string());
+        }
+        if cfg.two_stage && !cfg.pme_every.is_multiple_of(2) {
+            return Err(format!(
+                "--integrator two-stage with --pme-every > 1 needs an even --pme-every: {}",
+                cfg.pme_every
+            ));
+        }
+        // Between two PME steps, the velocities contain the PME force for a longer time than the other forces. Thus the energies
+        // are correct only at the PME steps.
+        let steps = if cfg.two_stage {
+            cfg.pme_every / 2
+        } else {
+            cfg.pme_every
+        };
+        let coupling = if cfg.csvr { cfg.tcouple_every } else { 0 };
+        for (name, value) in [
+            ("--steps", cfg.prod_steps),
+            ("--print-every", cfg.print_every),
+            ("--sample-every", cfg.analysis.sample_every),
+            ("--tcouple-every", coupling),
+        ] {
+            if !value.is_multiple_of(steps) {
+                return Err(format!(
+                    "{name} {value} is not a multiple of {steps}, the number of steps between two calculations of PME"
+                ));
+            }
+        }
+        let interval = cfg.dt * (steps as f64);
+        if cfg.water.is_some() && interval > MAX_PME_INTERVAL_PS {
+            return Err(format!(
+                "PME each {:.1} fs is not stable for water (limit {:.1} fs)",
+                1000.0 * interval,
+                1000.0 * MAX_PME_INTERVAL_PS
+            ));
+        }
     }
     if cfg.csvr
         && !(cfg.tcouple_every > 0
@@ -734,18 +777,12 @@ fn main() {
 
     let rec = start_recorder(&cfg.analysis, &system, 0, cfg.print_every);
     let sums = rec.bins().map_or(0, |fr| CudaMdSystem::analysis_sums(&fr));
-    let mut gpu = CudaMdSystem::from_system_on_device(
-        &system,
-        cfg.skin,
-        cfg.nstlist,
-        cfg.batch_steps,
-        cfg.gpu_index,
-        sums,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("CUDA GPU init failed: {e}");
-        std::process::exit(1);
-    });
+    let mut gpu =
+        CudaMdSystem::from_system_on_device(&system, cfg.skin, cfg.nstlist, 1, cfg.gpu_index, sums)
+            .unwrap_or_else(|e| {
+                eprintln!("CUDA GPU init failed: {e}");
+                std::process::exit(1);
+            });
     if cfg.no_graph {
         gpu.set_use_graphs(false);
     }
@@ -850,14 +887,15 @@ fn main() {
     gpu.set_comm_every(cfg.comm_every);
     gpu.set_list_move(cfg.list_move);
     let rec = Mutex::new(rec);
-    let half = |m: StepMetrics, gpu: &CudaMdSystem| {
-        system.half_step_metrics(m, kick, &gpu.positions(), &gpu.velocities(), &gpu.forces())
+    let half = |m: StepMetrics, gpu: &mut CudaMdSystem| {
+        let forces = or_exit(gpu.step_forces());
+        system.half_step_metrics(m, kick, &gpu.positions(), &gpu.velocities(), &forces)
     };
     print_row(
         "NVE",
         0,
         0.0,
-        half(m0, &gpu),
+        half(m0, &mut gpu),
         gpu.total_momentum().norm(),
         m0.temperature,
         &extra_columns(
@@ -932,7 +970,7 @@ fn main() {
             }
             let m_last = gpu.metrics();
             let t_full = m_last.temperature;
-            let m_last = half(m_last, &gpu);
+            let m_last = half(m_last, &mut gpu);
             sums[0] += m_last.kinetic_energy;
             sums[1] += m_last.potential_energy;
             sums[2] += m_last.temperature;
@@ -1022,20 +1060,50 @@ fn main() {
     }
 }
 
+/// The same steps as in `cfg`, on the CPU. Velocity Verlet uses the `f64` engines. Two-stage uses the `f32` engine with `f64` positions.
+fn cpu_steps(
+    system: &mut System,
+    cfg: &Config,
+    steps: usize,
+) -> Result<(StepMetrics, Vec<Vec3>, Vec<Vec3>), String> {
+    let rc = system.params().cutoff;
+    if cfg.two_stage {
+        let mut cpu = ClusterSystemF32::from_system(system, 0.15 * rc, 0.06 * rc)
+            .with_mixed_precision(system);
+        cpu.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
+        cpu.set_pme_every(cfg.pme_every)?;
+        let m = cpu.run_nve(steps);
+        return Ok((
+            m,
+            cpu.positions_by_original_id(),
+            cpu.velocities_by_original_id(),
+        ));
+    }
+    if cfg.pme_every > 1 {
+        let mut cpu = ClusterSystemF64::from_system(system, 0.15 * rc, 0.08 * rc);
+        cpu.set_pme_every(cfg.pme_every)?;
+        let m = cpu.run_nve(steps);
+        return Ok((
+            m,
+            cpu.positions_by_original_id(),
+            cpu.velocities_by_original_id(),
+        ));
+    }
+    let mut m = system.step_velocity_verlet();
+    for _ in 1..steps {
+        m = system.step_velocity_verlet();
+    }
+    Ok((m, system.positions().to_vec(), system.velocities().to_vec()))
+}
+
 fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
     const STEPS: usize = 3;
     const MAX_POSITION: f64 = 2.0e-6;
     const MAX_VELOCITY: f64 = 1.0e-3;
     const MAX_VIRIAL: f64 = 1.0e-3;
 
-    let mut gpu = CudaMdSystem::from_system_on_device(
-        system,
-        cfg.skin,
-        cfg.nstlist,
-        cfg.batch_steps,
-        cfg.gpu_index,
-        0,
-    )?;
+    let mut gpu =
+        CudaMdSystem::from_system_on_device(system, cfg.skin, cfg.nstlist, 1, cfg.gpu_index, 0)?;
     if cfg.no_graph {
         gpu.set_use_graphs(false);
     }
@@ -1047,24 +1115,21 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
     }
     let m_gpu = gpu.run_nve(STEPS)?;
     let v0 = system.velocities().to_vec();
-    let mut m_cpu = system.step_velocity_verlet();
-    for _ in 1..STEPS {
-        m_cpu = system.step_velocity_verlet();
-    }
+    let (m_cpu, cpu_r, cpu_v) = cpu_steps(system, cfg, STEPS)?;
 
     let box_len = system.params().box_len;
     let (r, v) = (gpu.positions(), gpu.velocities());
     let (mut max_dr, mut sq_dv, mut sq_change) = (0.0_f64, 0.0_f64, 0.0_f64);
     for i in 0..system.len() {
-        let dr = (r[i] - system.positions()[i]).min_image(box_len).norm();
+        let dr = (r[i] - cpu_r[i]).min_image(box_len).norm();
         max_dr = if dr.is_nan() {
             f64::INFINITY
         } else {
             max_dr.max(dr)
         };
         if system.mass_of(i) > 0.0 {
-            sq_dv += (v[i] - system.velocities()[i]).norm_sq();
-            sq_change += (system.velocities()[i] - v0[i]).norm_sq();
+            sq_dv += (v[i] - cpu_v[i]).norm_sq();
+            sq_change += (cpu_v[i] - v0[i]).norm_sq();
         }
     }
     let dv = (sq_dv / sq_change.max(1e-30)).sqrt();

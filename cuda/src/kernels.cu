@@ -577,7 +577,9 @@ extern "C" __global__ void sync_sorted_pos(
         (void)sorted_meta;
         unsigned int orig = s;
         float4 pq = pos_q[s];
-        float3 prev = make_float3(pq.x, pq.y, pq.z);
+        // Without the drift in this pass, `pos_q` contains the new positions. The last step then comes from `sorted_pos_q`.
+        float4 last = (drift_dt > 0.0f) ? pq : sorted_pos_q[s];
+        float3 prev = make_float3(last.x, last.y, last.z);
 #else
         unsigned int orig = sorted_meta[s].x;
         float4 pq = pos_q[orig];
@@ -1235,7 +1237,8 @@ __device__ __forceinline__ void water_nb_impl(
         }
     }
 
-    if (ion_i) {
+    // `fm` is the force on the site with the negative charge. For an ion and for water with 3 sites, this site is the first atom.
+    if (ion_i || SITES == 3u) {
         fo = add3(fo, fm);
     } else if (SITES == 4u) {
         fo = add3(fo, mul3(fm, 1.0f - 2.0f * VSITE_A));

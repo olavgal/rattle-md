@@ -456,6 +456,73 @@ impl Topology {
         self.find_lj_types();
     }
 
+    /// The GPU engines have one kernel for molecules, and it is only for water. This function gives an error for all other systems.
+    ///
+    /// The water molecules must come first and must be the same, with LJ only on the first site. After rigid water, single ions can
+    /// come. Without this check, a GPU engine can ignore some forces.
+    pub fn check_gpu_water(&self, charges: &[f64]) -> Result<(), String> {
+        let no = |why: &str| Err(format!("{why}: this system must use a CPU engine"));
+        let rigid = !self.settles.is_empty();
+        let n_atoms = self.atom_type_of.len();
+        let n_mol = if rigid { self.settles.len() } else { self.angles.len() };
+        let sites = if self.vsites.is_empty() { 3 } else { 4 };
+        let n_water = sites * n_mol;
+        if n_mol == 0 || n_water > n_atoms || charges.len() != n_atoms {
+            return no("the GPU engines support only water molecules and single ions");
+        }
+        if rigid && !(self.bonds.is_empty() && self.angles.is_empty()) {
+            return no("the GPU engines do not support rigid water together with flexible molecules");
+        }
+        if !rigid && (self.bonds.len() != 2 * n_mol || n_atoms > n_water) {
+            return no("the GPU engines support flexible water only without other atoms");
+        }
+        let same_sites = (0..n_water).all(|i| {
+            let first = i % sites;
+            self.atom_type_of[i] == self.atom_type_of[first] && self.masses[i] == self.masses[first] && charges[i] == charges[first]
+        });
+        let same_geometry = (0..n_mol).all(|m| {
+            let (o, h1, h2) = (sites * m, sites * m + 1, sites * m + 2);
+            if rigid {
+                let t = &self.settles[m];
+                let (a, b) = (&self.settle_params[t.param_idx], &self.settle_params[self.settles[0].param_idx]);
+                t.o == o && t.h1 == h1 && t.h2 == h2 && a.d_oh == b.d_oh && a.d_hh == b.d_hh && a.m_o == b.m_o && a.m_h == b.m_h
+            } else {
+                let (t, first) = (&self.angles[m], &self.angles[0]);
+                let ends = |a: usize, b: usize, c: usize, d: usize| (a == c && b == d) || (a == d && b == c);
+                let bond = |k: usize, h: usize| {
+                    let b = &self.bonds[k];
+                    ends(b.i, b.j, o, h) && b.r0 == self.bonds[0].r0 && b.kb == self.bonds[0].kb
+                };
+                t.j == o && ends(t.i, t.k, h1, h2) && t.theta0 == first.theta0 && t.ktheta == first.ktheta
+                    && ((bond(2 * m, h1) && bond(2 * m + 1, h2)) || (bond(2 * m, h2) && bond(2 * m + 1, h1)))
+            }
+        });
+        let same_vsites = self.vsites.is_empty()
+            || (self.vsites.len() == n_mol
+                && self.vsites.iter().enumerate().all(|(m, v)| v.o == sites * m && v.m == sites * m + 3 && v.a == self.vsites[0].a));
+        if !(same_sites && same_geometry && same_vsites) {
+            return no("the GPU engines need the same water molecules at the start, each with the oxygen first");
+        }
+        // All pairs of sites in a molecule, and no others.
+        let pairs = n_mol * (sites * (sites - 1) / 2);
+        if self.exclusions.len() != pairs || self.exclusions.iter().any(|&(i, j)| i >= n_water || j >= n_water || i / sites != j / sites) {
+            return no("the GPU engines support exclusions only in water molecules");
+        }
+        let nt = self.atom_types.len();
+        let has_lj = |i: usize| {
+            let t = self.atom_type_of[i] as usize;
+            (0..nt).any(|other| self.c12_tab[pair_index(t, other, nt)] > 0.0 || self.c6_tab[pair_index(t, other, nt)] > 0.0)
+        };
+        if (1..sites).any(has_lj) || self.atom_type_of[0] != 0 || self.main_lj_type != Some(0) {
+            return no("the GPU engines support LJ only on the first site of water");
+        }
+        // The kernel finds the ions from their atom type.
+        if (n_water..n_atoms).any(|i| self.atom_type_of[i] == 0) {
+            return no("the GPU engines need different atom types for ions and water");
+        }
+        Ok(())
+    }
+
     /// Finds the atom types with LJ forces again, because a pair can have values that do not come from its two types.
     fn find_lj_types(&mut self) {
         let nt = self.atom_types.len();
@@ -1429,6 +1496,49 @@ pub fn build_water_lattice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each change of one molecule must give an error, because the GPU engines use the values of the first molecule for all molecules.
+    #[test]
+    #[partial]
+    fn gpu_water_check_finds_other_molecules() {
+        for (model, ions) in [(WaterModel::Spce, 0), (WaterModel::Spcfw, 0), (WaterModel::Tip4p2005, 0), (WaterModel::Tip4p2005, 3)] {
+            let build = || model.build_solution(5, ions, 0.9);
+            let (topo, q) = build();
+            assert!(topo.check_gpu_water(&q).is_ok(), "{:?}", topo.check_gpu_water(&q));
+            let sites = if topo.vsites.is_empty() { 3 } else { 4 };
+            let changed = |change: &dyn Fn(&mut Topology, &mut Vec<f64>)| {
+                let (mut t, mut q) = build();
+                change(&mut t, &mut q);
+                t.check_gpu_water(&q).is_err()
+            };
+            assert!(changed(&|_, q| q[sites + 1] *= 1.01));
+            assert!(changed(&|t, _| t.masses[2 * sites] += 1.0));
+            assert!(changed(&|t, _| t.set_lj_pair(1, 1, 0.04, 0.19, 0.9)));
+            assert!(changed(&|t, _| t.exclusions.truncate(3)));
+            let other = |bonds: Vec<Bond>, angles: Vec<Angle>, settles: Vec<SettleTriplet>| {
+                let t = &topo;
+                let mut new = Topology::new(
+                    t.atom_types.clone(), t.atom_type_of.clone(), bonds, angles, t.settle_params.clone(), settles,
+                    t.exclusions.clone(), 0.9, t.kb, t.pressure_scale, t.model_name,
+                );
+                new.set_vsites(t.vsites.clone());
+                new.check_gpu_water(&q)
+            };
+            let (mut bonds, mut angles, mut settles) = (topo.bonds.clone(), topo.angles.clone(), topo.settles.clone());
+            if topo.has_settle() {
+                bonds.push(Bond { i: 0, j: 1, r0: 0.1, kb: 1.0 });
+                assert!(other(bonds, angles.clone(), settles.clone()).is_err());
+                settles.swap(0, 1);
+                assert!(other(Vec::new(), angles, settles).is_err());
+            } else {
+                assert!(other(bonds.clone(), angles.clone(), Vec::new()).is_ok());
+                angles[1].ktheta *= 2.0;
+                assert!(other(bonds.clone(), angles, Vec::new()).is_err());
+                bonds[3].r0 *= 2.0;
+                assert!(other(bonds, topo.angles.clone(), Vec::new()).is_err());
+            }
+        }
+    }
 
     #[test]
     fn harmonic_bond_and_angle_match_finite_differences() {

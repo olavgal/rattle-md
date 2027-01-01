@@ -249,6 +249,14 @@ def gpu_engines(c: Cases, backend: str) -> None:
     both = f"{cpu.get('final_pe')} {gpu.get('final_pe', gpu.get('diagnostics'))}"
     good = first["ok"] and cpu["ok"] and gpu["ok"] and abs(cpu["final_pe"] - gpu["final_pe"]) < 2e-3 * abs(cpu["final_pe"])
     c.note(f"water with 3 sites and ions on {backend}", good and gpu["max_rel_energy_drift"] < 1e-3, both)
+    # With `pme_every`, the temperature contains the forces that change the velocities, with 4 times the PME force.
+    temperature = []
+    for engine in ("cpu-f64", backend):
+        text = (c.folder / c.water(backend=engine, pme="pme_every = 4", steps=4, every=4)).read_text(encoding="utf-8")
+        out = c.run(c.file("respa.toml", text.replace("count = 216\n", "count = 1000\n")))[1]
+        temperature.append(out.get("mean_temperature", out.get("diagnostics")))
+    good = all(isinstance(t, float) for t in temperature) and abs(temperature[0] - temperature[1]) < 1e-4 * temperature[0]
+    c.note(f"the temperature with pme_every = 4 on {backend}", good, " ".join(map(str, temperature)))
     # LJ on hydrogen, and water with a molecule that is not water.
     c.file("hydrogen.itp", re.sub(r"(?m)^(HW\s.*\sA\s+)\S+\s+\S+", r"\g<1>0.040001 0.192464", c.spce))
     c.file("solute.itp", "[ atomtypes ]\nC3 15.0 0.0 A 0.375 0.815\n[ moleculetype ]\nDIM 1\n[ atoms ]\n1 C3 1 DIM C1 1 0.0 15.0\n2 C3 1 DIM C2 1 0.0 15.0\n[ bonds ]\n1 2 1 0.154 200000.0\n")

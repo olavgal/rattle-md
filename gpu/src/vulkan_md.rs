@@ -717,7 +717,7 @@ impl VulkanMdSystem {
                 (0.0, 0.0)
             };
             let (mo, mh, doh, dhh) = if rigid {
-                let sp = &t.settle_params[0];
+                let sp = &t.settle_params[t.settles[0].param_idx];
                 (sp.m_o, sp.m_h, sp.d_oh, sp.d_hh)
             } else {
                 (params.mass, 1.0, 0.1, 0.16)
@@ -814,6 +814,11 @@ impl VulkanMdSystem {
         };
 
         // The SETTLE molecules and the virtual sites have the same sequence. All sites have the same weight.
+        if let Some(t) = topo
+            && (t.has_settle() || !t.bonds.is_empty() || !t.angles.is_empty())
+        {
+            t.check_gpu_water(sys.charges())?;
+        }
         let vsite = topo.and_then(|t| t.vsites.first());
         let sites = if vsite.is_some() {
             4
@@ -978,8 +983,29 @@ impl VulkanMdSystem {
                 count[(bin(p.x, 0) * bins[1] + bin(p.y, 1)) * bins[2] + bin(p.z, 2)] += 1;
             }
             let bin_volume = params.volume() / count.len() as f64;
-            let dense = count.iter().copied().max().unwrap_or(0) as f64 / bin_volume;
-            if dense > 2.0 * mean { dense } else { mean }
+            // This uses the mean of 2 bins along each axis, as the volume of a list. Thus one bin with a high number has a small effect.
+            let near = bins.map(|b| b.min(2));
+            let mut most = 0usize;
+            for i in 0..count.len() {
+                let at = [
+                    i / (bins[1] * bins[2]),
+                    (i / bins[2]) % bins[1],
+                    i % bins[2],
+                ];
+                let mut sum = 0usize;
+                for k in 0..near[0] * near[1] * near[2] {
+                    let d = [
+                        k / (near[1] * near[2]),
+                        (k / near[2]) % near[1],
+                        k % near[2],
+                    ];
+                    let c = [0, 1, 2].map(|a| (at[a] + d[a]) % bins[a]);
+                    sum += count[(c[0] * bins[1] + c[1]) * bins[2] + c[2]];
+                }
+                most = most.max(sum);
+            }
+            let dense = most as f64 / (bin_volume * (near[0] * near[1] * near[2]) as f64);
+            if dense > 1.2 * mean { dense } else { mean }
         };
         let max_of = |r: f64| {
             let avg = rho_items * (4.0 / 3.0) * PI * r.powi(3);
@@ -2607,12 +2633,13 @@ impl VulkanMdSystem {
                 // With one cell, the sequence of the items is always the same. Thus the passes that count are not necessary.
                 self.list_next.set(if self.n_cells > 1 { 0 } else { 4 });
             }
-            if self.has_coul {
+            // Stage C: calculate bonds and PME exclusions at the same time as the next PME FFT pass.
+            let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
+            // Without these passes, there is no barrier after this pass of the list. `list_passes_until` then does it.
+            if self.has_coul && (do_pme || run_bonded) {
                 self.list_pass(false);
             }
 
-            // Stage C: calculate bonds and PME exclusions at the same time as the next PME FFT pass.
-            let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
             if run_bonded {
                 let mut bflags = 0u32;
                 if self.has_coul {
@@ -3393,6 +3420,39 @@ impl VulkanMdSystem {
             }
         }
         f
+    }
+
+    /// Adds `scale` times the last PME force to the forces.
+    fn add_pme_force(&mut self, scale: f32) -> Result<(), String> {
+        unsafe {
+            self.begin_cmd()?;
+            self.dispatch(
+                &self.p_pme_gather,
+                &PcPmeGather {
+                    n_atoms: self.n_atoms as u32,
+                    scale,
+                },
+                self.wg_gather(),
+            );
+            self.submit_and_wait()
+        }
+    }
+
+    /// The forces that change the velocities at this step. At a step with PME, r-RESPA uses `pme_scale` times the PME force, because the
+    /// next steps do not use it. These forces are necessary for the kinetic energy of the two adjacent half steps.
+    pub fn step_forces(&mut self) -> Result<Vec<Vec3>, String> {
+        let at_pme = self.pme_sub_counter.is_multiple_of(self.pme_every);
+        if !(self.has_coul && self.pme_every > 1 && at_pme && self.force_has_pme) {
+            return Ok(self.forces());
+        }
+        let more = self.pme_scale() - 1.0;
+        // The host copy of the state has the forces from before this change.
+        let valid = self.state_valid.replace(false);
+        self.add_pme_force(more)?;
+        let f = self.forces();
+        self.add_pme_force(-more)?;
+        self.state_valid.set(valid);
+        Ok(f)
     }
 
     pub fn forces(&self) -> Vec<Vec3> {

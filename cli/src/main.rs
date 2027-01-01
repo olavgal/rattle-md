@@ -435,78 +435,7 @@ fn is_gpu_compatible(built: &BuiltSimulation) -> Result<(), String> {
         return Err("GPU lj-spline supports single-species systems only".to_string());
     }
     if molecules {
-        is_gpu_water(t, built.system.charges())?;
-    }
-    Ok(())
-}
-
-fn is_gpu_water(t: &md::Topology, charges: &[f64]) -> Result<(), String> {
-    let no = |why: &str| Err(format!("{why}: this system runs on CPU"));
-    let rigid = t.has_settle();
-    if rigid && !(t.bonds.is_empty() && t.angles.is_empty()) {
-        return no("the GPU engines do not support rigid water with flexible molecules");
-    }
-    let sites = if t.vsites.is_empty() { 3 } else { 4 };
-    let n_mol = if rigid {
-        t.settles.len()
-    } else {
-        t.angles.len()
-    };
-    let n_water = sites * n_mol;
-    let n_atoms = t.atom_type_of.len();
-    let same_molecules = (0..n_mol).all(|m| {
-        let o = m * sites;
-        let bonded = if rigid {
-            let (s, first) = (&t.settles[m], &t.settles[0]);
-            (s.o, s.h1, s.h2) == (o, o + 1, o + 2) && {
-                let (a, b) = (
-                    &t.settle_params[s.param_idx],
-                    &t.settle_params[first.param_idx],
-                );
-                (a.d_oh, a.d_hh) == (b.d_oh, b.d_hh)
-            }
-        } else {
-            let a = &t.angles[m];
-            let b = t.bonds.get(2 * m..2 * m + 2);
-            (a.i.min(a.k), a.j, a.i.max(a.k)) == (o + 1, o, o + 2)
-                && (a.theta0, a.ktheta) == (t.angles[0].theta0, t.angles[0].ktheta)
-                && b.is_some_and(|b| {
-                    b.iter().zip([o + 1, o + 2]).all(|(b, h)| {
-                        (b.i.min(b.j), b.i.max(b.j)) == (o, h)
-                            && (b.r0, b.kb) == (t.bonds[0].r0, t.bonds[0].kb)
-                    })
-                })
-        };
-        bonded
-            && o + sites <= n_atoms
-            && (0..sites).all(|k| {
-                t.atom_type_of[o + k] == t.atom_type_of[k]
-                    && charges[o + k] == charges[k]
-                    && t.masses[o + k] == t.masses[k]
-            })
-    });
-    if n_mol == 0
-        || !same_molecules
-        || (!rigid && t.bonds.len() != 2 * n_mol)
-        || !(t.vsites.is_empty() || t.vsites.len() == n_mol)
-    {
-        return no(
-            "the GPU engines need water molecules with the same geometry and charges, and the oxygen first",
-        );
-    }
-    if n_atoms > n_water && !rigid {
-        return no("the GPU engines support ions only with rigid water");
-    }
-    if t.exclusions.iter().any(|&(_, j)| j >= n_water) {
-        return no("the GPU engines support only water molecules and single ions");
-    }
-    let nt = t.n_types();
-    let has_lj = |k: usize| {
-        let a = t.atom_type_of[k] as usize;
-        (0..nt).any(|b| t.c12_tab[a * nt + b] > 0.0 || t.c6_tab[a * nt + b] > 0.0)
-    };
-    if (1..sites).any(has_lj) || t.main_lj_type != Some(t.atom_type_of[0]) {
-        return no("the GPU engines support Lennard-Jones forces only on the first site of water");
+        t.check_gpu_water(built.system.charges())?;
     }
     Ok(())
 }
@@ -1569,7 +1498,7 @@ fn run_engine(
                 kick,
                 &gpu.positions(),
                 &gpu.velocities(),
-                &gpu.forces(),
+                &gpu.step_forces()?,
             );
             if !as_json {
                 print_step(0, 0.0, half0);
@@ -1611,7 +1540,7 @@ fn run_engine(
                         kick,
                         &gpu.positions(),
                         &gpu.velocities(),
-                        &gpu.forces(),
+                        &gpu.step_forces()?,
                     );
                     sums[0] += m.kinetic_energy;
                     sums[1] += m.potential_energy;
@@ -1694,7 +1623,7 @@ fn run_engine(
                 kick,
                 &gpu.positions(),
                 &gpu.velocities(),
-                &gpu.forces(),
+                &gpu.step_forces()?,
             );
             if !as_json {
                 print_step(0, 0.0, half0);
@@ -1736,7 +1665,7 @@ fn run_engine(
                         kick,
                         &gpu.positions(),
                         &gpu.velocities(),
-                        &gpu.forces(),
+                        &gpu.step_forces()?,
                     );
                     sums[0] += m.kinetic_energy;
                     sums[1] += m.potential_energy;

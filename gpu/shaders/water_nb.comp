@@ -284,7 +284,8 @@ void main() {
         }
     }
 
-    if (is_ion(valid ? sorted_meta[s].x : 0u)) {
+    // `fm` is the force on the site with the negative charge. For an ion and for water with 3 sites, this site is the first atom.
+    if (SITES == 3u || is_ion(valid ? sorted_meta[s].x : 0u)) {
         fo += fm;
     } else if (SITES == 4u) {
         // Move the force on `M` to the atoms. The total force and the torque stay the same.

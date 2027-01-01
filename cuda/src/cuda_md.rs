@@ -329,6 +329,8 @@ unsafe fn add_kernel_node(
         sharedMemBytes: smem,
         kernelParams: params.as_mut_ptr(),
         extra: ptr::null_mut(),
+        kern: ptr::null_mut(),
+        ctx: ptr::null_mut(),
     };
     let mut node: CUgraphNode = ptr::null_mut();
     api.check(
@@ -573,7 +575,7 @@ impl CudaMdSystem {
                     (0.0, 0.0)
                 };
                 let (mo, mh, doh, dhh) = if rigid {
-                    let sp = &t.settle_params[0];
+                    let sp = &t.settle_params[t.settles[0].param_idx];
                     (sp.m_o, sp.m_h, sp.d_oh, sp.d_hh)
                 } else {
                     (params.mass, 1.0, 0.1, 0.16)
@@ -671,6 +673,11 @@ impl CudaMdSystem {
                 ([4; 3], [(1, 4, 0); 3], 4, vec![4], 0.0, 0.0)
             };
 
+            if let Some(t) = topo
+                && (t.has_settle() || !t.bonds.is_empty() || !t.angles.is_empty())
+            {
+                t.check_gpu_water(sys.charges())?;
+            }
             let vsite = topo.and_then(|t| t.vsites.first());
             let sites = if vsite.is_some() {
                 4
@@ -841,8 +848,29 @@ impl CudaMdSystem {
                     count[(bin(p.x, 0) * bins[1] + bin(p.y, 1)) * bins[2] + bin(p.z, 2)] += 1;
                 }
                 let bin_volume = params.volume() / count.len() as f64;
-                let dense = count.iter().copied().max().unwrap_or(0) as f64 / bin_volume;
-                if dense > 2.0 * mean { dense } else { mean }
+                // This uses the mean of 2 bins along each axis, as the volume of a list. Thus one bin with a high number has a small effect.
+                let near = bins.map(|b| b.min(2));
+                let mut most = 0usize;
+                for i in 0..count.len() {
+                    let at = [
+                        i / (bins[1] * bins[2]),
+                        (i / bins[2]) % bins[1],
+                        i % bins[2],
+                    ];
+                    let mut sum = 0usize;
+                    for k in 0..near[0] * near[1] * near[2] {
+                        let d = [
+                            k / (near[1] * near[2]),
+                            (k / near[2]) % near[1],
+                            k % near[2],
+                        ];
+                        let c = [0, 1, 2].map(|a| (at[a] + d[a]) % bins[a]);
+                        sum += count[(c[0] * bins[1] + c[1]) * bins[2] + c[2]];
+                    }
+                    most = most.max(sum);
+                }
+                let dense = most as f64 / (bin_volume * (near[0] * near[1] * near[2]) as f64);
+                if dense > 1.2 * mean { dense } else { mean }
             };
             let max_nbr = {
                 let avg = rho_items * (4.0 / 3.0) * PI * r_list.powi(3);
@@ -1467,6 +1495,8 @@ impl CudaMdSystem {
             unsafe { ptr::copy_nonoverlapping(from, out.as_mut_ptr() as *mut u8, byte_len) };
             return Ok(out);
         }
+        // `cuMemcpyDtoH` does not wait for the kernels in the stream.
+        self.sync_stream()?;
         self.api.check(
             unsafe {
                 (self.api.cuMemcpyDtoH)(
@@ -4387,6 +4417,28 @@ impl CudaMdSystem {
             .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
             .expect("download vel_im");
         self.unpermute_vec3(&v)
+    }
+
+    /// Adds `scale` times the last PME force to the forces.
+    fn add_pme_force(&mut self, scale: f32) -> Result<(), String> {
+        self.launch_pme_gather(scale)
+    }
+
+    /// The forces that change the velocities at this step. At a step with PME, r-RESPA uses `pme_scale` times the PME force, because the
+    /// next steps do not use it. These forces are necessary for the kinetic energy of the two adjacent half steps.
+    pub fn step_forces(&mut self) -> Result<Vec<Vec3>, String> {
+        let at_pme = self.pme_sub_counter.is_multiple_of(self.pme_every);
+        if !(self.has_coul && self.pme_every > 1 && at_pme && self.force_has_pme) {
+            return Ok(self.forces());
+        }
+        let more = self.pme_scale() - 1.0;
+        // The host copy of the state has the forces from before this change.
+        let valid = self.state_valid.replace(false);
+        self.add_pme_force(more)?;
+        let f = self.forces();
+        self.add_pme_force(-more)?;
+        self.state_valid.set(valid);
+        Ok(f)
     }
 
     pub fn forces(&self) -> Vec<Vec3> {
