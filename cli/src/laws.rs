@@ -7,8 +7,8 @@ use crate::builder::BuiltSimulation;
 use crate::engines::{Engine, copy_of, force_at_cutoff, force_size};
 use md::topology::place_virtual_site;
 use md::{
-    Angle, Bond, PmeParams, SettleParams, SettleTriplet, SimParams, System, Topology, Vec3,
-    VirtualSite,
+    Angle, Bond, LjSpline, PmeParams, SettleParams, SettleTriplet, SimParams, System, Topology,
+    Vec3, VirtualSite,
 };
 
 /// One law, its value and the largest permitted value.
@@ -285,6 +285,64 @@ fn heavy(system: &System, v: &[Vec3]) -> System {
     let slow = v.iter().map(|a| *a * 0.5).collect();
     let (r, q) = (system.positions().to_vec(), system.charges().to_vec());
     assemble((r, slow), params, topology, q, system.pme_params().copied())
+}
+
+/// The same system in different units: all lengths, energies and charges are two times larger, and the masses are two times smaller. Then
+/// the forces are the same, and the positions and velocities are two times larger at all times.
+fn other_units(system: &System, v: &[Vec3]) -> System {
+    let mut params = *system.params();
+    params.box_len = params.box_len * 2.0;
+    params.cutoff *= 2.0;
+    params.cutoff_sq = params.cutoff * params.cutoff;
+    params.sigma *= 2.0;
+    params.sigma_sq = params.sigma * params.sigma;
+    params.epsilon *= 2.0;
+    params.energy_shift *= 2.0;
+    params.mass *= 0.5;
+    if params.spline.is_some() {
+        params.spline = Some(LjSpline::new(params.sigma, params.epsilon));
+    }
+    let topology = system.topology().map(|t| {
+        let mut new = t.clone();
+        for a in &mut new.atom_types {
+            a.sigma *= 2.0;
+            a.epsilon *= 2.0;
+            a.mass *= 0.5;
+        }
+        for (table, factor) in [
+            (&mut new.c6_tab, 128.0),
+            (&mut new.e6_tab, 128.0),
+            (&mut new.c12_tab, 8192.0),
+            (&mut new.e12_tab, 8192.0),
+            (&mut new.vshift_tab, 2.0),
+        ] {
+            table.iter_mut().for_each(|x| *x *= factor);
+        }
+        for b in &mut new.bonds {
+            b.r0 *= 2.0;
+            b.kb *= 0.5;
+        }
+        for a in &mut new.angles {
+            a.ktheta *= 2.0;
+        }
+        for p in &mut new.settle_params {
+            *p = SettleParams::new(2.0 * p.d_oh, 2.0 * p.d_hh, 0.5 * p.m_o, 0.5 * p.m_h);
+        }
+        new.set_masses(t.masses.iter().map(|m| 0.5 * m).collect());
+        new
+    });
+    let pme = system
+        .pme_params()
+        .map(|e| PmeParams::new(0.5 * e.alpha, e.grid_n, e.coulomb_const));
+    let double = |a: &[Vec3]| a.iter().map(|x| *x * 2.0).collect::<Vec<Vec3>>();
+    let q = system.charges().iter().map(|q| 2.0 * q).collect();
+    assemble(
+        (double(system.positions()), double(v)),
+        params,
+        topology,
+        q,
+        pme,
+    )
 }
 
 /// Examines all laws for one engine. `make` gives the engine for a system, with velocity Verlet and without a thermostat.
@@ -730,6 +788,32 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "mass and time",
         "with four times the masses and two times the time, the path is the same",
         far(&engine.positions(), &r1) / way,
+        limit(1e-8, 1e-3),
+    );
+
+    // The units have no effect. A constant in the code that is correct for only one size of the system does not obey this law.
+    // The velocities change the virial of the constraints, thus the first comparison is at rest.
+    let mut engine = make(&other_units(system, &vec![Vec3::new(0.0, 0.0, 0.0); n]))?;
+    let m = engine.metrics()?;
+    let new = State {
+        energy: 0.5 * m.potential_energy,
+        virial: 0.5 * m.virial,
+        forces: engine.forces(),
+    };
+    add(
+        "units",
+        "with all lengths, energies and charges two times larger, the forces are the same",
+        error(&new, None),
+        limit(1e-11, 1e-5) + edge,
+    );
+    let mut engine = make(&other_units(system, &v))?;
+    engine.metrics()?;
+    engine.advance(steps, true)?;
+    let small: Vec<Vec3> = engine.positions().iter().map(|a| *a * 0.5).collect();
+    add(
+        "units of the path",
+        "in these units, the path is the same",
+        far(&small, &r1) / way,
         limit(1e-8, 1e-3),
     );
 

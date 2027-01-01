@@ -27,9 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # If an engine cannot calculate a system, the error must have one of these codes.
 REFUSED = {"unsupported_gpu_topology", "invalid_integrator_backend", "invalid_precision_backend", "invalid_pme_every_backend"}
-# Each of these systems found an error: an atom type without a radius, a pair at the cutoff, and atoms without LJ near molecules. In the
-# last one, some atoms are in a different periodic image.
-KNOWN = (292, 1371, 1873, 10350)
+# These systems found errors: flexible water, an atom type without a radius, a pair at the cutoff, and atoms without LJ near
+# molecules. In the last one, some atoms are in a different periodic image.
+KNOWN = (65, 292, 1371, 1873, 10350)
 CPU = ("cpu-f64", "cpu-f32", "mixed")
 # The largest permitted differences of the energies (relative), and of the positions and velocities relative to the movement in the steps.
 LIMITS = {"cpu-f64": (1e-9, 1e-7), "other": (3e-5, 2e-3)}

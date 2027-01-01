@@ -59,6 +59,7 @@ FAULTS = [
     Fault("laws-atoms-without-lj", "laws", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)], engines="cpu-f64"),
     # The total force stays correct, but the movement around the center of the molecule is incorrect.
     Fault("torque-of-the-virtual-site", "laws", [(CLUSTER, "[(v.o, f_o), (v.h1, f_h), (v.h2, f_h)]", "[(v.o, f_o), (v.h1, f_h), (v.h1, f_h)]", 2)], engines="cpu-f64"),
+    Fault("geometry-of-one-model", "laws", [("gpu/src/vulkan_md.rs", "} else if flex && !t.angles.is_empty() {", "} else if false {", 1)], "vulkan", "vulkan"),
     Fault("heat-of-the-thermostat", "thermodynamics", [(CLUSTER, "bath.add_heat(ke, self.kinetic_energy());", "", 2)], engines="cpu-f32"),
     Fault("laws-atoms-outside-the-box", "laws", [("md/src/neighbor.rt", "cell_of(positions[i].wrap_box(box_len), ", "cell_of(positions[i], ", 1)], engines="nlist"),
     Fault(
