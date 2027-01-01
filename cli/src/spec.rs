@@ -115,6 +115,8 @@ pub enum AnalysisMode {
 pub struct EngineSpec {
     pub backend: Backend,
     pub precision: Precision,
+    /// `true`: the specification gives the precision.
+    pub precision_set: bool,
     pub threads: usize,
     pub deterministic: bool,
     pub list_move: f64,
@@ -130,6 +132,7 @@ impl Default for EngineSpec {
         Self {
             backend: Backend::Auto,
             precision: Precision::F32,
+            precision_set: false,
             threads: 0,
             deterministic: false,
             list_move: 1.0,
@@ -163,7 +166,8 @@ pub struct PairOverrideSpec {
 pub struct ForceFieldSpec {
     pub potential: Potential,
     pub cutoff: f64,
-    pub combining: CombiningRule,
+    /// `None`: the rule of `[ defaults ]` in the topology, or Lorentz-Berthelot.
+    pub combining: Option<CombiningRule>,
     pub include: Vec<String>,
     pub species: Vec<SpeciesSpec>,
     pub pairs: Vec<PairOverrideSpec>,
@@ -175,7 +179,7 @@ pub struct ElectrostaticsSpec {
     pub rtol: f64,
     pub alpha: Option<f64>,
     pub grid: Option<[usize; 3]>,
-    pub fourier_spacing: f64,
+    pub fourier_spacing: Option<f64>,
     pub coulomb_const: Option<f64>,
     pub pme_every: usize,
 }
@@ -187,7 +191,7 @@ impl Default for ElectrostaticsSpec {
             rtol: md::DEFAULT_PME_RTOL,
             alpha: None,
             grid: None,
-            fourier_spacing: md::DEFAULT_FOURIER_SPACING_NM,
+            fourier_spacing: None,
             coulomb_const: None,
             pme_every: 1,
         }
@@ -299,6 +303,9 @@ pub struct SimulationSpec {
     pub analysis: AnalysisSpec,
 }
 
+/// A larger number is an error in the input. The system would use more memory than a computer has.
+const MAX_MOLECULES: i64 = 50_000_000;
+
 impl SimulationSpec {
     /// Parses and validates a [`Value`] against `schema/simulation.schema.json`.
     pub fn from_value(root: &Value) -> Result<Self, Vec<Diagnostic>> {
@@ -360,7 +367,7 @@ impl SimulationSpec {
                 ForceFieldSpec {
                     potential: Potential::LjCut,
                     cutoff: 1.0,
-                    combining: CombiningRule::LorentzBerthelot,
+                    combining: None,
                     include: Vec::new(),
                     species: Vec::new(),
                     pairs: Vec::new(),
@@ -427,6 +434,33 @@ impl SimulationSpec {
             None => AnalysisSpec::default(),
         };
 
+        let spec = Self {
+            units,
+            engine,
+            forcefield,
+            electrostatics,
+            system,
+            integrator,
+            output,
+            analysis,
+        };
+        errs.extend(spec.validate());
+        if errs.is_empty() { Ok(spec) } else { Err(errs) }
+    }
+
+    /// The rules that connect two or more sections. The options of the command line change the specification, thus `run` uses this also after
+    /// them.
+    pub fn validate(&self) -> Vec<Diagnostic> {
+        let mut errs = Vec::new();
+        let SimulationSpec {
+            engine,
+            electrostatics,
+            system,
+            integrator,
+            output,
+            analysis,
+            ..
+        } = self;
         // Cross-section semantic checks.
         if system.structure.is_none() && system.components.is_empty() {
             errs.push(Diagnostic::new(
@@ -442,39 +476,6 @@ impl SimulationSpec {
                 "$.system",
                 "building a system from 'components' requires either 'box' or 'density'",
                 Some("Specify system.box = [Lx, Ly, Lz] or system.density.".to_string()),
-            ));
-        }
-        if engine.precision == Precision::Mixed
-            && !matches!(engine.backend, Backend::Auto | Backend::CpuF32)
-        {
-            errs.push(Diagnostic::new(
-                "invalid_precision_backend",
-                "$.engine.precision",
-                "mixed precision is only supported with backend 'cpu-f32'",
-                Some("Set engine.backend = \"cpu-f32\" or engine.precision = \"f32\".".to_string()),
-            ));
-        }
-        if integrator.kind == IntegratorKind::TwoStage
-            && !matches!(
-                engine.backend,
-                Backend::Auto | Backend::CpuF32 | Backend::Gpu | Backend::Vulkan | Backend::Cuda
-            )
-        {
-            errs.push(Diagnostic::new(
-                "invalid_integrator_backend",
-                "$.integrator.type",
-                "the 'two-stage' integrator is supported on 'cpu-f32', 'vulkan', 'cuda', and 'gpu' backends",
-                None,
-            ));
-        }
-        if electrostatics.pme_every > 1
-            && matches!(engine.backend, Backend::Nlist | Backend::AllPairs)
-        {
-            errs.push(Diagnostic::new(
-                "invalid_pme_every_backend",
-                "$.electrostatics.pme_every",
-                "'pme_every > 1' is supported on 'cpu-f32', 'cpu-f64', 'vulkan', 'cuda', and 'gpu' backends",
-                None,
             ));
         }
         if integrator.kind == IntegratorKind::TwoStage
@@ -510,21 +511,143 @@ impl SimulationSpec {
                 ));
             }
         }
-
-        if errs.is_empty() {
-            Ok(Self {
-                units,
-                engine,
-                forcefield,
-                electrostatics,
-                system,
-                integrator,
-                output,
-                analysis,
-            })
-        } else {
-            Err(errs)
+        if engine.backend != Backend::Auto {
+            errs.extend(self.validate_backend(engine.backend));
+        } else if engine.precision == Precision::F64 {
+            errs.extend(self.validate_backend(Backend::CpuF64));
         }
+        if system.density.is_some() && (system.box_len.is_some() || system.structure.is_some()) {
+            errs.push(Diagnostic::new(
+                "unexpected_density",
+                "$.system.density",
+                "'density' sets the box only if there is no 'box' and no 'structure'",
+                Some("Remove system.density, or the box and the structure.".to_string()),
+            ));
+        }
+        if integrator.equil_steps > 0 && system.temperature <= 0.0 {
+            errs.push(Diagnostic::new(
+                "invalid_equil_temperature",
+                "$.system.temperature",
+                "the equilibration needs a temperature above zero",
+                None,
+            ));
+        }
+        // Between two calculations of PME, the velocities contain the force of PME for a longer time than the other forces. Thus the kinetic
+        // energy, the pressure and the total energy are correct only at the steps with PME.
+        let every = electrostatics.pme_every.max(1);
+        let steps = match integrator.kind {
+            IntegratorKind::TwoStage => every.div_ceil(2),
+            IntegratorKind::VelocityVerlet => every,
+        };
+        for (path, value) in [
+            ("$.integrator.steps", integrator.steps),
+            (
+                "$.integrator.thermostat.every",
+                if integrator.thermostat.csvr {
+                    integrator.thermostat.every
+                } else {
+                    0
+                },
+            ),
+            ("$.output.print_every", output.print_every),
+            ("$.analysis.sample_every", analysis.sample_every),
+        ] {
+            if value % steps != 0 {
+                errs.push(Diagnostic::new(
+                    "invalid_pme_every_interval",
+                    path,
+                    format!("{value} is not a multiple of {steps}, the number of steps between two calculations of PME"),
+                    Some(format!("Use {}.", value.next_multiple_of(steps))),
+                ));
+            }
+        }
+        let needs_samples = analysis.mode != AnalysisMode::None
+            || analysis.pressure_tensor
+            || analysis.widom > 0
+            || analysis.out.is_some();
+        if needs_samples && analysis.sample_every == 0 {
+            errs.push(Diagnostic::new(
+                "missing_sample_every",
+                "$.analysis.sample_every",
+                "the analysis needs sample_every >= 1",
+                None,
+            ));
+        }
+        errs
+    }
+
+    /// The rules for the backend that the simulation uses. `auto` is not a backend here.
+    pub fn validate_backend(&self, backend: Backend) -> Vec<Diagnostic> {
+        let mut errs = Vec::new();
+        let e = &self.engine;
+        let cluster = matches!(backend, Backend::CpuF32 | Backend::CpuF64);
+        let gpu = matches!(backend, Backend::Gpu | Backend::Vulkan | Backend::Cuda);
+        let scalar = matches!(backend, Backend::Nlist | Backend::AllPairs);
+        let mut rule = |bad: bool, code: &str, path: &str, message: &str, hint: &str| {
+            if bad {
+                errs.push(Diagnostic::new(code, path, message, Some(hint.to_string())));
+            }
+        };
+        rule(
+            e.precision == Precision::Mixed && backend != Backend::CpuF32,
+            "invalid_precision_backend",
+            "$.engine.precision",
+            "mixed precision is only supported with backend 'cpu-f32'",
+            "Set engine.backend = \"cpu-f32\" or engine.precision = \"f32\".",
+        );
+        rule(
+            e.precision == Precision::F64 && (gpu || backend == Backend::CpuF32),
+            "invalid_precision_backend",
+            "$.engine.precision",
+            "precision 'f64' needs the backend 'cpu-f64', 'nlist' or 'all-pairs'",
+            "Set engine.backend = \"cpu-f64\", or remove engine.precision.",
+        );
+        rule(
+            e.precision_set
+                && e.precision == Precision::F32
+                && (scalar || backend == Backend::CpuF64),
+            "invalid_precision_backend",
+            "$.engine.precision",
+            "this backend always uses the precision 'f64'",
+            "Set engine.backend = \"cpu-f32\", or remove engine.precision.",
+        );
+        rule(
+            self.integrator.kind == IntegratorKind::TwoStage
+                && !(gpu || backend == Backend::CpuF32),
+            "invalid_integrator_backend",
+            "$.integrator.type",
+            "the 'two-stage' integrator is supported on 'cpu-f32', 'vulkan', 'cuda', and 'gpu' backends",
+            "Use one of these backends with the precision 'f32' or 'mixed', or integrator.type = \"velocity-verlet\".",
+        );
+        rule(
+            self.electrostatics.pme_every > 1 && scalar,
+            "invalid_pme_every_backend",
+            "$.electrostatics.pme_every",
+            "'pme_every > 1' is supported on 'cpu-f32', 'cpu-f64', 'vulkan', 'cuda', and 'gpu' backends",
+            "Use one of these backends, or electrostatics.pme_every = 1.",
+        );
+        rule(
+            e.list_move != 1.0 && scalar,
+            "invalid_list_move_backend",
+            "$.engine.list_move",
+            "'nlist' and 'all-pairs' do not use list_move",
+            "Use a different backend, or remove engine.list_move.",
+        );
+        rule(
+            (e.skin_outer.is_some() || e.skin_inner.is_some()) && !cluster,
+            "invalid_skin_backend",
+            "$.engine.skin_outer",
+            "skin_outer and skin_inner are for 'cpu-f32' and 'cpu-f64'",
+            "Use engine.skin for this backend.",
+        );
+        rule(
+            e.deterministic && gpu,
+            "invalid_deterministic_backend",
+            "$.engine.deterministic",
+            "a GPU does not give the same bits in each simulation",
+            "Use a CPU backend, or remove engine.deterministic.",
+        );
+        errs
     }
 }
 
@@ -791,6 +914,7 @@ fn parse_engine(v: &Value, errs: &mut Vec<Diagnostic>) -> EngineSpec {
         };
     }
     if let Some(s) = opt_str(v, "precision", "$.engine.precision", errs) {
+        out.precision_set = true;
         out.precision = match s {
             "f32" => Precision::F32,
             "mixed" => Precision::Mixed,
@@ -849,7 +973,7 @@ fn parse_forcefield(v: &Value, errs: &mut Vec<Diagnostic>) -> ForceFieldSpec {
     let mut out = ForceFieldSpec {
         potential: Potential::LjCut,
         cutoff: 1.0,
-        combining: CombiningRule::LorentzBerthelot,
+        combining: None,
         include: Vec::new(),
         species: Vec::new(),
         pairs: Vec::new(),
@@ -902,8 +1026,8 @@ fn parse_forcefield(v: &Value, errs: &mut Vec<Diagnostic>) -> ForceFieldSpec {
     }
     if let Some(s) = opt_str(v, "combining", "$.forcefield.combining", errs) {
         out.combining = match s {
-            "lorentz-berthelot" => CombiningRule::LorentzBerthelot,
-            "geometric" => CombiningRule::Geometric,
+            "lorentz-berthelot" => Some(CombiningRule::LorentzBerthelot),
+            "geometric" => Some(CombiningRule::Geometric),
             other => {
                 errs.push(Diagnostic::new(
                     "invalid_enum",
@@ -911,7 +1035,7 @@ fn parse_forcefield(v: &Value, errs: &mut Vec<Diagnostic>) -> ForceFieldSpec {
                     format!("unknown combining rule '{other}'"),
                     Some("Use lorentz-berthelot or geometric.".to_string()),
                 ));
-                CombiningRule::LorentzBerthelot
+                None
             }
         };
     }
@@ -1145,7 +1269,7 @@ fn parse_electrostatics(v: &Value, errs: &mut Vec<Diagnostic>) -> Electrostatics
         errs,
     ) {
         if fs > 0.0 {
-            out.fourier_spacing = fs;
+            out.fourier_spacing = Some(fs);
         } else {
             errs.push(Diagnostic::new(
                 "invalid_range",
@@ -1268,12 +1392,12 @@ fn parse_system(v: &Value, units: Units, errs: &mut Vec<Diagnostic>) -> SystemSp
                     .unwrap_or("")
                     .to_string();
                 let count = match item.get("count").and_then(Value::as_i64) {
-                    Some(c) if c >= 1 => c as usize,
+                    Some(c) if (1..=MAX_MOLECULES).contains(&c) => c as usize,
                     _ => {
                         errs.push(Diagnostic::new(
                             "invalid_range",
                             format!("{p}.count"),
-                            "component count must be an integer >= 1",
+                            format!("component count must be an integer from 1 to {MAX_MOLECULES}"),
                             None,
                         ));
                         0

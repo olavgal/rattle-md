@@ -27,7 +27,7 @@
           "type": "string",
           "enum": ["f32", "mixed", "f64"],
           "default": "f32",
-          "description": "`mixed` keeps positions and constraints in f64 with f32 forces (`cpu-f32` only)."
+          "description": "`mixed` keeps positions and constraints in f64 with f32 forces (`cpu-f32` only). `f64` selects `cpu-f64`. The default is the precision of the backend."
         },
         "threads": {
           "type": "integer",
@@ -94,7 +94,7 @@
           "type": "string",
           "enum": ["lorentz-berthelot", "geometric"],
           "default": "lorentz-berthelot",
-          "description": "Default Lennard-Jones cross-term combining rule unless overridden in `[ nonbond_params ]` or `pairs`."
+          "description": "Combining rule for the Lennard-Jones cross terms, unless `[ nonbond_params ]` or `pairs` give them. Without this property, `comb-rule` of `[ defaults ]` in the topology applies."
         },
         "include": {
           "type": "array",
@@ -177,7 +177,7 @@
           "type": "number",
           "exclusiveMinimum": 0.0,
           "default": 0.12,
-          "description": "Target PME grid spacing when `grid` is `auto` (nm in `real` units)."
+          "description": "Target PME grid spacing when `grid` is `auto` (nm or sigma). In `lj` units without this property, the cutoff and `rtol` give the grid."
         },
         "coulomb_const": {
           "type": "number",
@@ -188,7 +188,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 1,
-          "description": "Symplectic r-RESPA PME reciprocal interval in force stages (`1` = every stage; `2` = every 2 stages). Must be even when `pme_every > 1` with `integrator.type = \"two-stage\"`."
+          "description": "Symplectic r-RESPA PME reciprocal interval in force stages (`1` = every stage; `2` = every 2 stages). Must be even when `pme_every > 1` with `integrator.type = \"two-stage\"`. `steps`, `print_every`, `sample_every` and `thermostat.every` must be multiples of this interval."
         }
       }
     },
@@ -211,7 +211,7 @@
         "density": {
           "type": "number",
           "exclusiveMinimum": 0.0,
-          "description": "Target density when building from `components` without `box` (g/cm^3 in `real` units, number density N/V in `lj` units)."
+          "description": "Target density when building from `components` without `box` and without `structure` (g/cm^3 in `real` units, number density N/V in `lj` units)."
         },
         "enlarge_box": {
           "type": "array",
@@ -268,12 +268,12 @@
           "type": "integer",
           "minimum": 0,
           "default": 0,
-          "description": "Optional Berendsen NVT equilibration steps before production."
+          "description": "Optional NVT equilibration steps before production, with the thermostat `csvr` and the engine `cpu-f64`."
         },
         "equil_tau": {
           "type": "number",
           "exclusiveMinimum": 0.0,
-          "description": "Berendsen equilibration coupling time (defaults to `0.1` ps or `0.5` tau)."
+          "description": "Time constant of the equilibration (defaults to `0.1` ps or `0.5` tau)."
         },
         "steps": {
           "type": "integer",

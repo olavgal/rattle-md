@@ -89,7 +89,7 @@ class Electrostatics:
     rtol: float = 1e-5
     alpha: float | None = None
     grid: list[int] | str = "auto"
-    fourier_spacing: float = 0.12
+    fourier_spacing: float | None = None
     coulomb_const: float | None = None
     pme_every: int = 1
 
@@ -98,9 +98,10 @@ class Electrostatics:
             "method": self.method,
             "rtol": float(self.rtol),
             "grid": self.grid,
-            "fourier_spacing": float(self.fourier_spacing),
             "pme_every": int(self.pme_every),
         }
+        if self.fourier_spacing is not None:
+            out["fourier_spacing"] = float(self.fourier_spacing)
         if self.alpha is not None:
             out["alpha"] = float(self.alpha)
         if self.coulomb_const is not None:
@@ -143,7 +144,7 @@ class Simulation:
     equil_steps: int = 0
     equil_tau: float | None = None
     potential: str = "lj-cut"
-    combining: str = "lorentz-berthelot"
+    combining: str | None = None
     include: list[str] = field(default_factory=list)
     species: list[Species] = field(default_factory=list)
     pairs: list[PairOverride] = field(default_factory=list)
@@ -160,7 +161,7 @@ class Simulation:
     lambda_param: float | None = None
     thermostat: CSVR | None = None
     backend: str = "auto"
-    precision: str = "f32"
+    precision: str | None = None
     threads: int = 0
     deterministic: bool = False
     list_move: float = 1.0
@@ -179,11 +180,12 @@ class Simulation:
         """Serialize the simulation to a schema-compliant dictionary."""
         engine: dict[str, Any] = {
             "backend": self.backend,
-            "precision": self.precision,
             "threads": int(self.threads),
             "deterministic": bool(self.deterministic),
             "list_move": float(self.list_move),
         }
+        if self.precision is not None:
+            engine["precision"] = self.precision
         if self.skin is not None:
             engine["skin"] = float(self.skin)
         if self.skin_outer is not None:
@@ -198,11 +200,13 @@ class Simulation:
         ff: dict[str, Any] = {
             "potential": self.potential,
             "cutoff": float(self.cutoff),
-            "combining": self.combining,
             "include": [str(p) for p in self.include],
             "species": [s.to_dict() for s in self.species],
             "pairs": [p.to_dict() for p in self.pairs],
         }
+
+        if self.combining is not None:
+            ff["combining"] = self.combining
 
         sys_dict: dict[str, Any] = {"seed": int(self.seed)}
         if self.structure is not None:

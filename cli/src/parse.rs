@@ -49,6 +49,8 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(v) => Some(*v),
+            // In the JSON schema, 1000.0 is also an integer.
+            Value::Float(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => Some(*v as i64),
             _ => None,
         }
     }
@@ -97,11 +99,15 @@ pub fn parse_document(text: &str, hint_ext: Option<&str>) -> Result<Value, Strin
     }
 }
 
+/// The largest number of lists and tables in each other. Without a limit, a faulty file uses all of the stack.
+const MAX_DEPTH: usize = 64;
+
 // ----------------------------------------------------------------------------- JSON parser
 pub fn parse_json(src: &str) -> Result<Value, String> {
     let mut p = JsonParser {
         bytes: src.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -114,6 +120,7 @@ pub fn parse_json(src: &str) -> Result<Value, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -130,8 +137,21 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self) -> Result<Value, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(c @ (b'{' | b'[')) => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return Err(format!(
+                        "more than {MAX_DEPTH} levels of '[' and '{{' in JSON"
+                    ));
+                }
+                let value = if c == b'{' {
+                    self.parse_object()
+                } else {
+                    self.parse_array()
+                };
+                self.depth -= 1;
+                value
+            }
             Some(b'"') => self.parse_string().map(Value::Str),
             Some(b't') => self.expect_lit(b"true", Value::Bool(true)),
             Some(b'f') => self.expect_lit(b"false", Value::Bool(false)),
@@ -473,7 +493,12 @@ fn bracket_balance(s: &str) -> Result<i32, String> {
             match b {
                 b'"' => in_dq = true,
                 b'\'' => in_sq = true,
-                b'[' | b'{' => depth += 1,
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth as usize > MAX_DEPTH {
+                        return Err(format!("more than {MAX_DEPTH} levels of '[' and '{{'"));
+                    }
+                }
                 b']' | b'}' => {
                     depth -= 1;
                     if depth < 0 {
@@ -562,6 +587,7 @@ fn parse_toml_value(raw: &str, line_no: usize) -> Result<Value, String> {
         let mut p = JsonParser {
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let out = p
             .parse_string()

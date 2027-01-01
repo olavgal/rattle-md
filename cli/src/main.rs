@@ -5,6 +5,7 @@
 //! - `rattle check <spec.toml|spec.json> [--json]` — run schema and physics pre-flight checks.
 //! - `rattle convert <in> <out> [--units real|lj]` — convert `.gro`, `.pdb`, `.xyz`, `.extxyz`, `.state`.
 //! - `rattle schema` — print the JSON Schema (`schema/simulation.schema.json`).
+//! - `rattle features` — print the engines in this program.
 
 mod builder;
 mod formats;
@@ -32,6 +33,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// The longest time between two calculations of PME for molecules. With 12 fs, the energy of rigid water increases.
+const MAX_PME_INTERVAL_PS: f64 = 0.0085;
 
 const EMBEDDED_SCHEMA: &str = include_str!("../../schema/simulation.schema.json");
 
@@ -80,6 +84,9 @@ fn usage() {
     eprintln!("      --units real|lj          Coordinate unit convention (default: real)");
     eprintln!("      --box Lx,Ly,Lz           Override periodic box lengths");
     eprintln!("  schema                       Print the JSON Schema for simulation specs");
+    eprintln!(
+        "  features                     Print the engines in this program: cpu, vulkan, cuda"
+    );
 }
 
 fn main() {
@@ -91,6 +98,11 @@ fn main() {
     match args[1].as_str() {
         "schema" => {
             print!("{EMBEDDED_SCHEMA}");
+        }
+        "features" => {
+            let gpu = if cfg!(gpu) { " vulkan" } else { "" };
+            let cuda = if cfg!(cuda) { " cuda" } else { "" };
+            println!("cpu{gpu}{cuda}");
         }
         "convert" => {
             if let Err(msg) = cmd_convert(&args[2..]) {
@@ -200,13 +212,105 @@ fn print_diagnostics(diags: &[Diagnostic], as_json: bool) {
     }
 }
 
+/// The options of the analysis, as for `md_sim`.
+fn analysis_config(spec: &SimulationSpec) -> AnalysisConfig {
+    let mut acfg = AnalysisConfig::new();
+    acfg.sample_every = spec.analysis.sample_every;
+    acfg.tensor = spec.analysis.pressure_tensor;
+    acfg.dz = spec.analysis.bin_width;
+    acfg.dr = spec.analysis.bin_width;
+    acfg.widom = spec.analysis.widom;
+    if spec.analysis.widom > 0 {
+        let bath = spec.integrator.thermostat.temperature;
+        acfg.widom_temp = Some(
+            bath.filter(|_| spec.integrator.thermostat.csvr)
+                .unwrap_or(spec.system.temperature),
+        );
+    }
+    acfg.out = spec.analysis.out.clone();
+    match spec.analysis.mode {
+        AnalysisMode::None => {}
+        AnalysisMode::Slab => acfg.slab = true,
+        AnalysisMode::SphereDroplet => acfg.sphere = Some(Sphere::Droplet),
+        AnalysisMode::SphereBubble => acfg.sphere = Some(Sphere::Bubble),
+        AnalysisMode::CylinderLiquid => acfg.cylinder = Some(Cylinder::Liquid),
+        AnalysisMode::CylinderVapor => acfg.cylinder = Some(Cylinder::Vapor),
+    }
+    if spec.integrator.kind == IntegratorKind::TwoStage {
+        acfg.half_step = false;
+    }
+    acfg
+}
+
+/// Examines the output files and the analysis before the simulation. A simulation must not stop at its end because of a file name, and an
+/// output must not replace a file that the simulation reads.
+fn check_outputs(
+    spec: &SimulationSpec,
+    spec_path: &Path,
+    built: &BuiltSimulation,
+) -> Vec<Diagnostic> {
+    let mut errs = Vec::new();
+    // The full path, also for a file that does not exist.
+    let full = |p: &Path| -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let dir = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        Some(dir.canonicalize().ok()?.join(p.file_name()?))
+    };
+    let mut used: Vec<(PathBuf, String)> = built
+        .inputs
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([spec_path])
+        .filter_map(|p| Some((full(p)?, "an input file of this simulation".to_string())))
+        .collect();
+    for (key, file, coordinates) in [
+        ("$.output.trajectory", &spec.output.trajectory, true),
+        ("$.output.write_final", &spec.output.write_final, true),
+        ("$.analysis.out", &spec.analysis.out, false),
+    ] {
+        let Some(name) = file else { continue };
+        let path = Path::new(name);
+        let mut add = |code: &str, message: String| {
+            errs.push(Diagnostic::new(code, key, message, None));
+        };
+        if coordinates && let Err(e) = CoordFormat::from_path(path) {
+            add("unsupported_format", e);
+        }
+        if path.is_dir() {
+            add("io_error", format!("'{name}' is a folder"));
+            continue;
+        }
+        let Some(target) = full(path) else {
+            add("io_error", format!("the folder of '{name}' does not exist"));
+            continue;
+        };
+        if let Some((_, what)) = used.iter().find(|(p, _)| *p == target) {
+            add("output_replaces_file", format!("'{name}' is also {what}"));
+        }
+        used.push((target, format!("the file of {key}")));
+    }
+    if let Err(e) = analysis_config(spec).check() {
+        errs.push(Diagnostic::new("analysis_error", "$.analysis", e, None));
+    }
+    errs
+}
+
 fn cmd_check(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("usage: rattle check <spec.toml|spec.json> [--json]");
         return 2;
     }
     let spec_path = Path::new(&args[0]);
-    let as_json = args[1..].iter().any(|a| a == "--json");
+    if let Some(other) = args[1..].iter().find(|a| *a != "--json") {
+        eprintln!("error: unknown option '{other}'");
+        return 2;
+    }
+    let as_json = args.len() > 1;
     let spec = match load_spec_file(spec_path) {
         Ok(s) => s,
         Err(diags) => {
@@ -229,6 +333,11 @@ fn cmd_check(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let diags = check_outputs(&spec, spec_path, &built);
+    if !diags.is_empty() {
+        print_diagnostics(&diags, as_json);
+        return 1;
+    }
     let p = *built.system.params();
     let pme_grid = built.system.pme_params().map(|pm| pm.grid_n);
     if as_json {
@@ -303,36 +412,165 @@ fn backend_name(b: Backend) -> &'static str {
     }
 }
 
+/// The GPU engines have one kernel for water (one LJ site, and the same charges and constants in all molecules, then single ions) and one
+/// for atoms without molecules. All other systems need a CPU engine.
 fn is_gpu_compatible(built: &BuiltSimulation) -> Result<(), String> {
-    let topo = built.system.topology();
-    if let Some(t) = topo {
-        let is_water = t.has_settle() || !t.bonds.is_empty();
-        if is_water && !built.has_coulomb {
-            return Err("neutral bonded/rigid molecules currently run on CPU".to_string());
-        }
-        if !is_water && !t.exclusions.is_empty() {
-            return Err("non-water intramolecular exclusions run on CPU".to_string());
-        }
-        if t.n_types() > 8 {
-            return Err(format!(
-                "GPU pair table supports up to 8 atom types, got {}",
-                t.n_types()
-            ));
-        }
-        if !is_water && built.system.params().spline.is_some() && t.n_types() > 1 {
-            return Err("GPU lj-spline supports single-species systems only".to_string());
-        }
+    let Some(t) = built.system.topology() else {
+        return Ok(());
+    };
+    let molecules = t.has_settle() || !t.bonds.is_empty() || !t.angles.is_empty();
+    if molecules && !built.has_coulomb {
+        return Err("neutral bonded/rigid molecules currently run on CPU".to_string());
+    }
+    if !molecules && !t.exclusions.is_empty() {
+        return Err("non-water intramolecular exclusions run on CPU".to_string());
+    }
+    if t.n_types() > 8 {
+        return Err(format!(
+            "GPU pair table supports up to 8 atom types, got {}",
+            t.n_types()
+        ));
+    }
+    if !molecules && built.system.params().spline.is_some() && t.n_types() > 1 {
+        return Err("GPU lj-spline supports single-species systems only".to_string());
+    }
+    if molecules {
+        is_gpu_water(t, built.system.charges())?;
     }
     Ok(())
 }
 
+fn is_gpu_water(t: &md::Topology, charges: &[f64]) -> Result<(), String> {
+    let no = |why: &str| Err(format!("{why}: this system runs on CPU"));
+    let rigid = t.has_settle();
+    if rigid && !(t.bonds.is_empty() && t.angles.is_empty()) {
+        return no("the GPU engines do not support rigid water with flexible molecules");
+    }
+    let sites = if t.vsites.is_empty() { 3 } else { 4 };
+    let n_mol = if rigid {
+        t.settles.len()
+    } else {
+        t.angles.len()
+    };
+    let n_water = sites * n_mol;
+    let n_atoms = t.atom_type_of.len();
+    let same_molecules = (0..n_mol).all(|m| {
+        let o = m * sites;
+        let bonded = if rigid {
+            let (s, first) = (&t.settles[m], &t.settles[0]);
+            (s.o, s.h1, s.h2) == (o, o + 1, o + 2) && {
+                let (a, b) = (
+                    &t.settle_params[s.param_idx],
+                    &t.settle_params[first.param_idx],
+                );
+                (a.d_oh, a.d_hh) == (b.d_oh, b.d_hh)
+            }
+        } else {
+            let a = &t.angles[m];
+            let b = t.bonds.get(2 * m..2 * m + 2);
+            (a.i.min(a.k), a.j, a.i.max(a.k)) == (o + 1, o, o + 2)
+                && (a.theta0, a.ktheta) == (t.angles[0].theta0, t.angles[0].ktheta)
+                && b.is_some_and(|b| {
+                    b.iter().zip([o + 1, o + 2]).all(|(b, h)| {
+                        (b.i.min(b.j), b.i.max(b.j)) == (o, h)
+                            && (b.r0, b.kb) == (t.bonds[0].r0, t.bonds[0].kb)
+                    })
+                })
+        };
+        bonded
+            && o + sites <= n_atoms
+            && (0..sites).all(|k| {
+                t.atom_type_of[o + k] == t.atom_type_of[k]
+                    && charges[o + k] == charges[k]
+                    && t.masses[o + k] == t.masses[k]
+            })
+    });
+    if n_mol == 0
+        || !same_molecules
+        || (!rigid && t.bonds.len() != 2 * n_mol)
+        || !(t.vsites.is_empty() || t.vsites.len() == n_mol)
+    {
+        return no(
+            "the GPU engines need water molecules with the same geometry and charges, and the oxygen first",
+        );
+    }
+    if n_atoms > n_water && !rigid {
+        return no("the GPU engines support ions only with rigid water");
+    }
+    if t.exclusions.iter().any(|&(_, j)| j >= n_water) {
+        return no("the GPU engines support only water molecules and single ions");
+    }
+    let nt = t.n_types();
+    let has_lj = |k: usize| {
+        let a = t.atom_type_of[k] as usize;
+        (0..nt).any(|b| t.c12_tab[a * nt + b] > 0.0 || t.c6_tab[a * nt + b] > 0.0)
+    };
+    if (1..sites).any(has_lj) || t.main_lj_type != Some(t.atom_type_of[0]) {
+        return no("the GPU engines support Lennard-Jones forces only on the first site of water");
+    }
+    Ok(())
+}
+
+/// Finds the backend for `auto` and `gpu`, and examines the rules for the backend.
 fn resolve_backend(
+    spec: &SimulationSpec,
+    built: &BuiltSimulation,
+) -> Result<Backend, Vec<Diagnostic>> {
+    let backend = select_backend(spec, built)?;
+    let mut errs = spec.validate_backend(backend);
+    if spec.electrostatics.pme_every > 1 && !built.has_coulomb {
+        errs.push(Diagnostic::new(
+            "unexpected_pme_every",
+            "$.electrostatics.pme_every",
+            "'pme_every' has no effect, because the system has no charges or electrostatics.method is \"none\"",
+            None,
+        ));
+    }
+    let outer = spec.integrator.dt
+        * (spec.electrostatics.pme_every as f64)
+        * if spec.integrator.kind == IntegratorKind::TwoStage {
+            0.5
+        } else {
+            1.0
+        };
+    if spec.units == Units::Real
+        && spec.electrostatics.pme_every > 1
+        && outer > MAX_PME_INTERVAL_PS
+        && built
+            .system
+            .topology()
+            .is_some_and(|t| t.has_settle() || !t.bonds.is_empty())
+    {
+        errs.push(Diagnostic::new(
+            "unstable_pme_every",
+            "$.electrostatics.pme_every",
+            format!(
+                "PME each {:.1} fs is not stable for molecules (limit {:.1} fs)",
+                1000.0 * outer,
+                1000.0 * MAX_PME_INTERVAL_PS
+            ),
+            Some("Use a smaller pme_every or dt.".to_string()),
+        ));
+    }
+    if errs.is_empty() {
+        Ok(backend)
+    } else {
+        Err(errs)
+    }
+}
+
+fn select_backend(
     spec: &SimulationSpec,
     built: &BuiltSimulation,
 ) -> Result<Backend, Vec<Diagnostic>> {
     match spec.engine.backend {
         Backend::Auto => {
-            if spec.engine.precision == Precision::F32 && is_gpu_compatible(built).is_ok() {
+            if spec.engine.precision == Precision::F32
+                && !spec.engine.deterministic
+                && spec.engine.skin_outer.is_none()
+                && spec.engine.skin_inner.is_none()
+                && is_gpu_compatible(built).is_ok()
+            {
                 #[cfg(cuda)]
                 if spec.engine.spv_dir.is_none() && is_cuda_available() {
                     return Ok(Backend::Cuda);
@@ -472,7 +710,6 @@ fn find_spv_dir(explicit: Option<&str>) -> Option<PathBuf> {
         cands.push(cwd.join("spv"));
         cands.push(cwd.join("build/spv"));
     }
-    cands.push(PathBuf::from("/tmp/rattle-md-bench/spv"));
     cands
         .into_iter()
         .find(|d| d.join("nb_forces.spv").is_file() && d.join("vv_step.spv").is_file())
@@ -561,9 +798,13 @@ fn cmd_run(args: &[String]) -> i32 {
     }
 
     let as_json = spec.output.format == OutputFormat::Json;
+    let diags = spec.validate();
+    if !diags.is_empty() {
+        print_diagnostics(&diags, as_json);
+        return 1;
+    }
     let spec_dir = spec_path.parent().unwrap_or_else(|| Path::new("."));
-    let need_scalar = spec.integrator.equil_steps > 0
-        || matches!(spec.engine.backend, Backend::Nlist | Backend::AllPairs);
+    let need_scalar = matches!(spec.engine.backend, Backend::Nlist | Backend::AllPairs);
     let mut built = match build_simulation(&spec, spec_dir, need_scalar) {
         Ok(b) => b,
         Err(diags) => {
@@ -578,6 +819,11 @@ fn cmd_run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let diags = check_outputs(&spec, spec_path, &built);
+    if !diags.is_empty() {
+        print_diagnostics(&diags, as_json);
+        return 1;
+    }
 
     // Configure CPU threads and neighbor-list skins.
     let threads = if spec.engine.threads == 0 {
@@ -614,41 +860,22 @@ fn cmd_run(args: &[String]) -> i32 {
             Some(skin)
         });
 
-    // Optional Berendsen NVT equilibration phase.
-    let equil_tau = spec
-        .integrator
-        .equil_tau
-        .unwrap_or(if real_units { 0.1 } else { 0.5 });
-    if spec.integrator.equil_steps > 0 {
-        let _ = built.system.compute_forces();
-        for _ in 0..spec.integrator.equil_steps {
-            let _ = built.system.step_velocity_verlet();
-            built
-                .system
-                .apply_berendsen_thermostat(spec.system.temperature, equil_tau);
-        }
-        built.system.zero_momentum();
+    if spec.integrator.equil_steps > 0
+        && let Err(msg) = equilibrate(&mut built, &spec, threads, skin_outer, skin_inner)
+    {
+        print_diagnostics(
+            &[Diagnostic::new(
+                "runtime_error",
+                "$.integrator.equil_steps",
+                msg,
+                None,
+            )],
+            as_json,
+        );
+        return 1;
     }
 
-    // Build optional analysis recorder.
-    let mut acfg = AnalysisConfig::new();
-    acfg.sample_every = spec.analysis.sample_every;
-    acfg.tensor = spec.analysis.pressure_tensor;
-    acfg.dz = spec.analysis.bin_width;
-    acfg.dr = spec.analysis.bin_width;
-    acfg.widom = spec.analysis.widom;
-    acfg.out = spec.analysis.out.clone();
-    match spec.analysis.mode {
-        AnalysisMode::None => {}
-        AnalysisMode::Slab => acfg.slab = true,
-        AnalysisMode::SphereDroplet => acfg.sphere = Some(Sphere::Droplet),
-        AnalysisMode::SphereBubble => acfg.sphere = Some(Sphere::Bubble),
-        AnalysisMode::CylinderLiquid => acfg.cylinder = Some(Cylinder::Liquid),
-        AnalysisMode::CylinderVapor => acfg.cylinder = Some(Cylinder::Vapor),
-    }
-    if spec.integrator.kind == IntegratorKind::TwoStage {
-        acfg.half_step = false;
-    }
+    let acfg = analysis_config(&spec);
     let mut rec = match Recorder::new(&acfg, &built.system, threads, spec.output.print_every) {
         Ok(r) => r,
         Err(e) => {
@@ -829,6 +1056,56 @@ fn cmd_run(args: &[String]) -> i32 {
     0
 }
 
+/// Brings the system to its temperature with the thermostat `csvr` and the engine `cpu-f64`. Each scaling comes after 5 steps, because a
+/// lattice of molecules gets hot very quickly.
+fn equilibrate(
+    built: &mut BuiltSimulation,
+    spec: &SimulationSpec,
+    threads: usize,
+    skin_outer: f64,
+    skin_inner: f64,
+) -> Result<(), String> {
+    let real_units = spec.units == Units::Real;
+    let tau = spec
+        .integrator
+        .equil_tau
+        .unwrap_or(if real_units { 0.1 } else { 0.5 });
+    let dt = built.system.params().dt;
+    let mut cl = ClusterSystemF64::from_system(&built.system, skin_outer, skin_inner);
+    cl.set_comm_every(100);
+    cl.set_deterministic(spec.engine.deterministic);
+    cl.set_thermostat(
+        Csvr::for_system(
+            &built.system,
+            spec.system.temperature,
+            tau,
+            5,
+            100,
+            spec.system.seed.wrapping_add(1),
+        )
+        .with_half_steps(0.5 * dt),
+    );
+    cl.metrics();
+    let mut done = 0;
+    while done < spec.integrator.equil_steps {
+        let n = (spec.integrator.equil_steps - done).min(1000);
+        cl.advance(n, threads);
+        done += n;
+        let t = 2.0 * cl.kinetic_energy();
+        if !t.is_finite() {
+            return Err(format!(
+                "the equilibration became unstable before step {done} (use a smaller dt, or inspect the start structure)"
+            ));
+        }
+    }
+    built.system.set_positions_and_velocities(
+        cl.positions_by_original_id(),
+        cl.velocities_by_original_id(),
+    );
+    built.system.zero_momentum();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_engine(
     backend: Backend,
@@ -876,9 +1153,15 @@ fn run_engine(
         );
         let text = match CoordFormat::from_path(path)? {
             CoordFormat::Gro => formats::format_gro(&st),
-            CoordFormat::Pdb => formats::format_pdb(&st, real_units),
+            // Each frame is one model of the file.
+            CoordFormat::Pdb => {
+                let text = formats::format_pdb(&st, real_units);
+                let frame = step / traj_every.max(1);
+                let atoms = text.trim_end_matches("END\n");
+                format!("MODEL {frame:>8}\n{atoms}ENDMDL\n")
+            }
             CoordFormat::Xyz => formats::format_xyz(&st, real_units),
-            CoordFormat::State => formats::format_state(&st),
+            CoordFormat::State => formats::format_state(&st)?,
         };
         let mut f = OpenOptions::new()
             .create(true)
@@ -917,11 +1200,12 @@ fn run_engine(
                 kick,
                 &cl.positions_by_original_id(),
                 &cl.velocities_by_original_id(),
-                &cl.forces_by_original_id(),
+                &cl.step_forces_by_original_id(),
             );
             if !as_json {
                 print_step(0, 0.0, half0);
             }
+            check_stable(0, half0)?;
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0usize;
             let mut max_abs_de = 0.0_f64;
@@ -971,7 +1255,7 @@ fn run_engine(
                         kick,
                         &cl.positions_by_original_id(),
                         &cl.velocities_by_original_id(),
-                        &cl.forces_by_original_id(),
+                        &cl.step_forces_by_original_id(),
                     );
                     sums[0] += m.kinetic_energy;
                     sums[1] += m.potential_energy;
@@ -1032,11 +1316,12 @@ fn run_engine(
                 kick,
                 &cl.positions_by_original_id(),
                 &cl.velocities_by_original_id(),
-                &cl.forces_by_original_id(),
+                &cl.step_forces_by_original_id(),
             );
             if !as_json {
                 print_step(0, 0.0, half0);
             }
+            check_stable(0, half0)?;
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0usize;
             let mut max_abs_de = 0.0_f64;
@@ -1086,7 +1371,7 @@ fn run_engine(
                         kick,
                         &cl.positions_by_original_id(),
                         &cl.velocities_by_original_id(),
-                        &cl.forces_by_original_id(),
+                        &cl.step_forces_by_original_id(),
                     );
                     sums[0] += m.kinetic_energy;
                     sums[1] += m.potential_energy;
@@ -1152,6 +1437,7 @@ fn run_engine(
             if !as_json {
                 print_step(0, 0.0, half0);
             }
+            check_stable(0, half0)?;
             let e0 = m0.total_energy;
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0usize;
@@ -1288,6 +1574,7 @@ fn run_engine(
             if !as_json {
                 print_step(0, 0.0, half0);
             }
+            check_stable(0, half0)?;
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0usize;
             let mut max_abs_de = 0.0_f64;
@@ -1412,6 +1699,7 @@ fn run_engine(
             if !as_json {
                 print_step(0, 0.0, half0);
             }
+            check_stable(0, half0)?;
             let mut sums = [0.0_f64; 5];
             let mut n_samples = 0usize;
             let mut max_abs_de = 0.0_f64;
@@ -1588,27 +1876,30 @@ fn print_summary_json(s: &RunSummary, built: &BuiltSimulation) {
     out.push_str(",\"model\":");
     write_json_string(&built.model_summary, &mut out);
     out.push_str(&format!(
-        ",\"n_atoms\":{},\"n_dof\":{},\"box\":[{},{},{}],\"steps\":{},\"dt\":{},\"e0\":{:.12e},\"mean_ke\":{:.12e},\"mean_pe\":{:.12e},\"mean_temperature\":{:.12e},\"mean_pressure\":{:.12e},\"mean_t_full\":{:.12e},\"final_pe\":{:.12e},\"final_virial\":{:.12e},\"max_rel_energy_drift\":{:.6e},\"momentum_norm\":{:.6e},\"wall_s\":{:.6},\"steps_per_sec\":{:.3}",
-        s.n_atoms,
-        s.n_dof,
-        b.x,
-        b.y,
-        b.z,
-        s.steps,
-        s.dt,
-        s.e0,
-        s.mean_ke,
-        s.mean_pe,
-        s.mean_temp,
-        s.mean_press,
-        s.mean_t_full,
-        s.final_pe,
-        s.final_virial,
-        s.max_rel_drift,
-        s.momentum_norm,
-        s.wall_s,
-        s.steps_per_sec,
+        ",\"n_atoms\":{},\"n_dof\":{},\"box\":[{},{},{}],\"steps\":{},\"dt\":{}",
+        s.n_atoms, s.n_dof, b.x, b.y, b.z, s.steps, s.dt
     ));
+    for (name, value) in [
+        ("e0", s.e0),
+        ("mean_ke", s.mean_ke),
+        ("mean_pe", s.mean_pe),
+        ("mean_temperature", s.mean_temp),
+        ("mean_pressure", s.mean_press),
+        ("mean_t_full", s.mean_t_full),
+        ("final_pe", s.final_pe),
+        ("final_virial", s.final_virial),
+        ("max_rel_energy_drift", s.max_rel_drift),
+        ("momentum_norm", s.momentum_norm),
+        ("wall_s", s.wall_s),
+        ("steps_per_sec", s.steps_per_sec),
+    ] {
+        // JSON has no text for a value that is not finite.
+        if value.is_finite() {
+            out.push_str(&format!(",\"{name}\":{value:.12e}"));
+        } else {
+            out.push_str(&format!(",\"{name}\":null"));
+        }
+    }
     if let Some(nsd) = s.ns_per_day {
         out.push_str(&format!(",\"ns_per_day\":{nsd:.4}"));
     } else {

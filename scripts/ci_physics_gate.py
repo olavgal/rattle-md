@@ -7,7 +7,6 @@ Usage: `ci_physics_gate.py [--skip-gpu]`.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import os
 import re
 import shutil
@@ -21,6 +20,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import ci_analysis_gate
 import ci_check
+import gpu_devices
 
 F64 = ("nlist", "cluster-f64")
 BASE_ENGINES = (*F64, "cluster-f32", "cluster-f32-mixed")
@@ -36,20 +36,6 @@ LISTS = {
     "spce": ["--water", "spce", "--molecules-side", "8", "--cutoff", "0.9"],
     "tip4p2005-nacl": ["--water", "tip4p2005", "--nacl", "20", "--molecules-side", "8", "--density", "1.05", "--cutoff", "0.9"],
 }
-
-
-def has_cuda_gpu() -> bool:
-    """Give `True` when `libcuda.so.1` and a minimum of one CUDA device are available."""
-    try:
-        lib = ctypes.CDLL("libcuda.so.1")
-        if lib.cuInit(0) != 0:
-            return False
-        count = ctypes.c_int(0)
-        if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
-            return False
-        return count.value > 0
-    except OSError:
-        return False
 
 
 def limits(case: str, engine: str, rule: str) -> tuple[float, float]:
@@ -95,8 +81,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-gpu", action="store_true")
     skip_gpu = parser.parse_args().skip_gpu
-    gpu = not skip_gpu and shutil.which("glslc") is not None
-    cuda = not skip_gpu and has_cuda_gpu()
+    gpu = not skip_gpu and shutil.which("glslc") is not None and gpu_devices.has_vulkan_gpu()
+    cuda = not skip_gpu and gpu_devices.has_cuda_gpu()
+    for name, active in (("md_gpu", gpu), ("md_cuda", cuda)):
+        if not active:
+            print(f"  {name}: NOT EXAMINED ({'--skip-gpu' if skip_gpu else 'this computer does not have the GPU or the compiler'})")
     with tempfile.TemporaryDirectory(prefix="rattle_physics_") as tmp:
         cmds = ci_analysis_gate.compile_all(tmp, gpu=gpu, cuda=cuda)
         tool = os.path.join(tmp, "physics_gate")

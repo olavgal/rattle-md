@@ -15,6 +15,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from ci_cli_inputs import check_inputs  # noqa: E402
+from gpu_devices import has_cuda_gpu, has_vulkan_gpu  # noqa: E402
 
 from rattle_md import (  # noqa: E402
     CSVR,
@@ -436,6 +440,7 @@ def main() -> int:
         )
         print(f"[PASS] CPU-F32 TwoStage + pme_every=2: SPC/E drift={r_w_cpu.max_rel_energy_drift:.2e}")
 
+        gpus = [name for name, found in (("vulkan", has_vulkan_gpu()), ("cuda", has_cuda_gpu())) if found]
         # Test Vulkan AND CUDA GPU `TYPED_LJ`, `two-stage`, and `pme_every=2` when available.
         for gpu_bk, extra_kw in [
             ("vulkan", {"spv_dir": tmp_dir / "spv"} if gpu_compiled else None),
@@ -478,7 +483,10 @@ def main() -> int:
                     f"KA PE_rel={gpu_pe_err:.2e}, SPC/E TS+RESPA drift={r_w_gpu.max_rel_energy_drift:.2e}"
                 )
             except RuntimeError as exc:
-                print(f"[SKIP] No active {gpu_bk} GPU device on this host ({exc})")
+                # Without this GPU, the test is not possible. With this GPU, each error is an error of the engine.
+                if gpu_bk in gpus:
+                    raise
+                print(f"[SKIP] This computer has no {gpu_bk} device ({exc})")
 
         # 7. Examine `geometric` pair values, `Species`, `PairOverride`, and `CSVR` through Python.
         geo_state = tmp_dir / "geo.state"
@@ -543,6 +551,9 @@ def main() -> int:
         ov_err = rel_err(r_ov0.final_pe, ov_pe_ref)
         assert ov_err < 1e-12, f"Inline pair override mismatch: rel={ov_err:.3e}"
         print(f"[PASS] Geometric combining (rel={geo_err:.2e}) & inline PairOverride (rel={ov_err:.2e}) verified")
+
+        # 8. Examine inputs that must give the correct physics or an error.
+        check_inputs(rattle_bin, tmp_dir / "inputs", [name for name in gpus if name == "cuda" or gpu_compiled])
 
         print("\nALL GENERALIZATION TESTS PASSED!")
         return 0

@@ -82,9 +82,29 @@ pub fn write_structure(path: &Path, structure: &Structure, real_units: bool) -> 
         CoordFormat::Gro => format_gro(structure),
         CoordFormat::Pdb => format_pdb(structure, real_units),
         CoordFormat::Xyz => format_xyz(structure, real_units),
-        CoordFormat::State => format_state(structure),
+        CoordFormat::State => format_state(structure)?,
     };
     fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+/// Gives the finite number in the columns `a..b` of a line. `None` if the line has no such columns, or no number there.
+fn column(line: &str, a: usize, b: usize) -> Option<f64> {
+    line.get(a..b)?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+}
+
+fn column_text(line: &str, a: usize, b: usize) -> String {
+    line.get(a..b.min(line.len()))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn finite(tok: &str) -> Option<f64> {
+    tok.parse::<f64>().ok().filter(|x| x.is_finite())
 }
 
 pub fn parse_gro(text: &str) -> Result<Structure, String> {
@@ -97,67 +117,73 @@ pub fn parse_gro(text: &str) -> Result<Structure, String> {
         .trim()
         .parse()
         .map_err(|_| format!("invalid atom count in GRO line 2: '{}'", lines[1].trim()))?;
-    if lines.len() < n_atoms + 3 {
+    if lines.len() - 3 < n_atoms {
         return Err(format!(
             "GRO file declares {n_atoms} atoms but only has {} lines",
             lines.len()
         ));
     }
+    // The distance between the decimal points gives the width of a number: 8 for 3 decimals, and more for a file with a high precision.
+    let width = lines[2..2 + n_atoms].first().map_or(8, |line| {
+        let dots: Vec<usize> = (20..line.len())
+            .filter(|&k| line.as_bytes()[k] == b'.')
+            .collect();
+        if dots.len() >= 2 {
+            dots[1] - dots[0]
+        } else {
+            8
+        }
+    });
     let mut atoms = Vec::with_capacity(n_atoms);
     for (idx, line) in lines[2..2 + n_atoms].iter().enumerate() {
-        if line.len() < 44 {
-            return Err(format!("GRO atom line {} is too short", idx + 3));
-        }
-        let resnr = line[0..5].trim().parse::<usize>().unwrap_or(1);
-        let resname = line[5..10].trim().to_string();
-        let name = line[10..15].trim().to_string();
-        let x: f64 = line[20..28]
-            .trim()
-            .parse()
-            .map_err(|_| format!("GRO line {}: invalid x coordinate", idx + 3))?;
-        let y: f64 = line[28..36]
-            .trim()
-            .parse()
-            .map_err(|_| format!("GRO line {}: invalid y coordinate", idx + 3))?;
-        let z: f64 = line[36..44]
-            .trim()
-            .parse()
-            .map_err(|_| format!("GRO line {}: invalid z coordinate", idx + 3))?;
-        let vel = if line.len() >= 68 {
-            let vx = line[44..52].trim().parse::<f64>().ok();
-            let vy = line[52..60].trim().parse::<f64>().ok();
-            let vz = line[60..68].trim().parse::<f64>().ok();
-            match (vx, vy, vz) {
+        let num = |k: usize| column(line, 20 + k * width, (20 + (k + 1) * width).min(line.len()));
+        let axis = |k: usize| {
+            num(k).ok_or_else(|| {
+                format!(
+                    "GRO line {}: invalid {} coordinate",
+                    idx + 3,
+                    ["x", "y", "z"][k]
+                )
+            })
+        };
+        let pos = Vec3::new(axis(0)?, axis(1)?, axis(2)?);
+        let has_vel = line
+            .get(20 + 3 * width..)
+            .is_some_and(|rest| !rest.trim().is_empty());
+        let vel = if has_vel {
+            match (num(3), num(4), num(5)) {
                 (Some(a), Some(b), Some(c)) => Some(Vec3::new(a, b, c)),
-                _ => None,
+                _ => return Err(format!("GRO line {}: invalid velocity", idx + 3)),
             }
         } else {
             None
         };
-        let element = infer_element(&name);
+        let name = column_text(line, 10, 15);
         atoms.push(AtomRecord {
-            resnr,
-            resname,
+            resnr: column_text(line, 0, 5).parse().unwrap_or(1),
+            resname: column_text(line, 5, 10),
+            element: infer_element(&name),
             name,
-            element,
-            pos: Vec3::new(x, y, z),
+            pos,
             vel,
             charge: None,
         });
     }
     let box_cols: Vec<f64> = lines[2 + n_atoms]
         .split_ascii_whitespace()
-        .filter_map(|t| t.parse::<f64>().ok())
-        .collect();
+        .map(|t| finite(t).ok_or_else(|| format!("invalid number '{t}' in the GRO box line")))
+        .collect::<Result<_, _>>()?;
     if box_cols.len() < 3 {
         return Err("GRO box vector line must contain at least 3 numbers".to_string());
     }
-    if box_cols.len() >= 9 && box_cols[3..9].iter().any(|&v| v.abs() > 1e-9) {
+    if box_cols[3..].iter().any(|&v| v.abs() > 1e-9) {
         return Err("triclinic GRO boxes are not supported; use an orthorhombic box".to_string());
     }
+    let b = Vec3::new(box_cols[0], box_cols[1], box_cols[2]);
     Ok(Structure {
         title,
-        box_len: Some(Vec3::new(box_cols[0], box_cols[1], box_cols[2])),
+        // A box of zeros means that the file has no box.
+        box_len: if b.norm_sq() > 0.0 { Some(b) } else { None },
         atoms,
     })
 }
@@ -204,51 +230,41 @@ pub fn parse_pdb(text: &str, real_units: bool) -> Result<Structure, String> {
     for (idx, line) in text.lines().enumerate() {
         if line.starts_with("TITLE") && title.is_empty() {
             title = line.get(10..).unwrap_or("").trim().to_string();
-        } else if line.starts_with("CRYST1") && line.len() >= 33 {
-            let a: f64 = line[6..15]
-                .trim()
-                .parse()
-                .map_err(|_| format!("PDB line {}: invalid CRYST1 a", idx + 1))?;
-            let b: f64 = line[15..24]
-                .trim()
-                .parse()
-                .map_err(|_| format!("PDB line {}: invalid CRYST1 b", idx + 1))?;
-            let c: f64 = line[24..33]
-                .trim()
-                .parse()
-                .map_err(|_| format!("PDB line {}: invalid CRYST1 c", idx + 1))?;
-            box_len = Some(Vec3::new(a * scale, b * scale, c * scale));
-        } else if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
-            if line.len() < 54 {
-                return Err(format!("PDB atom line {} is too short", idx + 1));
+        } else if line.starts_with("CRYST1") {
+            let side = |k: usize| {
+                column(line, 6 + 9 * k, 15 + 9 * k)
+                    .ok_or_else(|| format!("PDB line {}: invalid CRYST1 side", idx + 1))
+            };
+            let sides = Vec3::new(side(0)?, side(1)?, side(2)?);
+            for k in 0..3 {
+                let angle = column(line, 33 + 7 * k, 40 + 7 * k).unwrap_or(90.0);
+                if (angle - 90.0).abs() > 1e-3 {
+                    return Err(format!(
+                        "PDB line {}: the box has an angle of {angle} degrees; only orthorhombic boxes are supported",
+                        idx + 1
+                    ));
+                }
             }
-            let name = line[12..16].trim().to_string();
-            let resname = line[17..20].trim().to_string();
-            let resnr = line[22..26].trim().parse::<usize>().unwrap_or(1);
-            let x: f64 = line[30..38]
-                .trim()
-                .parse()
-                .map_err(|_| format!("PDB line {}: invalid x", idx + 1))?;
-            let y: f64 = line[38..46]
-                .trim()
-                .parse()
-                .map_err(|_| format!("PDB line {}: invalid y", idx + 1))?;
-            let z: f64 = line[46..54]
-                .trim()
-                .parse()
-                .map_err(|_| format!("PDB line {}: invalid z", idx + 1))?;
-            let elem = line
-                .get(76..78)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| infer_element(&name));
+            box_len = Some(sides * scale);
+        } else if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+            let axis = |k: usize| {
+                column(line, 30 + 8 * k, 38 + 8 * k)
+                    .ok_or_else(|| format!("PDB line {}: invalid {}", idx + 1, ["x", "y", "z"][k]))
+            };
+            let pos = Vec3::new(axis(0)?, axis(1)?, axis(2)?);
+            let name = column_text(line, 12, 16);
+            let elem = column_text(line, 76, 78);
             atoms.push(AtomRecord {
-                resnr,
-                resname,
+                resnr: column_text(line, 22, 26).parse().unwrap_or(1),
+                // Many programs use the column after the residue name for a fourth character.
+                resname: column_text(line, 17, 21),
+                element: if elem.is_empty() {
+                    infer_element(&name)
+                } else {
+                    elem
+                },
                 name,
-                element: elem,
-                pos: Vec3::new(x * scale, y * scale, z * scale),
+                pos: pos * scale,
                 vel: None,
                 charge: None,
             });
@@ -288,12 +304,12 @@ pub fn format_pdb(structure: &Structure, real_units: bool) -> String {
     for (i, a) in structure.atoms.iter().enumerate() {
         let serial = (i + 1) % 100_000;
         let resnr = a.resnr % 10_000;
-        let res: String = a.resname.chars().take(3).collect();
+        let res: String = a.resname.chars().take(4).collect();
         let name: String = a.name.chars().take(4).collect();
         let elem: String = a.element.chars().take(2).collect();
         let _ = writeln!(
             out,
-            "ATOM  {serial:>5} {name:<4} {res:>3} A{resnr:>4}    {:8.3}{:8.3}{:8.3}  1.00  0.00          {elem:>2}",
+            "ATOM  {serial:>5} {name:<4} {res:<4}A{resnr:>4}    {:8.3}{:8.3}{:8.3}  1.00  0.00          {elem:>2}",
             a.pos.x * scale,
             a.pos.y * scale,
             a.pos.z * scale
@@ -320,44 +336,40 @@ pub fn parse_xyz(text: &str, real_units: bool) -> Result<Structure, String> {
         ));
     }
     let comment = lines[1].trim().to_string();
-    let box_len = parse_extxyz_lattice(&comment, scale);
+    let box_len = parse_extxyz_lattice(&comment, scale)?;
+    let columns = XyzColumns::new(&comment)?;
     let mut atoms = Vec::with_capacity(n_atoms);
     for (idx, line) in lines[2..2 + n_atoms].iter().enumerate() {
         let cols: Vec<&str> = line.split_ascii_whitespace().collect();
-        if cols.len() < 4 {
-            return Err(format!("XYZ line {} has fewer than 4 columns", idx + 3));
+        if cols.len() != columns.total {
+            return Err(format!(
+                "XYZ line {} has {} columns, and {} are necessary (more columns need `Properties=` in line 2)",
+                idx + 3,
+                cols.len(),
+                columns.total
+            ));
         }
-        let name = cols[0].to_string();
-        let x: f64 = cols[1]
-            .parse()
-            .map_err(|_| format!("XYZ line {}: invalid x", idx + 3))?;
-        let y: f64 = cols[2]
-            .parse()
-            .map_err(|_| format!("XYZ line {}: invalid y", idx + 3))?;
-        let z: f64 = cols[3]
-            .parse()
-            .map_err(|_| format!("XYZ line {}: invalid z", idx + 3))?;
-        let vel = if cols.len() >= 7 {
+        let vector = |first: usize, what: &str| -> Result<Vec3, String> {
             match (
-                cols[4].parse::<f64>().ok(),
-                cols[5].parse::<f64>().ok(),
-                cols[6].parse::<f64>().ok(),
+                finite(cols[first]),
+                finite(cols[first + 1]),
+                finite(cols[first + 2]),
             ) {
-                (Some(vx), Some(vy), Some(vz)) => {
-                    Some(Vec3::new(vx * scale, vy * scale, vz * scale))
-                }
-                _ => None,
+                (Some(x), Some(y), Some(z)) => Ok(Vec3::new(x, y, z) * scale),
+                _ => Err(format!("XYZ line {}: invalid {what}", idx + 3)),
             }
-        } else {
-            None
         };
+        let name = cols[columns.species].to_string();
         atoms.push(AtomRecord {
             resnr: idx + 1,
-            resname: name.clone(),
+            resname: String::new(),
             element: infer_element(&name),
             name,
-            pos: Vec3::new(x * scale, y * scale, z * scale),
-            vel,
+            pos: vector(columns.pos, "position")?,
+            vel: match columns.vel {
+                Some(first) => Some(vector(first, "velocity")?),
+                None => None,
+            },
             charge: None,
         });
     }
@@ -368,20 +380,81 @@ pub fn parse_xyz(text: &str, real_units: bool) -> Result<Structure, String> {
     })
 }
 
-fn parse_extxyz_lattice(comment: &str, scale: f64) -> Option<Vec3> {
-    let key = "Lattice=\"";
-    let start = comment.find(key)? + key.len();
-    let end = comment[start..].find('"')? + start;
-    let nums: Vec<f64> = comment[start..end]
+/// The columns of an XYZ file. Extended XYZ gives them in line 2, for example `Properties=species:S:1:pos:R:3:vel:R:3`.
+struct XyzColumns {
+    species: usize,
+    pos: usize,
+    vel: Option<usize>,
+    total: usize,
+}
+
+impl XyzColumns {
+    fn new(comment: &str) -> Result<XyzColumns, String> {
+        let Some((_, rest)) = comment.split_once("Properties=") else {
+            return Ok(XyzColumns {
+                species: 0,
+                pos: 1,
+                vel: None,
+                total: 4,
+            });
+        };
+        let text = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or(""),
+            None => rest.split_ascii_whitespace().next().unwrap_or(""),
+        };
+        let items: Vec<&str> = text.split(':').collect();
+        let (mut species, mut pos, mut vel, mut total) = (None, None, None, 0usize);
+        for item in items.chunks(3) {
+            let n = item
+                .get(2)
+                .and_then(|t| t.parse::<usize>().ok())
+                .filter(|&n| (1..=1000).contains(&n))
+                .ok_or_else(|| format!("invalid Properties '{text}' in XYZ line 2"))?;
+            match (item[0], n) {
+                ("species", 1) => species = Some(total),
+                ("pos", 3) => pos = Some(total),
+                ("vel" | "velo" | "velocities", 3) => vel = Some(total),
+                _ => {}
+            }
+            total += n;
+        }
+        match (species, pos) {
+            (Some(species), Some(pos)) => Ok(XyzColumns {
+                species,
+                pos,
+                vel,
+                total,
+            }),
+            _ => Err(format!(
+                "Properties '{text}' in XYZ line 2 must contain species:S:1 and pos:R:3"
+            )),
+        }
+    }
+}
+
+fn parse_extxyz_lattice(comment: &str, scale: f64) -> Result<Option<Vec3>, String> {
+    let Some((_, rest)) = comment.split_once("Lattice=\"") else {
+        return Ok(None);
+    };
+    let text = rest.split('"').next().unwrap_or("");
+    let nums: Vec<f64> = text
         .split_ascii_whitespace()
-        .filter_map(|t| t.parse::<f64>().ok())
-        .collect();
-    if nums.len() == 9 {
-        Some(Vec3::new(nums[0] * scale, nums[4] * scale, nums[8] * scale))
-    } else if nums.len() == 3 {
-        Some(Vec3::new(nums[0] * scale, nums[1] * scale, nums[2] * scale))
-    } else {
-        None
+        .map(|t| finite(t).ok_or_else(|| format!("invalid number '{t}' in Lattice")))
+        .collect::<Result<_, _>>()?;
+    match nums[..] {
+        [x, y, z] => Ok(Some(Vec3::new(x, y, z) * scale)),
+        [x, a, b, c, y, d, e, f, z] => {
+            if [a, b, c, d, e, f].iter().any(|v| v.abs() > 1e-9) {
+                return Err(
+                    "triclinic XYZ boxes are not supported; use an orthorhombic box".to_string(),
+                );
+            }
+            Ok(Some(Vec3::new(x, y, z) * scale))
+        }
+        _ => Err(format!(
+            "Lattice needs 3 or 9 numbers, and has {}",
+            nums.len()
+        )),
     }
 }
 
@@ -391,12 +464,12 @@ pub fn format_xyz(structure: &Structure, real_units: bool) -> String {
     let has_vel = structure.atoms.iter().all(|a| a.vel.is_some());
     let mut out = String::new();
     let _ = writeln!(out, "{}", structure.atoms.len());
+    let props = if has_vel {
+        "Properties=species:S:1:pos:R:3:vel:R:3"
+    } else {
+        "Properties=species:S:1:pos:R:3"
+    };
     if let Some(b) = structure.box_len {
-        let props = if has_vel {
-            "Properties=species:S:1:pos:R:3:vel:R:3"
-        } else {
-            "Properties=species:S:1:pos:R:3"
-        };
         let _ = writeln!(
             out,
             "Lattice=\"{:.8} 0 0 0 {:.8} 0 0 0 {:.8}\" {props} pbc=\"T T T\"",
@@ -405,15 +478,7 @@ pub fn format_xyz(structure: &Structure, real_units: bool) -> String {
             b.z * scale
         );
     } else {
-        let _ = writeln!(
-            out,
-            "{}",
-            if structure.title.is_empty() {
-                "rattle-md structure"
-            } else {
-                &structure.title
-            }
-        );
+        let _ = writeln!(out, "{props}");
     }
     for a in &structure.atoms {
         let sym = if a.name.is_empty() {
@@ -454,10 +519,7 @@ pub fn parse_state(text: &str) -> Result<Structure, String> {
     for (idx, line) in lines.enumerate() {
         let cols: Vec<f64> = line
             .split_ascii_whitespace()
-            .map(|c| {
-                c.parse::<f64>()
-                    .map_err(|_| format!("bad state float '{c}'"))
-            })
+            .map(|c| finite(c).ok_or_else(|| format!("bad state float '{c}'")))
             .collect::<Result<_, _>>()?;
         if cols.len() < 6 {
             return Err(format!("state row {} has fewer than 6 columns", idx + 1));
@@ -490,13 +552,18 @@ pub fn parse_state(text: &str) -> Result<Structure, String> {
     })
 }
 
-pub fn format_state(structure: &Structure) -> String {
+/// The header of a `.state` file has a cutoff, which must fit into the box. `rattle run` and `md_sim --cutoff` replace it.
+/// Atoms without velocities get zeros, and `rattle run` then makes new velocities.
+pub fn format_state(structure: &Structure) -> Result<String, String> {
     use std::fmt::Write as _;
-    let b = structure.box_len.unwrap_or(Vec3::cube(1.0));
+    let b = structure
+        .box_len
+        .ok_or("a .state file needs the box: use --box Lx,Ly,Lz")?;
     let mut out = format!(
-        "{} {} 1.0 0.001 1.0 1.0 1.0 0.0 0.0 0.0\n",
+        "{} {} {} 0.001 1.0 1.0 1.0 0.0 0.0 0.0\n",
         structure.atoms.len(),
-        md::state_sides(b)
+        md::state_sides(b),
+        (0.5 * b.smallest()).min(1.0)
     );
     let has_q = structure.atoms.iter().any(|a| a.charge.is_some());
     for a in &structure.atoms {
@@ -511,41 +578,36 @@ pub fn format_state(structure: &Structure) -> String {
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
-fn infer_element(name: &str) -> String {
+/// The element of an atom, from its name in a structure file or a topology.
+pub fn infer_element(name: &str) -> String {
     let letters: String = name
         .chars()
         .skip_while(|c| c.is_ascii_digit())
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
-    if letters.is_empty() {
-        return "X".to_string();
-    }
     let up = letters.to_ascii_uppercase();
-    if up.starts_with("CL") {
-        "Cl".to_string()
-    } else if up.starts_with("NA") {
-        "Na".to_string()
-    } else if up.starts_with("AR") {
-        "Ar".to_string()
-    } else if up.starts_with("KR") {
-        "Kr".to_string()
-    } else if up.starts_with("OW") || up == "O" {
-        "O".to_string()
-    } else if up.starts_with("HW") || up == "H" {
-        "H".to_string()
-    } else if up.starts_with("MW") {
-        "M".to_string()
-    } else {
-        letters.chars().take(2).collect()
-    }
+    let known = match up.as_str() {
+        "" => "X",
+        "O" => "O",
+        "H" => "H",
+        _ if up.starts_with("OW") => "O",
+        _ if up.starts_with("HW") => "H",
+        _ if up.starts_with("MW") => "M",
+        _ if up.starts_with("CL") => "Cl",
+        _ if up.starts_with("NA") => "Na",
+        _ if up.starts_with("AR") => "Ar",
+        _ if up.starts_with("KR") => "Kr",
+        _ => return letters.chars().take(2).collect(),
+    };
+    known.to_string()
 }
 
 // ----------------------------------------------------------------------------- GROMACS .itp / .top parser
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ItpAtomType {
     pub mass: f64,
     pub sigma: f64,
@@ -613,276 +675,497 @@ pub struct ItpMolecule {
     pub settles: Vec<ItpSettle>,
     pub vsites: Vec<ItpVirtualSite3>,
     pub exclusions: Vec<(usize, usize)>,
+    /// The first section of this molecule that the engines do not support.
+    pub unsupported: Option<String>,
+}
+
+impl ItpMolecule {
+    pub fn new(name: &str, nrexcl: usize) -> ItpMolecule {
+        ItpMolecule {
+            name: name.to_string(),
+            nrexcl,
+            atoms: Vec::new(),
+            bonds: Vec::new(),
+            angles: Vec::new(),
+            settles: Vec::new(),
+            vsites: Vec::new(),
+            exclusions: Vec::new(),
+            unsupported: None,
+        }
+    }
+}
+
+/// The values of the `[ defaults ]` section.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItpDefaults {
+    /// 1: the parameters are C6 and C12. 2: Lorentz-Berthelot. 3: the geometric mean of sigma and epsilon.
+    pub comb_rule: u32,
 }
 
 /// Collection of atom types, pair overrides, and molecule templates parsed from `.itp` files.
 #[derive(Clone, Debug, Default)]
 pub struct ForceFieldLib {
+    pub defaults: Option<ItpDefaults>,
     pub atom_types: HashMap<String, ItpAtomType>,
     pub pair_overrides: Vec<ItpPairOverride>,
     pub molecules: HashMap<String, ItpMolecule>,
     pub molecule_counts: Vec<(String, usize)>,
+    /// All files of the topology. An output must not replace one of them.
+    pub files: Vec<PathBuf>,
+    /// The names from `#define`, with the text that replaces them.
+    defines: HashMap<String, String>,
 }
+
+/// Sections with definitions that have an effect only if another section uses them. `rattle` does not permit these uses.
+const DEFINITION_SECTIONS: &[&str] = &[
+    "system",
+    "bondtypes",
+    "angletypes",
+    "dihedraltypes",
+    "constrainttypes",
+    "pairtypes",
+    "cmaptypes",
+    "implicit_genborn_params",
+];
+/// Sections with forces or constraints that the engines do not have. A molecule with one of them gives an error.
+const UNSUPPORTED_SECTIONS: &[&str] = &[
+    "pairs",
+    "pairs_nb",
+    "dihedrals",
+    "constraints",
+    "position_restraints",
+    "flat_bottomed_position_restraints",
+    "distance_restraints",
+    "orientation_restraints",
+    "angle_restraints",
+    "angle_restraints_z",
+    "dihedral_restraints",
+    "cmap",
+    "polarization",
+    "water_polarization",
+    "thole_polarization",
+    "virtual_sites1",
+    "virtual_sites2",
+    "virtual_sites4",
+    "virtual_sitesn",
+    "dummies2",
+    "dummies3",
+    "dummies4",
+    "dummiesn",
+];
+const MAX_INCLUDE_DEPTH: usize = 32;
 
 impl ForceFieldLib {
     /// Parses a GROMACS `.itp` or `.top` file, following `#include` directives relative to `search_dirs`.
     pub fn load_itp(&mut self, path: &Path, search_dirs: &[PathBuf]) -> Result<(), String> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read topology '{}': {e}", path.display()))?;
-        let base_dir = path.parent().map(Path::to_path_buf);
-        let mut dirs = Vec::new();
-        if let Some(d) = base_dir {
-            dirs.push(d);
-        }
-        dirs.extend_from_slice(search_dirs);
-        self.parse_itp_str(&text, &dirs, &path.display().to_string())
+        let mut state = ItpState::default();
+        self.load_file(path, search_dirs, &mut state, 0)?;
+        self.finish_molecule(&mut state.molecule)
     }
 
-    pub fn parse_itp_str(
+    fn load_file(
         &mut self,
-        text: &str,
+        path: &Path,
         search_dirs: &[PathBuf],
-        source: &str,
+        state: &mut ItpState,
+        depth: usize,
     ) -> Result<(), String> {
-        let mut section = String::new();
-        let mut current_mol: Option<ItpMolecule> = None;
+        let source = path.display().to_string();
+        if depth > MAX_INCLUDE_DEPTH {
+            return Err(format!(
+                "{source}: more than {MAX_INCLUDE_DEPTH} levels of #include (does a file include itself?)"
+            ));
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read topology '{source}': {e}"))?;
+        self.files.push(path.to_path_buf());
+        // The folder of the file comes first.
+        let mut dirs: Vec<PathBuf> = path.parent().map(Path::to_path_buf).into_iter().collect();
+        dirs.extend_from_slice(search_dirs);
 
-        let flush_mol = |cur: &mut Option<ItpMolecule>, map: &mut HashMap<String, ItpMolecule>| {
-            if let Some(m) = cur.take() {
-                map.insert(m.name.clone(), m);
-            }
-        };
-
+        // One item for each open `#ifdef`: its lines are active, and the outer lines are active.
+        let mut conditions: Vec<(bool, bool)> = Vec::new();
+        let mut joined = String::new();
         for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            let stripped = raw_line.split(';').next().unwrap_or("").trim();
-            if stripped.is_empty() {
+            let at = format!("{source}:{}", idx + 1);
+            let part = raw_line.split(';').next().unwrap_or("").trim();
+            if let Some(more) = part.strip_suffix('\\') {
+                joined.push_str(more);
+                joined.push(' ');
                 continue;
             }
-            if let Some(rest) = stripped.strip_prefix("#include") {
-                let inc = rest.trim().trim_matches('"').trim_matches('\'');
-                let found = search_dirs
-                    .iter()
-                    .map(|d| d.join(inc))
-                    .find(|p| p.is_file())
-                    .ok_or_else(|| format!("{source}:{line_no}: cannot find #include \"{inc}\""))?;
-                flush_mol(&mut current_mol, &mut self.molecules);
-                self.load_itp(&found, search_dirs)?;
-                continue;
-            }
-            if stripped.starts_with('#') {
-                // Ignore preprocessor guards such as `#ifdef` / `#endif` in simple `.itp` files.
-                continue;
-            }
-            if stripped.starts_with('[') && stripped.ends_with(']') {
-                let next_sec = stripped[1..stripped.len() - 1].trim().to_ascii_lowercase();
-                if next_sec == "moleculetype" {
-                    flush_mol(&mut current_mol, &mut self.molecules);
+            joined.push_str(part);
+            let line = std::mem::take(&mut joined);
+            let line = line.trim();
+            let active = conditions.last().is_none_or(|&(own, outer)| own && outer);
+            if let Some(directive) = line.strip_prefix('#') {
+                let directive = directive.trim_start();
+                let (word, rest) = directive
+                    .split_once(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or((directive, ""));
+                let rest = rest.trim();
+                let name = rest.split_ascii_whitespace().next();
+                match word {
+                    "ifdef" | "ifndef" => {
+                        let name = name.ok_or_else(|| format!("{at}: #{word} needs a name"))?;
+                        conditions
+                            .push((self.defines.contains_key(name) == (word == "ifdef"), active));
+                    }
+                    "else" => {
+                        let last = conditions
+                            .last_mut()
+                            .ok_or_else(|| format!("{at}: #else without #ifdef"))?;
+                        last.0 = !last.0;
+                    }
+                    "endif" => {
+                        conditions
+                            .pop()
+                            .ok_or_else(|| format!("{at}: #endif without #ifdef"))?;
+                    }
+                    "define" if active => {
+                        let name = name.ok_or_else(|| format!("{at}: #define needs a name"))?;
+                        let value = rest[name.len()..].trim().to_string();
+                        self.defines.insert(name.to_string(), value);
+                    }
+                    "undef" if active => {
+                        if let Some(name) = name {
+                            self.defines.remove(name);
+                        }
+                    }
+                    "include" if active => {
+                        let inc = rest.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+                        let found = dirs
+                            .iter()
+                            .map(|d| d.join(inc))
+                            .find(|p| p.is_file())
+                            .ok_or_else(|| format!("{at}: cannot find #include \"{inc}\""))?;
+                        self.load_file(&found, search_dirs, state, depth + 1)?;
+                    }
+                    "define" | "undef" | "include" => {}
+                    other if active => return Err(format!("{at}: unknown directive '#{other}'")),
+                    _ => {}
                 }
-                section = next_sec;
                 continue;
             }
+            if active && !line.is_empty() {
+                self.parse_line(line, state, &at)?;
+            }
+        }
+        if !conditions.is_empty() {
+            return Err(format!("{source}: #ifdef without #endif"));
+        }
+        if !joined.trim().is_empty() {
+            return Err(format!(
+                "{source}: the last line ends with '\\', but no line follows"
+            ));
+        }
+        Ok(())
+    }
 
-            let cols: Vec<&str> = stripped.split_ascii_whitespace().collect();
-            match section.as_str() {
-                "atomtypes" => {
-                    // GROMACS supports `name [bondtype] [atnum] mass charge ptype sigma epsilon`.
-                    if cols.len() < 6 {
-                        return Err(format!("{source}:{line_no}: malformed [ atomtypes ] entry"));
+    /// Examines the indices of a complete molecule, and puts it into the library.
+    fn finish_molecule(&mut self, current: &mut Option<ItpMolecule>) -> Result<(), String> {
+        let Some(mol) = current.take() else {
+            return Ok(());
+        };
+        let n = mol.atoms.len();
+        let used = (mol.bonds.iter().flat_map(|b| [b.i, b.j]))
+            .chain(mol.angles.iter().flat_map(|a| [a.i, a.j, a.k]))
+            .chain(mol.settles.iter().map(|s| s.o + 2))
+            .chain(mol.vsites.iter().flat_map(|v| [v.site, v.i, v.j, v.k]))
+            .chain(mol.exclusions.iter().flat_map(|&(i, j)| [i, j]))
+            .max();
+        if let Some(i) = used.filter(|&i| i >= n) {
+            return Err(format!(
+                "molecule '{}' uses atom {}, but it has only {n} atoms",
+                mol.name,
+                i + 1
+            ));
+        }
+        let name = mol.name.clone();
+        if self.molecules.insert(name.clone(), mol).is_some() {
+            return Err(format!("molecule '{name}' has two definitions"));
+        }
+        Ok(())
+    }
+
+    /// Gives sigma and epsilon from the two parameters of the file, which are C6 and C12 for the combination rule 1.
+    fn sigma_epsilon(&self, v: f64, w: f64, at: &str) -> Result<(f64, f64), String> {
+        if v < 0.0 || w < 0.0 {
+            return Err(format!("{at}: a Lennard-Jones parameter is negative"));
+        }
+        if self.defaults.is_none_or(|d| d.comb_rule != 1) || (v == 0.0 && w == 0.0) {
+            return Ok((v, w));
+        }
+        if v == 0.0 || w == 0.0 {
+            return Err(format!(
+                "{at}: C6 and C12 must be zero together, because the engines use sigma and epsilon"
+            ));
+        }
+        Ok(((w / v).powf(1.0 / 6.0), v * v / (4.0 * w)))
+    }
+
+    fn parse_line(&mut self, line: &str, state: &mut ItpState, at: &str) -> Result<(), String> {
+        if line.starts_with('[') {
+            let name = line
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(|| format!("{at}: malformed section header '{line}'"))?;
+            let name = name.trim().to_ascii_lowercase();
+            if name == "moleculetype" {
+                self.finish_molecule(&mut state.molecule)?;
+            }
+            state.section = name;
+            return Ok(());
+        }
+        // A name from `#define` is replaced by its text. Names of atoms and types stay as they are.
+        let mut expanded: Vec<String> = Vec::new();
+        for (k, tok) in line.split_ascii_whitespace().enumerate() {
+            match self
+                .defines
+                .get(tok)
+                .filter(|text| !text.is_empty() && k > 2)
+            {
+                Some(text) => expanded.extend(text.split_ascii_whitespace().map(str::to_string)),
+                None => expanded.push(tok.to_string()),
+            }
+        }
+        let cols: Vec<&str> = expanded.iter().map(String::as_str).collect();
+        let num = |k: usize| parse_f64(cols[k], at);
+        let index = |k: usize| parse_index1(cols[k], at);
+        // The engines have only the first function type of each section.
+        let simple = |k: usize, n: usize, form: &str| -> Result<(), String> {
+            if cols.len() > k && cols[k] != "1" {
+                return Err(format!(
+                    "{at}: function type {} in [ {} ] is not supported (only type 1: `{form}`)",
+                    cols[k], state.section
+                ));
+            }
+            if cols.len() != n {
+                return Err(format!(
+                    "{at}: [ {} ] needs {n} columns: `{form}` (the line has {})",
+                    state.section,
+                    cols.len()
+                ));
+            }
+            Ok(())
+        };
+        match state.section.as_str() {
+            "defaults" => {
+                if self.defaults.is_some() {
+                    return Err(format!("{at}: [ defaults ] is there two times"));
+                }
+                if !self.atom_types.is_empty() {
+                    return Err(format!("{at}: [ defaults ] must be before [ atomtypes ]"));
+                }
+                if cols.len() < 2 {
+                    return Err(format!("{at}: expected `nbfunc comb-rule` in [ defaults ]"));
+                }
+                if cols[0] != "1" {
+                    return Err(format!(
+                        "{at}: nbfunc {} is not supported (only 1, Lennard-Jones)",
+                        cols[0]
+                    ));
+                }
+                // `gen-pairs`, `fudgeLJ` and `fudgeQQ` are for [ pairs ], and a molecule with pairs gives an error.
+                let comb_rule = match cols[1] {
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 3,
+                    other => return Err(format!("{at}: unknown comb-rule '{other}'")),
+                };
+                self.defaults = Some(ItpDefaults { comb_rule });
+            }
+            "atomtypes" => {
+                // GROMACS supports `name [bondtype] [atnum] mass charge ptype sigma epsilon`.
+                if cols.len() < 6 {
+                    return Err(format!("{at}: malformed [ atomtypes ] entry"));
+                }
+                let ptype = cols.len() - 3;
+                if !matches!(cols[ptype], "A" | "D" | "V" | "S") {
+                    return Err(format!(
+                        "{at}: missing ptype (A/D/V/S) in [ atomtypes ], or function parameters for a different potential"
+                    ));
+                }
+                let mass = num(ptype - 2)?;
+                num(ptype - 1)?;
+                if mass < 0.0 {
+                    return Err(format!("{at}: the mass is negative"));
+                }
+                let (sigma, epsilon) = self.sigma_epsilon(num(ptype + 1)?, num(ptype + 2)?, at)?;
+                let new = ItpAtomType {
+                    mass,
+                    sigma,
+                    epsilon,
+                };
+                if let Some(old) = self.atom_types.insert(cols[0].to_string(), new.clone())
+                    && old != new
+                {
+                    return Err(format!(
+                        "{at}: atom type '{}' has two different definitions",
+                        cols[0]
+                    ));
+                }
+            }
+            "nonbond_params" => {
+                simple(2, 5, "i j 1 sigma epsilon")?;
+                let (sigma, epsilon) = self.sigma_epsilon(num(3)?, num(4)?, at)?;
+                self.pair_overrides.push(ItpPairOverride {
+                    a: cols[0].to_string(),
+                    b: cols[1].to_string(),
+                    sigma,
+                    epsilon,
+                });
+            }
+            "moleculetype" => {
+                if cols.len() != 2 {
+                    return Err(format!("{at}: expected `name nrexcl` in [ moleculetype ]"));
+                }
+                let nrexcl = cols[1]
+                    .parse()
+                    .map_err(|_| format!("{at}: invalid nrexcl '{}'", cols[1]))?;
+                self.finish_molecule(&mut state.molecule)?;
+                state.molecule = Some(ItpMolecule::new(cols[0], nrexcl));
+            }
+            "molecules" => {
+                if cols.len() != 2 {
+                    return Err(format!("{at}: expected `name count` in [ molecules ]"));
+                }
+                let count = cols[1]
+                    .parse()
+                    .map_err(|_| format!("{at}: invalid molecule count '{}'", cols[1]))?;
+                self.molecule_counts.push((cols[0].to_string(), count));
+            }
+            "" => return Err(format!("{at}: text before the first section")),
+            s if DEFINITION_SECTIONS.contains(&s) => {}
+            section => {
+                let is_known = UNSUPPORTED_SECTIONS.contains(&section);
+                let mol = match state.molecule.as_mut() {
+                    Some(mol) => mol,
+                    None if is_known || MOLECULE_SECTIONS.contains(&section) => {
+                        return Err(format!("{at}: [ {section} ] outside [ moleculetype ]"));
                     }
-                    let ptype_idx = cols.len() - 3;
-                    if !matches!(cols[ptype_idx], "A" | "D" | "V" | "S") {
-                        return Err(format!(
-                            "{source}:{line_no}: missing ptype (A/D/V/S) in [ atomtypes ]"
-                        ));
-                    }
-                    let name = cols[0].to_string();
-                    let mass: f64 = parse_f64(cols[ptype_idx - 2], source, line_no)?;
-                    let _charge: f64 = parse_f64(cols[ptype_idx - 1], source, line_no)?;
-                    let sigma: f64 = parse_f64(cols[ptype_idx + 1], source, line_no)?;
-                    let epsilon: f64 = parse_f64(cols[ptype_idx + 2], source, line_no)?;
-                    self.atom_types.insert(
-                        name,
-                        ItpAtomType {
+                    None => return Err(format!("{at}: unknown section [ {section} ]")),
+                };
+                match section {
+                    "atoms" => {
+                        if !matches!(cols.len(), 7 | 8) {
+                            return Err(format!(
+                                "{at}: [ atoms ] needs 7 or 8 columns: `nr type resnr residue atom cgnr charge [mass]`"
+                            ));
+                        }
+                        if index(0)? != mol.atoms.len() {
+                            return Err(format!(
+                                "{at}: the atom numbers must be 1, 2, 3, ... (found {})",
+                                cols[0]
+                            ));
+                        }
+                        let mass = if cols.len() == 8 { Some(num(7)?) } else { None };
+                        if mass.is_some_and(|m| m < 0.0) {
+                            return Err(format!("{at}: the mass is negative"));
+                        }
+                        mol.atoms.push(ItpAtom {
+                            atom_type: cols[1].to_string(),
+                            resname: cols[3].to_string(),
+                            atom_name: cols[4].to_string(),
+                            charge: num(6)?,
                             mass,
-                            sigma,
-                            epsilon,
-                        },
-                    );
-                }
-                "nonbond_params" => {
-                    if cols.len() < 5 {
-                        return Err(format!(
-                            "{source}:{line_no}: expected `i j funct sigma epsilon` in [ nonbond_params ]"
-                        ));
+                        });
                     }
-                    let sigma = parse_f64(cols[3], source, line_no)?;
-                    let epsilon = parse_f64(cols[4], source, line_no)?;
-                    self.pair_overrides.push(ItpPairOverride {
-                        a: cols[0].to_string(),
-                        b: cols[1].to_string(),
-                        sigma,
-                        epsilon,
-                    });
-                }
-                "moleculetype" => {
-                    if cols.len() < 2 {
-                        return Err(format!(
-                            "{source}:{line_no}: expected `name nrexcl` in [ moleculetype ]"
-                        ));
+                    "bonds" => {
+                        simple(2, 5, "ai aj 1 r0 kb")?;
+                        mol.bonds.push(ItpBond {
+                            i: index(0)?,
+                            j: index(1)?,
+                            r0: num(3)?,
+                            kb: num(4)?,
+                        });
                     }
-                    let nrexcl: usize = cols[1]
-                        .parse()
-                        .map_err(|_| format!("{source}:{line_no}: invalid nrexcl '{}'", cols[1]))?;
-                    current_mol = Some(ItpMolecule {
-                        name: cols[0].to_string(),
-                        nrexcl,
-                        atoms: Vec::new(),
-                        bonds: Vec::new(),
-                        angles: Vec::new(),
-                        settles: Vec::new(),
-                        vsites: Vec::new(),
-                        exclusions: Vec::new(),
-                    });
-                }
-                "atoms" => {
-                    let mol = current_mol.as_mut().ok_or_else(|| {
-                        format!("{source}:{line_no}: [ atoms ] outside [ moleculetype ]")
-                    })?;
-                    if cols.len() < 7 {
-                        return Err(format!("{source}:{line_no}: malformed [ atoms ] entry"));
+                    "angles" => {
+                        simple(3, 6, "ai aj ak 1 th0 ktheta")?;
+                        mol.angles.push(ItpAngle {
+                            i: index(0)?,
+                            j: index(1)?,
+                            k: index(2)?,
+                            theta_deg: num(4)?,
+                            ktheta: num(5)?,
+                        });
                     }
-                    let charge = parse_f64(cols[6], source, line_no)?;
-                    let mass = if cols.len() >= 8 {
-                        Some(parse_f64(cols[7], source, line_no)?)
-                    } else {
-                        None
-                    };
-                    mol.atoms.push(ItpAtom {
-                        atom_type: cols[1].to_string(),
-                        resname: cols[3].to_string(),
-                        atom_name: cols[4].to_string(),
-                        charge,
-                        mass,
-                    });
-                }
-                "bonds" => {
-                    let mol = current_mol.as_mut().ok_or_else(|| {
-                        format!("{source}:{line_no}: [ bonds ] outside [ moleculetype ]")
-                    })?;
-                    if cols.len() < 5 {
-                        return Err(format!("{source}:{line_no}: expected `ai aj funct r0 kb`"));
+                    "settles" => {
+                        simple(1, 4, "ow 1 doh dhh")?;
+                        mol.settles.push(ItpSettle {
+                            o: index(0)?,
+                            d_oh: num(2)?,
+                            d_hh: num(3)?,
+                        });
                     }
-                    let i = parse_index1(cols[0], source, line_no)?;
-                    let j = parse_index1(cols[1], source, line_no)?;
-                    let r0 = parse_f64(cols[3], source, line_no)?;
-                    let kb = parse_f64(cols[4], source, line_no)?;
-                    mol.bonds.push(ItpBond { i, j, r0, kb });
-                }
-                "angles" => {
-                    let mol = current_mol.as_mut().ok_or_else(|| {
-                        format!("{source}:{line_no}: [ angles ] outside [ moleculetype ]")
-                    })?;
-                    if cols.len() < 6 {
-                        return Err(format!(
-                            "{source}:{line_no}: expected `ai aj ak funct th0 ktheta`"
-                        ));
+                    "virtual_sites3" => {
+                        simple(4, 7, "site i j k 1 a b")?;
+                        let (a, b) = (num(5)?, num(6)?);
+                        if (a - b).abs() > 1e-12 {
+                            return Err(format!(
+                                "{at}: asymmetric virtual_sites3 weights ({a}, {b}) are not yet supported"
+                            ));
+                        }
+                        mol.vsites.push(ItpVirtualSite3 {
+                            site: index(0)?,
+                            i: index(1)?,
+                            j: index(2)?,
+                            k: index(3)?,
+                            a,
+                            b,
+                        });
                     }
-                    let i = parse_index1(cols[0], source, line_no)?;
-                    let j = parse_index1(cols[1], source, line_no)?;
-                    let k = parse_index1(cols[2], source, line_no)?;
-                    let theta_deg = parse_f64(cols[4], source, line_no)?;
-                    let ktheta = parse_f64(cols[5], source, line_no)?;
-                    mol.angles.push(ItpAngle {
-                        i,
-                        j,
-                        k,
-                        theta_deg,
-                        ktheta,
-                    });
-                }
-                "settles" => {
-                    let mol = current_mol.as_mut().ok_or_else(|| {
-                        format!("{source}:{line_no}: [ settles ] outside [ moleculetype ]")
-                    })?;
-                    if cols.len() < 4 {
-                        return Err(format!("{source}:{line_no}: expected `ow funct doh dhh`"));
-                    }
-                    let o = parse_index1(cols[0], source, line_no)?;
-                    let d_oh = parse_f64(cols[2], source, line_no)?;
-                    let d_hh = parse_f64(cols[3], source, line_no)?;
-                    mol.settles.push(ItpSettle { o, d_oh, d_hh });
-                }
-                "virtual_sites3" => {
-                    let mol = current_mol.as_mut().ok_or_else(|| {
-                        format!("{source}:{line_no}: [ virtual_sites3 ] outside [ moleculetype ]")
-                    })?;
-                    if cols.len() < 7 {
-                        return Err(format!(
-                            "{source}:{line_no}: expected `site i j k funct a b`"
-                        ));
-                    }
-                    let site = parse_index1(cols[0], source, line_no)?;
-                    let i = parse_index1(cols[1], source, line_no)?;
-                    let j = parse_index1(cols[2], source, line_no)?;
-                    let k = parse_index1(cols[3], source, line_no)?;
-                    let a = parse_f64(cols[5], source, line_no)?;
-                    let b = parse_f64(cols[6], source, line_no)?;
-                    if (a - b).abs() > 1e-12 {
-                        return Err(format!(
-                            "{source}:{line_no}: asymmetric virtual_sites3 weights ({a}, {b}) are not yet supported"
-                        ));
-                    }
-                    mol.vsites.push(ItpVirtualSite3 {
-                        site,
-                        i,
-                        j,
-                        k,
-                        a,
-                        b,
-                    });
-                }
-                "exclusions" => {
-                    let mol = current_mol.as_mut().ok_or_else(|| {
-                        format!("{source}:{line_no}: [ exclusions ] outside [ moleculetype ]")
-                    })?;
-                    if cols.len() >= 2 {
-                        let first = parse_index1(cols[0], source, line_no)?;
-                        for &other in &cols[1..] {
-                            let j = parse_index1(other, source, line_no)?;
+                    "exclusions" => {
+                        let first = index(0)?;
+                        for k in 1..cols.len() {
+                            let j = index(k)?;
                             if first != j {
                                 mol.exclusions.push((first.min(j), first.max(j)));
                             }
                         }
                     }
-                }
-                "molecules" => {
-                    if cols.len() >= 2 {
-                        let count: usize = cols[1].parse().map_err(|_| {
-                            format!("{source}:{line_no}: invalid molecule count '{}'", cols[1])
-                        })?;
-                        self.molecule_counts.push((cols[0].to_string(), count));
+                    // The error comes only if a simulation uses the molecule. Large force fields have many other molecules.
+                    _ if is_known => {
+                        if mol.unsupported.is_none() {
+                            mol.unsupported = Some(format!("[ {section} ] ({at})"));
+                        }
                     }
+                    _ => return Err(format!("{at}: unknown section [ {section} ]")),
                 }
-                _ => {}
             }
         }
-        flush_mol(&mut current_mol, &mut self.molecules);
         Ok(())
     }
 }
 
-fn parse_f64(tok: &str, source: &str, line_no: usize) -> Result<f64, String> {
-    tok.parse::<f64>()
-        .map_err(|_| format!("{source}:{line_no}: invalid number '{tok}'"))
+/// The sections of a molecule with an effect in `rattle`.
+const MOLECULE_SECTIONS: &[&str] = &[
+    "atoms",
+    "bonds",
+    "angles",
+    "settles",
+    "virtual_sites3",
+    "exclusions",
+];
+
+/// The section and the molecule at the present line. They continue after an `#include`.
+#[derive(Default)]
+struct ItpState {
+    section: String,
+    molecule: Option<ItpMolecule>,
 }
 
-fn parse_index1(tok: &str, source: &str, line_no: usize) -> Result<usize, String> {
+fn parse_f64(tok: &str, at: &str) -> Result<f64, String> {
+    tok.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("{at}: invalid number '{tok}'"))
+}
+
+fn parse_index1(tok: &str, at: &str) -> Result<usize, String> {
     let v: usize = tok
         .parse()
-        .map_err(|_| format!("{source}:{line_no}: invalid 1-based atom index '{tok}'"))?;
-    if v == 0 {
-        return Err(format!("{source}:{line_no}: atom index must be >= 1"));
-    }
-    Ok(v - 1)
+        .map_err(|_| format!("{at}: invalid 1-based atom index '{tok}'"))?;
+    v.checked_sub(1)
+        .ok_or_else(|| format!("{at}: atom index must be >= 1"))
 }

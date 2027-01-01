@@ -66,7 +66,9 @@ def find_rattle(binary: str | Path | None = None) -> Path | None:
     """Locate an existing `rattle` binary on disk or in `PATH`."""
     if binary is not None:
         p = Path(binary)
-        return p if p.is_file() else None
+        if not p.is_file():
+            raise FileNotFoundError(f"the rattle program '{binary}' does not exist")
+        return p
     env_bin = os.environ.get("RATTLE_BIN")
     if env_bin and Path(env_bin).is_file():
         return Path(env_bin)
@@ -163,9 +165,37 @@ def build_rattle(out_dir: str | Path | None = None, gpu: bool = False, cuda: boo
 
 def _ensure_rattle(binary: str | Path | None = None, gpu: bool = False) -> Path:
     found = find_rattle(binary)
+    if found is not None and gpu:
+        # A program without Vulkan would use a CPU and give no message.
+        names = subprocess.run([str(found), "features"], capture_output=True, text=True).stdout.split()
+        if "vulkan" not in names and "cuda" not in names:
+            if binary is not None:
+                raise RuntimeError(f"the rattle program '{binary}' has no GPU engine")
+            found = None
     if found is not None:
         return found
     return build_rattle(gpu=gpu)
+
+
+def _absolute_paths(payload: dict[str, Any]) -> dict[str, Any]:
+    """Replace the names of the input files that exist by full paths, because the specification goes to a temporary folder."""
+    out = json.loads(json.dumps(payload))
+    full = lambda name: str(Path(name).resolve()) if Path(name).is_file() else name  # noqa: E731
+    ff, system = out.get("forcefield", {}), out.get("system", {})
+    if isinstance(ff, dict) and isinstance(ff.get("include"), list):
+        ff["include"] = [full(p) if isinstance(p, str) else p for p in ff["include"]]
+    if isinstance(system, dict) and isinstance(system.get("structure"), str):
+        system["structure"] = full(system["structure"])
+    return out
+
+
+def _read_json(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    """Give the JSON output of the program. If there is none, the error contains its messages."""
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        text = (proc.stderr or proc.stdout).strip()[-2000:]
+        raise RuntimeError(f"rattle stopped with exit code {proc.returncode}: {text}") from None
 
 
 def _env_with_models() -> dict[str, str]:
@@ -200,7 +230,7 @@ def check_spec(
     if isinstance(spec, (str, Path)):
         spec_path = Path(spec)
     else:
-        payload = spec.to_dict() if isinstance(spec, Simulation) else spec
+        payload = _absolute_paths(spec.to_dict() if isinstance(spec, Simulation) else spec)
         tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
         json.dump(payload, tmp, indent=2)
         tmp.close()
@@ -213,7 +243,7 @@ def check_spec(
             text=True,
             env=_env_with_models(),
         )
-        data = json.loads(proc.stdout)
+        data = _read_json(proc)
         return CheckResult(
             ok=bool(data.get("ok")),
             raw=data,
@@ -235,7 +265,7 @@ def run_spec(
     if isinstance(spec, (str, Path)):
         spec_path = Path(spec)
     else:
-        payload = spec.to_dict() if isinstance(spec, Simulation) else spec
+        payload = _absolute_paths(spec.to_dict() if isinstance(spec, Simulation) else spec)
         tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
         json.dump(payload, tmp, indent=2)
         tmp.close()
@@ -248,11 +278,13 @@ def run_spec(
             text=True,
             env=_env_with_models(),
         )
-        data = json.loads(proc.stdout)
+        data = _read_json(proc)
         if not data.get("ok"):
             diags = _parse_diagnostics(data)
             msgs = "; ".join(f"[{d.code}] {d.path}: {d.message}" for d in diags)
             raise RuntimeError(f"rattle run failed: {msgs or proc.stderr.strip()}")
+        # `null` is a value that is not finite.
+        number = lambda x: float("nan") if x is None else float(x)  # noqa: E731
         return RunResult(
             ok=True,
             backend=data["backend"],
@@ -263,18 +295,18 @@ def run_spec(
             box=[float(x) for x in data["box"]],
             steps=int(data["steps"]),
             dt=float(data["dt"]),
-            e0=float(data["e0"]),
-            mean_ke=float(data["mean_ke"]),
-            mean_pe=float(data["mean_pe"]),
-            mean_temperature=float(data["mean_temperature"]),
-            mean_pressure=float(data["mean_pressure"]),
-            mean_t_full=float(data["mean_t_full"]),
-            final_pe=float(data["final_pe"]),
-            final_virial=float(data["final_virial"]),
-            max_rel_energy_drift=float(data["max_rel_energy_drift"]),
-            momentum_norm=float(data["momentum_norm"]),
-            wall_s=float(data["wall_s"]),
-            steps_per_sec=float(data["steps_per_sec"]),
+            e0=number(data["e0"]),
+            mean_ke=number(data["mean_ke"]),
+            mean_pe=number(data["mean_pe"]),
+            mean_temperature=number(data["mean_temperature"]),
+            mean_pressure=number(data["mean_pressure"]),
+            mean_t_full=number(data["mean_t_full"]),
+            final_pe=number(data["final_pe"]),
+            final_virial=number(data["final_virial"]),
+            max_rel_energy_drift=number(data["max_rel_energy_drift"]),
+            momentum_norm=number(data["momentum_norm"]),
+            wall_s=number(data["wall_s"]),
+            steps_per_sec=number(data["steps_per_sec"]),
             ns_per_day=float(data["ns_per_day"]) if data.get("ns_per_day") is not None else None,
             raw=data,
         )

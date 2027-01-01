@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Examine incorrect inputs of `rattle`. Each of them must give the same physics as a correct input, or an error.
+
+Each test compares the energy with that of a correct input, or finds the code of an error. `ci_generalize_test.py` uses `check_inputs`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REAL = 'units = "real"\n[engine]\nbackend = "{backend}"\nthreads = 1\n[forcefield]\npotential = "lj-cut"\ncutoff = 0.9\ninclude = ["{itp}"]\n{ff}\n'
+REAL += '[electrostatics]\nmethod = "pme"\n{pme}\n[system]\n{start}\ntemperature = 300.0\nseed = 42\n{system}\n[[system.components]]\nmolecule = "SOL"\ncount = 216\n'
+REAL += '[integrator]\ndt = {dt}\nsteps = {steps}\n{integrator}\n[output]\nprint_every = {every}\n{output}\n'
+LJ = 'units = "lj"\n[engine]\nbackend = "{backend}"\nthreads = 1\n[forcefield]\npotential = "{potential}"\ncutoff = {cutoff}\ninclude = ["{itp}"]\n{ff}\n'
+LJ += '[system]\n{start}\ntemperature = 1.0\nseed = 42\n[[system.components]]\nmolecule = "A"\ncount = {count}\n[integrator]\ndt = 0.002\nsteps = {steps}\n'
+ARGON = "[ atomtypes ]\nA 1.0 0.0 A 1.0 1.0\n[ moleculetype ]\nA 1\n[ atoms ]\n1 A 1 A A 1 0.0 1.0\n"
+
+
+class Cases:
+    """Writes the inputs, operates `rattle`, and keeps the names of the tests with a different result."""
+
+    def __init__(self, binary: Path, folder: Path) -> None:
+        self.binary, self.folder, self.failed, self.n = binary, folder, [], 0
+        folder.mkdir(parents=True, exist_ok=True)
+        self.spce = (ROOT / "models" / "spce.itp").read_text(encoding="utf-8")
+        self.file("spce.itp", self.spce)
+        self.file("lj.itp", ARGON)
+
+    def file(self, name: str, text: str) -> str:
+        (self.folder / name).write_text(text, encoding="utf-8")
+        return name
+
+    def water(self, **change: object) -> str:
+        values = {"backend": "cpu-f64", "itp": "spce.itp", "ff": "", "pme": "", "start": "density = 0.997", "system": "", "dt": 0.002, "steps": 0, "integrator": "", "every": 1, "output": ""}
+        return self.file("spec.toml", REAL.format(**{**values, **change}))
+
+    def atoms(self, **change: object) -> str:
+        values = {"backend": "cpu-f64", "itp": "lj.itp", "ff": "", "potential": "lj-cut", "cutoff": 2.5, "start": "density = 0.6", "count": 500, "steps": 0}
+        return self.file("spec.toml", LJ.format(**{**values, **change}))
+
+    def run(self, name: str, *options: str, command: str = "run") -> tuple[int, dict]:
+        proc = subprocess.run([str(self.binary), command, name, "--json", *options], cwd=self.folder, capture_output=True, text=True, timeout=120)
+        try:
+            return proc.returncode, json.loads(proc.stdout, parse_constant=lambda c: f"not JSON: {c}")
+        except json.JSONDecodeError:
+            return proc.returncode, {"ok": False, "diagnostics": [{"code": f"no JSON: {proc.stderr.strip()[-200:]}"}]}
+
+    def note(self, title: str, good: bool, text: str) -> None:
+        self.n += 1
+        if not good:
+            self.failed.append(title)
+        print(f"  {title:<62} {text[:90]:<30} {'PASS' if good else 'FAIL'}")
+
+    def energy(self, title: str, spec: str, wanted: float, tol: float = 1e-9, key: str = "final_pe") -> dict:
+        code, out = self.run(spec)
+        value = out.get(key, out.get("diagnostics"))
+        self.note(title, code == 0 and isinstance(value, (int, float)) and abs(value - wanted) <= tol * max(1.0, abs(wanted)), str(value))
+        return out
+
+    def error(self, title: str, spec: str, wanted: str, *options: str, check: bool = True) -> None:
+        """`rattle check` must also find the error, if `check` is `True`."""
+        code, out = self.run(spec, *options)
+        codes = [d["code"] for d in out.get("diagnostics", [])]
+        good = code == 1 and wanted in codes
+        if good and check and not options:
+            code, out = self.run(spec, command="check")
+            good = code == 1 and wanted in [d["code"] for d in out.get("diagnostics", [])]
+            codes = codes if good else ["not found by `rattle check`"]
+        self.note(title, good, ", ".join(codes) or "no error")
+
+
+def topologies(c: Cases) -> None:
+    pe = c.run(c.water())[1]["final_pe"]
+    line = next(x for x in c.spce.splitlines() if x.startswith("OW"))
+    for name, text in {
+        "[ dihedrals ]": "1 2 3 1 1 0.0 500.0 1",
+        "[ pairs ]": "1 2 1",
+        "[ constraints ]": "1 2 1 0.5",
+        "[ cmap ]": "1 2 3 1 1 1",
+        "[ virtual_sites2 ]": "3 1 2 1 0.5",
+    }.items():
+        c.file("more.itp", f"{c.spce}\n{name}\n{text}\n")
+        c.error(f"a molecule with {name}", c.water(itp="more.itp"), "unsupported_interaction")
+    c.file("more.itp", c.spce.replace("[ settles ]", "[ setles ]"))
+    c.error("a section with a typing error", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("more.itp", c.spce.replace(line, f"{line}\n#ifdef WRONG\nOW 15.9994 0.0 A 0.40 2.0\n#else\n#define MASS 1\n#endif\n#ifndef MASS\n#error\n#endif"))
+    c.energy("#ifdef, #else and #define", c.water(itp="more.itp"), pe)
+    c.file("more.itp", f"#ifdef A\n{c.spce}")
+    c.error("#ifdef without #endif", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("self.itp", '#include "self.itp"\n')
+    c.error("a file that includes itself", c.water(itp="self.itp"), "itp_parse_error")
+    zero = re.sub(r"(?m)^(OW\s+)15\.9994", r"\g<1>0.000", re.sub(r"(?m)^(HW\s+)1\.0080?", r"\g<1>0.000", c.spce))
+    c.file("more.itp", zero)
+    assert zero != c.spce
+    out = c.energy("masses only in [ atoms ]", c.water(itp="more.itp"), pe)
+    c.note("  the degrees of freedom", out.get("n_dof") == 6 * 216 - 3, str(out.get("n_dof")))
+    flexible = (ROOT / "models" / "spcfw.itp").read_text(encoding="utf-8")
+    first = re.search(r"\[ angles \]\s*(?:;[^\n]*\n)*\s*(\d+\s+\d+\s+\d+)\s+1\s", flexible)
+    c.file("more.itp", flexible.replace(first[0], first[0][:-2] + "5 "))
+    c.error("an angle with a different function type", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("more.itp", flexible.replace(first[1], first[1][:-1] + "9"))
+    c.error("an angle with an atom that does not exist", c.water(itp="more.itp"), "itp_parse_error")
+    c.file("more.itp", c.spce + "\n[ moleculetype ]\nSOL 1\n[ atoms ]\n1 OW 1 SOL OW 1 0.0\n")
+    c.error("a molecule with two definitions", c.water(itp="more.itp"), "itp_parse_error")
+    # `comb-rule` of the file. With the value 1, the file contains C6 and C12.
+    two = "[ atomtypes ]\nA 1.0 0.0 A {} {}\nB 1.0 0.0 A {} {}\n[ moleculetype ]\nA 1\n[ atoms ]\n1 A 1 A A 1 0.0 1.0\n2 B 1 A B 1 0.0 1.0\n[ bonds ]\n1 2 1 1.0 0.0\n"
+    sigma = (1.0, 1.0, 1.44, 0.64)
+    c6 = [x for s, e in ((1.0, 1.0), (1.44, 0.64)) for x in (4 * e * s**6, 4 * e * s**12)]
+    c.file("rule2.itp", "[ defaults ]\n1 2 no 1.0 1.0\n" + two.format(*sigma))
+    c.file("rule3.itp", "[ defaults ]\n1 3 no 1.0 1.0\n" + two.format(*sigma))
+    c.file("rule1.itp", "[ defaults ]\n1 1 no 1.0 1.0\n" + two.format(*c6))
+    c.file("none.itp", two.format(*sigma))
+    at = {"start": "density = 0.2", "count": 300}
+    berthelot = c.run(c.atoms(itp="none.itp", **at))[1]["final_pe"]
+    geometric = c.run(c.atoms(itp="none.itp", ff='combining = "geometric"', **at))[1]["final_pe"]
+    c.note("  the two combination rules are different", abs(berthelot - geometric) > 1.0, f"{berthelot} {geometric}")
+    c.energy("[ defaults ] with comb-rule 2", c.atoms(itp="rule2.itp", **at), berthelot)
+    c.energy("[ defaults ] with comb-rule 3", c.atoms(itp="rule3.itp", **at), geometric)
+    c.energy("[ defaults ] with comb-rule 1 (C6 and C12)", c.atoms(itp="rule1.itp", **at), geometric, 1e-8)
+    c.error("two different combination rules", c.atoms(itp="rule3.itp", ff='combining = "lorentz-berthelot"', **at), "combining_rule_conflict")
+
+
+def structures(c: Cases) -> None:
+    code, out = c.run(c.water(output='write_final = "w.gro"'))
+    assert code == 0, out
+    pe = out["final_pe"]
+    c.energy("enlarge_box keeps the molecules", c.water(system="enlarge_box = [0.0, 0.0, 4.0]"), 3.0 * 216, 0.05, "n_atoms")
+    wide = c.run(c.water(system="enlarge_box = [0.0, 0.0, 4.0]"))[1]
+    c.note("  the energy in the large box", abs(wide["final_pe"]) < 3.0 * abs(pe) + 1000.0, str(wide["final_pe"]))
+    gro = (c.folder / "w.gro").read_text(encoding="utf-8").splitlines()
+    start = 'structure = "{}"'.format
+    rounded = c.run(c.water(start=start("w.gro")))[1]["final_pe"]
+    c.note("a .gro file with 3 decimals", abs(rounded - pe) < 50.0, str(rounded))
+    n, atoms, side = int(gro[1]), gro[2:-1], float(gro[-1].split()[0])
+    swapped = [atoms[i + k] for i in range(0, n, 3) for k in (1, 0, 2)]
+    c.file("hoh.gro", "\n".join([*gro[:2], *swapped, gro[-1]]) + "\n")
+    c.error("atoms in the sequence H O H", c.water(start=start("hoh.gro")), "atom_sequence_mismatch")
+    pos = [[float(a[k : k + 8]) for k in (20, 28, 36)] for a in atoms]
+    high = [f"{a[:20]}" + "".join(f"{x:11.6f}" for x in p) for a, p in zip(atoms, pos)]
+    c.file("high.gro", "\n".join([*gro[:2], *high, gro[-1]]) + "\n")
+    c.energy("a .gro file with 6 decimals", c.water(start=start("high.gro")), rounded, 1e-9)
+    bad = atoms[0][:20] + "     nan" + atoms[0][28:]
+    c.file("nan.gro", "\n".join([*gro[:2], bad, *atoms[1:], gro[-1]]) + "\n")
+    c.error("a coordinate that is not a number", c.water(start=start("nan.gro")), "structure_parse_error")
+    a = 10.0 * side
+    names = [x[10:15].strip()[0] for x in atoms]
+    rows = lambda more: "".join(f"{e} " + " ".join(f"{10 * x:.5f}" for x in p) + f"{more}\n" for e, p in zip(names, pos))
+    xyz = '{}\nLattice="{} 0 0 {} {} 0 0 0 {}" Properties=species:S:1:pos:R:3{}\n{}'.format
+    c.file("f.extxyz", xyz(n, a, 0, a, a, ":forces:R:3", rows(" 30.0 -20.0 10.0")))
+    out = c.energy("extended XYZ with forces", c.water(start=start("f.extxyz")), rounded, 1e-6)
+    c.note("  the forces are not velocities", abs(out.get("mean_temperature", 0.0) - 300.0) < 15.0, str(out.get("mean_temperature")))
+    c.file("t.extxyz", xyz(n, a, 1.5, a, a, "", rows("")))
+    c.error("extended XYZ with a triclinic box", c.water(start=start("t.extxyz")), "structure_parse_error")
+    c.file("m.xyz", f"{n}\nwater\n{rows(' 1 2 3')}")
+    c.error("XYZ with columns that have no names", c.water(start=start("m.xyz") + f"\nbox = [{side}, {side}, {side}]"), "structure_parse_error")
+    pdb = "".join("ATOM  {:5d} {:<4} SOL A{:4d}    {:8.3f}{:8.3f}{:8.3f}  1.00  0.00\n".format(i + 1, x[10:15].strip(), i // 3 + 1, *(10 * q for q in p)) for i, (x, p) in enumerate(zip(atoms, pos)))
+    # A PDB file contains the box with a lower precision. Thus the energy must agree with that of the same box in `box.gro`.
+    c.file("box.gro", "\n".join([*gro[:-1], " ".join([f"{float(f'{a:.3f}') / 10:.5f}"] * 3)]) + "\n")
+    boxed = c.run(c.water(start=start("box.gro")))[1]["final_pe"]
+    for title, angle in (("a PDB file", 90.0), ("a PDB file with a triclinic box", 60.0)):
+        c.file("w.pdb", f"CRYST1{a:9.3f}{a:9.3f}{a:9.3f}{angle:7.2f}{angle:7.2f}{90.0:7.2f} P 1           1\n{pdb}END\n")
+        if angle == 90.0:
+            c.energy(title, c.water(start=start("w.pdb")), boxed, 1e-9)
+        else:
+            c.error(title, c.water(start=start("w.pdb")), "structure_parse_error")
+    for name in ("w.pdb", "w.state", "w.extxyz"):
+        subprocess.run([str(c.binary), "convert", "w.gro", name], cwd=c.folder, check=True, capture_output=True)
+        c.energy(f"`rattle convert` to {name}", c.water(start=start(name)), boxed if name == "w.pdb" else rounded, 1e-6)
+    near = [*atoms[:3], *(x[:20] + "".join(f"{float(x[k : k + 8]) + 0.03:8.3f}" for k in (20, 28, 36)) for x in atoms[:3]), *atoms[6:]]
+    c.file("near.gro", "\n".join([*gro[:2], *near, gro[-1]]) + "\n")
+    c.error("two molecules at almost the same place", c.water(start=start("near.gro")), "overlapping_atoms")
+    c.error("density together with a structure", c.water(start=start("w.gro") + "\ndensity = 1.0"), "unexpected_density")
+    slab = c.run(c.atoms(start="box = [6.0, 6.0, 60.0]", count=1296))[1]
+    c.note("atoms in a long box", isinstance(slab.get("final_pe"), float) and slab["final_pe"] < 0.0, str(slab.get("final_pe")))
+
+
+def engines(c: Cases) -> None:
+    c.file("zero.itp", ARGON.replace("A 1.0 0.0 A 1.0 1.0", "A 1.0 0.0 A 1.0 0.0"))
+    for backend in ("cpu-f32", "cpu-f64", "nlist"):
+        out = c.energy(f"epsilon = 0 with {backend}", c.atoms(itp="zero.itp", backend=backend, steps=20), 0.0, 1e-12)
+        c.note("  the atoms have no forces", out.get("max_rel_energy_drift", 1.0) < 1e-6, str(out.get("max_rel_energy_drift")))
+    c.file("heavy.itp", ARGON.replace("A 1 0.0 1.0", "A 1 0.0 4.0"))
+    light = c.run(c.atoms(steps=100))[1]
+    heavy = c.run(c.atoms(itp="heavy.itp", steps=200))[1]
+    c.note("a mass of 4 in [ atoms ] is the same as half the time step", abs(heavy["final_pe"] - light["final_pe"]) < 0.02 * abs(light["final_pe"]), f"{heavy['final_pe']} {light['final_pe']}")
+    c.error("lj-spline with a different cutoff", c.atoms(potential="lj-spline", cutoff=3.0), "lj_spline_cutoff")
+    c.error("a pair with an unknown atom type", c.atoms(ff='[[forcefield.pairs]]\na = "A"\nb = "Bx"\nsigma = 1.0\nepsilon = 1.0'), "unknown_atom_type")
+    two_stage = 'type = "two-stage"'
+    c.error("two-stage with the precision f64", c.water(backend="auto\"\nprecision = \"f64", integrator=two_stage), "invalid_integrator_backend")
+    c.error("two-stage with the option --backend cpu-f64", c.water(backend="cpu-f32", integrator=two_stage), "invalid_integrator_backend", "--backend", "cpu-f64")
+    c.error("pme_every with the option --backend nlist", c.water(pme="pme_every = 2", every=2), "invalid_pme_every_backend", "--backend", "nlist")
+    c.error("cpu-f32 with the precision f64", c.water(backend="cpu-f32\"\nprecision = \"f64"), "invalid_precision_backend")
+    c.error("print_every is not a multiple of pme_every", c.water(pme="pme_every = 2", steps=10, every=5), "invalid_pme_every_interval")
+    c.error("PME each 12 fs", c.water(pme="pme_every = 6", steps=12, every=6), "unstable_pme_every")
+    c.error("an unstable equilibration", c.water(dt=0.03, integrator="equil_steps = 300"), "runtime_error", check=False)
+
+
+def files(c: Cases) -> None:
+    """Each incorrect specification file must give an error, also if it uses too much memory."""
+    for name, text in {"deep.json": "[" * 100_000 + "]" * 100_000, "deep.toml": "a = " + "[" * 100_000 + "]" * 100_000 + "\n"}.items():
+        c.error(f"100,000 levels of lists in {name}", c.file(name, text), "syntax_error")
+    c.error("too many atoms", c.atoms(count=99_999_999_999_999), "invalid_range")
+    start = {"units": "lj", "engine": {"backend": "cpu-f64", "threads": 1}, "forcefield": {"cutoff": 2.5, "include": ["lj.itp"]}}
+    start["system"] = {"density": 0.6, "temperature": 1.0, "seed": 42, "components": [{"molecule": "A", "count": 500.0}]}
+    wanted = c.run(c.atoms(steps=10))[1]["final_pe"]
+    for steps in (10, 10.0, 10.5):
+        spec = c.file("number.json", json.dumps({**start, "integrator": {"dt": 0.002, "steps": steps}}))
+        if steps == 10.5:
+            c.error("steps = 10.5", spec, "invalid_type")
+        else:
+            c.energy(f"steps = {steps} in JSON", spec, wanted)
+
+
+def outputs(c: Cases) -> None:
+    size = (c.folder / "w.gro").stat().st_size
+    c.error("the trajectory replaces the start structure", c.water(start='structure = "w.gro"', steps=2, output='trajectory = "w.gro"'), "output_replaces_file")
+    c.note("  the start structure is still complete", (c.folder / "w.gro").stat().st_size == size, str(size))
+    c.error("the final structure replaces the topology", c.water(output='write_final = "./spce.itp"'), "output_replaces_file")
+    c.error("an unknown output format", c.water(output='write_final = "final.trr"'), "unsupported_format")
+    c.error("an output in a folder that does not exist", c.water(output='trajectory = "no/such.gro"'), "io_error")
+    c.error("an analysis without sample_every", c.water(output='[analysis]\nmode = "slab"'), "missing_sample_every")
+    code, out = c.run(c.water(steps=4, output='trajectory = "t.pdb"\ntrajectory_every = 2'))
+    models = (c.folder / "t.pdb").read_text(encoding="utf-8")
+    c.note("a PDB trajectory has one model for each frame", code == 0 and models.count("MODEL ") == models.count("ENDMDL") == 2, str(models.count("MODEL ")))
+    # `rattle` must use the file adjacent to the specification first.
+    (c.folder / "sub").mkdir(exist_ok=True)
+    c.file("sub/ff.itp", ARGON)
+    c.file("ff.itp", ARGON.replace("1.0 1.0\n[", "1.0 0.5\n["))
+    c.file("sub/spec.toml", (c.folder / c.atoms(itp="ff.itp")).read_text(encoding="utf-8"))
+    c.energy("files next to the specification come first", "sub/spec.toml", c.run(c.atoms())[1]["final_pe"])
+
+
+def gpu_engines(c: Cases, backend: str) -> None:
+    """Compare a GPU engine with the CPU, and examine that it does not accept a system that it cannot calculate."""
+    c.file("madrid2019_nacl.itp", (ROOT / "models" / "madrid2019_nacl.itp").read_text(encoding="utf-8"))
+    ions = "".join(f'[[system.components]]\nmolecule = "{name}"\ncount = 8\n' for name in ("NA", "CL"))
+
+    def salt(engine: str, start: str, steps: int, more: str = "", output: str = "") -> dict:
+        text = (c.folder / c.water(backend=engine, itp="spce.itp", start=start, steps=steps, every=max(steps, 1), dt=0.001, integrator=more, output=output)).read_text(encoding="utf-8")
+        text = text.replace('"spce.itp"', '"spce.itp", "madrid2019_nacl.itp"').replace("count = 216\n", f"count = 500\n{ions}").replace("temperature = 300.0\n", "" if "structure" in start else "temperature = 300.0\n")
+        return c.run(c.file("salt.toml", text))[1]
+
+    first = salt("cpu-f64", "density = 1.02", 0, "equil_steps = 1000", 'write_final = "salt.state"')
+    cpu, gpu = (salt(engine, 'structure = "salt.state"', 200) for engine in ("cpu-f32", backend))
+    both = f"{cpu.get('final_pe')} {gpu.get('final_pe', gpu.get('diagnostics'))}"
+    good = first["ok"] and cpu["ok"] and gpu["ok"] and abs(cpu["final_pe"] - gpu["final_pe"]) < 2e-3 * abs(cpu["final_pe"])
+    c.note(f"water with 3 sites and ions on {backend}", good and gpu["max_rel_energy_drift"] < 1e-3, both)
+    # LJ on hydrogen, and water with a molecule that is not water.
+    c.file("hydrogen.itp", re.sub(r"(?m)^(HW\s.*\sA\s+)\S+\s+\S+", r"\g<1>0.040001 0.192464", c.spce))
+    c.file("solute.itp", "[ atomtypes ]\nC3 15.0 0.0 A 0.375 0.815\n[ moleculetype ]\nDIM 1\n[ atoms ]\n1 C3 1 DIM C1 1 0.0 15.0\n2 C3 1 DIM C2 1 0.0 15.0\n[ bonds ]\n1 2 1 0.154 200000.0\n")
+    for title, itp, more in (("LJ on hydrogen", "hydrogen.itp", ""), ("water and a molecule with a bond", 'spce.itp", "solute.itp', '[[system.components]]\nmolecule = "DIM"\ncount = 4\n')):
+        for engine in (backend, "auto"):
+            text = (c.folder / c.water(backend=engine, itp=itp)).read_text(encoding="utf-8").replace("count = 216\n", f"count = 216\n{more}")
+            spec = c.file("refuse.toml", text)
+            if engine == backend:
+                c.error(f"{title}: {backend} gives an error", spec, "unsupported_gpu_topology")
+            else:
+                name = str(c.run(spec)[1].get("backend"))
+                c.note(f"{title}: auto uses the CPU", name.startswith("cpu"), name)
+    # Above 200,000 atoms, the engines sort the atoms less frequently.
+    large = c.run(c.atoms(backend=backend, count=202_612, steps=60))[1]
+    c.note(f"202,612 atoms on {backend}", large["ok"] and large["max_rel_energy_drift"] < 1e-3, str(large.get("final_pe", large.get("diagnostics"))))
+
+
+def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
+    c = Cases(Path(binary).resolve(), folder)
+    for part in (topologies, structures, engines, files, outputs):
+        part(c)
+    for backend in gpus:
+        gpu_engines(c, backend)
+    if c.failed:
+        raise AssertionError(f"{len(c.failed)} of {c.n} input cases failed: {'; '.join(c.failed)}")
+    print(f"[PASS] {c.n} inputs give the correct physics or an error message")
