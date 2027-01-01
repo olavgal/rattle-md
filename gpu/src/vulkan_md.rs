@@ -171,6 +171,27 @@ struct PcCellScatter {
 /// For neutral atomic systems, `sync_sorted_pos.comp` moves the atoms in sorted sequence if there are not more atoms than this.
 const MERGE_ATOMS_MAX: usize = 200_000;
 
+/// Finds if the GPU has 16-bit integer access in buffers (Vulkan 1.1).
+unsafe fn has_storage16(phys: VkPhysicalDevice) -> bool {
+    unsafe {
+        let mut stor16 = VkPhysicalDevice16BitStorageFeatures {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+            pNext: ptr::null_mut(),
+            storageBuffer16BitAccess: 0,
+            uniformAndStorageBuffer16BitAccess: 0,
+            storagePushConstant16: 0,
+            storageInputOutput16: 0,
+        };
+        let mut feats = VkPhysicalDeviceFeatures2 {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: &mut stor16 as *mut _ as *mut c_void,
+            features: VkPhysicalDeviceFeatures::empty(),
+        };
+        vkGetPhysicalDeviceFeatures2(phys, &mut feats);
+        stor16.storageBuffer16BitAccess != 0
+    }
+}
+
 /// Finds if the GPU has 64-bit integers and 64-bit atomic operations on buffers.
 unsafe fn has_atomic64(phys: VkPhysicalDevice) -> Result<bool, String> {
     unsafe {
@@ -226,6 +247,8 @@ struct Merged {
     run_pme: bool,
     /// Multiplier for `pme_gather` when `!gather_later` (`1.0` for standard PME, `pme_scale` for RESPA).
     gather_scale: f32,
+    /// If `true`, does not do rigid-water intramolecular exclusions (SETTLE removes internal bond forces).
+    skip_rigid_excl: bool,
 }
 
 /// Push constants of `sync_sorted_pos.comp`. With `drift_dt = 0`, the atoms do not move.
@@ -544,6 +567,7 @@ pub struct VulkanMdSystem {
     n_items_pad: usize,
     use_water_mol: bool,
     row_major_nlist: bool,
+    use_u16_nlist: bool,
     sorted_lj: bool,
     n_cells: usize,
     n_blocks: usize,
@@ -1134,9 +1158,13 @@ impl VulkanMdSystem {
                 )
             };
             let row_major_nlist = use_water_mol || n_items <= 16_384;
-            let lanes_water = lanes_log2(n_items);
+            let lanes_water = if use_water_mol {
+                lanes_log2(n_items).max(3)
+            } else {
+                lanes_log2(n_items)
+            };
             let lanes_list = if use_water_mol {
-                lanes_water
+                lanes_water.max(4)
             } else if row_major_nlist {
                 3u32
             } else if n_items >= 65_536 {
@@ -1190,22 +1218,43 @@ impl VulkanMdSystem {
             };
             // `water_step.comp` adds the PME charges with 64-bit atomic operations. A GPU without them uses one pass for each part.
             let atomic64 = has_atomic64(chosen_phys)?;
+            let storage16 = has_storage16(chosen_phys);
+            let use_u16_nlist = use_water_mol
+                && n_items <= 65_535
+                && storage16
+                && spv_dir.join("nlist_build_u16.spv").is_file()
+                && spv_dir.join("water_nb_u16.spv").is_file();
             let mut enabled_feats = VkPhysicalDeviceFeatures::empty();
             enabled_feats.features[FEATURE_SHADER_INT64] = atomic64 as VkBool32;
+            let mut stor16_feats = VkPhysicalDevice16BitStorageFeatures {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+                pNext: ptr::null_mut(),
+                storageBuffer16BitAccess: 1,
+                uniformAndStorageBuffer16BitAccess: 0,
+                storagePushConstant16: 0,
+                storageInputOutput16: 0,
+            };
             let atomic64_feats = VkPhysicalDeviceShaderAtomicInt64Features {
                 sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES,
-                pNext: ptr::null_mut(),
+                pNext: if storage16 {
+                    &mut stor16_feats as *mut _ as *mut c_void
+                } else {
+                    ptr::null_mut()
+                },
                 shaderBufferInt64Atomics: 1,
                 shaderSharedInt64Atomics: 0,
+            };
+            let dev_pnext = if atomic64 {
+                &atomic64_feats as *const _ as *const c_void
+            } else if storage16 {
+                &stor16_feats as *const _ as *const c_void
+            } else {
+                ptr::null()
             };
             let extensions = [VK_KHR_SHADER_ATOMIC_INT64.as_ptr()];
             let dev_ci = VkDeviceCreateInfo {
                 sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                pNext: if atomic64 {
-                    &atomic64_feats as *const _ as *const c_void
-                } else {
-                    ptr::null()
-                },
+                pNext: dev_pnext,
                 flags: 0,
                 queueCreateInfoCount: 1,
                 pQueueCreateInfos: &q_ci,
@@ -1329,18 +1378,18 @@ impl VulkanMdSystem {
             let k_half3 = pme_kh * pme_k[1] * pme_k[0];
             let item_stride = if use_water_mol { 4 } else { 1 };
             let buf_sizes = [
-                n_pad * 16,                                       // 0: `pos_q`.
-                n_pad * 16,                                       // 1: `vel_im`.
-                n_pad * 16,                                       // 2: `force_pe`.
-                n_pad * 16,                                       // 3: `old_pos_vir`.
-                n_pad * 16,                                       // 4: `atom_meta`.
-                (n_pad * 16).max(n_items_pad * item_stride * 16), // 5: `sorted_pos_q`.
-                n_pad * 16,                                       // 6: `sorted_meta`.
-                (n_cells + 4) * 4,                                // 7: `cell_counts`.
+                n_pad * 16,                                                // 0: `pos_q`.
+                n_pad * 16,                                                // 1: `vel_im`.
+                n_pad * 16,                                                // 2: `force_pe`.
+                n_pad * 16,                                                // 3: `old_pos_vir`.
+                n_pad * 16,                                                // 4: `atom_meta`.
+                (n_pad * 16).max(n_items_pad * item_stride * 16),          // 5: `sorted_pos_q`.
+                n_pad * 16,                                                // 6: `sorted_meta`.
+                (n_cells + 4) * 4,                                         // 7: `cell_counts`.
                 (block_base + n_blocks + 4) * 4, // 8: `cell_offsets` and chunk sum tail.
                 n_items_pad * 8,                 // 9: `atom_cell_slot`.
                 n_items_pad * 4,                 // 10: `nlist_count`.
-                n_items_pad * max_nbr * 4,       // 11: `nlist_idx` (transposed SoA).
+                n_items_pad * max_nbr * if use_u16_nlist { 2 } else { 4 }, // 11: `nlist_idx`.
                 k3 * 4,                          // 12: `pme_q_i32`.
                 k3 * 8,                          // 13: `pme_fft_a`.
                 (pme_ev_offset + pme_ev_count) * 8, // 14: `pme_fft_b` and energy-virial tail.
@@ -1359,7 +1408,7 @@ impl VulkanMdSystem {
             }
             let staging = if use_staging {
                 let stage_sz = (n_pad * 16)
-                    .max(n_items_pad * max_nbr * 4)
+                    .max(buf_sizes[11])
                     .max(k_half3 * 8)
                     .max(pme_ev_count * 8)
                     .max(analysis_sums * 8)
@@ -1729,11 +1778,24 @@ impl VulkanMdSystem {
                 None
             };
             let p_water_pack = load_pipe("water_pack", std::mem::size_of::<PcWaterPack>() as u32)?;
-            let p_nlist_build =
-                load_pipe("nlist_build", std::mem::size_of::<PcNlistBuild>() as u32)?;
+            let p_nlist_build = load_pipe(
+                if use_u16_nlist {
+                    "nlist_build_u16"
+                } else {
+                    "nlist_build"
+                },
+                std::mem::size_of::<PcNlistBuild>() as u32,
+            )?;
             let p_list_state = load_pipe("list_state", std::mem::size_of::<PcListState>() as u32)?;
             let p_nb_forces = load_two("nb_forces", std::mem::size_of::<PcNbForces>() as u32)?;
-            let p_water_nb = load_two("water_nb", std::mem::size_of::<PcWaterNb>() as u32)?;
+            let p_water_nb = load_two(
+                if use_u16_nlist {
+                    "water_nb_u16"
+                } else {
+                    "water_nb"
+                },
+                std::mem::size_of::<PcWaterNb>() as u32,
+            )?;
             let p_bonded_excl =
                 load_pipe("bonded_excl", std::mem::size_of::<PcBondedExcl>() as u32)?;
             let p_pme_spread = load_pipe("pme_spread", std::mem::size_of::<PcPmeSpread>() as u32)?;
@@ -1848,6 +1910,7 @@ impl VulkanMdSystem {
                 n_items_pad,
                 use_water_mol,
                 row_major_nlist,
+                use_u16_nlist,
                 sorted_lj,
                 n_cells,
                 n_blocks,
@@ -2634,7 +2697,10 @@ impl VulkanMdSystem {
                 self.list_next.set(if self.n_cells > 1 { 0 } else { 4 });
             }
             // Stage C: calculate bonds and PME exclusions at the same time as the next PME FFT pass.
-            let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
+            let run_bonded = self.is_water
+                && (self.is_flexible
+                    || (self.has_coul
+                        && (compute_energy || !self.is_rigid || !merged.skip_rigid_excl)));
             // Without these passes, there is no barrier after this pass of the list. `list_passes_until` then does it.
             if self.has_coul && (do_pme || run_bonded) {
                 self.list_pass(false);
@@ -3229,7 +3295,15 @@ impl VulkanMdSystem {
         let meta = self.download_buf::<[u32; 4]>(6, 0, n)?;
         let cnt = self.download_buf::<u32>(10, 0, n)?;
         let mut out = vec![Vec::new(); n];
-        if self.row_major_nlist {
+        if self.row_major_nlist && self.use_u16_nlist {
+            let idx = self.download_buf::<u16>(11, 0, n * self.max_nbr)?;
+            for s in 0..n {
+                let base = s * self.max_nbr;
+                out[meta[s][0] as usize] = (0..cnt[s] as usize)
+                    .map(|k| meta[idx[base + k] as usize][0])
+                    .collect();
+            }
+        } else if self.row_major_nlist {
             let idx = self.download_buf::<u32>(11, 0, n * self.max_nbr)?;
             for s in 0..n {
                 let base = s * self.max_nbr;
@@ -3746,6 +3820,7 @@ impl VulkanMdSystem {
                                     gather_later: merged && !close_here && !split_gather,
                                     run_pme: end_is_pme,
                                     gather_scale: if end_is_pme { pme_scale } else { 0.0 },
+                                    skip_rigid_excl: !with_energy && !close_here,
                                     ..Merged::default()
                                 },
                             );

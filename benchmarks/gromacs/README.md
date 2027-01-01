@@ -26,16 +26,16 @@ GROMACS has many options with an effect on its speed. [`compare.py`](compare.py)
 | LJ, 108,000 atoms | 92.3 | 123 | 78.3 | 105 | 184 | 258 | 1.99 | 1.50 | 8 threads, `nstlist` 40, CUDA graph |
 | Hot LJ, 4,000 atoms | 20.4 | 22.0 | 15.3 | 17.9 | 25.3 | 29.6 | 1.24 | 1.15 | 4 threads, `nstlist` 40, CUDA graph |
 | Hot LJ, 32,000 atoms | 54.2 | 62.9 | 42.7 | 52.0 | 81.5 | 116 | 1.50 | 1.30 | 4 threads, `nstlist` 40, CUDA graph |
-| Water, 3,000 atoms | 23.6 | 29.7 | 22.8 | 29.2 | 40.2 | 40.2 | 1.70 | 1.35 | 1 thread, `nstlist` 100, CUDA graph |
-| Water, 24,000 atoms | 88.1 | 105 | 81.4 | 98.1 | 130 | 143 | 1.47 | 1.23 | 4 threads, `nstlist` 100, CUDA graph |
-| Water, 81,000 atoms | 281 | 314 | 264 | 301 | 364 | 446 | 1.30 | 1.16 | 8 threads, `nstlist` 100 |
+| Water, 3,000 atoms | 23.0 | 29.6 | 22.3 | 29.1 | 40.2 | 40.2 | 1.75 | 1.36 | 1 thread, `nstlist` 100, CUDA graph |
+| Water, 24,000 atoms | 86.7 | 105 | 80.0 | 96.9 | 130 | 143 | 1.50 | 1.24 | 4 threads, `nstlist` 100, CUDA graph |
+| Water, 81,000 atoms | 267 | 300 | 250 | 285 | 364 | 446 | 1.37 | 1.21 | 8 threads, `nstlist` 100 |
 | Cold water, 3,000 atoms | 23.2 | 29.4 | 22.5 | 29.1 | 40.1 | 40.1 | 1.73 | 1.36 | 1 thread, `nstlist` 200, CUDA graph |
 | Salt water, 5,054 sites | 30.3 | 41.0 | 29.5 | 40.7 | 107 | 113 | 3.53 | 2.61 | 4 threads, `nstlist` 200 |
 | Water slab, 3,000 atoms | 26.3 | 31.6 | 25.8 | 31.1 | 42.2 | 42.2 | 1.60 | 1.34 | 1 thread, `nstlist` 100, CUDA graph |
 | Water slab, 24,000 atoms | 104 | 122 | 99.0 | 116 | 154 | 163 | 1.48 | 1.26 | 4 threads, `nstlist` 100, CUDA graph |
 
-- **CUDA**: Rattle is faster for 4,000 LJ atoms (`1.48x`), 32,000 LJ atoms (`1.79x`), and 108,000 LJ atoms (`1.99x`). It is also faster for water with 3,000 atoms (`1.70x`), water with 24,000 atoms (`1.47x`), and water with 81,000 atoms (`1.30x`). It is also faster for the small slab (`1.60x`), the large slab (`1.48x`), and cold water (`1.73x`). It is also faster for 4,000 hot LJ atoms (`1.24x`), 32,000 hot LJ atoms (`1.50x`), and salt water (`3.53x`).
-- **Vulkan**: Rattle is faster for 4,000 LJ atoms (`1.27x`), 32,000 LJ atoms (`1.47x`), and 108,000 LJ atoms (`1.50x`). It is also faster for water with 3,000 atoms (`1.35x`), water with 24,000 atoms (`1.23x`), and water with 81,000 atoms (`1.16x`). It is also faster for the small slab (`1.34x`), the large slab (`1.26x`), and cold water (`1.36x`). It is also faster for 4,000 hot LJ atoms (`1.15x`), 32,000 hot LJ atoms (`1.30x`), and salt water (`2.61x`).
+- **CUDA**: Rattle is faster for 4,000 LJ atoms (`1.48x`), 32,000 LJ atoms (`1.79x`), and 108,000 LJ atoms (`1.99x`). It is also faster for water with 3,000 atoms (`1.75x`), water with 24,000 atoms (`1.50x`), and water with 81,000 atoms (`1.37x`). It is also faster for the small slab (`1.60x`), the large slab (`1.48x`), and cold water (`1.73x`). It is also faster for 4,000 hot LJ atoms (`1.24x`), 32,000 hot LJ atoms (`1.50x`), and salt water (`3.53x`).
+- **Vulkan**: Rattle is faster for 4,000 LJ atoms (`1.27x`), 32,000 LJ atoms (`1.47x`), and 108,000 LJ atoms (`1.50x`). It is also faster for water with 3,000 atoms (`1.36x`), water with 24,000 atoms (`1.24x`), and water with 81,000 atoms (`1.21x`). It is also faster for the small slab (`1.34x`), the large slab (`1.26x`), and cold water (`1.36x`). It is also faster for 4,000 hot LJ atoms (`1.15x`), 32,000 hot LJ atoms (`1.30x`), and salt water (`2.61x`).
 
 ## CPU: Core Ultra 9 285 (µs for each step)
 

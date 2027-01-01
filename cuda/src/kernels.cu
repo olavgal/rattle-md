@@ -11,6 +11,12 @@
 extern "C" __device__ void cudaGraphSetConditional(unsigned long long handle, unsigned int value);
 #endif
 
+#if USE_U16_NLIST
+typedef unsigned short nlist_t;
+#else
+typedef unsigned int nlist_t;
+#endif
+
 __device__ __forceinline__ float3 add3(float3 a, float3 b) { return make_float3(a.x + b.x, a.y + b.y, a.z + b.z); }
 __device__ __forceinline__ float3 sub3(float3 a, float3 b) { return make_float3(a.x - b.x, a.y - b.y, a.z - b.z); }
 __device__ __forceinline__ float3 mul3(float3 a, float s) { return make_float3(a.x * s, a.y * s, a.z * s); }
@@ -363,7 +369,7 @@ __device__ __forceinline__ unsigned int scan_cell_run_1(
     unsigned int pos,
     const unsigned int * __restrict__ cell_offsets,
     const float4 * __restrict__ list_ref,
-    unsigned int * __restrict__ nlist_idx,
+    nlist_t * __restrict__ nlist_idx,
     unsigned int max_nbr, float rlist_sq
 ) {
     unsigned int jb = cell_offsets[row + (unsigned int)z0];
@@ -373,7 +379,7 @@ __device__ __forceinline__ unsigned int scan_cell_run_1(
             float4 pj = list_ref[j];
             float3 dr = min_image3(make_float3(pi.x - pj.x, pi.y - pj.y, pi.z - pj.z));
             if (dot3(dr, dr) < rlist_sq) {
-                if (pos < max_nbr) nlist_idx[(size_t)pos * (size_t)N_ITEMS_PAD + (size_t)s] = j;
+                if (pos < max_nbr) nlist_idx[(size_t)pos * (size_t)N_ITEMS_PAD + (size_t)s] = (nlist_t)j;
                 pos++;
             }
         }
@@ -388,7 +394,7 @@ __device__ __forceinline__ unsigned int scan_cell_run_ballot(
     unsigned int pos,
     const unsigned int * __restrict__ cell_offsets,
     const float4 * __restrict__ list_ref,
-    unsigned int * __restrict__ nlist_out,
+    nlist_t * __restrict__ nlist_out,
     unsigned int max_nbr, float rlist_sq
 ) {
     unsigned int jb = cell_offsets[row + (unsigned int)z0];
@@ -406,9 +412,9 @@ __device__ __forceinline__ unsigned int scan_cell_run_ballot(
             unsigned int off = pos + __popc(mask & lt_mask);
             if (off < max_nbr) {
 #if ROW_MAJOR_NLIST
-                nlist_out[off] = j;
+                nlist_out[off] = (nlist_t)j;
 #else
-                nlist_out[(size_t)off * (size_t)N_ITEMS_PAD + (size_t)s] = j;
+                nlist_out[(size_t)off * (size_t)N_ITEMS_PAD + (size_t)s] = (nlist_t)j;
 #endif
             }
         }
@@ -424,7 +430,7 @@ extern "C" __global__ void nlist_build(
     const unsigned int * __restrict__ cell_offsets,
     const float4 * __restrict__ list_ref,
     unsigned int * __restrict__ nlist_count,
-    unsigned int * __restrict__ nlist_idx,
+    nlist_t * __restrict__ nlist_idx,
     unsigned int * __restrict__ ls,
     unsigned int n_items,
     unsigned int max_nbr,
@@ -501,9 +507,9 @@ extern "C" __global__ void nlist_build(
     float3 pi = make_float3(pi4.x, pi4.y, pi4.z);
     unsigned int cid = sorted_meta[s].w;
 #if ROW_MAJOR_NLIST
-    unsigned int *nlist_out = nlist_idx + (size_t)s * (size_t)max_nbr;
+    nlist_t *nlist_out = nlist_idx + (size_t)s * (size_t)max_nbr;
 #else
-    unsigned int *nlist_out = nlist_idx;
+    nlist_t *nlist_out = nlist_idx;
 #endif
     unsigned int pos = 0u;
 
@@ -1086,7 +1092,7 @@ __device__ __forceinline__ void water_nb_impl(
     const float4 * __restrict__ sorted_pos_q,
     const uint4 * __restrict__ sorted_meta,
     const unsigned int * __restrict__ nlist_count,
-    const unsigned int * __restrict__ nlist_idx,
+    const nlist_t * __restrict__ nlist_idx,
     const float4 * __restrict__ lj_table,
     unsigned int n_items,
     unsigned int max_nbr,
@@ -1098,10 +1104,11 @@ __device__ __forceinline__ void water_nb_impl(
     unsigned int lanes_log2,
     float coul_ke
 ) {
+    (void)lanes_log2;
     unsigned int id = threadIdx.x;
-    unsigned int lanes = 1u << lanes_log2; // 4, 8, 16, or 32 (always fits inside 1 warp!)
-    unsigned int mols = 128u >> lanes_log2;
-    unsigned int lx = id >> lanes_log2;
+    const unsigned int lanes = 1u << LANES_WATER; // 4, 8, 16, or 32 (always fits inside 1 warp!)
+    const unsigned int mols = 128u >> LANES_WATER;
+    unsigned int lx = id >> LANES_WATER;
     unsigned int ly = id & (lanes - 1u);
     unsigned int s = blockIdx.x * mols + lx;
     if (s >= n_items) return;
@@ -1131,9 +1138,9 @@ __device__ __forceinline__ void water_nb_impl(
     float vir = 0.0f;
 
     unsigned int cnt = nlist_count[s];
-    const unsigned int *nlist_row = nlist_idx + (size_t)s * (size_t)max_nbr;
+    const nlist_t *nlist_row = nlist_idx + (size_t)s * (size_t)max_nbr;
     for (unsigned int k = ly; k < cnt; k += lanes) {
-        unsigned int mj = nlist_row[k];
+        unsigned int mj = (unsigned int)nlist_row[k];
         unsigned int bj = 4u * mj;
         float4 cj4 = sorted_pos_q[bj + 3u];
         float3 dc = make_float3(ci.x - cj4.x, ci.y - cj4.y, ci.z - cj4.z);
@@ -1161,37 +1168,40 @@ __device__ __forceinline__ void water_nb_impl(
         float3 h1j = make_float3(h1j4.x, h1j4.y, h1j4.z);
         float3 h2j = make_float3(h2j4.x, h2j4.y, h2j4.z);
 
+        if (!CALC_E && SITES == 3u) {
+            {
+                float3 ois = add3(oi, shift);
+                float3 d0 = sub3(ois, oj);
+                float3 d1 = sub3(ois, h1j);
+                float3 d2 = sub3(ois, h2j);
+                float r2_0 = dot3(d0, d0);
+                float r2_1 = dot3(d1, d1);
+                float r2_2 = dot3(d2, d2);
+                float y0, y1, y2;
+                ewald_fcorr_r2_x3(r2_0, r2_1, r2_2, alpha2_div16, y0, y1, y2);
+                float ir0 = rsqrtf(fmaxf(r2_0, 1.0e-12f));
+                float ir1 = rsqrtf(fmaxf(r2_1, 1.0e-12f));
+                float ir2 = rsqrtf(fmaxf(r2_2, 1.0e-12f));
+                float ir2_0 = ir0 * ir0;
+                float ir6_0 = ir2_0 * ir2_0 * ir2_0;
+                float fs0 = (r2_0 < rc2)
+                    ? (qq_oo * fmaf(-alpha3, y0, ir0 * ir2_0) + ir6_0 * fmaf(c12, ir6_0, -c6) * ir2_0)
+                    : 0.0f;
+                float fs1 = (r2_1 < rc2) ? (qq_oh * fmaf(-alpha3, y1, ir1 * ir1 * ir1)) : 0.0f;
+                float fs2 = (r2_2 < rc2) ? (qq_oh * fmaf(-alpha3, y2, ir2 * ir2 * ir2)) : 0.0f;
+                fo.x = fmaf(d0.x, fs0, fmaf(d1.x, fs1, fmaf(d2.x, fs2, fo.x)));
+                fo.y = fmaf(d0.y, fs0, fmaf(d1.y, fs1, fmaf(d2.y, fs2, fo.y)));
+                fo.z = fmaf(d0.z, fs0, fmaf(d1.z, fs1, fmaf(d2.z, fs2, fo.z)));
+            }
+            eval_coul_row3(add3(h1i, shift), oj, h1j, h2j, qq_oh, qq_hh, qq_hh, rc2, alpha2_div16, alpha3, fh1);
+            eval_coul_row3(add3(h2i, shift), oj, h1j, h2j, qq_oh, qq_hh, qq_hh, rc2, alpha2_div16, alpha3, fh2);
+            continue;
+        }
+
         // Hoist periodic shift once to molecule i's 3 sites (saves 18 FP32 adds per pair).
         float3 ois = add3(oi, shift);
         float3 h1is = add3(h1i, shift);
         float3 h2is = add3(h2i, shift);
-
-        if (!CALC_E && SITES == 3u) {
-            float3 d0 = sub3(ois, oj);
-            float3 d1 = sub3(ois, h1j);
-            float3 d2 = sub3(ois, h2j);
-            float r2_0 = dot3(d0, d0);
-            float r2_1 = dot3(d1, d1);
-            float r2_2 = dot3(d2, d2);
-            float y0, y1, y2;
-            ewald_fcorr_r2_x3(r2_0, r2_1, r2_2, alpha2_div16, y0, y1, y2);
-            float ir0 = rsqrtf(fmaxf(r2_0, 1.0e-12f));
-            float ir1 = rsqrtf(fmaxf(r2_1, 1.0e-12f));
-            float ir2 = rsqrtf(fmaxf(r2_2, 1.0e-12f));
-            float ir2_0 = ir0 * ir0;
-            float ir6_0 = ir2_0 * ir2_0 * ir2_0;
-            float fs0 = (r2_0 < rc2)
-                ? (qq_oo * fmaf(-alpha3, y0, ir0 * ir2_0) + ir6_0 * fmaf(c12, ir6_0, -c6) * ir2_0)
-                : 0.0f;
-            float fs1 = (r2_1 < rc2) ? (qq_oh * fmaf(-alpha3, y1, ir1 * ir1 * ir1)) : 0.0f;
-            float fs2 = (r2_2 < rc2) ? (qq_oh * fmaf(-alpha3, y2, ir2 * ir2 * ir2)) : 0.0f;
-            fo.x = fmaf(d0.x, fs0, fmaf(d1.x, fs1, fmaf(d2.x, fs2, fo.x)));
-            fo.y = fmaf(d0.y, fs0, fmaf(d1.y, fs1, fmaf(d2.y, fs2, fo.y)));
-            fo.z = fmaf(d0.z, fs0, fmaf(d1.z, fs1, fmaf(d2.z, fs2, fo.z)));
-            eval_coul_row3(h1is, oj, h1j, h2j, qq_oh, qq_hh, qq_hh, rc2, alpha2_div16, alpha3, fh1);
-            eval_coul_row3(h2is, oj, h1j, h2j, qq_oh, qq_hh, qq_hh, rc2, alpha2_div16, alpha3, fh2);
-            continue;
-        }
 
         float3 droo = sub3(ois, oj);
         float r2_oo = dot3(droo, droo);
@@ -1247,6 +1257,7 @@ __device__ __forceinline__ void water_nb_impl(
     }
 
     // Intra-warp sub-group reduction across `ly = 0..lanes-1` (zero shared memory, zero barriers!).
+    #pragma unroll
     for (unsigned int off = lanes >> 1u; off > 0u; off >>= 1u) {
         fo.x  += __shfl_down_sync(sub_mask, fo.x, (int)off);
         fo.y  += __shfl_down_sync(sub_mask, fo.y, (int)off);
@@ -1287,10 +1298,14 @@ __device__ __forceinline__ void water_nb_impl(
     }
 }
 
+#if SITES == 3u && N_IONS == 0u
+extern "C" __global__ void __launch_bounds__(128, 8) water_nb_no_e(
+#else
 extern "C" __global__ void water_nb_no_e(
+#endif
     float4 *force_pe, float4 *old_pos_vir,
     const float4 *sorted_pos_q, const uint4 *sorted_meta,
-    const unsigned int *nlist_count, const unsigned int *nlist_idx, const float4 *lj_table,
+    const unsigned int *nlist_count, const nlist_t *nlist_idx, const float4 *lj_table,
     unsigned int n_items, unsigned int max_nbr, unsigned int flags,
     float rc2, float r2_center_max,
     float c6, float c12, float e6, float e12, float vshift,
@@ -1308,7 +1323,7 @@ extern "C" __global__ void water_nb_no_e(
 extern "C" __global__ void water_nb_e(
     float4 *force_pe, float4 *old_pos_vir,
     const float4 *sorted_pos_q, const uint4 *sorted_meta,
-    const unsigned int *nlist_count, const unsigned int *nlist_idx, const float4 *lj_table,
+    const unsigned int *nlist_count, const nlist_t *nlist_idx, const float4 *lj_table,
     unsigned int n_items, unsigned int max_nbr, unsigned int flags,
     float rc2, float r2_center_max,
     float c6, float c12, float e6, float e12, float vshift,

@@ -162,8 +162,19 @@ impl VkPhysicalDeviceFeatures {
 /// The index of `shaderInt64` in `VkPhysicalDeviceFeatures`.
 pub const FEATURE_SHADER_INT64: usize = 40;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: u32 = 1_000_083_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: u32 = 1_000_180_000;
 pub const VK_KHR_SHADER_ATOMIC_INT64: &std::ffi::CStr = c"VK_KHR_shader_atomic_int64";
+
+#[repr(C)]
+pub struct VkPhysicalDevice16BitStorageFeatures {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub storageBuffer16BitAccess: VkBool32,
+    pub uniformAndStorageBuffer16BitAccess: VkBool32,
+    pub storagePushConstant16: VkBool32,
+    pub storageInputOutput16: VkBool32,
+}
 
 #[repr(C)]
 pub struct VkPhysicalDeviceFeatures2 {

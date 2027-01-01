@@ -985,10 +985,11 @@ def check_vulkan_shader_abi() -> list[str]:
                 continue
             glsl_fields.append((glsl_to_rust[gtype], gname))
 
-        if stem == "sync_sorted_pos":
+        stem_base = stem[:-4] if stem.endswith("_u16") else stem
+        if stem_base == "sync_sorted_pos":
             rust_name = "PcSyncPos"
         else:
-            rust_name = "Pc" + "".join(part.capitalize() for part in stem.split("_"))
+            rust_name = "Pc" + "".join(part.capitalize() for part in stem_base.split("_"))
 
         if rust_name not in rust_structs:
             errors.append(f"gpu/shaders/{base}: missing Rust struct `{rust_name}` in gpu/src/vulkan_md.rs")

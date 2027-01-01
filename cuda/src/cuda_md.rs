@@ -177,6 +177,7 @@ struct Merged {
     gather_later: bool,
     run_pme: bool,
     gather_scale: f32,
+    skip_rigid_excl: bool,
 }
 
 pub struct CudaMdSystem {
@@ -207,6 +208,7 @@ pub struct CudaMdSystem {
     n_items_pad: usize,
     use_water_mol: bool,
     row_major_nlist: bool,
+    use_u16_nlist: bool,
     sorted_lj: bool,
     n_cells: usize,
     n_prefix_blocks: usize,
@@ -925,10 +927,15 @@ impl CudaMdSystem {
             let _ = writeln!(defs, "#define SITES {}u", sites);
             let _ = writeln!(defs, "#define VSITE_A {:.9e}f", vsite_a);
             let _ = writeln!(defs, "#define M_ON_LINE {:.9e}f", m_on_line);
+            let use_u16_nlist = use_water_mol && n_items <= 65_535;
             let row_major_nlist = use_water_mol || n_items <= 16_384;
-            let lanes_water = lanes_log2(n_items, 1 << 16);
+            let lanes_water = if use_water_mol {
+                lanes_log2(n_items, 1 << 16).max(3)
+            } else {
+                lanes_log2(n_items, 1 << 16)
+            };
             let lanes_list = if use_water_mol {
-                lanes_log2(n_items, 1 << 17)
+                lanes_log2(n_items, 1 << 17).max(4)
             } else if row_major_nlist {
                 3
             } else if n_items >= 65_536 {
@@ -938,9 +945,11 @@ impl CudaMdSystem {
             };
             let _ = writeln!(defs, "#define N_WATER {}u", n_water);
             let _ = writeln!(defs, "#define N_IONS {}u", n_ions);
+            let _ = writeln!(defs, "#define USE_U16_NLIST {}u", use_u16_nlist as u32);
             let _ = writeln!(defs, "#define ROW_MAJOR_NLIST {}u", row_major_nlist as u32);
             let _ = writeln!(defs, "#define SORTED_LJ {}u", sorted_lj as u32);
             let _ = writeln!(defs, "#define LANES_LIST {}u", lanes_list);
+            let _ = writeln!(defs, "#define LANES_WATER {}u", lanes_water);
             let _ = writeln!(
                 defs,
                 "#define WATER_STEP_SPREAD {}u",
@@ -1113,28 +1122,28 @@ impl CudaMdSystem {
             let k_half3 = pme_kh * pme_k[1] * pme_k[0];
             let item_stride = if use_water_mol { 4 } else { 1 };
             let buf_sizes = [
-                n_pad * 16,                                    // 0: pos_q
-                n_pad * 16,                                    // 1: vel_im
-                n_pad * 16,                                    // 2: force_pe
-                n_pad * 16,                                    // 3: old_pos_vir
-                n_pad * 16,                                    // 4: atom_meta
-                n_items_pad * item_stride * 16,                // 5: sorted_pos_q
-                n_items_pad * 16,                              // 6: sorted_meta
-                (n_cells + 4) * 4,                             // 7: cell_counts
-                (prefix_block_base + n_prefix_blocks + 4) * 4, // 8: cell_offsets
-                n_items_pad * 8,                               // 9: atom_cell_slot
-                n_items_pad * 4,                               // 10: nlist_count
-                n_items_pad * max_nbr * 4,                     // 11: nlist_idx (row-major)
-                k3 * 4,                                        // 12: pme_q_i32 / pme_q64
-                k3 * 8,                                        // 13: pme_fft_a
-                (pme_ev_offset + pme_ev_count) * 8,            // 14: pme_fft_b + ev tail
-                k_half3 * 8,                                   // 15: pme_g_table
-                LIST_STATE_LEN * 4,                            // 16: list_state
-                n_items_pad * 16,                              // 17: list_ref
-                1024,                                          // 18: lj_table
-                (n_atoms.div_ceil(128) + 2) * 8,               // 19: csvr
-                analysis_sums.max(1) * 8,                      // 20: analysis sums
-                (n_atoms.div_ceil(128) + 1) * 24,              // 21: com
+                n_pad * 16,                                                // 0: pos_q
+                n_pad * 16,                                                // 1: vel_im
+                n_pad * 16,                                                // 2: force_pe
+                n_pad * 16,                                                // 3: old_pos_vir
+                n_pad * 16,                                                // 4: atom_meta
+                n_items_pad * item_stride * 16,                            // 5: sorted_pos_q
+                n_items_pad * 16,                                          // 6: sorted_meta
+                (n_cells + 4) * 4,                                         // 7: cell_counts
+                (prefix_block_base + n_prefix_blocks + 4) * 4,             // 8: cell_offsets
+                n_items_pad * 8,                                           // 9: atom_cell_slot
+                n_items_pad * 4,                                           // 10: nlist_count
+                n_items_pad * max_nbr * if use_u16_nlist { 2 } else { 4 }, // 11: nlist_idx
+                k3 * 4,                             // 12: pme_q_i32 / pme_q64
+                k3 * 8,                             // 13: pme_fft_a
+                (pme_ev_offset + pme_ev_count) * 8, // 14: pme_fft_b + ev tail
+                k_half3 * 8,                        // 15: pme_g_table
+                LIST_STATE_LEN * 4,                 // 16: list_state
+                n_items_pad * 16,                   // 17: list_ref
+                1024,                               // 18: lj_table
+                (n_atoms.div_ceil(128) + 2) * 8,    // 19: csvr
+                analysis_sums.max(1) * 8,           // 20: analysis sums
+                (n_atoms.div_ceil(128) + 1) * 24,   // 21: com
             ];
 
             let mut bufs = Vec::with_capacity(N_BUFS);
@@ -1264,6 +1273,7 @@ impl CudaMdSystem {
                 n_items_pad,
                 use_water_mol,
                 row_major_nlist,
+                use_u16_nlist,
                 sorted_lj,
                 n_cells,
                 n_prefix_blocks,
@@ -2171,7 +2181,10 @@ impl CudaMdSystem {
                 self.prof_mark("FFT pass 0")?;
             }
 
-            let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
+            let run_bonded = self.is_water
+                && (self.is_flexible
+                    || (self.has_coul
+                        && (compute_energy || !self.is_rigid || !merged.skip_rigid_excl)));
             if run_bonded {
                 let mut bflags = 0u32;
                 if self.has_coul {
@@ -3444,43 +3457,9 @@ impl CudaMdSystem {
                         None
                     };
 
-                    let mut n_mol = self.n_mol as u32;
-                    let mut bflags = 1u32;
-                    let mut r0 = self.r0;
-                    let mut kb = self.kb_bond;
-                    let mut th0 = self.theta0;
-                    let mut sin0 = (self.theta0 as f64).sin() as f32;
-                    let mut cos0 = (self.theta0 as f64).cos() as f32;
-                    let mut kth = self.ktheta;
-                    let mut be_args: [*mut c_void; 15] = [
-                        &mut b0 as *mut _ as *mut c_void,
-                        &mut b2 as *mut _ as *mut c_void,
-                        &mut b3 as *mut _ as *mut c_void,
-                        &mut n_mol as *mut _ as *mut c_void,
-                        &mut bflags as *mut _ as *mut c_void,
-                        &mut r0 as *mut _ as *mut c_void,
-                        &mut kb as *mut _ as *mut c_void,
-                        &mut th0 as *mut _ as *mut c_void,
-                        &mut sin0 as *mut _ as *mut c_void,
-                        &mut cos0 as *mut _ as *mut c_void,
-                        &mut kth as *mut _ as *mut c_void,
-                        &mut ke as *mut _ as *mut c_void,
-                        &mut al as *mut _ as *mut c_void,
-                        &mut a2 as *mut _ as *mut c_void,
-                        &mut al3 as *mut _ as *mut c_void,
-                    ];
-                    let n_be = add_kernel_node(
-                        &self.api,
-                        body_g,
-                        &[n_wnb],
-                        self.k.bonded_excl,
-                        (wg_mol, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        &mut be_args,
-                        "graph:bonded_excl",
-                    )?;
-                    let n_if = add_if_rebuild(if_h, &[n_wnb, n_be, n_ls])?;
+                    // Rigid-water intramolecular exclusions act purely along constrained bonds and
+                    // are cancelled identically by SETTLE, so non-energy steady graph steps omit them.
+                    let n_if = add_if_rebuild(if_h, &[n_wnb, n_ls])?;
                     prev_deps = match n_f4 {
                         Some(nf) if split_gather => {
                             let mut n_atoms_g = self.n_atoms as u32;
@@ -3495,7 +3474,7 @@ impl CudaMdSystem {
                             let n_g = add_kernel_node(
                                 &self.api,
                                 body_g,
-                                &[nf, n_be],
+                                &[nf, n_wnb],
                                 self.k.pme_gather,
                                 (self.wg_gather(), 1, 1),
                                 (128, 1, 1),
@@ -4164,7 +4143,17 @@ impl CudaMdSystem {
         let meta = self.download_buf::<[u32; 4]>(6, 0, self.n_items)?;
         let cnt = self.download_buf::<u32>(10, 0, self.n_items)?;
         let mut out = vec![Vec::new(); self.n_items];
-        if self.row_major_nlist {
+        if self.row_major_nlist && self.use_u16_nlist {
+            let idx = self.download_buf::<u16>(11, 0, self.n_items * self.max_nbr)?;
+            for s in 0..self.n_items {
+                let orig_i = meta[s][0];
+                let base = s * self.max_nbr;
+                for k in 0..(cnt[s] as usize) {
+                    let j = idx[base + k] as usize;
+                    out[orig_i as usize].push(meta[j][0]);
+                }
+            }
+        } else if self.row_major_nlist {
             let idx = self.download_buf::<u32>(11, 0, self.n_items * self.max_nbr)?;
             for s in 0..self.n_items {
                 let orig_i = meta[s][0];
@@ -4704,6 +4693,7 @@ impl CudaMdSystem {
                             gather_later: merged && !close_here && !split_gather,
                             run_pme: end_is_pme,
                             gather_scale: if end_is_pme { pme_scale } else { 0.0 },
+                            skip_rigid_excl: !with_energy && !close_here,
                             ..Merged::default()
                         },
                     )?;

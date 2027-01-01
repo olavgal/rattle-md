@@ -1,0 +1,339 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+// Each workgroup has 128 threads: `128 / L` adjacent molecules with `L` lanes each (`L = 1 << lanes_log2`, `4 <= L <= 32`).
+// - All `L` lanes of molecule `s` are adjacent for coalesced row-layout `nlist_idx` reads.
+// - Shared memory tree sum adds the `L` lanes of each molecule with workgroup barriers.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared vec4 s_fo[128];
+shared vec4 s_fh1[128];
+shared vec3 s_fh2[128];
+
+// Values from the host, for all pipelines: `SITES` is the number of sites in each molecule.
+// `VSITE_A` gives the position of the virtual site of 4-site water: `M = O + VSITE_A (d1 + d2)`.
+layout(constant_id = 0) const uint SITES = 3u;
+layout(constant_id = 1) const float VSITE_A = 0.0;
+// The virtual site `M` is on the line from the oxygen atom to the list center: `M = O + M_ON_LINE (center - O)`.
+layout(constant_id = 2) const float M_ON_LINE = 0.0;
+// The items of the pair list are the `N_WATER` water molecules, then the `N_IONS` ions. An ion has one site.
+layout(constant_id = 3) const uint N_WATER = 0u;
+layout(constant_id = 4) const uint N_IONS = 0u;
+bool is_ion(uint item) { return N_IONS != 0u && item >= N_WATER; }
+uint first_atom(uint item) { return is_ion(item) ? SITES * N_WATER + (item - N_WATER) : SITES * item; }
+
+// The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
+layout(constant_id = 6) const float BOX_X = 1.0;
+layout(constant_id = 7) const float BOX_Y = 1.0;
+layout(constant_id = 8) const float BOX_Z = 1.0;
+const vec3 BOX = vec3(BOX_X, BOX_Y, BOX_Z);
+layout(constant_id = 9) const float INV_X = 1.0;
+layout(constant_id = 10) const float INV_Y = 1.0;
+layout(constant_id = 11) const float INV_Z = 1.0;
+const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+
+// The host makes two pipelines from this shader: one with the energy and the virial, and one with the forces only. Without the
+// code for the energy, the forces are faster.
+layout(constant_id = 19) const uint ENERGY = 1u;
+// The polynomial of `ewald.rs` for `f(z)`, for the `alpha` and the cutoff of the simulation. With `EWALD_DEG = 0`, there is no polynomial.
+layout(constant_id = 20) const uint EWALD_DEG = 0u;
+layout(constant_id = 21) const float EWALD_SCALE = 1.0;
+layout(constant_id = 22) const float EC0 = 0.0;
+layout(constant_id = 23) const float EC1 = 0.0;
+layout(constant_id = 24) const float EC2 = 0.0;
+layout(constant_id = 25) const float EC3 = 0.0;
+layout(constant_id = 26) const float EC4 = 0.0;
+layout(constant_id = 27) const float EC5 = 0.0;
+layout(constant_id = 28) const float EC6 = 0.0;
+layout(constant_id = 29) const float EC7 = 0.0;
+layout(constant_id = 30) const float EC8 = 0.0;
+layout(constant_id = 31) const float EC9 = 0.0;
+layout(constant_id = 32) const float EC10 = 0.0;
+layout(constant_id = 33) const float EC11 = 0.0;
+layout(constant_id = 34) const float EC12 = 0.0;
+layout(constant_id = 35) const float EC13 = 0.0;
+layout(constant_id = 36) const float EC14 = 0.0;
+layout(constant_id = 49) const float EWALD_R2_SCALE = 1.0;
+
+layout(std430, set = 0, binding = 2) writeonly buffer ForcePe { vec4 force_pe[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
+layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
+layout(std430, set = 0, binding = 10) readonly buffer NlistCount { uint nlist_count[]; };
+layout(std430, set = 0, binding = 11) readonly buffer NlistIdx { uint16_t nlist_idx[]; };
+
+layout(std430, set = 0, binding = 18) readonly buffer LjTable { vec4 lj_table[]; }; // `c6`, `c12`, `vshift`.
+
+layout(push_constant) uniform PC {
+    uint n_items;
+    uint max_nbr;
+    uint flags; // Bit 3: `add_vir`.
+    float rc2;
+    float r2_center_max;
+    float c6;
+    float c12;
+    float e6;
+    float e12;
+    float vshift;
+    float qq_oo;
+    float qq_oh;
+    float qq_hh;
+    float alpha;
+    float alpha2_div16;
+    float alpha3;
+    uint lanes_log2;
+    float coul_ke;
+} pc;
+
+// The polynomial from the last value `EC` to the first. The compiler removes the steps that `EWALD_DEG` does not use.
+// A tree with a smaller depth has more operations, and it is slower on the GPU.
+#define EWALD_TERM(n, c) if (EWALD_DEG == n) y = c; else if (EWALD_DEG > n) y = fma(y, x, c);
+float ewald_poly_x(float x) {
+    float y = 0.0;
+    EWALD_TERM(14u, EC14)
+    EWALD_TERM(13u, EC13)
+    EWALD_TERM(12u, EC12)
+    EWALD_TERM(11u, EC11)
+    EWALD_TERM(10u, EC10)
+    EWALD_TERM(9u, EC9)
+    EWALD_TERM(8u, EC8)
+    EWALD_TERM(7u, EC7)
+    EWALD_TERM(6u, EC6)
+    EWALD_TERM(5u, EC5)
+    EWALD_TERM(4u, EC4)
+    EWALD_TERM(3u, EC3)
+    EWALD_TERM(2u, EC2)
+    EWALD_TERM(1u, EC1)
+    EWALD_TERM(0u, EC0)
+    return y;
+}
+
+float ewald_fcorr(float v) {
+    if (EWALD_DEG != 0u) {
+        return ewald_poly_x(fma(v, EWALD_SCALE, -1.0));
+    }
+    v = min(v, 1.0);
+    float v2 = v * v;
+    float v4 = v2 * v2;
+    float p01 = fma(0.24512704, v, 0.7522574);
+    float p23 = fma(4.141027, v, 4.1262064);
+    float p45 = fma(-0.31777468, v, 2.8874264);
+    float num = fma(p45, v4, fma(p23, v2, p01));
+    float q01 = fma(9.926963, v, 1.0);
+    float q23 = fma(130.25385, v, 45.869965);
+    float q45 = fma(338.7157, v, 231.62735);
+    float den = fma(q45, v4, fma(q23, v2, q01));
+    return num / den;
+}
+
+float ewald_fcorr_r2(float r2) {
+    if (EWALD_DEG != 0u) {
+        return ewald_poly_x(fma(r2, EWALD_R2_SCALE, -1.0));
+    }
+    return ewald_fcorr(r2 * pc.alpha2_div16);
+}
+
+float ewald_ecorr(float v) {
+    v = min(v, 1.0);
+    float num = fma(fma(fma(fma(fma(2.070915, v, 18.87232), v, 16.389282), v, 13.685803), v, 3.1391468), v, 1.128379);
+    float den = fma(fma(fma(fma(fma(39.299145, v, 79.675476), v, 63.24114), v, 29.812336), v, 8.115295), v, 1.0);
+    return num / den;
+}
+
+void eval_coul(vec3 dr, float qq, bool calc_e, inout vec3 f, inout float pe, inout float vir) {
+    float r2 = dot(dr, dr);
+    if (r2 < pc.rc2) {
+        float inv_r = inversesqrt(r2);
+        float inv_r2 = inv_r * inv_r;
+        float fcorr = calc_e ? ewald_fcorr(r2 * pc.alpha2_div16) : ewald_fcorr_r2(r2);
+        float fc = fma(-pc.alpha3, fcorr, inv_r * inv_r2);
+        float fs = qq * fc;
+        f += dr * fs;
+        if (calc_e) {
+            pe += qq * fma(-pc.alpha, ewald_ecorr(r2 * pc.alpha2_div16), inv_r);
+            vir += fs * r2;
+        }
+    }
+}
+
+// A pair with one or two ions: the LJ values come from the table, and the charges from the items `bi` and `bj`.
+void ion_pair(uint bi, uint bj, vec3 shift, bool calc_e, inout vec3 fo, inout vec3 fn, inout vec3 fh1, inout vec3 fh2,
+              inout float pe, inout float vir) {
+    vec4 oi = sorted_pos_q[bi];
+    vec4 oj = sorted_pos_q[bj];
+    vec4 ci = sorted_pos_q[bi + 3u];
+    vec4 cj = sorted_pos_q[bj + 3u];
+    vec3 dr = (oi.xyz - oj.xyz) + shift;
+    float r2 = dot(dr, dr);
+    if (r2 < pc.rc2) {
+        vec4 lj = lj_table[8u * uint(ci.w) + uint(cj.w)];
+        float inv_r = inversesqrt(r2);
+        float inv_r2 = inv_r * inv_r;
+        float inv_r6 = inv_r2 * inv_r2 * inv_r2;
+        float w_lj = inv_r6 * fma(lj.y, inv_r6, -lj.x);
+        fo += dr * (w_lj * inv_r2);
+        if (calc_e) {
+            pe += inv_r6 * fma(lj.y * (1.0 / 12.0), inv_r6, -lj.x * (1.0 / 6.0)) - lj.z;
+            vir += w_lj;
+        }
+    }
+    vec4 si[3] = vec4[3](vec4(mix(oi.xyz, ci.xyz, M_ON_LINE), oi.w), sorted_pos_q[bi + 1u], sorted_pos_q[bi + 2u]);
+    vec4 sj[3] = vec4[3](vec4(mix(oj.xyz, cj.xyz, M_ON_LINE), oj.w), sorted_pos_q[bj + 1u], sorted_pos_q[bj + 2u]);
+    uint ni = (ci.w != 0.0) ? 1u : 3u;
+    uint nj = (cj.w != 0.0) ? 1u : 3u;
+    for (uint a = 0u; a < ni; a++) {
+        vec3 f = vec3(0.0);
+        for (uint b = 0u; b < nj; b++) {
+            eval_coul((si[a].xyz - sj[b].xyz) + shift, pc.coul_ke * si[a].w * sj[b].w, calc_e, f, pe, vir);
+        }
+        if (a == 0u) fn += f; else if (a == 1u) fh1 += f; else fh2 += f;
+    }
+}
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint lanes = 1u << pc.lanes_log2;
+    uint mols = 128u >> pc.lanes_log2; // Molecules in one workgroup.
+    uint lx = id >> pc.lanes_log2;
+    uint ly = id & (lanes - 1u);
+    uint s = gl_WorkGroupID.x * mols + lx;
+
+    vec3 fo = vec3(0.0);
+    vec3 fh1 = vec3(0.0);
+    vec3 fh2 = vec3(0.0);
+    vec3 fm = vec3(0.0); // The force on `M` (4-site water only).
+    float pe = 0.0;
+    float vir = 0.0;
+
+    bool valid = s < pc.n_items;
+    const bool calc_e = ENERGY != 0u;
+    bool add_vir = (pc.flags & 8u) != 0u;
+
+    if (valid) {
+        uint bi = 4u * s;
+        vec3 ci = sorted_pos_q[bi + 3u].xyz;
+        vec3 oi = sorted_pos_q[bi].xyz;
+        vec3 h1i = sorted_pos_q[bi + 1u].xyz;
+        vec3 h2i = sorted_pos_q[bi + 2u].xyz;
+
+        vec3 mi = mix(oi, ci, M_ON_LINE);
+        bool ion_i = N_IONS != 0u && sorted_pos_q[bi + 3u].w != 0.0;
+
+        uint cnt = nlist_count[s];
+        uint row_base = s * pc.max_nbr;
+        for (uint k = ly; k < cnt; k += lanes) {
+            uint mj = uint(nlist_idx[row_base + k]);
+            uint bj = 4u * mj;
+
+            // With a center distance larger than this value, all site pairs are at a larger distance than the cut-off distance.
+            vec3 dc = ci - sorted_pos_q[bj + 3u].xyz;
+            vec3 shift = -BOX * round(dc * INV_BOX);
+            dc += shift;
+            if (dot(dc, dc) >= pc.r2_center_max) continue;
+
+            if (N_IONS != 0u && (ion_i || sorted_pos_q[bj + 3u].w != 0.0)) {
+                ion_pair(bi, bj, shift, calc_e, fo, fm, fh1, fh2, pe, vir);
+                continue;
+            }
+
+            vec3 oj = sorted_pos_q[bj].xyz;
+            vec3 ois = oi + shift;
+            vec3 h1is = h1i + shift;
+            vec3 h2is = h2i + shift;
+            vec3 droo = ois - oj;
+            float r2_oo = dot(droo, droo);
+            if (r2_oo < pc.rc2) {
+                float inv_r = inversesqrt(r2_oo);
+                float inv_r2 = inv_r * inv_r;
+                // With 4 sites, the oxygen atom has no charge.
+                float qq = (SITES == 4u) ? 0.0 : pc.qq_oo;
+                float fcorr = (SITES == 4u) ? 0.0 : (calc_e ? ewald_fcorr(r2_oo * pc.alpha2_div16) : ewald_fcorr_r2(r2_oo));
+                float fs_c = (SITES == 4u) ? 0.0 : qq * fma(-pc.alpha3, fcorr, inv_r * inv_r2);
+                float inv_r6 = inv_r2 * inv_r2 * inv_r2;
+                float w_lj = inv_r6 * fma(pc.c12, inv_r6, -pc.c6);
+                float fs = fs_c + w_lj * inv_r2;
+                fo += droo * fs;
+                if (calc_e) {
+                    if (SITES != 4u) pe += qq * fma(-pc.alpha, ewald_ecorr(r2_oo * pc.alpha2_div16), inv_r);
+                    pe += fma(inv_r6, fma(pc.e12, inv_r6, -pc.e6), -pc.vshift);
+                    vir += fs_c * r2_oo + w_lj;
+                }
+            }
+
+            vec3 h1j = sorted_pos_q[bj + 1u].xyz;
+            vec3 h2j = sorted_pos_q[bj + 2u].xyz;
+
+            // The site with the negative charge: `M` (4 sites) or the oxygen atom (3 sites).
+            vec3 nj = oj;
+            if (SITES == 4u) {
+                vec3 mis = mi + shift;
+                nj = mix(oj, sorted_pos_q[bj + 3u].xyz, M_ON_LINE);
+                eval_coul(mis - nj, pc.qq_oo, calc_e, fm, pe, vir);
+                eval_coul(mis - h1j, pc.qq_oh, calc_e, fm, pe, vir);
+                eval_coul(mis - h2j, pc.qq_oh, calc_e, fm, pe, vir);
+            } else {
+                eval_coul(ois - h1j, pc.qq_oh, calc_e, fo, pe, vir);
+                eval_coul(ois - h2j, pc.qq_oh, calc_e, fo, pe, vir);
+            }
+
+            eval_coul(h1is - nj, pc.qq_oh, calc_e, fh1, pe, vir);
+            eval_coul(h1is - h1j, pc.qq_hh, calc_e, fh1, pe, vir);
+            eval_coul(h1is - h2j, pc.qq_hh, calc_e, fh1, pe, vir);
+
+            eval_coul(h2is - nj, pc.qq_oh, calc_e, fh2, pe, vir);
+            eval_coul(h2is - h1j, pc.qq_hh, calc_e, fh2, pe, vir);
+            eval_coul(h2is - h2j, pc.qq_hh, calc_e, fh2, pe, vir);
+        }
+    }
+
+    // `fm` is the force on the site with the negative charge. For an ion and for water with 3 sites, this site is the first atom.
+    if (SITES == 3u || is_ion(valid ? sorted_meta[s].x : 0u)) {
+        fo += fm;
+    } else if (SITES == 4u) {
+        // Move the force on `M` to the atoms. The total force and the torque stay the same.
+        fo += (1.0 - 2.0 * VSITE_A) * fm;
+        fh1 += VSITE_A * fm;
+        fh2 += VSITE_A * fm;
+    }
+
+    // Add the `L` lanes of each molecule in shared memory with workgroup barriers.
+    s_fo[id] = vec4(fo, pe);
+    s_fh1[id] = vec4(fh1, vir);
+    s_fh2[id] = fh2;
+    barrier();
+    for (uint h = lanes >> 1u; h > 0u; h >>= 1u) {
+        if (ly < h) {
+            uint o = id + h;
+            s_fo[id] += s_fo[o];
+            s_fh1[id] += s_fh1[o];
+            s_fh2[id] += s_fh2[o];
+        }
+        barrier();
+    }
+
+    if (ly == 0u && valid) {
+        vec4 fo_sum = s_fo[id];
+        vec4 fh1_sum = s_fh1[id];
+        vec3 fh2_sum = s_fh2[id];
+        uint orig_m = sorted_meta[s].x;
+        uint io = first_atom(orig_m);
+        bool ion = is_ion(orig_m);
+        force_pe[io] = vec4(fo_sum.xyz, 0.5 * fo_sum.w);
+        if (!ion) {
+            force_pe[io + 1u] = vec4(fh1_sum.xyz, 0.0);
+            force_pe[io + 2u] = vec4(fh2_sum, 0.0);
+            if (SITES == 4u) force_pe[io + 3u] = vec4(0.0);
+        }
+        if (calc_e) {
+            if (add_vir) {
+                old_pos_vir[io].w += 0.5 * fh1_sum.w;
+            } else {
+                old_pos_vir[io].w = 0.5 * fh1_sum.w;
+                if (!ion) {
+                    old_pos_vir[io + 1u].w = 0.0;
+                    old_pos_vir[io + 2u].w = 0.0;
+                }
+            }
+        }
+    }
+}
