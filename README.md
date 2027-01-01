@@ -152,6 +152,7 @@ GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README
 ### 4. Precision validation
 
 - **Water validation** ([`benchmarks/bench_water.py`](benchmarks/bench_water.py)): Step-0 potential energies agree with GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025 to `1.9e-5`–`5.5e-5` relative. This parity holds for rigid `SPC/E` and flexible `SPC/Fw`, and `cluster-f64` agrees with `all-pairs` to `< 1e-11`.
+- **Results of `NIST`** ([`benchmarks/nist`](benchmarks/nist/)): For 10 LJ states, the pressures and energies of `md_gpu` agree with the `Monte Carlo` results of `NIST`. For 15 states of SPC/E water, the pressures agree with the `NIST` simulations. The energies are 0.04 % lower, and we do not know the full cause. The [`ci_nist_gate.py`](scripts/ci_nist_gate.py) tests compare the energies and virials of all engines with `NIST` values.
 - **Vulkan GPU and CPU `f64` parity** ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)): The GPU solver agrees with the CPU `f64` solver across four workloads.
   - Neutral LJ (`4k` atoms) gives `PE_rel = 5.7e-8`, `vir_rel = 9.1e-8`, `F_rms = 1.1e-5`, and `|dE/E0| = 5.4e-5`.
   - Charged LJ with PME (`4k` atoms) gives `PE_rel = 1.0e-8`, `vir_rel = 1.2e-6`, `F_rms = 1.2e-5`, and `|dE/E0| = 2.8e-5`.
