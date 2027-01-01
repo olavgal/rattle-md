@@ -4803,6 +4803,9 @@ impl ClusterSystemF32 {
                 let ti = self.atype[jc_i][off + a];
                 let row_i = self.other_lj(ti);
                 let has_lj_i = !water_lj || row_i || ti == lj_tid;
+                if !(has_lj_i || has_coul) {
+                    continue;
+                }
                 let (c6j, c12j) = if row_i { self.lj_row(jc, ti) } else { (c6j, c12j) };
                 let fs = if EWALD > 0 {
                     let qi = V8::splat(self.q[jc_i].0[off + a] * (ChargedPair::CHARGE_SCALE * self.coul_ke));
@@ -7561,6 +7564,9 @@ impl ClusterSystemF64 {
                 let ti = self.atype[ci][a];
                 let row_i = self.other_lj(ti);
                 let has_lj_i = !water_lj || row_i || ti == lj_tid;
+                if !(has_lj_i || has_coul) {
+                    continue;
+                }
                 let (c6j, c12j) = if row_i { self.lj_row(cj, ti) } else { (c6j, c12j) };
                 let fs = if has_coul {
                     let inv_r = r2.rsqrt();
@@ -8617,6 +8623,9 @@ impl ClusterSystemF64 {
                 let ti = self.atype[ci][a];
                 let row_i = self.other_lj(ti);
                 let has_lj_i = !water_lj || row_i || ti == lj_tid;
+                if !(has_lj_i || has_coul) {
+                    continue;
+                }
                 let (c6j, c12j) = if row_i { self.lj_row(cj, ti) } else { (c6j, c12j) };
                 let fs = if has_coul {
                     let inv_r = r2.rsqrt();
@@ -11111,6 +11120,41 @@ mod tests {
             let d32 = largest_distance(&c32.positions_by_original_id(), ref_sys.positions(), sys.params().box_len);
             assert!(d32 < 1.0e-3, "cluster-f32 ({threads}t) KA pos diff {d32:.3e}");
         }
+    }
+
+    /// Atoms without LJ and charge have no forces, also near molecules with exclusions. The kernels with and without energies must agree.
+    #[test]
+    #[partial]
+    fn atoms_without_lj_have_no_forces_near_molecules() {
+        use crate::topology::{AtomType, Topology};
+
+        let base = System::fcc_lattice(5, 0.5, 1.0, 0.002, 17).ok().unwrap();
+        let n = base.len();
+        let of = |label: &'static str, epsilon: f64| AtomType { sigma: 1.0, epsilon, mass: 1.0, label };
+        // Molecules of two atoms, and one atom without LJ after each of them.
+        let kinds: Vec<u8> = (0..n).map(|i| (i % 3 == 2) as u8).collect();
+        let pairs: Vec<(usize, usize)> = (0..n / 3).map(|m| (3 * m, 3 * m + 1)).collect();
+        let topo = Topology::new(
+            vec![of("A", 1.0), of("G", 0.0)], kinds.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), pairs, 2.5, 1.0, 1.0, "test",
+        );
+        let mut sys = System::from_state(base.positions().to_vec(), base.velocities().to_vec(), *base.params());
+        sys.install_topology(topo);
+        let _ = sys.compute_forces();
+        let start = (sys.positions().to_vec(), sys.velocities().to_vec());
+        let steps = 20;
+        let mut c64 = ClusterSystemF64::from_system(&sys, 0.9, 0.25);
+        let mut c32 = ClusterSystemF32::from_system(&sys, 0.9, 0.25);
+        c64.advance(steps, 2);
+        c32.advance(steps, 2);
+        for _ in 0..steps {
+            let _ = sys.step_velocity_verlet();
+        }
+        let l = sys.params().box_len;
+        assert!(largest_distance(&c64.positions_by_original_id(), sys.positions(), l) < 1.0e-9);
+        assert!(largest_distance(&c32.positions_by_original_id(), sys.positions(), l) < 1.0e-4);
+        // An atom without forces has the same velocity at the end.
+        let v = c64.velocities_by_original_id();
+        assert!((0..n).filter(|&i| kinds[i] == 1).all(|i| (v[i] - start.1[i]).norm_sq() == 0.0));
     }
 
     #[test]
