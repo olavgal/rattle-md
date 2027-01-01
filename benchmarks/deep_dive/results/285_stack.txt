@@ -1,5 +1,5 @@
 # Core Ultra 9 285, time (us) for each step, shortest of 3 runs, one version after the other. 1 slow: CPU 8; 4 fast, 8 fast: CPUs 0-3 and 0-7; 24: all CPUs
-# a: b7b63ec. p: a8d6866, which changes only cluster-f64. E: p, and the kernels add the forces with an addition (x * fs, then + and -) and not with FMA
+# a: b7b63ec. p: the next version, which changes only cluster-f64. E: p, and the kernels add the forces with an addition (x * fs, then + and -) and not with FMA
 # F: the same versions with -C force-frame-pointers=yes
 f32 water 24k  1 slow  a 17986.8  p 18476.0  E 18500.9  aF 18105.0  pF 18115.0  EF 18460.1
 f32 water 24k  4 fast  a 2511.4  p 2809.4  E 2361.5  aF 2377.0  pF 2360.4  EF 2343.6
