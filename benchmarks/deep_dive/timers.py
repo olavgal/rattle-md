@@ -2,7 +2,8 @@
 """Put timers in the parallel time loop of `cluster-f32`. Usage: `timers.py SRC`, with a copy of the source folder.
 
 Thread 0 adds the time since the last mark to one part of the step. The parts `wait_*` show the time that thread 0 has no work.
-The program writes one line `TIMERS part=us ...` at the end, with the time for each step in microseconds.
+The program writes one line `TIMERS part=us ...` at the end, with the time for each step in microseconds. The lines `THREAD k part=us ...`
+give the same for the other threads. Some parts are only on thread 0. For the other threads, this time is a part of the next wait.
 """
 
 import os
@@ -12,7 +13,7 @@ import sys
 MARKS = [
     ('                // Thread 0 changes this value only at the end of the step.', "wait_end"),
     ('                if has_settle {\n                    barrier.wait();\n                    {\n                        // SETTLE reads', "kick_drift"),
-    ('                {\n                    let sim = sim_lock.read();\n                    largest_move', "settle_pos"),
+    ('                largest_move.fetch_max(', "settle_pos"),
     ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write();\n                    let sim: &mut Self = &mut *sim_guard;\n                    let mut action', "moves"),
     ('                    for q in [&next_self', "publish"),
     ('                        let b: Vec<_> = sort_blocks.iter()', "sort"),
@@ -32,9 +33,9 @@ MARKS = [
     ('                if !plan.ends_step(sub) {', "lists"),
     ('                // The thermostat and the removal of the total momentum use one thread', "settle_vel"),
 ]
-CLOCK = """let laps = std::sync::Mutex::new((std::time::Instant::now(), [0.0_f64; 32]));
-        let lap = |k: usize| {
-            let mut g = laps.lock().unwrap();
+CLOCK = """let laps: Vec<_> = (0..nt).map(|_| std::sync::Mutex::new((std::time::Instant::now(), [0.0_f64; 32]))).collect();
+        let lap = |tid: usize, k: usize| {
+            let mut g = laps[tid].lock().unwrap();
             let now = std::time::Instant::now();
             g.1[k] += (now - g.0).as_secs_f64();
             g.0 = now;
@@ -51,13 +52,13 @@ def patch(text):
     body = body.replace(worker, CLOCK + worker, 1)
     for k, (anchor, _) in enumerate(MARKS):
         i = body.index(anchor)
-        body = body[:i] + f"if tid == 0 {{ lap({k}); }}\n" + body[i:]
+        body = body[:i] + f"lap(tid, {k});\n" + body[i:]
     names = ", ".join(f'"{name}"' for _, name in MARKS)
     done = "        // The threads use the engine through a lock."
     assert body.count(done) == 1
-    report = f"""        {{
-            let g = laps.lock().unwrap();
-            let mut s = String::from("TIMERS");
+    report = f"""        for (tid, l) in laps.iter().enumerate() {{
+            let g = l.lock().unwrap();
+            let mut s = if tid == 0 {{ String::from("TIMERS") }} else {{ format!("THREAD {{tid}}") }};
             for (n, t) in [{names}].iter().zip(&g.1) {{
                 s.push_str(&format!(" {{}}={{:.1}}", n, 1.0e6 * t / steps as f64));
             }}

@@ -1002,6 +1002,20 @@ def check_shared_parity() -> list[str]:
     return [] if checked == fast and checked else [f"shared.rt has {checked}, but the shim has {fast}"]
 
 
+def check_timers() -> list[str]:
+    """Make sure `benchmarks/deep_dive/timers.py` finds all parts of the step in `cluster.rt`."""
+    sys.path.insert(0, os.path.join(ROOT, "benchmarks", "deep_dive"))
+    import timers
+
+    with open(os.path.join(ROOT, "md", "src", "cluster.rt"), encoding="utf-8") as fh:
+        source = fh.read()
+    try:
+        timers.patch(source)
+    except (ValueError, AssertionError) as error:
+        return [f"timers.py does not agree with cluster.rt: {error}"]
+    return []
+
+
 def check_simd_shim_parity() -> list[str]:
     """Make sure `md/src/simd_ops.rt` and `AVX2_SIMD_OPS_SHIM` have the same public API."""
     errors: list[str] = []
@@ -1187,6 +1201,7 @@ def do_consistency(build_dir: str, md_sim: str | None = None) -> None:
         ("Vulkan shader <-> Rust ABI parity (16 shaders)", check_vulkan_shader_abi),
         ("simd_ops.rt <-> AVX2 shim API parity", check_simd_shim_parity),
         ("shared.rt <-> lock-free shim API parity", check_shared_parity),
+        ("timers.py <-> parts of the step in cluster.rt", check_timers),
         ("Modules, README links, CLI flags & strip_rattle", check_modules_docs_and_cli),
         ("Water model constants parity (6 models)", check_water_model_parity),
     ]
