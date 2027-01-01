@@ -3047,6 +3047,19 @@ impl VulkanMdSystem {
         !self.has_coul
     }
 
+    /// The atoms of item `i` of the pair list: all sites of a water molecule, or one atom. The ions come after the molecules.
+    pub fn item_atoms(&self, i: usize) -> std::ops::Range<usize> {
+        if self.use_water_mol && i < self.n_mol {
+            return self.sites * i..self.sites * (i + 1);
+        }
+        let first = if self.use_water_mol {
+            self.sites * self.n_mol + (i - self.n_mol)
+        } else {
+            i
+        };
+        first..first + 1
+    }
+
     /// The pair list in the numbers of the atoms or the molecules: the neighbors of each item.
     pub fn neighbor_list(&self) -> Result<Vec<Vec<u32>>, String> {
         let n = self.n_items;

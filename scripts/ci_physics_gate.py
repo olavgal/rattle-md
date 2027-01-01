@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,14 @@ BASE_ENGINES = (*F64, "cluster-f32", "cluster-f32-mixed")
 RULES = {"lj-spline": {"shift", "order", "axes", "sum", "turn", "step"}}
 for _name in ("spce", "spcfw", "tip4p2005-nacl"):
     RULES[_name] = {"alpha", "shift", "order", "axes", "sum", "step"}
+
+
+# The systems for the pair list check: atoms, molecules, and molecules with ions.
+LISTS = {
+    "lj": ["--cells", "8", "--density", "0.8", "--temp", "1.5"],
+    "spce": ["--water", "spce", "--molecules-side", "8", "--cutoff", "0.9"],
+    "tip4p2005-nacl": ["--water", "tip4p2005", "--nacl", "20", "--molecules-side", "8", "--density", "1.05", "--cutoff", "0.9"],
+}
 
 
 def has_cuda_gpu() -> bool:
@@ -64,6 +73,22 @@ def limits(case: str, engine: str, rule: str) -> tuple[float, float]:
     return 0.0, 1.0e-4 if rule in ("turn", "shift") else 1.0e-5
 
 
+def check_lists(cmds: dict[str, list[str]], names: list[str]) -> bool:
+    """Compare the pair lists of `md_gpu` and `md_cuda` with all pairs, for 40 steps. Give `True` if all lists are correct."""
+    good_all = True
+    for name in names:
+        for case, args in LISTS.items():
+            res = subprocess.run([*cmds[name], *args, "--equil", "0", "--check-list", "40"], capture_output=True, text=True)
+            found = re.search(r"(\d+) site pairs .* (\d+) missed, (\d+) double, .* (\d+) new lists", res.stdout)
+            pairs, missed, double, lists = map(int, found.groups()) if found else (0, -1, -1, 0)
+            good = res.returncode == 0 and pairs > 0 and missed == double == 0 and lists > 0
+            good_all &= good
+            print(f"  {case:<15} {name:<18} {'list':<8} {pairs} pairs, {missed} missed, {double} double, {lists} new lists  {'PASS' if good else 'FAIL'}")
+            if not good:
+                print(res.stderr.strip())
+    return good_all
+
+
 def main() -> None:
     """Compile the tool and compare each value with its limits."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,7 +97,7 @@ def main() -> None:
     gpu = not skip_gpu and shutil.which("glslc") is not None
     cuda = not skip_gpu and has_cuda_gpu()
     with tempfile.TemporaryDirectory(prefix="rattle_physics_") as tmp:
-        ci_analysis_gate.compile_all(tmp, gpu=gpu, cuda=cuda)
+        cmds = ci_analysis_gate.compile_all(tmp, gpu=gpu, cuda=cuda)
         tool = os.path.join(tmp, "physics_gate")
         flags = ["--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", *ci_check.rustc_target_flags(), "-A", "warnings"]
         flags += ["--extern", f"md={tmp}/libmd.rlib"]
@@ -82,9 +107,10 @@ def main() -> None:
             flags += ["--cfg", "cuda", "--extern", f"md_cuda={tmp}/libmd_cuda.rlib"]
         subprocess.run(["rustc", *flags, os.path.join(SCRIPTS_DIR, "physics_gate.rs"), "-o", tool], check=True)
         res = subprocess.run([tool, os.path.join(tmp, "spv")], capture_output=True, text=True)
+        lists_good = check_lists(cmds, [name for name in ("md_gpu", "md_cuda") if name in cmds])
     if res.returncode != 0:
         raise SystemExit(f"the tool stopped: {res.stderr}")
-    failed, found = False, set()
+    failed, found = not lists_good, set()
     for line in sorted(res.stdout.splitlines()):
         case, engine, rule, value = line.split()
         found.add((case, engine, rule))

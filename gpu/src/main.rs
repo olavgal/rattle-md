@@ -1121,9 +1121,16 @@ fn check_list(
 ) -> Result<(), String> {
     let mut list = gpu.neighbor_list()?;
     let n = list.len();
-    let sites = n_atoms / n;
+    // A water molecule has 3 or 4 atoms, and an ion has one.
+    let atoms: Vec<_> = (0..n).map(|i| gpu.item_atoms(i)).collect();
+    if atoms.iter().map(|a| a.len()).sum::<usize>() != n_atoms {
+        return Err(format!(
+            "the {n} items of the list do not have all {n_atoms} atoms"
+        ));
+    }
+    let molecules = atoms.iter().any(|a| a.len() > 1);
     // If a site pair is nearer than `cutoff`, the first atoms of the two items are nearer than `reach`.
-    let reach = cutoff + if sites > 1 { 0.35 } else { 0.0 };
+    let reach = cutoff + if molecules { 0.35 } else { 0.0 };
     let sides = [box_len.x, box_len.y, box_len.z];
     let nc = sides.map(|l| match (l / reach) as usize {
         nc if nc < 3 => 1,
@@ -1162,14 +1169,14 @@ fn check_list(
         };
         let mut cells = vec![Vec::new(); nc[0] * nc[1] * nc[2]];
         for i in 0..n {
-            let c = cell(pos[sites * i]);
+            let c = cell(pos[atoms[i].start]);
             cells[(c[0] * nc[1] + c[1]) * nc[2] + c[2]].push(i);
         }
         let center = |i: usize| {
-            let o = pos[sites * i];
-            (1..sites).fold(o, |c, k| {
-                c + (pos[sites * i + k] - o).min_image(box_len) * center_w
-            })
+            // The position of the center comes from the two hydrogen atoms, and not from the virtual site `M`.
+            let o = pos[atoms[i].start];
+            (atoms[i].clone().skip(1).take(2))
+                .fold(o, |c, k| c + (pos[k] - o).min_image(box_len) * center_w)
         };
         let mut seen = vec![0u32; n];
         for i in 0..n {
@@ -1178,7 +1185,7 @@ fn check_list(
                 double += (seen[j as usize] > 1 || j as usize == i) as u64;
             }
             entries += list[i].len() as u64;
-            let c = cell(pos[sites * i]);
+            let c = cell(pos[atoms[i].start]);
             // An axis with one cell has no adjacent cells.
             let near_cells: Vec<usize> = (0..27)
                 .map(|k| [k / 9, k / 3 % 3, k % 3])
@@ -1189,19 +1196,22 @@ fn check_list(
                 if j == i {
                     continue;
                 }
-                let far = (pos[sites * i] - pos[sites * j]).min_image(box_len).norm();
+                let far = (pos[atoms[i].start] - pos[atoms[j].start])
+                    .min_image(box_len)
+                    .norm();
                 if far > reach {
                     continue;
                 }
-                let near = (0..sites * sites)
-                    .filter(|k| {
-                        let d = pos[sites * i + k / sites] - pos[sites * j + k % sites];
-                        d.min_image(box_len).norm_sq() < cutoff * cutoff
+                let near = (atoms[i].clone())
+                    .flat_map(|a| atoms[j].clone().map(move |b| (a, b)))
+                    .filter(|&(a, b)| {
+                        (pos[a] - pos[b]).min_image(box_len).norm_sq() < cutoff * cutoff
                     })
                     .count();
                 pairs += near as u64;
                 let d = (center(i) - center(j)).min_image(box_len);
-                calculated += (d.norm() < r_center) as u64 * (sites * sites) as u64;
+                calculated +=
+                    (d.norm() < r_center) as u64 * (atoms[i].len() * atoms[j].len()) as u64;
                 let near = near > 0;
                 missed += (near && seen[j] == 0) as u64;
             }

@@ -3907,6 +3907,19 @@ impl CudaMdSystem {
         !self.has_coul
     }
 
+    /// The atoms of item `i` of the pair list: all sites of a water molecule, or one atom. The ions come after the molecules.
+    pub fn item_atoms(&self, i: usize) -> std::ops::Range<usize> {
+        if self.use_water_mol && i < self.n_mol {
+            return self.sites * i..self.sites * (i + 1);
+        }
+        let first = if self.use_water_mol {
+            self.sites * self.n_mol + (i - self.n_mol)
+        } else {
+            i
+        };
+        first..first + 1
+    }
+
     /// Reconstructs the item-to-item neighbor list (`--check-list`).
     pub fn neighbor_list(&self) -> Result<Vec<Vec<u32>>, String> {
         let meta = self.download_buf::<[u32; 4]>(6, 0, self.n_items)?;
