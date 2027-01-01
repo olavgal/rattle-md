@@ -76,6 +76,8 @@ rattle convert final.gro final.pdb --units real
 
 ## Benchmarks
 
+All benchmark tables give the time for each step in microseconds (`µs/step`). For water with a time step of `2 fs`, the value in `ns/day` is `172,800 / (µs/step)` (or `86,400 * dt[fs] / (µs/step)`).
+
 > **Compiler information**: The `rattle` compiler (toolchain version `3237c14`) compiles this code and does its proofs. With `rattle`, the CPU engines use 8 to 17 % more time for each step than with `rustc`. With the same `simd_ops.rt`, the results are equal. All benchmark results here are from `rustc`, thus there is no proof of these binaries. The benchmark scripts remove Rattle proof annotations and replace `md/src/simd_ops.rt` (`core::simd`) with an AVX2 and FMA shim (`benchmarks/bench_supercritical_4000.py`). The `rustc` procedure also replaces `md/src/shared.rt` with `md/shim/shared.rs`, which has no locks. Stable `rustc` then compiles `.rt` sources with `rustc --edition=2024 -C opt-level=3 -C codegen-units=1 -C target-cpu=native -C force-frame-pointers=yes`. The last option [aligns the stack](benchmarks/deep_dive/README.md#the-stack-of-the-simd-kernels) of the SIMD kernels. The `glslc -O --target-env=vulkan1.1` compiler compiles GPU shaders, and `spirv-val` validates each shader.
 
 ### 1. Rattle and GROMACS 2026.3
@@ -85,20 +87,20 @@ These tests use a `Core Ultra 9 285` (8 `P-cores` and 16 `E-cores`) and an `RTX 
 - **Rattle**: `md_sim`, `md_cuda` (CUDA) and `md_gpu` (Vulkan) use the default options. On the GPU, Rattle uses one CPU thread. The default pair lists contain all pairs. With `--list-move`, Rattle makes a new list less frequently, and a small number of pairs near the cutoff is possibly not in the list. The default buffer of GROMACS also has this small error.
 - **GROMACS**: The script tries many options for each system, and the tables give the fastest time. On the GPU, the options are the number of CPU threads (1 to 24), the interval of the pair list, and `GMX_CUDA_GRAPH`. On the CPU, they are the number of ranks, the integrator (`md` or `md-vv`), and the interval and buffer of the pair list.
 
-**GPU (`RTX 5070`)**
+**GPU (`RTX 5070`, `µs/step`)**
 
 | System | Rattle CUDA | Rattle Vulkan | CUDA, `--list-move` | GROMACS `md` | GROMACS `md`, 1 CPU thread | GROMACS / CUDA | GROMACS / Vulkan |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LJ, 4,000 atoms | **15.9** | 17.9 | 13.9 | 22.7 | 25.3 | `1.43x` | `1.27x` |
-| LJ, 32,000 atoms | **45.6** | 48.9 | 37.8 | 68.5 | 88.8 | `1.50x` | `1.40x` |
-| LJ, 108,000 atoms | **109** | 123 | 93.5 | 184 | 258 | `1.69x` | `1.50x` |
-| Water, 3,000 atoms | **23.7** | 30.6 | 23.0 | 40.2 | 40.2 | `1.70x` | `1.31x` |
-| Water, 24,000 atoms | **88.6** | 107 | 81.5 | 130 | 143 | `1.46x` | `1.21x` |
-| Water, 81,000 atoms | **296** | 327 | 281 | 364 | 446 | `1.23x` | `1.11x` |
-| Water slab, 3,000 atoms | **26.8** | 35.3 | 26.2 | 42.2 | 42.2 | `1.57x` | `1.20x` |
-| Water slab, 24,000 atoms | **108** | 128 | 103 | 154 | 163 | `1.42x` | `1.20x` |
+| LJ, 4,000 atoms | **15.3** | 17.9 | 13.2 | 22.7 | 25.3 | `1.48x` | `1.27x` |
+| LJ, 32,000 atoms | **38.3** | 46.5 | 31.8 | 68.5 | 88.8 | `1.79x` | `1.47x` |
+| LJ, 108,000 atoms | **92.3** | 123 | 78.3 | 184 | 258 | `1.99x` | `1.50x` |
+| Water, 3,000 atoms | **23.6** | 29.7 | 22.8 | 40.2 | 40.2 | `1.70x` | `1.35x` |
+| Water, 24,000 atoms | **88.1** | 105 | 81.4 | 130 | 143 | `1.47x` | `1.23x` |
+| Water, 81,000 atoms | **281** | 314 | 264 | 364 | 446 | `1.30x` | `1.16x` |
+| Water slab, 3,000 atoms | **26.3** | 31.6 | 25.8 | 42.2 | 42.2 | `1.60x` | `1.34x` |
+| Water slab, 24,000 atoms | **104** | 122 | 99.0 | 154 | 163 | `1.48x` | `1.26x` |
 
-**CPU (`Core Ultra 9 285`)**
+**CPU (`Core Ultra 9 285`, `µs/step`)**
 
 | System | Rattle, 8 threads | `--list-move`, 8 threads | GROMACS, 8 cores | Rattle, 24 threads | `--list-move`, 24 threads | GROMACS, 24 cores |
 |---|---:|---:|---:|---:|---:|---:|
@@ -109,48 +111,48 @@ These tests use a `Core Ultra 9 285` (8 `P-cores` and 16 `E-cores`) and an `RTX 
 | Water slab, 3,000 atoms | **157** | 152 | 275 | **134** | 124 | 165 |
 | Water slab, 24,000 atoms | **1,214** | 1,142 | 1,743 | **874** | 839 | 976 |
 
-- **GPU, CUDA**: Rattle is faster for 4,000 LJ atoms (`1.43x`), 32,000 LJ atoms (`1.50x`), and 108,000 LJ atoms (`1.69x`). It is also faster for water with 3,000 atoms (`1.70x`), water with 24,000 atoms (`1.46x`), and water with 81,000 atoms (`1.23x`). It is also faster for the small slab (`1.57x`) and the large slab (`1.42x`).
-- **GPU, Vulkan**: Rattle is faster for 4,000 LJ atoms (`1.27x`), 32,000 LJ atoms (`1.40x`), and 108,000 LJ atoms (`1.50x`). It is also faster for water with 3,000 atoms (`1.31x`), water with 24,000 atoms (`1.21x`), and water with 81,000 atoms (`1.11x`). It is also faster for the small slab (`1.20x`) and the large slab (`1.20x`).
+- **GPU, CUDA**: Rattle is faster for 4,000 LJ atoms (`1.48x`), 32,000 LJ atoms (`1.79x`), and 108,000 LJ atoms (`1.99x`). It is also faster for water with 3,000 atoms (`1.70x`), water with 24,000 atoms (`1.47x`), and water with 81,000 atoms (`1.30x`). It is also faster for the small slab (`1.60x`) and the large slab (`1.48x`).
+- **GPU, Vulkan**: Rattle is faster for 4,000 LJ atoms (`1.27x`), 32,000 LJ atoms (`1.47x`), and 108,000 LJ atoms (`1.50x`). It is also faster for water with 3,000 atoms (`1.35x`), water with 24,000 atoms (`1.23x`), and water with 81,000 atoms (`1.16x`). It is also faster for the small slab (`1.34x`) and the large slab (`1.26x`).
 - **CPU, 8 cores**: Rattle is faster for 4,000 LJ atoms (`1.06x`), water with 3,000 atoms (`1.09x`), and the small slab (`1.75x`). It is also faster for the large slab (`1.44x`). The two have almost the same speed for 32,000 LJ atoms and water with 24,000 atoms.
 - **CPU, 24 cores**: Rattle is faster for the small slab (`1.23x`) and the large slab (`1.12x`). GROMACS is faster for 4,000 LJ atoms (`1.05x`), 32,000 LJ atoms (`1.03x`), and water with 3,000 atoms (`1.08x`). It is also faster for water with 24,000 atoms (`1.04x`).
 
 ### 2. CPU benchmarks against GROMACS 2026.3, OpenMM 8.6.1, and LAMMPS 2025
 
-The tests in parts 2 and 3 used an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median wall-clock time across 3 simulations from the same equilibrated start state.
+The tests in parts 2 and 3 used an Intel `Core Ultra 7 258V` (Lunar Lake) system with 8 physical cores. The CPU has 4 Lion Cove `P-cores` (`0-3`) and 4 Skymont `LP-E-cores` (`4-7`) with AVX2 and FMA. The integrated Intel Arc `140V` (`Xe2`) GPU uses Vulkan `1.4`, Mesa ANV `26.3.1`, and unified memory. Each table gives the median time for each step in microseconds across 3 simulations from the same equilibrated start state.
 
 > **Correction**: GROMACS and LAMMPS use one rank (`-ntmpi 1`) in this table. These are not the fastest options of GROMACS on 4 cores or more. Part 1 gives the times with the fastest options.
 
 The [`benchmarks/bench_multicore.py`](benchmarks/bench_multicore.py) script measures 1 `P-core` (`taskset -c 0`), 4 `P-cores` (`taskset -c 0-3`), and all 8 hybrid `P+E` cores (`taskset -c 0-7`):
 
-| Workload (1,000 NVE steps) | Engine | 1 core (ms) | 4 P-cores (ms) | 8 cores (ms) | Best Speed / Throughput |
-|---|---|---:|---:|---:|---:|
-| **4,000 Supercritical LJ** ($\rho^{\ast}=0.7$, $T^{\ast}=2.0$, $r_c=2.5\sigma$) | **Rattle `cluster-f32`** | **249.2** | **101.3** (`2.46x`) | **108.5** (`2.30x`) | **39.5M atom-st/s** |
-| | GROMACS 2026.3, one rank | 305.0 | 139.0 (`2.19x`) | 274.0 (`1.11x`) | 28.8M atom-st/s |
-| | LAMMPS 2025 (`-sf omp`) | 1315.8 | 502.7 (`2.62x`) | 546.2 (`2.41x`) | 8.0M atom-st/s |
-| | OpenMM 8.6.1 CPU | 1413.5 | 688.0 (`2.05x`) | 739.8 (`1.91x`) | 5.8M atom-st/s |
-| **1,000 Rigid SPC/E Water** (3,000 atoms, SETTLE, PME $32^3$, $\Delta t=2\text{ fs}$) | **Rattle `cluster-f32`** | 1282.2 | **489.7** (`2.62x`) | **493.9** (`2.60x`) | **352.9 ns/day** |
-| | GROMACS 2026.3, one rank | **1249.0** | 535.0 (`2.33x`) | 793.0 (`1.58x`) | 323.0 ns/day |
-| | OpenMM 8.6.1 CPU | 5568.4 | 2389.7 (`2.33x`) | 2032.9 (`2.74x`) | 85.0 ns/day |
-| | LAMMPS 2025 (`-sf omp`) | 7989.6 | 4969.4 (`1.61x`) | 5123.3 (`1.56x`) | 34.8 ns/day |
-| **1,000 Flexible SPC/Fw Water** (3,000 atoms, Bonds+Angles, PME $32^3$, $\Delta t=0.5\text{ fs}$) | **Rattle `cluster-f32`** | **1174.6** | **411.0** (`2.86x`) | **373.1** (`3.15x`) | **115.8 ns/day** |
-| | GROMACS 2026.3, one rank | 1262.0 | 533.0 (`2.37x`) | 744.0 (`1.70x`) | 81.1 ns/day |
-| | OpenMM 8.6.1 CPU | 5251.6 | 2251.7 (`2.33x`) | 1798.7 (`2.92x`) | 24.0 ns/day |
-| | LAMMPS 2025 (`-sf omp`) | 6542.8 | 4673.3 (`1.40x`) | 4553.9 (`1.44x`) | 9.5 ns/day |
+| Workload (1,000 NVE steps) | Engine | 1 core (`µs/step`) | 4 P-cores (`µs/step`) | 8 cores (`µs/step`) |
+|---|---|---:|---:|---:|
+| **4,000 Supercritical LJ** ($\rho^{\ast}=0.7$, $T^{\ast}=2.0$, $r_c=2.5\sigma$) | **Rattle `cluster-f32`** | **249.2** | **101.3** (`2.46x`) | **108.5** (`2.30x`) |
+| | GROMACS 2026.3, one rank | 305.0 | 139.0 (`2.19x`) | 274.0 (`1.11x`) |
+| | LAMMPS 2025 (`-sf omp`) | 1,316 | 502.7 (`2.62x`) | 546.2 (`2.41x`) |
+| | OpenMM 8.6.1 CPU | 1,414 | 688.0 (`2.05x`) | 739.8 (`1.91x`) |
+| **1,000 Rigid SPC/E Water** (3,000 atoms, SETTLE, PME $32^3$, $\Delta t=2\text{ fs}$) | **Rattle `cluster-f32`** | 1,282 | **489.7** (`2.62x`) | **493.9** (`2.60x`) |
+| | GROMACS 2026.3, one rank | **1,249** | 535.0 (`2.33x`) | 793.0 (`1.58x`) |
+| | OpenMM 8.6.1 CPU | 5,568 | 2,390 (`2.33x`) | 2,033 (`2.74x`) |
+| | LAMMPS 2025 (`-sf omp`) | 7,990 | 4,969 (`1.61x`) | 5,123 (`1.56x`) |
+| **1,000 Flexible SPC/Fw Water** (3,000 atoms, Bonds+Angles, PME $32^3$, $\Delta t=0.5\text{ fs}$) | **Rattle `cluster-f32`** | **1,175** | **411.0** (`2.86x`) | **373.1** (`3.15x`) |
+| | GROMACS 2026.3, one rank | 1,262 | 533.0 (`2.37x`) | 744.0 (`1.70x`) |
+| | OpenMM 8.6.1 CPU | 5,252 | 2,252 (`2.33x`) | 1,799 (`2.92x`) |
+| | LAMMPS 2025 (`-sf omp`) | 6,543 | 4,673 (`1.40x`) | 4,554 (`1.44x`) |
 
 ### 3. Vulkan 1.1+ GPU (`Intel Arc 140V Xe2`) against multiple CPU cores
 
-The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) records these times:
+The benchmark script ([`benchmarks/bench_gpu.py`](benchmarks/bench_gpu.py)) records these times for each step in microseconds (`µs/step`):
 
-| Workload | CPU 1c (ms) | CPU 4c (ms) | CPU 8c (ms) | **Vulkan GPU (ms)** | GPU vs 1c | GPU vs 8c | **GPU Throughput** |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **4,000 Neutral LJ** (1,000 st) | 275.8 | 99.4 | 105.4 | **58.9** | **4.68x** | **1.79x** | **67.9 M atom-st/s** |
-| **32,000 Neutral LJ** (200 st) | 386.5 | 162.5 | 173.5 | **76.4** | **5.06x** | **2.27x** | **83.8 M atom-st/s** |
-| **108,000 Neutral LJ** (100 st) | 641.4 | 301.6 | 297.3 | **146.0** | **4.39x** | **2.04x** | **74.0 M atom-st/s** |
-| **4,000 Charged LJ + PME** (1,000 st) | 921.8 | 374.2 | 426.0 | **358.7** | **2.57x** | **1.19x** | **11.2 M atom-st/s** |
-| **1,000 Rigid SPC/E Water** (3k at, 1,000 st) | 1319.1 | 478.7 | 479.7 | **273.9** | **4.82x** | **1.75x** | **631.0 ns/day** |
-| **1,000 Flex SPC/Fw Water** (3k at, 1,000 st) | 1169.3 | 402.0 | 371.1 | **259.3** | **4.51x** | **1.43x** | **166.6 ns/day** |
-| **4,096 Rigid SPC/E Water** (12k at, 200 st) | 1188.9 | 464.5 | 418.9 | **160.7** | **7.40x** | **2.61x** | **215.1 ns/day** |
-| **8,000 Rigid SPC/E Water** (24k at, 200 st) | 2373.9 | 938.2 | 817.7 | **283.3** | **8.38x** | **2.89x** | **122.0 ns/day** |
+| Workload | CPU 1c (`µs/step`) | CPU 4c (`µs/step`) | CPU 8c (`µs/step`) | **Vulkan GPU (`µs/step`)** | GPU vs 1c | GPU vs 8c |
+|---|---:|---:|---:|---:|---:|---:|
+| **4,000 Neutral LJ** (1,000 st) | 275.8 | 99.4 | 105.4 | **58.9** | **4.68x** | **1.79x** |
+| **32,000 Neutral LJ** (200 st) | 1,933 | 812.5 | 867.5 | **382.0** | **5.06x** | **2.27x** |
+| **108,000 Neutral LJ** (100 st) | 6,414 | 3,016 | 2,973 | **1,460** | **4.39x** | **2.04x** |
+| **4,000 Charged LJ + PME** (1,000 st) | 921.8 | 374.2 | 426.0 | **358.7** | **2.57x** | **1.19x** |
+| **1,000 Rigid SPC/E Water** (3k at, 1,000 st) | 1,319 | 478.7 | 479.7 | **273.9** | **4.82x** | **1.75x** |
+| **1,000 Flex SPC/Fw Water** (3k at, 1,000 st) | 1,169 | 402.0 | 371.1 | **259.3** | **4.51x** | **1.43x** |
+| **4,096 Rigid SPC/E Water** (12k at, 200 st) | 5,945 | 2,323 | 2,095 | **803.5** | **7.40x** | **2.61x** |
+| **8,000 Rigid SPC/E Water** (24k at, 200 st) | 11,870 | 4,691 | 4,089 | **1,417** | **8.38x** | **2.89x** |
 
 GROMACS 2026.3 (SYCL) also operates on this GPU ([data](benchmarks/master/README.md#gromacs-sycl-on-the-arc-140v)). Rattle is faster for the three LJ systems (`1.1x` to `1.8x`) and for water with 3,000 atoms (`1.2x`). GROMACS `md` is faster for water with 24,000 atoms (`1.3x`) and 81,000 atoms (`1.1x`).
 
