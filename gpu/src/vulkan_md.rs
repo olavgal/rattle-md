@@ -689,6 +689,9 @@ impl VulkanMdSystem {
         analysis_sums: usize,
     ) -> Result<VulkanMdSystem, String> {
         let n_atoms = sys.len();
+        if n_atoms == 0 {
+            return Err("the GPU engine needs at least one atom".to_string());
+        }
         let n_pad = ((n_atoms + 127) / 128) * 128;
         let params = sys.params();
         let box_len = params.box_len;
@@ -743,6 +746,10 @@ impl VulkanMdSystem {
             let (mo, mh, doh, dhh) = if rigid {
                 let sp = &t.settle_params[t.settles[0].param_idx];
                 (sp.m_o, sp.m_h, sp.d_oh, sp.d_hh)
+            } else if flex && !t.angles.is_empty() {
+                let doh = t.bonds[0].r0;
+                let dhh = 2.0 * doh * (0.5 * t.angles[0].theta0).sin();
+                (t.masses[0], t.masses[1], doh, dhh)
             } else {
                 (params.mass, 1.0, 0.1, 0.16)
             };
@@ -920,10 +927,14 @@ impl VulkanMdSystem {
             0.0
         } else {
             // The hydrogen atoms are at `height` from the oxygen atom along the axis of the molecule.
-            let height = (d_oh * d_oh - 0.25 * d_hh * d_hh).sqrt();
+            let height = (d_oh * d_oh - 0.25 * d_hh * d_hh).max(0.0).sqrt();
             let c = 2.0 * center_w * height;
             let site = c.max((0.25 * d_hh * d_hh + (height - c) * (height - c)).sqrt());
-            site + if is_rigid { 0.0025 } else { 0.0238 }
+            site + if is_rigid {
+                0.0025
+            } else {
+                0.0238_f64.max(0.2 * d_oh)
+            }
         };
         let r_center = cutoff + 2.0 * site_max;
         let r_list = (r_center + skin).min(0.49 * box_len.smallest());
@@ -1049,7 +1060,7 @@ impl VulkanMdSystem {
         let (kb_thermo, pressure_scale, n_dof) = if let Some(t) = topo {
             (t.kb, t.pressure_scale, t.n_dof)
         } else {
-            (1.0, 1.0, 3 * n_atoms - 3)
+            (1.0, 1.0, if n_atoms > 1 { 3 * n_atoms - 3 } else { 1 })
         };
 
         // Initialize the Vulkan handle, physical GPU device, device handle, and queue.

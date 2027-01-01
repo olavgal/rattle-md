@@ -1158,9 +1158,19 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
     if cfg.pme_every > 1 {
         gpu.set_pme_every(cfg.pme_every)?;
     }
-    let m_gpu = gpu.run_nve(STEPS)?;
+    let steps = if cfg.pme_every > 1 {
+        let every = if cfg.two_stage {
+            cfg.pme_every / 2
+        } else {
+            cfg.pme_every
+        };
+        STEPS.div_ceil(every) * every
+    } else {
+        STEPS
+    };
+    let m_gpu = gpu.run_nve(steps)?;
     let v0 = system.velocities().to_vec();
-    let (m_cpu, cpu_r, cpu_v) = cpu_steps(system, cfg, STEPS)?;
+    let (m_cpu, cpu_r, cpu_v) = cpu_steps(system, cfg, steps)?;
 
     let box_len = system.params().box_len;
     let (r, v) = (gpu.positions(), gpu.velocities());
@@ -1182,7 +1192,7 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
     let dv = (sq_dv / sq_change.max(1e-30)).sqrt();
     let dvir = (m_gpu.virial - m_cpu.virial).abs() / m_cpu.virial.abs().max(m_cpu.kinetic_energy);
     println!(
-        "# VALIDATE step-{STEPS} vs CPU f64: max|dr|={max_dr:.3e} velocity_change_rel_rms={dv:.3e} vir_rel={dvir:.3e}"
+        "# VALIDATE step-{steps} vs CPU f64: max|dr|={max_dr:.3e} velocity_change_rel_rms={dv:.3e} vir_rel={dvir:.3e}"
     );
     // If a value is not a number, the result is also an error.
     let max_position = MAX_POSITION * box_len.x.max(box_len.y).max(box_len.z);
@@ -1190,7 +1200,7 @@ fn check_steps(system: &mut System, cfg: &Config) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "the GPU and the CPU are different after {STEPS} steps (limits: position {:.1e}, velocity {MAX_VELOCITY:.0e}, virial {MAX_VIRIAL:.0e})",
+            "the GPU and the CPU are different after {steps} steps (limits: position {:.1e}, velocity {MAX_VELOCITY:.0e}, virial {MAX_VIRIAL:.0e})",
             max_position
         ))
     }

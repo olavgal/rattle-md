@@ -3204,7 +3204,6 @@ impl ClusterSystemF32 {
         let has_coul = self.has_coulomb;
         let neg_ke_a3_v = V8::splat(-self.coul_ke * self.alpha3);
         let a2_16_v = V8::splat(self.alpha2_div16);
-        let one_v = V8::splat(1.0_f32);
         let half_v = V8::splat(0.5_f32);
         let l_v = [V8::splat(box_len.x as f32), V8::splat(box_len.y as f32), V8::splat(box_len.z as f32)];
         let inv_l_v = [V8::splat((1.0 / box_len.x) as f32), V8::splat((1.0 / box_len.y) as f32), V8::splat((1.0 / box_len.z) as f32)];
@@ -3284,7 +3283,7 @@ impl ClusterSystemF32 {
                     let dy = dy0.sub(l_v[1].mul(dy0.mul(inv_l_v[1]).add(half_v).floor()));
                     let dz = dz0.sub(l_v[2].mul(dz0.mul(inv_l_v[2]).add(half_v).floor()));
                     let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                    let v = r2.mul(a2_16_v).min(one_v);
+                    let v = r2.mul(a2_16_v);
                     // Subtract the reciprocal force: `F_excl = -k_e * q_i * q_j * alpha^3 * g(alpha^2 * r^2) * dr`.
                     let fs = neg_ke_a3_v.mul(V8::from_array(qija)).mul(ewald_fcorr_v8(v));
                     let fxa = dx.mul(fs).to_array();
@@ -4281,7 +4280,6 @@ impl ClusterSystemF32 {
         let c12_v = V8::splat(self.c12);
         let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
         let pair = ChargedPair::new(self.ewald.unwrap_or(EwaldParts::ZERO));
         let (c6_s, c12_s) = pair.scaled((c6_v, c12_v));
         let ke_v = V8::splat(if EWALD > 0 { ChargedPair::CHARGE_SCALE * self.coul_ke } else { self.coul_ke });
@@ -4339,7 +4337,7 @@ impl ClusterSystemF32 {
                             inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
                         };
                         let qij = q_ke.mul(q.rotate_left::<$k>());
-                        let v = r2.mul(a2_16_v).min(one_v);
+                        let v = r2.mul(a2_16_v);
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                         fs_lj.add(mask.mask_zero(qij.mul(fc)))
                     } else {
@@ -4401,7 +4399,7 @@ impl ClusterSystemF32 {
                         inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
                     };
                     let qij = q_ke.mul(q.rotate_left::<4>());
-                    let v = r2.mul(a2_16_v).min(one_v);
+                    let v = r2.mul(a2_16_v);
                     let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                     fs_lj.add(mask.mask_zero(qij.mul(fc)))
                 } else {
@@ -4462,7 +4460,6 @@ impl ClusterSystemF32 {
         let c12_v = V8::splat(self.c12);
         let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
         let a2_16_v = V8::splat(self.alpha2_div16);
         let a3_v = V8::splat(self.alpha3);
 
@@ -4511,7 +4508,7 @@ impl ClusterSystemF32 {
                         if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     } else if !WATER_LJ || $do_lj {
                         let inv_r = $r2.rsqrt();
-                        let v = $r2.mul(a2_16_v).min(one_v);
+                        let v = $r2.mul(a2_16_v);
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                         let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
@@ -4519,7 +4516,7 @@ impl ClusterSystemF32 {
                         inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
                     } else {
                         let inv_r = $r2.rsqrt();
-                        let v = $r2.mul(a2_16_v).min(one_v);
+                        let v = $r2.mul(a2_16_v);
                         let inv_r2 = inv_r.mul(inv_r);
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                         mask.mask_zero($qi.mul($qj).mul(fc))
@@ -4763,7 +4760,6 @@ impl ClusterSystemF32 {
     ) {
         let rc2_v = V8::splat(self.rc2);
         let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
         let a2_16_v = V8::splat(self.alpha2_div16);
         let a3_v = V8::splat(self.alpha3);
         let lj_tid = self.lj_type_id;
@@ -4815,7 +4811,7 @@ impl ClusterSystemF32 {
                 } else if has_coul {
                     let inv_r = r2.rsqrt();
                     let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                    let v = r2.mul(a2_16_v).min(one_v);
+                    let v = r2.mul(a2_16_v);
                     let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
                     let qi = V8::splat(self.q[jc_i].0[off + a] * self.coul_ke);
                     let fs_coul = mask.mask_zero(qi.mul(qj).mul(fc));
@@ -4857,7 +4853,6 @@ impl ClusterSystemF32 {
         let inv_l_v = [V8::splat((1.0 / box_len.x) as f32), V8::splat((1.0 / box_len.y) as f32), V8::splat((1.0 / box_len.z) as f32)];
         let neg_ke_a3_v = V8::splat(-self.coul_ke * self.alpha3);
         let a2_16_v = V8::splat(self.alpha2_div16);
-        let one_v = V8::splat(1.0_f32);
         let half_v = V8::splat(0.5_f32);
 
         if let Some(topo) = self.topology.as_ref() {
@@ -4930,7 +4925,7 @@ impl ClusterSystemF32 {
                     let dy = dy0.sub(l_v[1].mul(dy0.mul(inv_l_v[1]).add(half_v).floor()));
                     let dz = dz0.sub(l_v[2].mul(dz0.mul(inv_l_v[2]).add(half_v).floor()));
                     let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                    let v = r2.mul(a2_16_v).min(one_v);
+                    let v = r2.mul(a2_16_v);
                     let fs = neg_ke_a3_v.mul(V8::from_array(qija)).mul(ewald_fcorr_v8(v));
                     let fxa = dx.mul(fs).to_array(); let fya = dy.mul(fs).to_array(); let fza = dz.mul(fs).to_array();
                     for b in 0..batch {
@@ -11212,7 +11207,7 @@ mod tests {
     fn respa_step_forces_contain_all_of_the_pme_force() {
         use crate::topology::WaterModel;
 
-        let sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 45).ok().unwrap();
+        let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 45).ok().unwrap();
         // The forces at the start, and after 8 steps without energies.
         for steps in [0, 8] {
             let of_64 = |every: usize| {
@@ -11235,5 +11230,19 @@ mod tests {
                 assert!(one > 1.0 && (size(&f4, &f1) - 3.0 * one).abs() < tol * one, "{one} {}", size(&f4, &f1));
             }
         }
+        // With `alpha * cutoff > 4.0`, the cluster engines must agree with the `erfc_f64` forces.
+        let pme = PmeParams::new(6.0, [32, 32, 32], crate::topology::KE_KJ_NM_MOL_E2);
+        let q = sys.charges().to_vec();
+        sys.set_charges_and_pme(q, pme);
+        let ref_f = sys.forces().to_vec();
+        let ref_norm = ref_f.iter().map(|f| f.norm_sq()).sum::<f64>().sqrt();
+        let mut c64 = ClusterSystemF64::from_system(&sys, 0.16, 0.10);
+        let mut c32 = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+        c64.eval_forces_no_energy(0);
+        c32.eval_forces_no_energy(0);
+        let err64 = c64.forces_by_original_id().iter().zip(&ref_f).map(|(a, b)| (*a - *b).norm_sq()).sum::<f64>().sqrt() / ref_norm;
+        let err32 = c32.forces_by_original_id().iter().zip(&ref_f).map(|(a, b)| (*a - *b).norm_sq()).sum::<f64>().sqrt() / ref_norm;
+        assert!(err64 < 1.0e-10, "alpha*rc=4.5 cluster-f64 force err {err64:.2e}");
+        assert!(err32 < 2.0e-5, "alpha*rc=4.5 cluster-f32 force err {err32:.2e}");
     }
 }

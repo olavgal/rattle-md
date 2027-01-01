@@ -445,7 +445,7 @@ fn parse_args() -> Result<Config, String> {
         return Err(format!("--integrator two-stage with --pme-every > 1 needs an even --pme-every: {}", cfg.pme_every));
     }
     if cfg.pme_every > 1 {
-        if cfg.water.is_none() && cfg.charge == 0.0 {
+        if cfg.water.is_none() && cfg.charge == 0.0 && !cfg.state_charges {
             return Err("--pme-every > 1 needs --water or --charge".to_string());
         }
         // Between two PME steps, the velocities contain the PME force for a longer time than the other forces. Thus the energies

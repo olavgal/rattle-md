@@ -347,11 +347,7 @@ impl Topology {
         let rc2 = cutoff * cutoff;
         let inv_rc6 = 1.0 / (rc2 * rc2 * rc2);
 
-        let mut lj_types = Vec::new();
         for ti in 0..nt {
-            if atom_types[ti].epsilon > 0.0 && atom_types[ti].sigma > 0.0 {
-                lj_types.push(ti as u8);
-            }
             for tj in 0..nt {
                 let eps = (atom_types[ti].epsilon * atom_types[tj].epsilon).sqrt();
                 if eps > 0.0 {
@@ -368,6 +364,10 @@ impl Topology {
                 }
             }
         }
+        let lj_types: Vec<u8> = (0..nt)
+            .filter(|&ti| (0..nt).any(|tj| c12_tab[pair_index(ti, tj, nt)] > 0.0 || c6_tab[pair_index(ti, tj, nt)] > 0.0))
+            .map(|t| t as u8)
+            .collect();
         let single_lj_type = if lj_types.len() == 1 { Some(lj_types[0]) } else { None };
         let main_lj_type = lj_types.iter().copied().max_by_key(|&t| atom_type_of.iter().filter(|&&a| a == t).count());
 
@@ -473,9 +473,13 @@ impl Topology {
         if rigid && !(self.bonds.is_empty() && self.angles.is_empty()) {
             return no("the GPU engines do not support rigid water together with flexible molecules");
         }
+        if !rigid && !self.vsites.is_empty() {
+            return no("the GPU engines support virtual sites only with rigid water");
+        }
         if !rigid && (self.bonds.len() != 2 * n_mol || n_atoms > n_water) {
             return no("the GPU engines support flexible water only without other atoms");
         }
+        let ends = |a: usize, b: usize, c: usize, d: usize| (a == c && b == d) || (a == d && b == c);
         let same_sites = (0..n_water).all(|i| {
             let first = i % sites;
             self.atom_type_of[i] == self.atom_type_of[first] && self.masses[i] == self.masses[first] && charges[i] == charges[first]
@@ -488,7 +492,6 @@ impl Topology {
                 t.o == o && t.h1 == h1 && t.h2 == h2 && a.d_oh == b.d_oh && a.d_hh == b.d_hh && a.m_o == b.m_o && a.m_h == b.m_h
             } else {
                 let (t, first) = (&self.angles[m], &self.angles[0]);
-                let ends = |a: usize, b: usize, c: usize, d: usize| (a == c && b == d) || (a == d && b == c);
                 let bond = |k: usize, h: usize| {
                     let b = &self.bonds[k];
                     ends(b.i, b.j, o, h) && b.r0 == self.bonds[0].r0 && b.kb == self.bonds[0].kb
@@ -499,8 +502,18 @@ impl Topology {
         });
         let same_vsites = self.vsites.is_empty()
             || (self.vsites.len() == n_mol
-                && self.vsites.iter().enumerate().all(|(m, v)| v.o == sites * m && v.m == sites * m + 3 && v.a == self.vsites[0].a));
-        if !(same_sites && same_geometry && same_vsites) {
+                && self.vsites.iter().enumerate().all(|(m, v)| {
+                    let o = sites * m;
+                    v.o == o && v.m == o + 3 && ends(v.h1, v.h2, o + 1, o + 2) && v.a == self.vsites[0].a
+                }));
+        let valid_water_charges = charges[1] == charges[2] && (sites != 4 || charges[0] == 0.0);
+        let valid_water_masses = if rigid {
+            let sp = &self.settle_params[self.settles[0].param_idx];
+            self.masses[0] == sp.m_o && self.masses[1] == sp.m_h && self.masses[2] == sp.m_h && (sites != 4 || self.masses[3] == 0.0)
+        } else {
+            self.masses[0] > 0.0 && self.masses[1] > 0.0 && self.masses[2] > 0.0
+        };
+        if !(same_sites && same_geometry && same_vsites && valid_water_charges && valid_water_masses) {
             return no("the GPU engines need the same water molecules at the start, each with the oxygen first");
         }
         // All pairs of sites in a molecule, and no others.
@@ -526,7 +539,10 @@ impl Topology {
     /// Finds the atom types with LJ forces again, because a pair can have values that do not come from its two types.
     fn find_lj_types(&mut self) {
         let nt = self.atom_types.len();
-        let lj_types: Vec<u8> = (0..nt).filter(|&ti| (0..nt).any(|tj| self.c12_tab[pair_index(ti, tj, nt)] > 0.0)).map(|t| t as u8).collect();
+        let lj_types: Vec<u8> = (0..nt)
+            .filter(|&ti| (0..nt).any(|tj| self.c12_tab[pair_index(ti, tj, nt)] > 0.0 || self.c6_tab[pair_index(ti, tj, nt)] > 0.0))
+            .map(|t| t as u8)
+            .collect();
         self.single_lj_type = if lj_types.len() == 1 { Some(lj_types[0]) } else { None };
         self.main_lj_type = lj_types.iter().copied().max_by_key(|&t| self.atom_type_of.iter().filter(|&&a| a == t).count());
     }
@@ -1515,6 +1531,35 @@ mod tests {
             assert!(changed(&|t, _| t.masses[2 * sites] += 1.0));
             assert!(changed(&|t, _| t.set_lj_pair(1, 1, 0.04, 0.19, 0.9)));
             assert!(changed(&|t, _| t.exclusions.truncate(3)));
+            assert!(changed(&|_, q| for m in 0..5 { q[m * sites + 2] *= 1.01; }));
+            if sites == 4 {
+                assert!(changed(&|_, q| for m in 0..5 { q[m * sites] = 0.01; }));
+                assert!(changed(&|t, _| for m in 0..5 { t.masses[m * sites + 3] = 1.0; }));
+                assert!(changed(&|t, _| {
+                    let mut vs = t.vsites.clone();
+                    vs[0].h2 = 0;
+                    t.set_vsites(vs);
+                }));
+                // Flexible 4-site water does not operate on the GPU.
+                let (mut t, q4) = build();
+                let mut b = Vec::new();
+                let mut a = Vec::new();
+                for m in 0..5 {
+                    let o = 4 * m;
+                    b.push(Bond { i: o, j: o + 1, r0: 0.09572, kb: 400_000.0 });
+                    b.push(Bond { i: o, j: o + 2, r0: 0.09572, kb: 400_000.0 });
+                    a.push(Angle { i: o + 1, j: o, k: o + 2, theta0: 1.8242, ktheta: 300.0 });
+                }
+                let mut flex4 = Topology::new(
+                    t.atom_types.clone(), t.atom_type_of.clone(), b, a, Vec::new(), Vec::new(),
+                    t.exclusions.clone(), 0.9, t.kb, t.pressure_scale, t.model_name,
+                );
+                flex4.set_vsites(t.vsites.clone());
+                assert!(flex4.check_gpu_water(&q4).is_err());
+                t.masses[0] += 1.0;
+                for m in 1..5 { t.masses[m * 4] = t.masses[0]; }
+                assert!(t.check_gpu_water(&q4).is_err());
+            }
             let other = |bonds: Vec<Bond>, angles: Vec<Angle>, settles: Vec<SettleTriplet>| {
                 let t = &topo;
                 let mut new = Topology::new(
@@ -1538,6 +1583,24 @@ mod tests {
                 assert!(other(bonds, topo.angles.clone(), Vec::new()).is_err());
             }
         }
+        // Lorentz-Berthelot with `sigma = 0, epsilon > 0` gives a pair LJ force, thus `single_lj_type` is `None`.
+        let mix = Topology::new(
+            vec![
+                AtomType { sigma: 0.0, epsilon: 1.0, mass: 1.0, label: "A" },
+                AtomType { sigma: 1.0, epsilon: 1.0, mass: 1.0, label: "B" },
+            ],
+            vec![0, 1],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            2.5,
+            1.0,
+            1.0,
+            "zero-sigma",
+        );
+        assert!(mix.single_lj_type.is_none());
     }
 
     #[test]
