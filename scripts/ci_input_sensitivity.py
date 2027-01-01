@@ -2,7 +2,7 @@
 """Use a different value for each part of some inputs of `rattle`, and remove each line. Each time, the result must be different, or an error.
 
 If the result is the same, `rattle` does not use this part of the input. Then a simulation can be incorrect, and there is no error. `NO_EFFECT`
-has the only values without an effect on the physics, with the cause. Options for the speed must not change the results.
+has the only values without an effect on the physics, with the cause. With the options for the speed, the results must stay the same.
 
 Command: `ci_input_sensitivity.py RATTLE`.
 """
