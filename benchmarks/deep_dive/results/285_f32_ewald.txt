@@ -1,0 +1,65 @@
+# Core Ultra 9 285, cluster-f32, the time (us) for each step. base: 8ef2876. 1 fast: CPU 0; 1 slow: CPU 8; 8 fast: CPUs 0-7; 24: all CPUs
+# Shortest of 3 runs, one version after the other.
+# S: 8 short polynomials from a table. R: 1/r^3 directly from the estimate of 1/r. SR: S and R
+water 24k  1 fast  base 8875.3 (+0.0 %)  S 8319.7 (-6.3 %)  R 8865.8 (-0.1 %)  SR 8359.0 (-5.8 %)
+water 24k  1 slow  base 18368.3 (+0.0 %)  S 18011.4 (-1.9 %)  R 18605.5 (+1.3 %)  SR 17882.8 (-2.6 %)
+water 24k  8 fast  base 1217.9 (+0.0 %)  S 1158.5 (-4.9 %)  R 1209.6 (-0.7 %)  SR 1158.3 (-4.9 %)
+water 24k  24      base 828.0 (+0.0 %)  S 811.9 (-1.9 %)  R 848.2 (+2.4 %)  SR 801.7 (-3.2 %)
+water 3k   1 fast  base 983.9 (+0.0 %)  S 904.4 (-8.1 %)  R 963.9 (-2.0 %)  SR 893.7 (-9.2 %)
+water 3k   1 slow  base 1927.0 (+0.0 %)  S 1887.3 (-2.1 %)  R 1952.2 (+1.3 %)  SR 1893.1 (-1.8 %)
+water 3k   8 fast  base 163.8 (+0.0 %)  S 154.0 (-6.0 %)  R 160.9 (-1.8 %)  SR 160.5 (-2.0 %)
+water 3k   24      base 125.6 (+0.0 %)  S 121.3 (-3.4 %)  R 125.5 (-0.1 %)  SR 121.1 (-3.6 %)
+# Clocks in the pair kernels, all threads. prune: the new inner list. tiles: pairs of clusters with exclusions
+water 24k 1 fast base  step   9255.5 us | all threads: pairs    4941 (16.38 ns each, 301572 per step, 25.5 per slab) self 0 tiles 0 bonded 0 prune 641
+water 24k 1 fast SR    step   8625.5 us | all threads: pairs    4333 (14.37 ns each, 301572 per step, 25.5 per slab) self 0 tiles 0 bonded 0 prune 637
+water 24k 1 slow base  step  18086.2 us | all threads: pairs   10194 (33.47 ns each, 304551 per step, 25.5 per slab) self 0 tiles 0 bonded 0 prune 1573
+water 24k 1 slow SR    step  18216.0 us | all threads: pairs    9998 (32.83 ns each, 304551 per step, 25.5 per slab) self 0 tiles 0 bonded 0 prune 1837
+water 24k 8 fast base  step   1229.5 us | all threads: pairs    5067 (17.01 ns each, 297958 per step, 25.5 per slab) self 80 tiles 243 bonded 183 prune 620
+water 24k 8 fast SR    step   1155.9 us | all threads: pairs    4467 (14.99 ns each, 297931 per step, 25.5 per slab) self 79 tiles 241 bonded 182 prune 624
+water 24k 24     base  step    865.1 us | all threads: pairs    9780 (32.87 ns each, 297536 per step, 25.5 per slab) self 174 tiles 406 bonded 245 prune 1207
+water 24k 24     SR    step    833.0 us | all threads: pairs    9314 (31.30 ns each, 297521 per step, 25.5 per slab) self 175 tiles 419 bonded 242 prune 1310
+water 3k  1 fast base  step    989.5 us | all threads: pairs     612 (15.98 ns each, 38264 per step, 15.9 per slab) self 0 tiles 0 bonded 0 prune 86
+water 3k  1 fast SR    step    903.8 us | all threads: pairs     526 (13.76 ns each, 38229 per step, 15.9 per slab) self 0 tiles 0 bonded 0 prune 86
+water 3k  1 slow base  step   1921.9 us | all threads: pairs    1309 (34.25 ns each, 38207 per step, 15.8 per slab) self 0 tiles 0 bonded 0 prune 167
+water 3k  1 slow SR    step   1905.2 us | all threads: pairs    1279 (33.47 ns each, 38224 per step, 15.8 per slab) self 0 tiles 0 bonded 0 prune 168
+water 3k  8 fast base  step    169.7 us | all threads: pairs     661 (17.24 ns each, 38339 per step, 15.9 per slab) self 11 tiles 30 bonded 20 prune 90
+water 3k  8 fast SR    step    156.5 us | all threads: pairs     575 (14.98 ns each, 38381 per step, 16.0 per slab) self 12 tiles 30 bonded 20 prune 92
+water 3k  24     base  step    127.9 us | all threads: pairs    1245 (32.53 ns each, 38279 per step, 15.9 per slab) self 20 tiles 49 bonded 26 prune 152
+water 3k  24     SR    step    122.3 us | all threads: pairs    1170 (30.59 ns each, 38233 per step, 16.0 per slab) self 19 tiles 49 bonded 26 prune 149
+LJ 32k    1 fast base  step   1520.0 us | all threads: pairs    1013 (9.45 ns each, 107155 per step, 9.3 per slab) self 0 tiles 0 bonded 0 prune 215
+LJ 32k    1 fast SR    step   1532.7 us | all threads: pairs    1026 (9.57 ns each, 107155 per step, 9.3 per slab) self 0 tiles 0 bonded 0 prune 214
+LJ 32k    1 slow base  step   3329.9 us | all threads: pairs    2420 (22.55 ns each, 107309 per step, 9.3 per slab) self 0 tiles 0 bonded 0 prune 480
+LJ 32k    1 slow SR    step   3352.3 us | all threads: pairs    2423 (22.58 ns each, 107309 per step, 9.3 per slab) self 0 tiles 0 bonded 0 prune 504
+LJ 32k    8 fast base  step    279.2 us | all threads: pairs    1141 (10.67 ns each, 106980 per step, 9.3 per slab) self 42 tiles 0 bonded 0 prune 218
+LJ 32k    8 fast SR    step    272.9 us | all threads: pairs    1125 (10.52 ns each, 106934 per step, 9.3 per slab) self 45 tiles 0 bonded 0 prune 224
+LJ 32k    24     base  step    258.8 us | all threads: pairs    2511 (23.47 ns each, 106989 per step, 9.3 per slab) self 118 tiles 0 bonded 0 prune 342
+LJ 32k    24     SR    step    226.4 us | all threads: pairs    2060 (19.26 ns each, 106955 per step, 9.3 per slab) self 122 tiles 0 bonded 0 prune 346
+# new: the version in the engine
+water 24k  1 fast  base 8941.5 (+0.0 %)  new 8262.9 (-7.6 %)
+water 24k  1 slow  base 18109.1 (+0.0 %)  new 17734.7 (-2.1 %)
+water 24k  8 fast  base 1224.6 (+0.0 %)  new 1143.6 (-6.6 %)
+water 24k  24      base 810.9 (+0.0 %)  new 783.2 (-3.4 %)
+water 3k   1 fast  base 944.3 (+0.0 %)  new 850.0 (-10.0 %)
+water 3k   1 slow  base 1925.9 (+0.0 %)  new 1899.5 (-1.4 %)
+water 3k   8 fast  base 169.9 (+0.0 %)  new 150.7 (-11.3 %)
+water 3k   24      base 120.8 (+0.0 %)  new 117.3 (-2.9 %)
+slab 24k   1 fast  base 9825.5 (+0.0 %)  new 9193.6 (-6.4 %)
+slab 24k   1 slow  base 18698.7 (+0.0 %)  new 18420.7 (-1.5 %)
+slab 24k   8 fast  base 1377.1 (+0.0 %)  new 1311.4 (-4.8 %)
+slab 24k   24      base 977.7 (+0.0 %)  new 953.4 (-2.5 %)
+slab 3k    1 fast  base 970.6 (+0.0 %)  new 888.0 (-8.5 %)
+slab 3k    1 slow  base 1896.8 (+0.0 %)  new 1875.3 (-1.1 %)
+slab 3k    8 fast  base 181.1 (+0.0 %)  new 169.3 (-6.5 %)
+slab 3k    24      base 138.3 (+0.0 %)  new 135.5 (-2.0 %)
+LJ 32k     1 fast  base 1445.6 (+0.0 %)  new 1435.0 (-0.7 %)
+LJ 32k     1 slow  base 3369.6 (+0.0 %)  new 3174.6 (-5.8 %)
+LJ 32k     8 fast  base 256.4 (+0.0 %)  new 249.4 (-2.7 %)
+LJ 32k     24      base 209.5 (+0.0 %)  new 205.3 (-2.0 %)
+LJ 4k      1 fast  base 180.2 (+0.0 %)  new 181.2 (+0.6 %)
+LJ 4k      1 slow  base 414.5 (+0.0 %)  new 384.1 (-7.3 %)
+LJ 4k      8 fast  base 41.1 (+0.0 %)  new 39.3 (-4.2 %)
+LJ 4k      24      base 39.2 (+0.0 %)  new 38.9 (-0.8 %)
+# The error of the force of two charges (alpha = 3.4705, r_c = 0.9), relative to q q / r^2
+r 0.15-0.3  old  mean -6.09e-8  rms 1.55e-7  max 7.73e-7   new  mean +3.48e-8  rms 1.67e-7  max 7.18e-7
+r 0.3-0.6   old  mean -5.57e-8  rms 2.22e-7  max 1.01e-6   new  mean +1.02e-8  rms 1.99e-7  max 9.64e-7
+r 0.6-0.9   old  mean -5.86e-8  rms 5.64e-7  max 2.95e-6   new  mean +1.93e-8  rms 1.33e-7  max 7.33e-7

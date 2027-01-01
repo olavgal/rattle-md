@@ -298,6 +298,24 @@ On the fast CPUs, the multiplications are the limit, and each correction of an e
 | Salt water, 5054 sites | 3262 → 3129 (−4 %) | 7250 → 6527 (−10 %) | 974 → 933 (−4 %) | 521 → 498 (−4 %) | 382 → 357 (−6 %) |
 
 LJ does not change. The error of the force is also smaller: 6 × 10<sup>−12</sup> for $\alpha r_c = 3.12$ (in units of $q_iq_j\alpha^2$), and 1.4 × 10<sup>−10</sup> with `P8/Q8`. If $\alpha r_c$ is larger than approximately 3.3, the error can be larger than 5 × 10<sup>−11</sup>. Then the engine uses `P8/Q8` as before. Data: [`results/285_f64_ewald.txt`](results/285_f64_ewald.txt).
+### The Ewald force in `cluster-f32`
+
+On a fast CPU, the multiplications are the limit of the water kernel: 124 to 144 of them for each pair of clusters. Two changes decrease this number to 88 to 105:
+
+1. **Eight short polynomials.** One polynomial for all distances has 13 coefficients. With eight polynomials, one for each part of the distances, 6 coefficients give the same maximum error (2.5 × 10<sup>−7</sup>). A table with 8 values is one SIMD register, and the CPU gets the correct value for each pair with one instruction (`vpermps`). If $\alpha r_c$ is larger than 3.15, the polynomials have 7 coefficients. This is sufficient up to $\alpha r_c = 4.1$. Before, the limit of the polynomial was 3.2, and the kernel then used `P5/Q5`.
+2. **$1/r^3$ in one step.** The CPU gives an estimate $y$ of $1/r$. Before, the kernel first made $1/r$ precise, and then calculated $1/r^3$. Now it calculates $1/r^3 = 1.5\thinspace y^3\thinspace (5/3 - r^2y^2)$ directly.
+
+The first change gives most of the gain. The time for a pair of clusters decreases from 16.4 to 14.4 ns on a fast CPU, and from 33.5 to 32.8 ns on a slow CPU. Time for each step in µs, before → after:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 8942 → 8263 (−8 %) | 18109 → 17735 (−2 %) | 1225 → 1144 (−7 %) | 811 → 783 (−3 %) |
+| SPC/E, 3000 atoms | 944 → 850 (−10 %) | 1926 → 1900 (−1 %) | 170 → 151 (−11 %) | 121 → 117 (−3 %) |
+| Slab, SPC/E, 24 000 atoms | 9826 → 9194 (−6 %) | 18699 → 18421 (−2 %) | 1377 → 1311 (−5 %) | 978 → 953 (−2 %) |
+| Slab, SPC/E, 3000 atoms | 971 → 888 (−8 %) | 1897 → 1875 (−1 %) | 181 → 169 (−6 %) | 138 → 136 (−2 %) |
+
+LJ does not use this kernel. The error of the force of two charges is smaller than before: for distances from 0.6 to 0.9 nm, the rms error decreases from 5.6 × 10<sup>−7</sup> to 1.3 × 10<sup>−7</sup> of $q_iq_j/r^2$. For shorter distances, it is the same (2 × 10<sup>−7</sup>). Data: [`results/285_f32_ewald.txt`](results/285_f32_ewald.txt).
+
 ### The stack of the SIMD kernels
 
 Two versions of the code had the same instructions in the kernels of `cluster-f32`, but one was 12 % slower for water with 8 threads. The only difference was the position of the code and the data in the memory. The water kernel writes and reads `V8` values on the stack, because a CPU has only 16 SIMD registers. In the code of the kernel, there are 1358 of these instructions. `rustc` did not align the stack for them. Thus for some binaries, each second value was in two cache lines, and this access is slower.
@@ -473,6 +491,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_lists.txt`](results/285_lists.txt): the parts of a step for LJ, and the time before and after each thread keeps its part of the inner list.
 - [`results/285_parts_of_threads.txt`](results/285_parts_of_threads.txt): the sum of the forces in `cluster-f64`, and the two changes that were not faster.
 - [`results/285_f64_ewald.txt`](results/285_f64_ewald.txt): the kernels of `cluster-f64` with fewer divisions, and their accuracy.
+- [`results/285_f32_ewald.txt`](results/285_f32_ewald.txt): the kernels of `cluster-f32` with short polynomials, the clocks in the kernels, and their accuracy.
 - [`results/285_stack.txt`](results/285_stack.txt): the time of two versions with and without an aligned stack.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.

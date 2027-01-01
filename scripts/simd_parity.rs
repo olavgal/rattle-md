@@ -18,6 +18,8 @@ use std::panic::catch_unwind;
 /// `1.5 * e^2` for `rsqrt`, which are 2.3 and 3.4 ULP. The rounding of the step adds a maximum of 1.5 ULP.
 const RCP_ULP: u64 = 3;
 const RSQRT_ULP: u64 = 4;
+/// The largest relative error of `rsqrt_estimate`: `e`, and a small margin for the calculation of the error.
+const ESTIMATE: f64 = 1.5001 / 4096.0;
 
 struct Rng(u64);
 
@@ -198,6 +200,8 @@ fn test_v8(rng: &mut Rng) {
     want[1..9].copy_from_slice(&a);
     V8::store_slice(va, &mut s[1..]);
     exact("V8::store_slice", s, want);
+    // `pick` uses only the last 3 bits of the index, also if the lane is not a number.
+    exact("V8::pick", out(V8::pick(&a, vb)), b.map(|x| a[(x.to_bits() & 7) as usize]));
 
     let n: [[f32; 8]; 4] = std::array::from_fn(|_| array(rng, normal));
     let w: [[f32; 8]; 4] = std::array::from_fn(|k| whole(3 * k));
@@ -219,10 +223,12 @@ fn test_estimates(rng: &mut Rng) -> [u64; 2] {
     let mut examine = |x: [f32; 8]| {
         let r = V8::to_array(V8::rcp(V8::from_array(x)));
         let q = V8::to_array(V8::rsqrt(V8::from_array(x)));
+        let estimate = V8::to_array(V8::rsqrt_estimate(V8::from_array(x)));
         for i in 0..8 {
             let e = [ulp(r[i], 1.0 / x[i]), ulp(q[i], (1.0 / (x[i] as f64).sqrt()) as f32)];
             assert!(e[0] <= RCP_ULP, "V8::rcp({:e}): {:e}, {} ULP", x[i], r[i], e[0]);
             assert!(e[1] <= RSQRT_ULP, "V8::rsqrt({:e}): {:e}, {} ULP", x[i], q[i], e[1]);
+            assert!((estimate[i] as f64 * (x[i] as f64).sqrt() - 1.0).abs() <= ESTIMATE, "V8::rsqrt_estimate({:e}): {:e}", x[i], estimate[i]);
             worst = [worst[0].max(e[0]), worst[1].max(e[1])];
         }
     };

@@ -151,6 +151,19 @@ impl V8 {
         V8(f32x8::splat(1.0) / self.0.sqrt())
     }
 
+    /// `rsqrt_estimate` calculates `1.0 / sqrt(self)` with a relative error of 3.7e-4 or less (`vrsqrtps` on AVX2 backends).
+    #[inline]
+    #[total]
+    pub fn rsqrt_estimate(self) -> V8 {
+        self.rsqrt()
+    }
+
+    /// `pick` gives `table[k]` for each lane. `k` is the last 3 bits of the lane of `index` (`vpermps` on AVX2 backends).
+    #[inline]
+    pub fn pick(table: &[f32; 8], index: V8) -> V8 {
+        V8::from_array(index.to_array().map(|x| table[(x.to_bits() & 7) as usize]))
+    }
+
     #[inline]
     #[total]
     pub fn min(self, o: V8) -> V8 {

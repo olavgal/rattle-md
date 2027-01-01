@@ -6,7 +6,7 @@
 #![dialect(Rust)]
 
 use crate::pme::ewald_fcorr_v4;
-use crate::simd_ops::V4;
+use crate::simd_ops::{V4, V8};
 
 /// The largest permitted error of the force, in units of `q q alpha^2`. That of `P5 / Q5` is `7e-7`.
 const MAX_ERROR: f64 = 2.5e-7;
@@ -17,12 +17,16 @@ pub const DEGREE_F64: usize = 17;
 /// The largest permitted error of the force in `cluster-f64`, in units of `q q alpha^2`. That of `P8 / Q8` is `1.4e-10`.
 const MAX_ERROR_F64: f64 = 5e-11;
 
+/// The number of polynomials of `cluster-f32`, and the largest number of their coefficients.
+const PARTS: usize = 8;
+const PART_COEFFICIENTS: usize = 7;
+
 /// The function `f(z) = (erf(s) - 2 s exp(-z) / sqrt(pi)) / s^3` with `s = sqrt(z)`. It is the sum of `z^k / (1.5 * 2.5 * ... (k + 1.5))` for all `k`, multiplied by `2 exp(-z) / sqrt(pi)`.
 pub fn exact(z: f64) -> f64 {
-    let mut term = 1.0 / 1.5;
+    let mut term: f64 = 1.0 / 1.5;
     let mut sum = term;
     let mut k = 1.5;
-    while term > 1e-17 * sum {
+    while term.abs() > 1e-17 * sum {
         k += 1.0;
         term *= z / k;
         sum += term;
@@ -35,31 +39,32 @@ fn value(c: &[f32], x: f32) -> f32 {
     c.iter().rev().fold(0.0, |y, &a| y.mul_add(x, a))
 }
 
-/// The values `cheb[k]` in `f(z) = sum of cheb[k] * T_k(x)`, with `x = 2 z / z_max - 1`. `T_k` are the `Chebyshev` polynomials.
-fn chebyshev(z_max: f64, max_degree: usize) -> Vec<f64> {
+/// The values `cheb[k]` in `f(z) = sum of cheb[k] * T_k(x)`, with `z = centre + half_width * x`. `T_k` are the `Chebyshev` polynomials.
+fn chebyshev(centre: f64, half_width: f64, max_degree: usize) -> Vec<f64> {
     const NODES: usize = 64;
     let angle = |j: usize| std::f64::consts::PI * (j as f64 + 0.5) / NODES as f64;
     (0..=max_degree)
         .map(|k| {
             let sum: f64 = (0..NODES)
-                .map(|j| exact(0.5 * z_max * (angle(j).cos() + 1.0)) * (k as f64 * angle(j)).cos())
+                .map(|j| exact(centre + half_width * angle(j).cos()) * (k as f64 * angle(j)).cos())
                 .sum();
             sum * if k == 0 { 1.0 } else { 2.0 } / NODES as f64
         })
         .collect()
 }
 
-/// The sum of `cheb[k] * T_k(x)` as a polynomial in `x`, with `T_(k + 1) = 2 x T_k - T_(k - 1)`.
-fn powers(cheb: &[f64]) -> Vec<f64> {
+/// The sum of `cheb[k] * T_k(x)` as a polynomial in `u`, with `x = (u - centre) / half_width` and `T_(k + 1) = 2 x T_k - T_(k - 1)`.
+fn powers(cheb: &[f64], centre: f64, half_width: f64) -> Vec<f64> {
     let n = cheb.len();
     let mut c = vec![0.0; n];
     let (mut now, mut next) = (vec![0.0; n + 1], vec![0.0; n + 1]);
     now[0] = 1.0;
-    next[1] = 1.0;
+    next[0] = -centre / half_width;
+    next[1] = 1.0 / half_width;
     for &a in cheb {
         c.iter_mut().zip(&now).for_each(|(s, t)| *s += a * t);
-        let mut after: Vec<f64> = now.iter().map(|t| -t).collect();
-        (1..n + 1).for_each(|n| after[n] += 2.0 * next[n - 1]);
+        let mut after: Vec<f64> = now.iter().zip(&next).map(|(t, x)| -t - 2.0 * centre / half_width * x).collect();
+        (1..n + 1).for_each(|n| after[n] += 2.0 / half_width * next[n - 1]);
         now = std::mem::replace(&mut next, after);
     }
     c
@@ -69,9 +74,9 @@ fn powers(cheb: &[f64]) -> Vec<f64> {
 /// small as possible for `MAX_ERROR`. The result is `None` if `max_degree` is too small. The kernels then use `P5 / Q5`.
 pub fn fit(alpha: f64, cutoff: f64, max_degree: usize) -> Option<Vec<f32>> {
     let z_max = (alpha * cutoff).powi(2);
-    let cheb = chebyshev(z_max, max_degree);
+    let cheb = chebyshev(0.5 * z_max, 0.5 * z_max, max_degree);
     (6..=max_degree).find_map(|degree| {
-        let c: Vec<f32> = powers(&cheb[..=degree]).iter().map(|&a| a as f32).collect();
+        let c: Vec<f32> = powers(&cheb[..=degree], 0.0, 1.0).iter().map(|&a| a as f32).collect();
         // The error at 4000 distances. The distance between two atoms is always larger than `0.1 r_c`.
         let precise = (0..=4000).all(|i| {
             let r = 0.1 + 0.9 * i as f64 / 4000.0;
@@ -87,7 +92,7 @@ pub fn fit(alpha: f64, cutoff: f64, max_degree: usize) -> Option<Vec<f32>> {
 /// `MAX_ERROR_F64`. The kernels then use `P8 / Q8`.
 pub fn fit_f64(alpha: f64, cutoff: f64) -> Option<[f64; DEGREE_F64 + 1]> {
     let z_max = (alpha * cutoff).powi(2);
-    let p = powers(&chebyshev(z_max, DEGREE_F64));
+    let p = powers(&chebyshev(0.5 * z_max, 0.5 * z_max, DEGREE_F64), 0.0, 1.0);
     let c: [f64; DEGREE_F64 + 1] = std::array::from_fn(|k| p[k]);
     let precise = (0..=4000).all(|i| {
         let r = 0.1 + 0.9 * i as f64 / 4000.0;
@@ -142,6 +147,65 @@ impl EwaldV4 {
     }
 }
 
+/// The function `f(z)` for the pair forces of `cluster-f32`, as 8 short polynomials. Polynomial `k` is for `t = scale * r^2` from
+/// `k - 0.5` to `k + 0.5`, and it is a polynomial in `t - k`. With the same error, one polynomial for all distances has 12 or 13
+/// coefficients, and these have 6.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct EwaldParts {
+    /// Polynomial `k` is the sum of `c[n][k] * (t - k)^n`.
+    c: [[f32; PARTS]; PART_COEFFICIENTS],
+    scale: f32,
+    /// The number of coefficients of each polynomial: 6 or 7.
+    pub coefficients: usize,
+}
+
+impl EwaldParts {
+    /// No polynomials: `f` gives 0.
+    pub const ZERO: EwaldParts = EwaldParts { c: [[0.0; PARTS]; PART_COEFFICIENTS], scale: 0.0, coefficients: 0 };
+
+    /// The polynomials for `factor * f(z)`. The result is `None` if the error is larger than `MAX_ERROR`. The kernels then use `P5 / Q5`.
+    pub fn fit(alpha: f64, cutoff: f64, factor: f64) -> Option<EwaldParts> {
+        let z_max = (alpha * cutoff).powi(2);
+        // At the cutoff, `t` must be smaller than 7.5, because the last polynomial is number 7. Thus the value is not 7.5.
+        let scale = PARTS as f64 - 0.501;
+        (PART_COEFFICIENTS - 1..=PART_COEFFICIENTS).find_map(|coefficients| {
+            let mut c = [[0.0; PARTS]; PART_COEFFICIENTS];
+            for k in 0..PARTS {
+                // `t - k` is from -0.5 to 0.5. For polynomial 0, it is from 0 to 0.5.
+                let (centre, half_width) = if k == 0 { (0.25, 0.25) } else { (0.0, 0.5) };
+                let z = z_max / scale;
+                let p = powers(&chebyshev((k as f64 + centre) * z, half_width * z, coefficients - 1), centre, half_width);
+                p.iter().enumerate().for_each(|(n, a)| c[n][k] = (factor * a) as f32);
+            }
+            let parts = EwaldParts { c, scale: (scale / (cutoff * cutoff)) as f32, coefficients };
+            // The error at 4000 distances, as in `fit`.
+            let precise = (0..=4000).all(|i| {
+                let r = 0.1 + 0.9 * i as f64 / 4000.0;
+                let r2 = V8::splat((r * r * cutoff * cutoff) as f32);
+                let value = if coefficients == 6 { parts.f::<6>(r2) } else { parts.f::<7>(r2) };
+                let error = value.to_array()[0] as f64 / factor - exact(r * r * z_max);
+                (error * r * z_max.sqrt()).abs() < MAX_ERROR
+            });
+            precise.then_some(parts)
+        })
+    }
+
+    /// Gives `factor * f((alpha r)^2)` from `r^2`, with `N = self.coefficients`. For distances larger than the cutoff, the result is not correct, and the kernels remove it.
+    #[inline(always)]
+    pub fn f<const N: usize>(&self, r2: V8) -> V8 {
+        // From 2^23 to 2^24, all `f32` numbers are integers. Thus this sum contains `k`, the integer nearest `t`, and its last
+        // 3 bits are `k`.
+        let big = V8::splat(8388608.0);
+        let scale = V8::splat(self.scale);
+        let k = r2.fmadd(scale, big);
+        let t = r2.fmsub(scale, k.sub(big));
+        let c = &self.c;
+        let high = if N > 6 { V8::pick(&c[6], k).fmadd(t, V8::pick(&c[5], k)) } else { V8::pick(&c[5], k) };
+        high.fmadd(t, V8::pick(&c[4], k)).fmadd(t, V8::pick(&c[3], k)).fmadd(t, V8::pick(&c[2], k)).fmadd(t, V8::pick(&c[1], k)).fmadd(t, V8::pick(&c[0], k))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +223,22 @@ mod tests {
                 assert!((error * alpha * r).abs() < limit, "alpha {alpha}, r {r}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn short_polynomials_agree_with_the_ewald_force() {
+        for (alpha, cutoff, coefficients) in [(3.470459193712083, 0.9, 6), (3.123413, 1.0, 6), (2.0, 1.2, 6), (3.9, 1.0, 7)] {
+            let parts = EwaldParts::fit(alpha, cutoff, 1.0).expect("no polynomials");
+            assert!(parts.coefficients == coefficients, "alpha {alpha}, cutoff {cutoff}: {}", parts.coefficients);
+            for i in 1..=1000 {
+                let r = cutoff * i as f64 / 1000.0;
+                let r2 = V8::splat((r * r) as f32);
+                let f = if coefficients == 6 { parts.f::<6>(r2) } else { parts.f::<7>(r2) };
+                let error = f.to_array()[3] as f64 - exact((alpha * r).powi(2));
+                assert!((error * alpha * r).abs() < 3e-7, "alpha {alpha}, r {r}: {error}");
+            }
+        }
+        assert!(EwaldParts::fit(8.0, 1.0, 1.0).is_none());
     }
 
     #[test]

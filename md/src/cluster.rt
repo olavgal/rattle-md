@@ -16,7 +16,7 @@
 
 use crate::csvr::Csvr;
 use crate::params::SimParams;
-use crate::ewald::{DEGREE_F64, EwaldV4, fit_f64};
+use crate::ewald::{DEGREE_F64, EwaldParts, EwaldV4, fit_f64};
 use crate::potential::{SplineV4, SplineV8, spline_tail};
 use crate::pme::{
     ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
@@ -43,9 +43,6 @@ fn pme_group(nt: usize, atoms: f64, grid: f64, pairs: f64) -> usize {
     let part = pme / (pme + 25.0 * pairs).max(1.0);
     ((1.1 * part * nt as f64).ceil() as usize).max(1).min(nt)
 }
-
-/// The largest `n` of `x^n` in the polynomial of the Ewald force.
-const EWALD_DEGREE: usize = 12;
 
 /// Gives the start of the next chunk of work of thread `tid`. With `det == false`, the threads get chunks from the
 /// shared counter. Then the sequence of chunks of a thread is different in each simulation. With `det == true`,
@@ -1338,9 +1335,8 @@ pub struct ClusterSystemF32 {
     coul_ke: f32,
     alpha2_div16: f32,
     alpha3: f32,
-    /// The polynomial of `ewald.rt`, multiplied by `-alpha^3`, for `x = ewald_scale * r^2 - 1`. `None` if it is not sufficiently accurate.
-    ewald_c: Option<[F32x8; EWALD_DEGREE + 1]>,
-    ewald_scale: f32,
+    /// The polynomials of `ewald.rt`, multiplied by `-alpha^3 / 1.5`. `None` if they are not sufficiently accurate.
+    ewald: Option<EwaldParts>,
     pme_params: Option<PmeParams>,
     pme_grid: Option<PmeGridF32>,
     topology: Option<Topology>,
@@ -1598,18 +1594,7 @@ impl ClusterSystemF32 {
             ),
             None => (0.0, 0.0, 0.0, None),
         };
-        let mut ewald_c = None;
-        let mut ewald_scale = 0.0;
-        if let Some(pme) = pme_params
-            && let Some(c) = crate::ewald::fit(pme.alpha, params.cutoff, EWALD_DEGREE)
-        {
-            let mut v = [F32x8([0.0; 8]); EWALD_DEGREE + 1];
-            for k in 0..c.len().min(EWALD_DEGREE + 1) {
-                v[k] = F32x8([-alpha3 * c[k]; 8]);
-            }
-            ewald_c = Some(v);
-            ewald_scale = (2.0 / (params.cutoff * params.cutoff)) as f32;
-        }
+        let ewald = pme_params.and_then(|pme| EwaldParts::fit(pme.alpha, params.cutoff, -pme.alpha.powi(3) / 1.5));
         let mut atoms = AtomsF32::default();
         for i in 0..n {
             // Put the start position into `[0, L)` in `f64` before the engine makes the `f32` value.
@@ -1681,8 +1666,7 @@ impl ClusterSystemF32 {
             coul_ke,
             alpha2_div16,
             alpha3,
-            ewald_c,
-            ewald_scale,
+            ewald,
             pme_params,
             pme_grid,
             topology,
@@ -4949,15 +4933,15 @@ impl ClusterSystemF32 {
         out_fy: &mut [F32x8],
         out_fz: &mut [F32x8],
     ) {
-        if COUL && self.ewald_c.is_some() {
-            self.inter_forces::<COUL, WATER_LJ, SPLINE, true>(slabs, inner_j, out_fx, out_fy, out_fz);
-        } else {
-            self.inter_forces::<COUL, WATER_LJ, SPLINE, false>(slabs, inner_j, out_fx, out_fy, out_fz);
+        match self.ewald.as_ref().map(|e| e.coefficients) {
+            Some(6) if COUL => self.inter_forces::<COUL, WATER_LJ, SPLINE, 6>(slabs, inner_j, out_fx, out_fy, out_fz),
+            Some(_) if COUL => self.inter_forces::<COUL, WATER_LJ, SPLINE, 7>(slabs, inner_j, out_fx, out_fy, out_fz),
+            _ => self.inter_forces::<COUL, WATER_LJ, SPLINE, 0>(slabs, inner_j, out_fx, out_fy, out_fz),
         }
     }
 
-    /// `POLY`: the Ewald force is the polynomial `ewald_c`. Without it, the function is `P5 / Q5`.
-    fn inter_forces<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool, const POLY: bool>(
+    /// `EWALD` is the number of coefficients of the polynomials `ewald` for the Ewald force. If it is 0, the function is `P5 / Q5`.
+    fn inter_forces<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool, const EWALD: usize>(
         &self,
         slabs: &[(u32, u8, u32, u32)],
         inner_j: &[u32],
@@ -4965,9 +4949,13 @@ impl ClusterSystemF32 {
         out_fy: &mut [F32x8],
         out_fz: &mut [F32x8],
     ) {
-        let ewald_c = self.ewald_c.unwrap_or([F32x8([0.0; 8]); EWALD_DEGREE + 1]).map(|c| V8::from_array(c.0));
-        let scale_v = V8::splat(self.ewald_scale);
-        let minus_v = V8::splat(-1.0_f32);
+        // With the polynomials, the loop calculates `1 / (1.5 r^3)`. The charges and the LJ values are multiplied for this.
+        let ewald = self.ewald.unwrap_or(EwaldParts::ZERO);
+        let ke = if EWALD > 0 { 1.5 * self.coul_ke } else { self.coul_ke };
+        let c6_scale = V8::splat(1.5 * 1.5);
+        let c12_scale = V8::splat(1.5 * 1.5 * 1.5 * 1.5);
+        let five_thirds = V8::splat(1.66666675_f32);
+        let third = V8::splat(1.0 / 3.0);
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
@@ -4997,10 +4985,10 @@ impl ClusterSystemF32 {
             let zi1 = self.z[jc_i].0[off + 1] + sz;
             let zi2 = self.z[jc_i].0[off + 2] + sz;
             let zi3 = self.z[jc_i].0[off + 3] + sz;
-            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * self.coul_ke) } else { zero_v };
-            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * self.coul_ke) } else { zero_v };
-            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * self.coul_ke) } else { zero_v };
-            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * self.coul_ke) } else { zero_v };
+            let qi0 = if COUL { V8::splat(self.q[jc_i].0[off + 0] * ke) } else { zero_v };
+            let qi1 = if COUL { V8::splat(self.q[jc_i].0[off + 1] * ke) } else { zero_v };
+            let qi2 = if COUL { V8::splat(self.q[jc_i].0[off + 2] * ke) } else { zero_v };
+            let qi3 = if COUL { V8::splat(self.q[jc_i].0[off + 3] * ke) } else { zero_v };
 
             let mut fxi0 = zero_v; let mut fyi0 = zero_v; let mut fzi0 = zero_v;
             let mut fxi1 = zero_v; let mut fyi1 = zero_v; let mut fzi1 = zero_v;
@@ -5012,21 +5000,23 @@ impl ClusterSystemF32 {
                 ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                     let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
                     let mask = $r2.lt(rc2_v);
-                    let inv_r = $r2.rsqrt();
-                    let fs = if POLY && $q {
-                        // One sum starts with `x^0` and `x^2`, and the other starts with `x^1` and `x^3`. The CPU calculates the two at the same time.
-                        let x = $r2.fmadd(scale_v, minus_v);
-                        let x2 = x.mul(x);
-                        let even = ewald_c[12].fmadd(x2, ewald_c[10]).fmadd(x2, ewald_c[8]).fmadd(x2, ewald_c[6]).fmadd(x2, ewald_c[4]).fmadd(x2, ewald_c[2]).fmadd(x2, ewald_c[0]);
-                        let odd = ewald_c[11].fmadd(x2, ewald_c[9]).fmadd(x2, ewald_c[7]).fmadd(x2, ewald_c[5]).fmadd(x2, ewald_c[3]).fmadd(x2, ewald_c[1]);
-                        let inv_r2 = inv_r.mul(inv_r);
-                        let fc = inv_r.fmadd(inv_r2, odd.fmadd(x, even));
-                        let fs_coul = $qi.mul($qj).mul(fc);
+                    let fs = if EWALD > 0 && $q {
+                        // `y` is an estimate of `1 / r`, and `h` is `5 / 3 - (r y)^2`. Then `y^3 h` is `1 / (1.5 r^3)`, and
+                        // `y^2 (h + 1 / 3)` is `1 / r^2`. The errors are approximately the square of that of `y`.
+                        let y = $r2.rsqrt_estimate();
+                        let y2 = y.mul(y);
+                        let y3 = y2.mul(y);
+                        let h = $r2.fnmadd(y2, five_thirds);
+                        let correction = ewald.f::<EWALD>($r2);
+                        let qij = $qi.mul($qj);
                         mask.mask_zero(if !WATER_LJ || $do_lj {
-                            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                            inv_r6.mul(inv_r2).fmadd(c12j.fmsub(inv_r6, c6j), fs_coul)
+                            let inv_r3 = y3.mul(h);
+                            let inv_r6 = inv_r3.mul(inv_r3);
+                            let inv_r2 = y2.mul(h.add(third));
+                            let (c6j, c12j) = if $rows { (c6j.mul(c6_scale), c12j.mul(c12_scale)) } else { (c6j, c12j) };
+                            inv_r6.mul(inv_r2).fmadd(c12j.fmsub(inv_r6, c6j), qij.mul(inv_r3.add(correction)))
                         } else {
-                            fs_coul
+                            qij.mul(y3.fmadd(h, correction))
                         })
                     } else if !$q {
                         let inv_r2 = mask.mask_zero($r2.rcp());
@@ -5034,6 +5024,7 @@ impl ClusterSystemF32 {
                         let fs_lj = inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2);
                         if SPLINE { spline.fs($r2, mask, fs_lj) } else { fs_lj }
                     } else if !WATER_LJ || $do_lj {
+                        let inv_r = $r2.rsqrt();
                         let v = $r2.mul(a2_16_v).min(one_v);
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
@@ -5041,6 +5032,7 @@ impl ClusterSystemF32 {
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                         inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
                     } else {
+                        let inv_r = $r2.rsqrt();
                         let v = $r2.mul(a2_16_v).min(one_v);
                         let inv_r2 = inv_r.mul(inv_r);
                         let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
@@ -5123,6 +5115,7 @@ impl ClusterSystemF32 {
                             let qj = V8::from_array(self.q[jc].0);
                             let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
                             let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+                            let (c6j, c12j) = if EWALD > 0 && $q && !$rows { (c6j.mul(c6_scale), c12j.mul(c12_scale)) } else { (c6j, c12j) };
                             let mut fxj = V8::from_array(out_fx[jc].0);
                             let mut fyj = V8::from_array(out_fy[jc].0);
                             let mut fzj = V8::from_array(out_fz[jc].0);

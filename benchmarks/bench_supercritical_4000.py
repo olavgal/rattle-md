@@ -118,6 +118,14 @@ impl V8 {
             V8(_mm256_mul_ps(half_y, _mm256_fnmadd_ps(_mm256_mul_ps(self.0, y), y, three)))
         }
     }
+    /// Hardware vrsqrtps, without a Newton-Raphson step.
+    #[inline(always)]
+    pub fn rsqrt_estimate(self) -> V8 { unsafe { V8(_mm256_rsqrt_ps(self.0)) } }
+    /// Hardware vpermps. It uses only the last 3 bits of each lane of `index`.
+    #[inline(always)]
+    pub fn pick(table: &[f32; 8], index: V8) -> V8 {
+        unsafe { V8(_mm256_permutevar8x32_ps(_mm256_loadu_ps(table.as_ptr()), _mm256_castps_si256(index.0))) }
+    }
     #[inline(always)]
     pub fn min(self, o: V8) -> V8 { unsafe { V8(_mm256_min_ps(self.0, o.0)) } }
     #[inline(always)]
