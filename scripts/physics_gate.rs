@@ -5,6 +5,7 @@
 //!
 //! - `alpha`: the sum of all parts of the Ewald energy and force does not depend on `alpha`.
 //! - `shift`: the energy, the virial and the forces do not change if all atoms move by one vector.
+//! - `image`: they do not change if some molecules move by a number of boxes.
 //! - `order`: they do not change if the molecules have a different sequence.
 //! - `axes`: with the axes in the sequence `Y`, `Z`, `X`, the forces have this sequence too.
 //! - `turn`: the forces on a free droplet turn with the droplet.
@@ -379,6 +380,15 @@ fn examine(case: Case, engines: &[(&str, Engine)]) {
     let c = Vec3::new(0.61 * l.x, -1.37 * l.y, 0.283 * l.z);
     shift.pos.iter_mut().for_each(|r| *r = (*r + c).wrap_box(l));
 
+    // Start structures often have molecules outside the box, and the first molecules can be in parts.
+    let mut image = still.clone();
+    let boxes = |k: usize| Vec3::new(l.x * ((k % 3) as f64 - 1.0), l.y * ((k % 5) as f64 - 2.0), l.z * ((k % 2) as f64));
+    for (k, (first, size)) in case.items().into_iter().enumerate() {
+        for i in first..first + size {
+            image.pos[i] = image.pos[i] + boxes(if k < 20 { k + i } else { k });
+        }
+    }
+
     // A different sequence of the molecules, of the first ions and of the second ions.
     let items = case.items();
     let (m, pairs) = case.water.map_or((n, 0), |w| (w.1, w.2));
@@ -408,6 +418,7 @@ fn examine(case: Case, engines: &[(&str, Engine)]) {
             show(name, "alpha", error(&alpha.eval(engine), &base));
         }
         show(name, "shift", error(&shift.eval(engine), &base));
+        show(name, "image", error(&image.eval(engine), &base));
         let mut r = order.eval(engine);
         let mut f = r.f.clone();
         atoms.iter().zip(&r.f).for_each(|(&i, v)| f[i] = *v);

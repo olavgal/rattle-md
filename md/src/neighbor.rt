@@ -61,7 +61,8 @@ impl CellGrid {
 
         self.atom_cell.clear();
         for i in 0..n {
-            self.atom_cell.push(cell_of(positions[i], inv_cell_len, cells));
+            // A start structure can have atoms outside the box.
+            self.atom_cell.push(cell_of(positions[i].wrap_box(box_len), inv_cell_len, cells));
         }
 
         self.cell_start.clear();

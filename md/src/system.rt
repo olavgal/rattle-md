@@ -1261,6 +1261,32 @@ pub fn forces_for_atoms_topology(
 mod tests {
     use super::*;
 
+    /// A start structure can have atoms outside the box. The pair list must find the same pairs.
+    #[test]
+    #[partial]
+    fn atoms_outside_the_box_have_the_same_forces() {
+        let inside = System::fcc_lattice(7, 0.8, 1.0, 0.004, 5).ok().unwrap();
+        let l = inside.params().box_len;
+        // A small movement, because the forces in a lattice are zero.
+        let near: Vec<Vec3> = inside.positions().iter().zip(inside.velocities()).map(|(r, v)| (*r + *v * 0.05).wrap_box(l)).collect();
+        let far = near
+            .iter()
+            .enumerate()
+            .map(|(i, r)| *r + Vec3::new(l.x * ((i % 3) as f64 - 1.0), l.y * ((i % 5) as f64 - 2.0), l.z * ((i % 2) as f64)))
+            .collect();
+        let forces = |r: Vec<Vec3>| {
+            let v = inside.velocities().to_vec();
+            assert!(r.len() == v.len());
+            let mut s = System::from_state_without_forces(r, v, *inside.params());
+            s.set_neighbor_list(Some(0.3));
+            let (u, _) = s.compute_forces();
+            (u, s.forces().to_vec())
+        };
+        let (a, b) = (forces(near), forces(far));
+        assert!((a.0 - b.0).abs() < 1.0e-9 * a.0.abs(), "{} {}", a.0, b.0);
+        assert!(a.1.iter().zip(&b.1).all(|(f, g)| (*f - *g).norm_sq().sqrt() < 1.0e-8));
+    }
+
     #[test]
     #[partial]
     fn fcc_lattice_count_and_momentum() {
