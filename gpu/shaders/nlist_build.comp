@@ -106,16 +106,18 @@ void main() {
                 float gx = (adx > 1) ? float(adx - 1) * CELL_WX : 0.0;
                 float rem_x = pc.rlist_sq - gx * gx;
                 if (rem_x <= 0.0) continue;
-                uint nx = uint(cx + dx + int(NCX)) % NCX;
+                int tx = cx + dx;
+                uint nx = uint((tx < 0) ? (tx + int(NCX)) : ((tx >= int(NCX)) ? (tx - int(NCX)) : tx));
                 for (int dy = -pc.reach_y; dy <= pc.reach_y; dy++) {
                     int ady = abs(dy);
                     float gy = (ady > 1) ? float(ady - 1) * CELL_WY : 0.0;
                     float rem2 = rem_x - gy * gy;
                     if (rem2 <= 0.0) continue;
-                    int rz_col = min(pc.reach_z, int(ceil(sqrt(rem2) * INV_CELL_WZ + 1.0e-5)));
+                    int rz_col = min(pc.reach_z, int(ceil((rem2 * inversesqrt(rem2)) * INV_CELL_WZ + 1.0e-5)));
                     int z0 = cz - rz_col;
                     int z1 = cz + rz_col + 1;
-                    uint ny = uint(cy + dy + int(NCY)) % NCY;
+                    int ty = cy + dy;
+                    uint ny = uint((ty < 0) ? (ty + int(NCY)) : ((ty >= int(NCY)) ? (ty - int(NCY)) : ty));
                     uint row = (nx * NCY + ny) * NCZ;
                     if (2 * rz_col + 1 >= nz) {
                         scan_run_1(s, pi, row, 0, nz, blk_base, pos);
@@ -161,16 +163,18 @@ void main() {
                 float gx = (adx > 1) ? float(adx - 1) * CELL_WX : 0.0;
                 float rem_x = pc.rlist_sq - gx * gx;
                 if (rem_x <= 0.0) continue;
-                uint nx = uint(cx + dx + int(NCX)) % NCX;
+                int tx = cx + dx;
+                uint nx = uint((tx < 0) ? (tx + int(NCX)) : ((tx >= int(NCX)) ? (tx - int(NCX)) : tx));
                 for (int dy = -pc.reach_y; dy <= pc.reach_y; dy++) {
                     int ady = abs(dy);
                     float gy = (ady > 1) ? float(ady - 1) * CELL_WY : 0.0;
                     float rem2 = rem_x - gy * gy;
                     if (rem2 <= 0.0) continue;
-                    int rz_col = min(pc.reach_z, int(ceil(sqrt(rem2) * INV_CELL_WZ + 1.0e-5)));
+                    int rz_col = min(pc.reach_z, int(ceil((rem2 * inversesqrt(rem2)) * INV_CELL_WZ + 1.0e-5)));
                     int z0 = cz - rz_col;
                     int z1 = cz + rz_col + 1;
-                    uint ny = uint(cy + dy + int(NCY)) % NCY;
+                    int ty = cy + dy;
+                    uint ny = uint((ty < 0) ? (ty + int(NCY)) : ((ty >= int(NCY)) ? (ty - int(NCY)) : ty));
                     uint row = (nx * NCY + ny) * NCZ;
                     if (2 * rz_col + 1 >= nz) {
                         scan_run(s, pi, row, 0, nz, lx, ly, lanes);

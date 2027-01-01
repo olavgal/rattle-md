@@ -10,17 +10,21 @@ layout(constant_id = 9) const float INV_X = 1.0;
 layout(constant_id = 10) const float INV_Y = 1.0;
 layout(constant_id = 11) const float INV_Z = 1.0;
 const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
+layout(constant_id = 56) const uint SORTED_LJ = 0u;
 
-layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
-layout(std430, set = 0, binding = 4) readonly buffer AtomMeta { uvec4 atom_meta[]; };
-layout(std430, set = 0, binding = 5) writeonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
-layout(std430, set = 0, binding = 6) writeonly buffer SortedMeta { uvec4 sorted_meta[]; };
+layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
+layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
+layout(std430, set = 0, binding = 3) buffer OldPosVir { vec4 old_pos_vir[]; };
+layout(std430, set = 0, binding = 4) buffer AtomMeta { uvec4 atom_meta[]; };
+layout(std430, set = 0, binding = 5) buffer SortedPosQ { vec4 sorted_pos_q[]; };
+layout(std430, set = 0, binding = 6) buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
 layout(std430, set = 0, binding = 9) readonly buffer AtomCellSlot { uvec2 atom_cell_slot[]; };
 layout(std430, set = 0, binding = 17) writeonly buffer ListRef { vec4 list_ref[]; };
 
 layout(push_constant) uniform PC {
     uint n_atoms;
+    uint mode; // 0: scatter to sorted sequence, 1: copy sorted arrays back for `SORTED_LJ`.
     float steps_check;
     float move_max;
 } pc;
@@ -28,6 +32,14 @@ layout(push_constant) uniform PC {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n_atoms) return;
+
+    if (SORTED_LJ != 0u && pc.mode == 1u) {
+        pos_q[i] = sorted_pos_q[i];
+        vel_im[i] = old_pos_vir[i];
+        uvec4 sm = sorted_meta[i];
+        atom_meta[i] = uvec4(sm.y, sm.z, 0u, sm.x);
+        return;
+    }
 
     uvec2 cs = atom_cell_slot[i];
     uint dst = cell_offsets[cs.x] + cs.y;
@@ -37,5 +49,10 @@ void main() {
     sorted_pos_q[dst] = vec4(w, pq.w);
     list_ref[dst] = vec4(w, 0.0);
     uvec4 m = atom_meta[i];
-    sorted_meta[dst] = uvec4(i, m.x, m.y, cs.x); // Fields: `(orig_id, atype, mol_id, cell_id)`.
+    if (SORTED_LJ != 0u) {
+        old_pos_vir[dst] = vel_im[i];
+        sorted_meta[dst] = uvec4(m.w, m.x, m.y, cs.x); // Fields: `(orig_id, atype, mol_id, cell_id)`.
+    } else {
+        sorted_meta[dst] = uvec4(i, m.x, m.y, cs.x); // Fields: `(orig_id, atype, mol_id, cell_id)`.
+    }
 }

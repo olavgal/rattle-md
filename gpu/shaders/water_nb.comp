@@ -165,7 +165,8 @@ void ion_pair(uint bi, uint bj, vec3 shift, bool calc_e, inout vec3 fo, inout ve
     float r2 = dot(dr, dr);
     if (r2 < pc.rc2) {
         vec4 lj = lj_table[8u * uint(ci.w) + uint(cj.w)];
-        float inv_r2 = 1.0 / r2;
+        float inv_r = inversesqrt(r2);
+        float inv_r2 = inv_r * inv_r;
         float inv_r6 = inv_r2 * inv_r2 * inv_r2;
         float w_lj = inv_r6 * fma(lj.y, inv_r6, -lj.x);
         fo += dr * (w_lj * inv_r2);

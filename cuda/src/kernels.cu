@@ -256,17 +256,33 @@ extern "C" __global__ void cell_prefix(
 }
 
 extern "C" __global__ void cell_scatter(
-    const float4 * __restrict__ pos_q,
-    const uint4 * __restrict__ atom_meta,
+    float4 * __restrict__ pos_q,
+    float4 * __restrict__ vel_im,
+    float4 * __restrict__ old_pos_vir,
+    uint4 * __restrict__ atom_meta,
     float4 * __restrict__ sorted_pos_q,
     uint4 * __restrict__ sorted_meta,
     const unsigned int * __restrict__ cell_offsets,
     const uint2 * __restrict__ atom_cell_slot,
     float4 * __restrict__ list_ref,
-    unsigned int n_atoms
+    unsigned int n_atoms,
+    unsigned int mode
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_atoms) return;
+#if SORTED_LJ
+    if (mode == 1u) {
+        pos_q[i] = sorted_pos_q[i];
+        vel_im[i] = old_pos_vir[i];
+        uint4 sm = sorted_meta[i];
+        atom_meta[i] = make_uint4(sm.y, sm.z, 0u, sm.x);
+        return;
+    }
+#else
+    (void)vel_im;
+    (void)old_pos_vir;
+    (void)mode;
+#endif
     uint2 cs = atom_cell_slot[i];
     unsigned int dst = cell_offsets[cs.x] + cs.y;
     float4 pq = pos_q[i];
@@ -274,7 +290,12 @@ extern "C" __global__ void cell_scatter(
     sorted_pos_q[dst] = make_float4(w.x, w.y, w.z, pq.w);
     list_ref[dst] = make_float4(w.x, w.y, w.z, 0.0f);
     uint4 m = atom_meta[i];
+#if SORTED_LJ
+    old_pos_vir[dst] = vel_im[i];
+    sorted_meta[dst] = make_uint4(m.w, m.x, m.y, cs.x);
+#else
     sorted_meta[dst] = make_uint4(i, m.x, m.y, cs.x);
+#endif
 }
 
 extern "C" __global__ void water_pack(
@@ -436,7 +457,8 @@ extern "C" __global__ void nlist_build(
             float gx = (adx > 1) ? ((float)(adx - 1) * CELL_WX) : 0.0f;
             float rem_x = rlist_sq - gx * gx;
             if (rem_x <= 0.0f) continue;
-            unsigned int nx = (unsigned int)(cx + dx + (int)NCX) % NCX;
+            int tx = cx + dx;
+            unsigned int nx = (unsigned int)((tx < 0) ? (tx + (int)NCX) : ((tx >= (int)NCX) ? (tx - (int)NCX) : tx));
             for (int dy = -reach_y; dy <= reach_y; dy++) {
                 int ady = (dy < 0) ? -dy : dy;
                 float gy = (ady > 1) ? ((float)(ady - 1) * CELL_WY) : 0.0f;
@@ -445,7 +467,8 @@ extern "C" __global__ void nlist_build(
                 int rz_col = min(reach_z, (int)ceilf(sqrtf(rem2) * INV_CELL_WZ + 1.0e-5f));
                 int z0 = cz - rz_col;
                 int z1 = cz + rz_col + 1;
-                unsigned int ny = (unsigned int)(cy + dy + (int)NCY) % NCY;
+                int ty = cy + dy;
+                unsigned int ny = (unsigned int)((ty < 0) ? (ty + (int)NCY) : ((ty >= (int)NCY) ? (ty - (int)NCY) : ty));
                 unsigned int row = (nx * NCY + ny) * NCZ;
                 if (2 * rz_col + 1 >= nz) {
                     pos = scan_cell_run_1(s, pi, row, 0, nz, pos, cell_offsets, list_ref, nlist_idx, max_nbr, rlist_sq);
@@ -498,7 +521,8 @@ extern "C" __global__ void nlist_build(
             float gx = (adx > 1) ? ((float)(adx - 1) * CELL_WX) : 0.0f;
             float rem_x = rlist_sq - gx * gx;
             if (rem_x <= 0.0f) continue;
-            unsigned int nx = (unsigned int)(cx + dx + (int)NCX) % NCX;
+            int tx = cx + dx;
+            unsigned int nx = (unsigned int)((tx < 0) ? (tx + (int)NCX) : ((tx >= (int)NCX) ? (tx - (int)NCX) : tx));
             for (int dy = -reach_y; dy <= reach_y; dy++) {
                 int ady = (dy < 0) ? -dy : dy;
                 float gy = (ady > 1) ? ((float)(ady - 1) * CELL_WY) : 0.0f;
@@ -507,7 +531,8 @@ extern "C" __global__ void nlist_build(
                 int rz_col = min(reach_z, (int)ceilf(sqrtf(rem2) * INV_CELL_WZ + 1.0e-5f));
                 int z0 = cz - rz_col;
                 int z1 = cz + rz_col + 1;
-                unsigned int ny = (unsigned int)(cy + dy + (int)NCY) % NCY;
+                int ty = cy + dy;
+                unsigned int ny = (unsigned int)((ty < 0) ? (ty + (int)NCY) : ((ty >= (int)NCY) ? (ty - (int)NCY) : ty));
                 unsigned int row = (nx * NCY + ny) * NCZ;
                 if (2 * rz_col + 1 >= nz) {
                     pos = scan_cell_run_ballot(s, pi, row, 0, nz, ly, lanes, sub_mask, lt_mask, pos, cell_offsets, list_ref, nlist_out, max_nbr, rlist_sq);
@@ -548,8 +573,17 @@ extern "C" __global__ void sync_sorted_pos(
     unsigned int s = blockIdx.x * blockDim.x + threadIdx.x;
     float4 m = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (s < n_atoms) {
+#if SORTED_LJ
+        (void)sorted_meta;
+        unsigned int orig = s;
+        float4 pq = pos_q[s];
+        float3 prev = make_float3(pq.x, pq.y, pq.z);
+#else
         unsigned int orig = sorted_meta[s].x;
         float4 pq = pos_q[orig];
+        float4 prev4 = sorted_pos_q[s];
+        float3 prev = make_float3(prev4.x, prev4.y, prev4.z);
+#endif
         if (drift_dt > 0.0f) {
             float4 vi = vel_im[orig];
             float4 fi = force_pe[orig];
@@ -567,9 +601,8 @@ extern "C" __global__ void sync_sorted_pos(
             pos_q[orig] = pq;
         }
         float3 w = wrap_box3(make_float3(pq.x, pq.y, pq.z));
-        float4 prev = sorted_pos_q[s];
         float4 ref = list_ref[s];
-        m = check_disp(w, make_float3(prev.x, prev.y, prev.z), make_float3(ref.x, ref.y, ref.z), 0.0f, steps_check, move_max, ls);
+        m = check_disp(w, prev, make_float3(ref.x, ref.y, ref.z), 0.0f, steps_check, move_max, ls);
         sorted_pos_q[s] = make_float4(w.x, w.y, w.z, pq.w);
     }
     write_max_warp(m, ls);
@@ -761,11 +794,11 @@ __device__ __forceinline__ void nb_forces_impl(
     }
 
     if (ly == 0u) {
-        unsigned int orig_i = sorted_meta[s].x;
-        force_pe[orig_i] = make_float4(fi.x, fi.y, fi.z, CALC_E ? 0.5f * pe : 0.0f);
+        unsigned int dst_i = (SORTED_LJ != 0u) ? s : sorted_meta[s].x;
+        force_pe[dst_i] = make_float4(fi.x, fi.y, fi.z, CALC_E ? 0.5f * pe : 0.0f);
         if (CALC_E) {
-            if ((flags & 8u) != 0u) old_pos_vir[orig_i].w += 0.5f * vir;
-            else old_pos_vir[orig_i].w = 0.5f * vir;
+            if ((flags & 8u) != 0u) old_pos_vir[dst_i].w += 0.5f * vir;
+            else old_pos_vir[dst_i].w = 0.5f * vir;
         }
     }
 #else
@@ -867,8 +900,8 @@ __device__ __forceinline__ void nb_forces_impl(
         float4 f1 = s_f[1][lx];
         float4 f2 = s_f[2][lx];
         float4 f3 = s_f[3][lx];
-        unsigned int orig_i = sorted_meta[s].x;
-        force_pe[orig_i] = make_float4(
+        unsigned int dst_i = (SORTED_LJ != 0u) ? s : sorted_meta[s].x;
+        force_pe[dst_i] = make_float4(
             f0.x + f1.x + f2.x + f3.x,
             f0.y + f1.y + f2.y + f3.y,
             f0.z + f1.z + f2.z + f3.z,
@@ -876,8 +909,8 @@ __device__ __forceinline__ void nb_forces_impl(
         );
         if (CALC_E) {
             float vtot = 0.5f * (s_v[0][lx] + s_v[1][lx] + s_v[2][lx] + s_v[3][lx]);
-            if ((flags & 8u) != 0u) old_pos_vir[orig_i].w += vtot;
-            else old_pos_vir[orig_i].w = vtot;
+            if ((flags & 8u) != 0u) old_pos_vir[dst_i].w += vtot;
+            else old_pos_vir[dst_i].w = vtot;
         }
     }
 #endif

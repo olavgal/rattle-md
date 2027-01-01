@@ -92,12 +92,18 @@ fn pack_factors(factors: &[u8]) -> (u32, u32) {
     (f0, f1)
 }
 
-fn state_parts(n_atoms: usize, ev_offset: usize, ev_count: usize) -> [(usize, usize, usize); 7] {
+fn state_parts(
+    n_atoms: usize,
+    ev_offset: usize,
+    ev_count: usize,
+    sorted_lj: bool,
+) -> [(usize, usize, usize); 8] {
     [
         (0, 0, 16 * n_atoms),
         (1, 0, 16 * n_atoms),
         (2, 0, 16 * n_atoms),
         (3, 0, 16 * n_atoms),
+        (6, 0, if sorted_lj { 16 * n_atoms } else { 0 }),
         (14, 8 * ev_offset, 8 * ev_count),
         (16, 0, 4 * LIST_STATE_LEN),
         (19, 0, 8),
@@ -201,6 +207,7 @@ pub struct CudaMdSystem {
     n_items_pad: usize,
     use_water_mol: bool,
     row_major_nlist: bool,
+    sorted_lj: bool,
     n_cells: usize,
     n_prefix_blocks: usize,
     prefix_block_base: usize,
@@ -674,6 +681,7 @@ impl CudaMdSystem {
             };
             let vsite_a = vsite.map_or(0.0, |v| v.a as f32);
             let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
+            let sorted_lj = !has_coul && !use_water_mol && !is_rigid;
             let typed_lj = !use_water_mol && topo.is_some_and(|t| t.n_types() > 1);
             if let Some(t) = topo
                 && (typed_lj || (is_water && n_atoms > sites * n_mol))
@@ -775,7 +783,7 @@ impl CudaMdSystem {
             let across = |a: usize| {
                 let nc = if cells(a, 1.0, 64) < 3 {
                     1
-                } else if cells(a, 2.0, 64) > 4 {
+                } else if use_water_mol && cells(a, 2.0, 64) > 4 {
                     cells(a, 2.0, 64)
                 } else {
                     cells(a, 1.0, 64)
@@ -903,6 +911,7 @@ impl CudaMdSystem {
             let _ = writeln!(defs, "#define N_WATER {}u", n_water);
             let _ = writeln!(defs, "#define N_IONS {}u", n_ions);
             let _ = writeln!(defs, "#define ROW_MAJOR_NLIST {}u", row_major_nlist as u32);
+            let _ = writeln!(defs, "#define SORTED_LJ {}u", sorted_lj as u32);
             let _ = writeln!(defs, "#define LANES_LIST {}u", lanes_list);
             let _ = writeln!(
                 defs,
@@ -1119,6 +1128,7 @@ impl CudaMdSystem {
                 n_atoms,
                 pme_ev_offset,
                 if has_coul { pme_ev_count } else { 0 },
+                sorted_lj,
             )
             .iter()
             .map(|p| p.2)
@@ -1157,7 +1167,7 @@ impl CudaMdSystem {
                     } else {
                         i as u32
                     };
-                    init_meta[i] = [at, mol, (masses[i] as f32).to_bits(), 0];
+                    init_meta[i] = [at, mol, (masses[i] as f32).to_bits(), i as u32];
                 }
             }
 
@@ -1226,6 +1236,7 @@ impl CudaMdSystem {
                 n_items_pad,
                 use_water_mol,
                 row_major_nlist,
+                sorted_lj,
                 n_cells,
                 n_prefix_blocks,
                 prefix_block_base,
@@ -1397,9 +1408,9 @@ impl CudaMdSystem {
         self.sync_stream()
     }
 
-    fn state_parts(&self) -> [(usize, usize, usize); 7] {
+    fn state_parts(&self) -> [(usize, usize, usize); 8] {
         let count = if self.has_coul { self.pme_ev_count } else { 0 };
-        state_parts(self.n_atoms, self.pme_ev_offset, count)
+        state_parts(self.n_atoms, self.pme_ev_offset, count, self.sorted_lj)
     }
 
     fn copy_state_async(&self) -> Result<(), String> {
@@ -1581,6 +1592,8 @@ impl CudaMdSystem {
             1u32
         };
         let mut b0 = self.bufs[0].ptr;
+        let mut b1 = self.bufs[1].ptr;
+        let mut b3 = self.bufs[3].ptr;
         let mut b4 = self.bufs[4].ptr;
         let mut b5 = self.bufs[5].ptr;
         let mut b6 = self.bufs[6].ptr;
@@ -1671,8 +1684,11 @@ impl CudaMdSystem {
                 )?;
             } else {
                 let mut n_atoms = self.n_atoms as u32;
-                let mut a_sc: [*mut c_void; 8] = [
+                let mut mode0 = 0u32;
+                let mut a_sc: [*mut c_void; 11] = [
                     &mut b0 as *mut _ as *mut c_void,
+                    &mut b1 as *mut _ as *mut c_void,
+                    &mut b3 as *mut _ as *mut c_void,
                     &mut b4 as *mut _ as *mut c_void,
                     &mut b5 as *mut _ as *mut c_void,
                     &mut b6 as *mut _ as *mut c_void,
@@ -1680,6 +1696,7 @@ impl CudaMdSystem {
                     &mut b9 as *mut _ as *mut c_void,
                     &mut b17 as *mut _ as *mut c_void,
                     &mut n_atoms as *mut _ as *mut c_void,
+                    &mut mode0 as *mut _ as *mut c_void,
                 ];
                 launch_kernel(
                     &self.api,
@@ -1691,6 +1708,32 @@ impl CudaMdSystem {
                     &mut a_sc,
                     "cell_scatter",
                 )?;
+                if self.sorted_lj {
+                    let mut mode1 = 1u32;
+                    let mut a_cm: [*mut c_void; 11] = [
+                        &mut b0 as *mut _ as *mut c_void,
+                        &mut b1 as *mut _ as *mut c_void,
+                        &mut b3 as *mut _ as *mut c_void,
+                        &mut b4 as *mut _ as *mut c_void,
+                        &mut b5 as *mut _ as *mut c_void,
+                        &mut b6 as *mut _ as *mut c_void,
+                        &mut b8 as *mut _ as *mut c_void,
+                        &mut b9 as *mut _ as *mut c_void,
+                        &mut b17 as *mut _ as *mut c_void,
+                        &mut n_atoms as *mut _ as *mut c_void,
+                        &mut mode1 as *mut _ as *mut c_void,
+                    ];
+                    launch_kernel(
+                        &self.api,
+                        self.k.cell_scatter,
+                        (wg_items, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        self.stream,
+                        &mut a_cm,
+                        "cell_scatter_commit",
+                    )?;
+                }
             }
 
             let mut max_nbr = self.max_nbr as u32;
@@ -2702,6 +2745,8 @@ impl CudaMdSystem {
             1u32
         };
         let mut b0 = self.bufs[0].ptr;
+        let mut b1 = self.bufs[1].ptr;
+        let mut b3 = self.bufs[3].ptr;
         let mut b4 = self.bufs[4].ptr;
         let mut b5 = self.bufs[5].ptr;
         let mut b6 = self.bufs[6].ptr;
@@ -2835,8 +2880,11 @@ impl CudaMdSystem {
                 )?
             } else {
                 let mut n_atoms = self.n_atoms as u32;
-                let mut a_sc: [*mut c_void; 8] = [
+                let mut mode0 = 0u32;
+                let mut a_sc: [*mut c_void; 11] = [
                     &mut b0 as *mut _ as *mut c_void,
+                    &mut b1 as *mut _ as *mut c_void,
+                    &mut b3 as *mut _ as *mut c_void,
                     &mut b4 as *mut _ as *mut c_void,
                     &mut b5 as *mut _ as *mut c_void,
                     &mut b6 as *mut _ as *mut c_void,
@@ -2844,6 +2892,7 @@ impl CudaMdSystem {
                     &mut b9 as *mut _ as *mut c_void,
                     &mut b17 as *mut _ as *mut c_void,
                     &mut n_atoms as *mut _ as *mut c_void,
+                    &mut mode0 as *mut _ as *mut c_void,
                 ];
                 add_kernel_node(
                     &self.api,
@@ -2857,6 +2906,35 @@ impl CudaMdSystem {
                     "graph:cell_scatter",
                 )?
             };
+
+            if self.sorted_lj {
+                let mut n_atoms = self.n_atoms as u32;
+                let mut mode1 = 1u32;
+                let mut a_cm: [*mut c_void; 11] = [
+                    &mut b0 as *mut _ as *mut c_void,
+                    &mut b1 as *mut _ as *mut c_void,
+                    &mut b3 as *mut _ as *mut c_void,
+                    &mut b4 as *mut _ as *mut c_void,
+                    &mut b5 as *mut _ as *mut c_void,
+                    &mut b6 as *mut _ as *mut c_void,
+                    &mut b8 as *mut _ as *mut c_void,
+                    &mut b9 as *mut _ as *mut c_void,
+                    &mut b17 as *mut _ as *mut c_void,
+                    &mut n_atoms as *mut _ as *mut c_void,
+                    &mut mode1 as *mut _ as *mut c_void,
+                ];
+                let _n5_commit = add_kernel_node(
+                    &self.api,
+                    g,
+                    &[n4],
+                    self.k.cell_scatter,
+                    (wg_items, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    &mut a_cm,
+                    "graph:cell_scatter_commit",
+                )?;
+            }
 
             let mut max_nbr = self.max_nbr as u32;
             let mut rlist_sq = (self.r_list * self.r_list) as f32;
@@ -4199,6 +4277,10 @@ impl CudaMdSystem {
         let old_vir = self
             .download_buf::<[f32; 4]>(3, 0, self.n_atoms)
             .expect("download old_vir");
+        let meta = self.sorted_lj.then(|| {
+            self.download_buf::<[u32; 4]>(6, 0, self.n_atoms)
+                .expect("download sorted_meta")
+        });
 
         let mut ke2 = 0.0_f64;
         let mut pe = self.e_self_bg;
@@ -4207,7 +4289,8 @@ impl CudaMdSystem {
             let vx = vel_im[i][0] as f64;
             let vy = vel_im[i][1] as f64;
             let vz = vel_im[i][2] as f64;
-            ke2 += self.masses[i] * (vx * vx + vy * vy + vz * vz);
+            let orig = meta.as_ref().map_or(i, |m| m[i][0] as usize);
+            ke2 += self.masses[orig] * (vx * vx + vy * vy + vz * vz);
             pe += force_pe[i][3] as f64;
             vir += old_vir[i][3] as f64;
         }
@@ -4260,9 +4343,14 @@ impl CudaMdSystem {
         let vel_im = self
             .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
             .expect("download vel_im");
+        let meta = self.sorted_lj.then(|| {
+            self.download_buf::<[u32; 4]>(6, 0, self.n_atoms)
+                .expect("download sorted_meta")
+        });
         let mut p = Vec3::new(0.0, 0.0, 0.0);
         for i in 0..self.n_atoms {
-            let m = self.masses[i];
+            let orig = meta.as_ref().map_or(i, |m| m[i][0] as usize);
+            let m = self.masses[orig];
             p.x += m * (vel_im[i][0] as f64);
             p.y += m * (vel_im[i][1] as f64);
             p.z += m * (vel_im[i][2] as f64);
@@ -4270,27 +4358,40 @@ impl CudaMdSystem {
         p
     }
 
+    fn unpermute_vec3(&self, data: &[[f32; 4]]) -> Vec<Vec3> {
+        if !self.sorted_lj {
+            return data
+                .iter()
+                .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
+                .collect();
+        }
+        let meta = self
+            .download_buf::<[u32; 4]>(6, 0, self.n_atoms)
+            .expect("download sorted_meta");
+        let mut out = vec![Vec3::new(0.0, 0.0, 0.0); self.n_atoms];
+        for (s, a) in data.iter().enumerate() {
+            out[meta[s][0] as usize] = Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+        }
+        out
+    }
+
     pub fn positions(&self) -> Vec<Vec3> {
-        self.download_buf::<[f32; 4]>(0, 0, self.n_atoms)
-            .expect("download pos_q")
-            .iter()
-            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
-            .collect()
+        let pq = self
+            .download_buf::<[f32; 4]>(0, 0, self.n_atoms)
+            .expect("download pos_q");
+        self.unpermute_vec3(&pq)
     }
 
     pub fn velocities(&self) -> Vec<Vec3> {
-        self.download_buf::<[f32; 4]>(1, 0, self.n_atoms)
-            .expect("download vel_im")
-            .iter()
-            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
-            .collect()
+        let v = self
+            .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
+            .expect("download vel_im");
+        self.unpermute_vec3(&v)
     }
 
     pub fn forces(&self) -> Vec<Vec3> {
-        self.download_forces()
-            .iter()
-            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
-            .collect()
+        let f = self.download_forces();
+        self.unpermute_vec3(&f)
     }
 
     pub fn set_thermostat(&mut self, bath: Csvr) -> Result<(), String> {

@@ -26,12 +26,18 @@ const INV_Q_FIXED_SCALE: f32 = 1.0 / Q_FIXED_SCALE;
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
 
 /// The parts of the buffers in the host copy of the state: the buffer, the first byte and the number of bytes.
-fn state_parts(n_atoms: usize, ev_offset: usize, ev_count: usize) -> [(usize, usize, usize); 7] {
+fn state_parts(
+    n_atoms: usize,
+    ev_offset: usize,
+    ev_count: usize,
+    sorted_lj: bool,
+) -> [(usize, usize, usize); 8] {
     [
         (0, 0, 16 * n_atoms),
         (1, 0, 16 * n_atoms),
         (2, 0, 16 * n_atoms),
         (3, 0, 16 * n_atoms),
+        (6, 0, if sorted_lj { 16 * n_atoms } else { 0 }),
         (14, 8 * ev_offset, 8 * ev_count),
         (16, 0, 4 * LIST_STATE_LEN),
         (19, 0, 8),
@@ -157,13 +163,13 @@ struct PcCellPrefix {
 #[derive(Clone, Copy)]
 struct PcCellScatter {
     n_atoms: u32,
+    mode: u32,
     steps_check: f32,
     move_max: f32,
 }
 
-/// For atoms without charges, `sync_sorted_pos.comp` moves the atoms if there are not more atoms than this. It reads the atoms in the
-/// sequence of the pair list. For more atoms, one more pass is faster.
-const MERGE_ATOMS_MAX: usize = 20_000;
+/// For neutral atomic systems, `sync_sorted_pos.comp` moves the atoms in sorted sequence if there are not more atoms than this.
+const MERGE_ATOMS_MAX: usize = 200_000;
 
 /// Finds if the GPU has 64-bit integers and 64-bit atomic operations on buffers.
 unsafe fn has_atomic64(phys: VkPhysicalDevice) -> Result<bool, String> {
@@ -538,6 +544,7 @@ pub struct VulkanMdSystem {
     n_items_pad: usize,
     use_water_mol: bool,
     row_major_nlist: bool,
+    sorted_lj: bool,
     n_cells: usize,
     n_blocks: usize,
     block_base: usize,
@@ -817,6 +824,7 @@ impl VulkanMdSystem {
         };
         let vsite_a = vsite.map_or(0.0, |v| v.a as f32);
         let use_water_mol = is_water && has_coul && water_lj && n_mol > 0;
+        let sorted_lj = !has_coul && !use_water_mol && !is_rigid;
         let typed_lj = !use_water_mol && topo.is_some_and(|t| t.n_types() > 1);
         if let Some(t) = topo
             && (typed_lj || (is_water && n_atoms > sites * n_mol))
@@ -907,28 +915,43 @@ impl VulkanMdSystem {
             ));
         }
         // With thin cells, `nlist_build.comp` examines a smaller volume. Water: 2 cells along X and Y have the list distance.
-        // Atoms: 1 cell, because the pair forces are faster if adjacent items are near each other in all directions.
-        // `cell_prefix.comp` can use 65,536 cells or less.
-        // Each axis has its value. An axis with less than 3 cells of the list distance has one cell.
+        // Atoms: 1 cell, because the pair forces and new lists are faster when adjacent atoms stay in the same cell.
         let sides = [box_len.x, box_len.y, box_len.z];
         let cells =
             |a: usize, k: f64, max: usize| ((sides[a] / r_list * k).floor() as usize).min(max);
-        let want = if use_water_mol { 2 } else { 1 };
         let across = |a: usize| {
-            if cells(a, 1.0, 64) < 3 {
-                (1, 0)
-            } else if cells(a, want as f64, 64) > 2 * want {
-                (cells(a, want as f64, 64), want as i32)
+            let nc = if cells(a, 1.0, 64) < 3 {
+                1
+            } else if use_water_mol && cells(a, 2.0, 64) > 4 {
+                cells(a, 2.0, 64)
             } else {
-                (cells(a, 1.0, 64), 1)
+                cells(a, 1.0, 64)
+            };
+            if nc == 1 {
+                (1, 0i32)
+            } else {
+                let r = (r_list / (sides[a] / nc as f64)).ceil() as i32;
+                if 2 * r + 1 > nc as i32 {
+                    (1, 0)
+                } else {
+                    (nc, r)
+                }
             }
         };
         let ((ncx, reach_x), (ncy, reach_y)) = (across(0), across(1));
-        let (ncz, reach_z) = if cells(2, 1.0, 64) < 3 {
-            (1, 0)
+        let (ncz, reach_z) = if ncx * ncy == 1 {
+            (1, 0i32)
         } else {
-            let n = cells(2, 4.0, 65_536 / (ncx * ncy));
-            (n, (r_list * n as f64 / box_len.z).ceil() as i32)
+            let max = 65_536 / (ncx * ncy);
+            let nc = if cells(2, 4.0, max) >= 9 {
+                cells(2, 4.0, max)
+            } else if cells(2, 2.0, max) > 4 {
+                cells(2, 2.0, max)
+            } else {
+                cells(2, 1.0, max).max(1)
+            };
+            let r = (r_list / (sides[2] / nc as f64)).ceil() as i32;
+            (nc, r.min(nc as i32 / 2))
         };
         let reach = [reach_x, reach_y, reach_z];
         let n_cells = ncx * ncy * ncz;
@@ -960,7 +983,11 @@ impl VulkanMdSystem {
         };
         let max_of = |r: f64| {
             let avg = rho_items * (4.0 / 3.0) * PI * r.powi(3);
-            (((avg * 1.65) as usize + 96 + 63) / 64) * 64
+            ((avg * 1.45) as usize + 64)
+                .div_ceil(32)
+                .saturating_mul(32)
+                .min(n_items_pad)
+                .max(64)
         };
         let max_nbr = max_of(r_list);
 
@@ -1320,6 +1347,7 @@ impl VulkanMdSystem {
                     n_atoms,
                     pme_ev_offset,
                     if has_coul { pme_ev_count } else { 0 },
+                    sorted_lj,
                 )
                 .iter()
                 .map(|p| p.2)
@@ -1361,7 +1389,7 @@ impl VulkanMdSystem {
                     } else {
                         i as u32
                     };
-                    init_meta[i] = [at, mol, (masses[i] as f32).to_bits(), 0];
+                    init_meta[i] = [at, mol, (masses[i] as f32).to_bits(), i as u32];
                 }
             }
 
@@ -1561,6 +1589,7 @@ impl VulkanMdSystem {
                 (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32,
                 lanes_list,
                 (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32,
+                sorted_lj as u32,
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
@@ -1793,6 +1822,7 @@ impl VulkanMdSystem {
                 n_items_pad,
                 use_water_mol,
                 row_major_nlist,
+                sorted_lj,
                 n_cells,
                 n_blocks,
                 block_base,
@@ -2280,6 +2310,7 @@ impl VulkanMdSystem {
                             &self.p_cell_scatter,
                             &PcCellScatter {
                                 n_atoms: self.n_atoms as u32,
+                                mode: 0,
                                 steps_check: self.steps_check(),
                                 move_max: self.move_max as f32,
                             },
@@ -2288,21 +2319,36 @@ impl VulkanMdSystem {
                         );
                     }
                 }
-                _ => self.dispatch_list(
-                    &self.p_nlist_build,
-                    &PcNlistBuild {
-                        n_items: self.n_items as u32,
-                        n_pad: self.n_items_pad as u32,
-                        max_nbr: self.max_nbr as u32,
-                        rlist_sq: (self.r_list * self.r_list) as f32,
-                        lanes_log2: self.lanes_list,
-                        reach_x: self.reach[0],
-                        reach_y: self.reach[1],
-                        reach_z: self.reach[2],
-                    },
-                    self.wg_list(),
-                    go(5),
-                ),
+                _ => {
+                    self.dispatch_list(
+                        &self.p_nlist_build,
+                        &PcNlistBuild {
+                            n_items: self.n_items as u32,
+                            n_pad: self.n_items_pad as u32,
+                            max_nbr: self.max_nbr as u32,
+                            rlist_sq: (self.r_list * self.r_list) as f32,
+                            lanes_log2: self.lanes_list,
+                            reach_x: self.reach[0],
+                            reach_y: self.reach[1],
+                            reach_z: self.reach[2],
+                        },
+                        self.wg_list(),
+                        go(5),
+                    );
+                    if self.sorted_lj {
+                        self.dispatch_list(
+                            &self.p_cell_scatter,
+                            &PcCellScatter {
+                                n_atoms: self.n_atoms as u32,
+                                mode: 1,
+                                steps_check: self.steps_check(),
+                                move_max: self.move_max as f32,
+                            },
+                            wg_items,
+                            go(4),
+                        );
+                    }
+                }
             }
             self.split_mark(match pass {
                 0..=3 => "cell list",
@@ -2860,9 +2906,9 @@ impl VulkanMdSystem {
     }
 
     /// The parts of the state that `advance` copies to the host.
-    fn state_parts(&self) -> [(usize, usize, usize); 7] {
+    fn state_parts(&self) -> [(usize, usize, usize); 8] {
         let count = if self.has_coul { self.pme_ev_count } else { 0 };
-        state_parts(self.n_atoms, self.pme_ev_offset, count)
+        state_parts(self.n_atoms, self.pme_ev_offset, count, self.sorted_lj)
     }
 
     /// Records the copy of the state to the host.
@@ -3033,6 +3079,10 @@ impl VulkanMdSystem {
         let old_vir = self
             .download_buf::<[f32; 4]>(3, 0, self.n_atoms)
             .expect("download old_vir");
+        let meta = self.sorted_lj.then(|| {
+            self.download_buf::<[u32; 4]>(6, 0, self.n_atoms)
+                .expect("download sorted_meta")
+        });
 
         let mut ke2 = 0.0_f64;
         let mut pe = self.e_self_bg;
@@ -3042,7 +3092,8 @@ impl VulkanMdSystem {
             let vx = vel_im[i][0] as f64;
             let vy = vel_im[i][1] as f64;
             let vz = vel_im[i][2] as f64;
-            ke2 += self.masses[i] * (vx * vx + vy * vy + vz * vz);
+            let orig = meta.as_ref().map_or(i, |m| m[i][0] as usize);
+            ke2 += self.masses[orig] * (vx * vx + vy * vy + vz * vz);
             pe += force_pe[i][3] as f64;
             vir += old_vir[i][3] as f64;
         }
@@ -3277,11 +3328,16 @@ impl VulkanMdSystem {
         let vel_im = self
             .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
             .expect("download vel_im");
+        let meta = self.sorted_lj.then(|| {
+            self.download_buf::<[u32; 4]>(6, 0, self.n_atoms)
+                .expect("download sorted_meta")
+        });
         let mut px = 0.0_f64;
         let mut py = 0.0_f64;
         let mut pz = 0.0_f64;
         for i in 0..self.n_atoms {
-            let m = self.masses[i];
+            let orig = meta.as_ref().map_or(i, |m| m[i][0] as usize);
+            let m = self.masses[orig];
             px += m * (vel_im[i][0] as f64);
             py += m * (vel_im[i][1] as f64);
             pz += m * (vel_im[i][2] as f64);
@@ -3289,22 +3345,35 @@ impl VulkanMdSystem {
         Vec3::new(px, py, pz)
     }
 
+    fn unpermute_vec3(&self, data: &[[f32; 4]]) -> Vec<Vec3> {
+        if !self.sorted_lj {
+            return data
+                .iter()
+                .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
+                .collect();
+        }
+        let meta = self
+            .download_buf::<[u32; 4]>(6, 0, self.n_atoms)
+            .expect("download sorted_meta");
+        let mut out = vec![Vec3::new(0.0, 0.0, 0.0); self.n_atoms];
+        for (s, a) in data.iter().enumerate() {
+            out[meta[s][0] as usize] = Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+        }
+        out
+    }
+
     pub fn positions(&self) -> Vec<Vec3> {
         let pq = self
             .download_buf::<[f32; 4]>(0, 0, self.n_atoms)
             .expect("download pos_q");
-        pq.iter()
-            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
-            .collect()
+        self.unpermute_vec3(&pq)
     }
 
     pub fn velocities(&self) -> Vec<Vec3> {
         let v = self
             .download_buf::<[f32; 4]>(1, 0, self.n_atoms)
             .expect("download vel_im");
-        v.iter()
-            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
-            .collect()
+        self.unpermute_vec3(&v)
     }
 
     /// The forces and energies of the atoms. For 4-site water, the force on each virtual site goes to its three atoms.
@@ -3327,10 +3396,8 @@ impl VulkanMdSystem {
     }
 
     pub fn forces(&self) -> Vec<Vec3> {
-        self.download_forces()
-            .iter()
-            .map(|a| Vec3::new(a[0] as f64, a[1] as f64, a[2] as f64))
-            .collect()
+        let f = self.download_forces();
+        self.unpermute_vec3(&f)
     }
 
     /// Starts the thermostat `bath`. `run_nve` then scales the velocities.

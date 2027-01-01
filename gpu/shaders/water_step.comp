@@ -260,10 +260,10 @@ void write_max(vec4 v) {
     if (subgroupElect()) {
         // For positive values, the bits of an `f32` have the same sequence as the values.
         uvec4 u = floatBitsToUint(v);
-        atomicMax(ls[24], u.x);
-        atomicMax(ls[25], u.y);
-        atomicMax(ls[26], u.z);
-        atomicMax(ls[27], u.w);
+        if (u.x != 0u) atomicMax(ls[24], u.x);
+        if (u.y != 0u) atomicMax(ls[25], u.y);
+        if (u.z != 0u) atomicMax(ls[26], u.z);
+        if (u.w != 0u) atomicMax(ls[27], u.w);
     }
 }
 
