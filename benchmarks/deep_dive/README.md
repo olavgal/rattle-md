@@ -316,6 +316,105 @@ The first change gives most of the gain. The time for a pair of clusters decreas
 
 LJ does not use this kernel. The error of the force of two charges is smaller than before: for distances from 0.6 to 0.9 nm, the rms error decreases from 5.6 × 10<sup>−7</sup> to 1.3 × 10<sup>−7</sup> of $q_iq_j/r^2$. For shorter distances, it is the same (2 × 10<sup>−7</sup>). Data: [`results/285_f32_ewald.txt`](results/285_f32_ewald.txt).
 
+### SETTLE
+
+For 24 000 atoms and 8 threads, SETTLE needed 87 of the 1130 µs of each step: 58 for the positions and 29 for the velocities. Three changes decrease this time:
+
+1. **Most steps do not do SETTLE of the velocities.** It removes the velocities along the bonds. After the next position change, SETTLE of the positions removes the same velocities. Thus it is necessary only if the thermostat or the output uses the velocities. In `cluster-f64`, the positions after 100 steps differ by only 2 × 10<sup>−12</sup> nm from those with SETTLE of the velocities in each step.
+2. **The threads write the results directly.** Before, each thread put its results in lists, and the threads with the atoms read these lists. But an atom is in only one molecule. Thus no other thread uses its values in this part of the step, and the lists are not necessary.
+3. **Eight molecules at the same time.** The equations have a long sequence of `sqrt` and `div` operations, and the CPU must wait for each of them. With 8 molecules and not 4, one thread needs 28 ns for each molecule and not 41 (Core i5-12600K).
+
+The time of SETTLE decreases to 37 µs. The two engines now use one module for SETTLE ([`settle.rt`](../../md/src/settle.rt)). Before, there were four copies of the equations. Time for each step of `cluster-f32` in µs, before → after:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 8332 → 8190 (−2 %) | 17642 → 17700 (0 %) | 1131 → 1080 (−5 %) | 798 → 786 (−1 %) |
+| SPC/E, 3000 atoms | 884 → 870 (−2 %) | 1862 → 1836 (−1 %) | 155 → 149 (−4 %) | 116 → 117 (+1 %) |
+| Slab, SPC/E, 24 000 atoms | 9240 → 9108 (−1 %) | 18374 → 18269 (−1 %) | 1298 → 1248 (−4 %) | 960 → 930 (−3 %) |
+| Slab, SPC/E, 3000 atoms | 896 → 876 (−2 %) | 1858 → 1827 (−2 %) | 163 → 160 (−2 %) | 135 → 136 (+1 %) |
+| Salt water, 5054 sites | 1366 → 1367 (0 %) | 2928 → 2895 (−1 %) | 244 → 236 (−3 %) | 174 → 176 (+1 %) |
+
+The same for `cluster-f64`:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 19456 → 19055 (−2 %) | 39320 → 38779 (−1 %) | 2777 → 2718 (−2 %) | 1942 → 1895 (−2 %) |
+| SPC/E, 3000 atoms | 2192 → 2119 (−3 %) | 4621 → 4519 (−2 %) | 346 → 338 (−2 %) | 249 → 242 (−3 %) |
+| Slab, SPC/E, 24 000 atoms | 22304 → 21902 (−2 %) | 42079 → 41418 (−2 %) | 3469 → 3338 (−4 %) | 2502 → 2454 (−2 %) |
+| Salt water, 5054 sites | 3307 → 3262 (−1 %) | 6746 → 6670 (−1 %) | 542 → 529 (−3 %) | 368 → 362 (−2 %) |
+
+Data: [`results/285_settle.txt`](results/285_settle.txt).
+
+### The outer list
+
+For LJ with 32 000 atoms and 8 threads, the outer list needed 24 of the 256 µs of each step. Two changes:
+
+1. **SIMD for all tests.** To make the list, a thread compares the box around slots 0 to 3 of a cluster, and that around slots 4 to 7, with the boxes of the near clusters. Before, one SIMD test found the clusters that are near the full cluster, and two tests without SIMD examined each of them again. Now two SIMD tests compare the two boxes directly with 8 clusters. One function makes the list for one or more threads. Before, there were two copies.
+2. **Each thread keeps its part of the list.** Before, thread 0 copied the parts of all threads into one list, two times for each new list, and the other threads waited. Now only the output uses the full list, as for [the inner list](#each-thread-keeps-its-part-of-the-inner-list).
+
+The lists contain the same pairs in the same sequence, and with one thread the results have the same bits. Time for each step in µs, before → after:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| LJ, 32 000 atoms | 1435 → 1419 (−1 %) | 3052 → 3089 (+1 %) | 254 → 236 (−7 %) | 204 → 188 (−8 %) |
+| LJ, 4000 atoms | 178 → 174 (−2 %) | 383 → 380 (−1 %) | 40.3 → 37.0 (−8 %) | 42.2 → 34.6 (−18 %) |
+| SPC/E, 24 000 atoms | 8190 → 8220 (0 %) | 17700 → 17527 (−1 %) | 1080 → 1073 (−1 %) | 786 → 764 (−3 %) |
+| SPC/E, 3000 atoms | 870 → 869 (0 %) | 1836 → 1842 (0 %) | 149 → 148 (0 %) | 117 → 110 (−6 %) |
+| Slab, SPC/E, 24 000 atoms | 9108 → 9152 (0 %) | 18269 → 18411 (+1 %) | 1248 → 1212 (−3 %) | 930 → 922 (−1 %) |
+| Slab, SPC/E, 3000 atoms | 876 → 879 (0 %) | 1827 → 1839 (+1 %) | 160 → 157 (−2 %) | 136 → 129 (−5 %) |
+| Salt water, 5054 sites | 1367 → 1343 (−2 %) | 2895 → 2952 (+2 %) | 236 → 222 (−6 %) | 176 → 161 (−8 %) |
+
+For LJ with 4000 atoms and 24 threads, the time before (42 µs) is 8 % longer than before the change of the Ewald force (39 µs). This system has no charges, and we do not know the cause. After the changes, the time is 35 µs.
+
+We also tested a third change: after a sort, all threads copied the new clusters into the arrays of the engine, and not only thread 0. LJ with 32 000 atoms was up to 3 % faster with 8 threads. But with 24 threads, the small systems were 2 to 10 % slower. The code does not contain this change.
+
+Data: [`results/285_outer_list.txt`](results/285_outer_list.txt).
+
+### The energy drift of water in `cluster-f32`
+
+We measured the drift of the total energy of 3000 SPC/E atoms in simulations of 400 ps (time step 2 fs, no thermostat). The unit is kJ/mol for each ns, for all atoms:
+
+| Version | Drift | Simulations |
+|---|---:|---:|
+| `cluster-f64` | 0.1 ± 0.3 | 12 |
+| `cluster-f32` before the change of [the Ewald force](#the-ewald-force-in-cluster-f32) | −4.4 ± 0.4 | 12 |
+| `cluster-f32` with the new Ewald force | −6.6 ± 0.4 | 12 |
+| The same, with SETTLE of the velocities in each step | −6.5 ± 0.5 | 12 |
+| The same, without SETTLE of the velocities in most steps | −6.5 ± 0.5 | 12 |
+| The function `P5/Q5` for all pairs | −0.7 ± 0.3 | 36 |
+| **The polynomials for all pairs (the engine now)** | −0.9 ± 0.4 | 36 |
+
+- **The cause**: `cluster-f32` had two functions for the force of a pair with charges. The pairs in one cluster, and the pairs near exclusions, used `P5/Q5`. All other pairs used the polynomials. The two functions have an error below 10<sup>−6</sup>, but their errors are not the same.
+- **Why this changes the energy**: two atoms are near each other when a sort puts them into one cluster, and the distance is usually larger when a subsequent sort separates them. Thus the energy of the pair changes from one function to the other at a short distance, and back at a longer distance. The mean of the two changes is not zero.
+- **The correction**: all force kernels now use one function (`ChargedPair` in [`cluster.rt`](../../md/src/cluster.rt)). The same function for all pairs is more important than a small error.
+- SETTLE of the velocities has no effect on the drift.
+- **The value that stays**: with one function, the drift is approximately 5 times smaller, but it is not zero. It is the same for the two functions. Thus it has a different cause in `f32`, which we do not know.
+- The drift was small: −4.4 kJ/mol for each ns is 6 × 10<sup>−4</sup> $k_BT$ for each ns and atom. In `cluster-f64`, in `md_gpu` and in `md_cuda`, all pairs have the same function.
+
+Time for each step in µs, before → after the correction:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 8220 → 8150 (−1 %) | 17527 → 17381 (−1 %) | 1073 → 1058 (−1 %) | 764 → 753 (−1 %) |
+| SPC/E, 3000 atoms | 869 → 851 (−2 %) | 1842 → 1833 (0 %) | 148 → 145 (−2 %) | 110 → 110 (0 %) |
+| Slab, SPC/E, 24 000 atoms | 9152 → 9073 (−1 %) | 18411 → 18162 (−1 %) | 1212 → 1225 (+1 %) | 922 → 911 (−1 %) |
+| Slab, SPC/E, 3000 atoms | 879 → 868 (−1 %) | 1839 → 1823 (−1 %) | 157 → 156 (−1 %) | 129 → 129 (0 %) |
+| Salt water, 5054 sites | 1343 → 1329 (−1 %) | 2952 → 2867 (−3 %) | 222 → 224 (+1 %) | 161 → 161 (0 %) |
+
+Data: [`results/285_drift.txt`](results/285_drift.txt).
+
+**All changes together**, from the change of the Ewald force to this correction. Time for each step of `cluster-f32` in µs, before → after:
+
+| System | 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| LJ, 32 000 atoms | 1455 → 1416 (−3 %) | 3358 → 3120 (−7 %) | 255 → 240 (−6 %) | 208 → 187 (−10 %) |
+| LJ, 4000 atoms | 180 → 176 (−2 %) | 413 → 384 (−7 %) | 39.3 → 37.1 (−6 %) | 39.3 → 34.5 (−12 %) |
+| SPC/E, 24 000 atoms | 8995 → 8150 (−9 %) | 18091 → 17381 (−4 %) | 1228 → 1058 (−14 %) | 819 → 753 (−8 %) |
+| SPC/E, 3000 atoms | 979 → 851 (−13 %) | 1923 → 1833 (−5 %) | 168 → 145 (−14 %) | 120 → 110 (−8 %) |
+| Slab, SPC/E, 24 000 atoms | 9871 → 9073 (−8 %) | 18672 → 18162 (−3 %) | 1379 → 1225 (−11 %) | 977 → 911 (−7 %) |
+| Slab, SPC/E, 3000 atoms | 975 → 868 (−11 %) | 1899 → 1823 (−4 %) | 183 → 156 (−15 %) | 142 → 129 (−9 %) |
+| Salt water, 5054 sites | 1509 → 1329 (−12 %) | 3032 → 2867 (−5 %) | 255 → 224 (−12 %) | 181 → 161 (−11 %) |
+
 ### The stack of the SIMD kernels
 
 Two versions of the code had the same instructions in the kernels of `cluster-f32`, but one was 12 % slower for water with 8 threads. The only difference was the position of the code and the data in the memory. The water kernel writes and reads `V8` values on the stack, because a CPU has only 16 SIMD registers. In the code of the kernel, there are 1358 of these instructions. `rustc` did not align the stack for them. Thus for some binaries, each second value was in two cache lines, and this access is slower.
@@ -492,6 +591,9 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_parts_of_threads.txt`](results/285_parts_of_threads.txt): the sum of the forces in `cluster-f64`, and the two changes that were not faster.
 - [`results/285_f64_ewald.txt`](results/285_f64_ewald.txt): the kernels of `cluster-f64` with fewer divisions, and their accuracy.
 - [`results/285_f32_ewald.txt`](results/285_f32_ewald.txt): the kernels of `cluster-f32` with short polynomials, the clocks in the kernels, and their accuracy.
+- [`results/285_settle.txt`](results/285_settle.txt): the time before and after the changes of SETTLE.
+- [`results/285_outer_list.txt`](results/285_outer_list.txt): the time before and after the changes of the outer list.
+- [`results/285_drift.txt`](results/285_drift.txt): the energy drift of water in `cluster-f32` and `cluster-f64`.
 - [`results/285_stack.txt`](results/285_stack.txt): the time of two versions with and without an aligned stack.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.

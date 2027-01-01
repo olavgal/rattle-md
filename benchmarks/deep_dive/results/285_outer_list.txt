@@ -1,0 +1,70 @@
+# Core Ultra 9 285, the time (us) for each step. 1 fast: CPU 0; 1 slow: CPU 8; 8 fast: CPUs 0-7; 24: all CPUs
+# cluster-f32, shortest of 4 runs. 8: before. W: the new outer list. B: also one force function for all pairs
+water 24k  1 fast  8 8189.8  W 8219.5  B 8149.6
+water 24k  1 slow  8 17700.5  W 17527.2  B 17381.1
+water 24k  8 fast  8 1079.5  W 1073.3  B 1057.9
+water 24k  24      8 786.1  W 763.9  B 752.7
+water 3k   1 fast  8 870.4  W 868.7  B 851.0
+water 3k   1 slow  8 1836.1  W 1841.5  B 1833.3
+water 3k   8 fast  8 148.7  W 148.0  B 145.0
+water 3k   24      8 116.6  W 109.8  B 110.0
+slab 24k   1 fast  8 9108.4  W 9152.0  B 9073.1
+slab 24k   1 slow  8 18268.9  W 18410.9  B 18161.6
+slab 24k   8 fast  8 1247.9  W 1212.2  B 1224.8
+slab 24k   24      8 929.7  W 922.3  B 911.4
+slab 3k    1 fast  8 875.6  W 879.1  B 868.2
+slab 3k    1 slow  8 1826.7  W 1839.4  B 1823.0
+slab 3k    8 fast  8 160.1  W 157.4  B 155.5
+slab 3k    24      8 136.0  W 128.6  B 129.0
+salt       1 fast  8 1367.2  W 1342.8  B 1328.8
+salt       1 slow  8 2894.6  W 2951.6  B 2866.9
+salt       8 fast  8 235.7  W 222.4  B 223.7
+salt       24      8 175.8  W 161.1  B 161.4
+LJ 32k     1 fast  8 1434.6  W 1418.8  B 1415.8
+LJ 32k     1 slow  8 3051.5  W 3089.4  B 3120.2
+LJ 32k     8 fast  8 253.9  W 236.5  B 239.8
+LJ 32k     24      8 204.1  W 187.6  B 187.3
+LJ 4k      1 fast  8 177.8  W 174.0  B 175.7
+LJ 4k      1 slow  8 383.2  W 379.7  B 384.0
+LJ 4k      8 fast  8 40.3  W 37.0  B 37.1
+LJ 4k      24      8 42.2  W 34.6  B 34.5
+# A different test, shortest of 3 runs. O: only SIMD for all tests
+water 24k  1 fast  8 8159.8  O 8083.3  W 8147.1
+water 24k  1 slow  8 17802.0  O 17515.1  W 17517.4
+water 24k  8 fast  8 1083.5  O 1085.3  W 1074.3
+water 24k  24      8 770.1  O 765.6  W 747.2
+water 3k   1 fast  8 839.9  O 840.6  W 845.7
+water 3k   1 slow  8 1856.3  O 1840.4  W 1852.7
+water 3k   8 fast  8 145.4  O 144.2  W 143.9
+water 3k   24      8 119.0  O 113.2  W 111.2
+slab 24k   1 fast  8 9127.8  O 9104.9  W 9116.6
+slab 24k   1 slow  8 18514.7  O 18205.2  W 18185.5
+slab 24k   8 fast  8 1261.2  O 1240.7  W 1223.3
+slab 24k   24      8 920.4  O 913.6  W 907.2
+salt       1 fast  8 1360.0  O 1340.6  W 1329.4
+salt       1 slow  8 2903.9  O 2866.0  W 2877.7
+salt       8 fast  8 234.9  O 228.6  W 226.0
+salt       24      8 177.6  O 170.2  W 165.5
+LJ 32k     1 fast  8 1445.3  O 1414.9  W 1418.4
+LJ 32k     1 slow  8 3147.0  O 3176.4  W 3025.2
+LJ 32k     8 fast  8 252.1  O 247.6  W 236.7
+LJ 32k     24      8 212.0  O 205.9  W 196.2
+LJ 4k      1 fast  8 179.0  O 175.7  W 176.5
+LJ 4k      1 slow  8 382.8  O 377.0  W 379.7
+LJ 4k      8 fast  8 40.7  O 39.0  W 37.5
+LJ 4k      24      8 41.8  O 37.8  W 34.3
+# The test of the third change, shortest of 6 runs. A: B, and all threads copy the new clusters
+water 24k  8 fast  B 1062.3  A 1058.6
+water 24k  24      B 752.4  A 758.4
+water 3k   8 fast  B 144.2  A 144.4
+water 3k   24      B 110.7  A 114.3
+slab 24k   8 fast  B 1207.5  A 1210.4
+slab 24k   24      B 900.2  A 909.3
+slab 3k    8 fast  B 155.5  A 155.2
+slab 3k    24      B 130.7  A 134.4
+salt       8 fast  B 218.5  A 221.4
+salt       24      B 168.7  A 168.4
+LJ 32k     8 fast  B 234.7  A 229.3
+LJ 32k     24      B 186.2  A 187.0
+LJ 4k      8 fast  B 37.1  A 37.8
+LJ 4k      24      B 34.6  A 37.8

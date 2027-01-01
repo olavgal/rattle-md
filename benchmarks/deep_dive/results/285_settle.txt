@@ -1,0 +1,51 @@
+# Core Ultra 9 285, the time (us) for each step. 1 fast: CPU 0; 1 slow: CPU 8; 8 fast: CPUs 0-7; 24: all CPUs
+# cluster-f32, shortest of 4 runs. new: the new Ewald force. 8: also the new SETTLE
+water 24k  1 fast  new 8332.2  8 8189.8
+water 24k  1 slow  new 17642.5  8 17700.5
+water 24k  8 fast  new 1130.9  8 1079.5
+water 24k  24      new 797.7  8 786.1
+water 3k   1 fast  new 884.4  8 870.4
+water 3k   1 slow  new 1862.1  8 1836.1
+water 3k   8 fast  new 155.3  8 148.7
+water 3k   24      new 115.8  8 116.6
+slab 24k   1 fast  new 9240.4  8 9108.4
+slab 24k   1 slow  new 18373.9  8 18268.9
+slab 24k   8 fast  new 1297.9  8 1247.9
+slab 24k   24      new 960.4  8 929.7
+slab 3k    1 fast  new 896.5  8 875.6
+slab 3k    1 slow  new 1857.9  8 1826.7
+slab 3k    8 fast  new 163.3  8 160.1
+slab 3k    24      new 135.3  8 136.0
+salt       1 fast  new 1365.5  8 1367.2
+salt       1 slow  new 2928.2  8 2894.6
+salt       8 fast  new 244.1  8 235.7
+salt       24      new 173.9  8 175.8
+LJ 32k     1 fast  new 1434.0  8 1434.6
+LJ 32k     1 slow  new 3140.2  8 3051.5
+LJ 32k     8 fast  new 251.2  8 253.9
+LJ 32k     24      new 199.4  8 204.1
+LJ 4k      1 fast  new 178.2  8 177.8
+LJ 4k      1 slow  new 384.0  8 383.2
+LJ 4k      8 fast  new 39.5  8 40.3
+LJ 4k      24      new 42.3  8 42.2
+# cluster-f64, shortest of 3 runs. base: 8ef2876. B: the new SETTLE
+water 24k  1 fast  base 19456.3  B 19054.6
+water 24k  1 slow  base 39319.9  B 38779.3
+water 24k  8 fast  base 2776.6  B 2717.5
+water 24k  24      base 1942.5  B 1894.6
+water 3k   1 fast  base 2191.8  B 2119.3
+water 3k   1 slow  base 4620.8  B 4518.7
+water 3k   8 fast  base 346.4  B 338.5
+water 3k   24      base 248.8  B 241.9
+slab 24k   1 fast  base 22303.8  B 21902.3
+slab 24k   1 slow  base 42079.4  B 41417.7
+slab 24k   8 fast  base 3469.2  B 3338.2
+slab 24k   24      base 2501.8  B 2454.0
+salt       1 fast  base 3306.8  B 3262.4
+salt       1 slow  base 6746.5  B 6669.6
+salt       8 fast  base 542.3  B 528.7
+salt       24      base 368.3  B 362.5
+LJ 4k      1 fast  base 342.3  B 339.8
+LJ 4k      1 slow  base 680.3  B 678.9
+LJ 4k      8 fast  base 75.9  B 74.6
+LJ 4k      24      base 63.7  B 64.2
