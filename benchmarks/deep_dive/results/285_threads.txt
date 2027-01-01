@@ -1,0 +1,427 @@
+# The waits between 24 threads. Core Ultra 9 285, rustc 1.100.1, --comm-every 0, time for each step in us, the shortest of 3 or 4 runs in turn
+# base: 80f1347. A: the new barrier. B: A, and the new counters of the work. C and E: B, and one barrier less in cluster-f32 (C) and in both engines (E).
+# F and G: E, and the new sort in cluster-f32 (F) and in both engines (G). H: G, and each block becomes zero before its first use.
+# K: H, without the second use of the outer list (the code now). D: B, with the sum of one thread after the other. I, J: H, with smaller blocks of the FFT
+
+## The time of each part before the changes (benchmarks/deep_dive/timers.py), threads 0 to 7 on fast CPUs, 8 to 23 on slow CPUs
+== water 24k 8 threads 1012.9 us
+part         thread 0 fast mean    max slow mean    max
+wait_end          1.6       2.3    4.0       0.0    0.0
+kick_drift        4.7       4.6    4.9       0.0    0.0
+settle_pos       38.3      38.3   38.9       0.0    0.0
+moves             2.0       2.0    2.2       0.0    0.0
+publish           0.1       0.0    0.1       0.0    0.0
+sort              4.4       0.6    4.4       0.0    0.0
+sort_join         4.0       7.9    8.4       0.0    0.0
+outer_list       35.2      35.4   35.4       0.0    0.0
+spread          151.3      38.0  152.4       0.0    0.0
+wait_spread       1.6       0.2    1.6       0.0    0.0
+fft1            156.4      39.1  156.4       0.0    0.0
+fft2            125.2      31.3  125.3       0.0    0.0
+fft3            142.8      35.7  142.8       0.0    0.0
+gather          152.2      46.2  152.4       0.0    0.0
+pairs           172.4     705.9  885.4       0.0    0.0
+wait_pairs        1.4       6.9    8.9       0.0    0.0
+reduce           10.1       9.2   10.8       0.0    0.0
+vsites            0.0       0.0    0.1       0.0    0.0
+lists             0.0       0.0    0.0       0.0    0.0
+settle_vel        0.0       0.0    0.1       0.0    0.0
+== water 24k 24 threads 696.1 us
+part         thread 0 fast mean    max slow mean    max
+wait_end         25.6      19.5   25.6      10.0   17.9
+kick_drift        3.4       3.6    3.9       5.0    5.6
+settle_pos       27.0      26.8   27.1      25.5   26.2
+moves             3.2       3.2    3.3       3.2    3.5
+publish           0.2       0.0    0.2       0.0    0.0
+sort              3.0       0.4    3.0       0.0    0.0
+sort_join         4.6       7.1    7.5       7.5    7.5
+outer_list       22.4      22.7   22.8      22.6   22.6
+spread           90.7      57.7   93.8       0.0    0.0
+wait_spread       5.7       2.5    5.7       0.0    0.0
+fft1             89.2      55.8   89.3       0.0    0.0
+fft2             72.2      45.1   72.2       0.0    0.0
+fft3             77.1      48.2   77.1       0.0    0.0
+gather           75.1      54.5   75.5      35.2   39.1
+pairs           170.0     315.6  558.8     545.3  550.8
+wait_pairs        4.1       4.7    5.9       3.5    4.1
+reduce           15.3      21.4   24.0      30.9   38.5
+vsites            0.1       0.1    0.1       0.0    0.1
+lists             0.0       0.0    0.1       0.0    0.0
+settle_vel        0.0       0.0    0.0       0.0    0.0
+== water 3k 8 threads 142.1 us
+part         thread 0 fast mean    max slow mean    max
+wait_end          0.8       0.6    0.8       0.0    0.0
+kick_drift        0.9       1.1    1.2       0.0    0.0
+settle_pos       10.0       9.8   10.0       0.0    0.0
+moves             1.0       1.0    1.0       0.0    0.0
+publish           0.1       0.0    0.1       0.0    0.0
+sort              0.5       0.1    0.5       0.0    0.0
+sort_join         0.3       0.8    0.9       0.0    0.0
+outer_list        3.7       3.9    3.9       0.0    0.0
+spread           20.6       5.2   20.9       0.0    0.0
+wait_spread       0.5       0.1    0.5       0.0    0.0
+fft1             21.8       5.5   21.8       0.0    0.0
+fft2             18.6       4.7   18.7       0.0    0.0
+fft3             22.4       5.6   22.4       0.0    0.0
+gather           21.8       6.8   21.8       0.0    0.0
+pairs            14.7      91.6  117.6       0.0    0.0
+wait_pairs        1.1       2.2    2.8       0.0    0.0
+reduce            2.8       3.0    3.1       0.0    0.0
+vsites            0.0       0.0    0.1       0.0    0.0
+lists             0.0       0.0    0.1       0.0    0.0
+settle_vel        0.0       0.0    0.1       0.0    0.0
+== water 3k 24 threads 109.1 us
+part         thread 0 fast mean    max slow mean    max
+wait_end          5.2       3.4    5.2       1.2    1.8
+kick_drift        1.0       1.5    1.6       1.1    1.4
+settle_pos        7.9       7.4    7.9       7.8    8.1
+moves             2.4       2.4    2.4       2.4    2.4
+publish           0.2       0.0    0.2       0.0    0.0
+sort              0.4       0.1    0.4       0.0    0.0
+sort_join         0.4       0.8    0.8       0.8    0.8
+outer_list        3.1       3.2    3.3       3.2    3.2
+spread           14.3       9.1   14.9       0.0    0.0
+wait_spread       1.3       0.6    1.3       0.0    0.0
+fft1             17.7      11.1   17.8       0.0    0.0
+fft2             10.5       6.5   10.5       0.0    0.0
+fft3             11.4       7.1   11.4       0.0    0.0
+gather           11.1       8.1   11.3       7.2    7.5
+pairs            16.1      39.6   79.1      75.1   75.4
+wait_pairs        2.3       2.3    2.6       2.2    2.4
+reduce            3.6       5.4    5.9       7.7    8.3
+vsites            0.0       0.1    0.1       0.0    0.0
+lists             0.0       0.0    0.1       0.0    0.0
+settle_vel        0.0       0.0    0.1       0.0    0.0
+== LJ 32k 8 threads 235.5 us
+part         thread 0 fast mean    max slow mean    max
+wait_end          2.4       2.6    3.4       0.0    0.0
+kick_drift        3.7       4.1    4.4       0.0    0.0
+settle_pos        0.0       0.0    0.0       0.0    0.0
+moves             2.6       2.1    2.6       0.0    0.0
+publish           0.2       0.0    0.2       0.0    0.0
+sort              6.3       0.8    6.3       0.0    0.0
+sort_join         7.6      13.1   13.9       0.0    0.0
+outer_list       17.4      17.6   17.7       0.0    0.0
+spread            0.0       0.0    0.0       0.0    0.0
+wait_spread       0.0       0.0    0.0       0.0    0.0
+fft1              0.0       0.0    0.0       0.0    0.0
+fft2              0.0       0.0    0.0       0.0    0.0
+fft3              0.0       0.0    0.0       0.0    0.0
+gather            6.2       5.0    6.2       0.0    0.0
+pairs           181.0     182.0  183.4       0.0    0.0
+wait_pairs        1.4       1.6    1.8       0.0    0.0
+reduce            6.3       6.0    8.1       0.0    0.0
+vsites            0.0       0.0    0.1       0.0    0.0
+lists             0.0       0.0    0.0       0.0    0.0
+settle_vel        0.0       0.0    0.0       0.0    0.0
+== LJ 32k 24 threads 183.6 us
+part         thread 0 fast mean    max slow mean    max
+wait_end         16.8      17.0   19.6       4.4    9.9
+kick_drift        3.6       4.5    4.8       5.8    6.3
+settle_pos        0.0       0.0    0.1       0.0    0.0
+moves             4.5       3.7    4.5       2.4    2.7
+publish           0.2       0.0    0.2       0.0    0.0
+sort              4.1       0.5    4.1       0.0    0.0
+sort_join         8.6      12.2   12.7      12.7   12.7
+outer_list       10.1      10.3   10.3      10.3   10.3
+spread            0.0       0.0    0.0       0.0    0.0
+wait_spread       0.0       0.0    0.0       0.0    0.0
+fft1              0.0       0.0    0.0       0.0    0.0
+fft2              0.0       0.0    0.0       0.0    0.0
+fft3              0.0       0.0    0.0       0.0    0.0
+gather           16.8      18.8   20.3      16.9   23.0
+pairs           106.8     104.8  106.8     106.7  114.0
+wait_pairs        2.8       2.8    3.0       2.8    3.2
+reduce            8.3       8.1   11.4      20.7   23.7
+vsites            0.0       0.1    0.1       0.0    0.1
+lists             0.0       0.0    0.0       0.0    0.0
+settle_vel        0.0       0.0    0.0       0.0    0.0
+== LJ 4k 8 threads 37.5 us
+part         thread 0 fast mean    max slow mean    max
+wait_end          1.8       0.8    1.8       0.0    0.0
+kick_drift        0.9       1.2    1.2       0.0    0.0
+settle_pos        0.0       0.0    0.0       0.0    0.0
+moves             1.3       1.0    1.3       0.0    0.0
+publish           0.1       0.0    0.1       0.0    0.0
+sort              1.1       0.1    1.1       0.0    0.0
+sort_join         0.8       1.8    1.9       0.0    0.0
+outer_list        2.3       2.5    2.5       0.0    0.0
+spread            0.0       0.0    0.0       0.0    0.0
+wait_spread       0.0       0.0    0.0       0.0    0.0
+fft1              0.0       0.0    0.0       0.0    0.0
+fft2              0.0       0.0    0.0       0.0    0.0
+fft3              0.0       0.0    0.0       0.0    0.0
+gather            1.7       1.5    1.7       0.0    0.0
+pairs            24.7      24.8   25.2       0.0    0.0
+wait_pairs        0.8       0.7    0.8       0.0    0.0
+reduce            1.9       2.9    3.3       0.0    0.0
+vsites            0.0       0.1    0.1       0.0    0.0
+lists             0.0       0.0    0.0       0.0    0.0
+settle_vel        0.0       0.0    0.0       0.0    0.0
+== LJ 4k 24 threads 34.8 us
+part         thread 0 fast mean    max slow mean    max
+wait_end          4.2       3.3    4.2       1.3    2.3
+kick_drift        0.9       1.5    1.6       1.0    1.5
+settle_pos        0.0       0.0    0.1       0.0    0.0
+moves             2.0       1.4    2.0       1.9    2.2
+publish           0.1       0.0    0.1       0.0    0.0
+sort              0.9       0.1    0.9       0.0    0.0
+sort_join         0.7       1.5    1.6       1.6    1.6
+outer_list        2.0       2.1    2.1       2.1    2.1
+spread            0.0       0.0    0.0       0.0    0.0
+wait_spread       0.0       0.0    0.0       0.0    0.0
+fft1              0.0       0.0    0.0       0.0    0.0
+fft2              0.0       0.0    0.0       0.0    0.0
+fft3              0.0       0.0    0.0       0.0    0.0
+gather            2.4       2.4    2.7       2.8    3.6
+pairs            17.5      17.4   18.0      17.3   18.7
+wait_pairs        1.5       1.5    1.6       1.3    1.6
+reduce            2.3       3.2    3.6       5.2    6.0
+vsites            0.0       0.1    0.1       0.0    0.1
+lists             0.0       0.0    0.1       0.0    0.0
+settle_vel        0.0       0.1    0.1       0.0    0.0
+
+## One barrier in a test program: ns without work, and with 1 us of work (the time minus the mean work). now: one counter. diss: the new barrier
+tsc 2.50 GHz; ns for each barrier: no work | with 1 us (+0..25 %) of work, time minus 1250 ns
+  2 threads:  now 139 | 6  split 93 | 23  tree4 122 | 26  tree4x2 127 | 73  tree2 120 | 25  tree8x2 127 | 75  diss 64 | -14
+  4 threads:  now 310 | 157  split 203 | 110  tree4 208 | 131  tree4x2 266 | 186  tree2 206 | 137  tree8x2 274 | 198  diss 139 | 81
+  8 threads:  now 802 | 502  split 362 | 227  tree4 317 | 233  tree4x2 316 | 227  tree2 303 | 225  tree8x2 416 | 320  diss 213 | 163
+ 16 threads:  now 1540 | 1234  split 564 | 427  tree4 359 | 302  tree4x2 338 | 284  tree2 443 | 331  tree8x2 445 | 338  diss 293 | 261
+ 24 threads:  now 2070 | 1759  split 828 | 683  tree4 411 | 360  tree4x2 403 | 350  tree2 604 | 470  tree8x2 484 | 375  diss 355 | 317
+
+## The first changes, cluster-f32
+24 water 24k  base 711.0 (+0.0 %)  A 716.1 (+0.7 %)  B 712.7 (+0.2 %)
+24 water 3k   base 110.6 (+0.0 %)  A 109.8 (-0.7 %)  B 108.0 (-2.4 %)
+24 slab 24k   base 861.1 (+0.0 %)  A 854.9 (-0.7 %)  B 853.9 (-0.8 %)
+24 slab 3k    base 126.3 (+0.0 %)  A 126.2 (-0.1 %)  B 124.4 (-1.5 %)
+24 salt       base 159.3 (+0.0 %)  A 157.5 (-1.1 %)  B 156.5 (-1.8 %)
+24 LJ 32k     base 185.2 (+0.0 %)  A 183.3 (-1.1 %)  B 183.2 (-1.1 %)
+24 LJ 4k      base 34.1 (+0.0 %)  A 33.9 (-0.7 %)  B 31.3 (-8.2 %)
+24 water 24k  base 704.6 (+0.0 %)  B 715.1 (+1.5 %)  C 709.7 (+0.7 %)
+24 water 3k   base 110.4 (+0.0 %)  B 108.9 (-1.3 %)  C 107.8 (-2.4 %)
+24 slab 24k   base 868.9 (+0.0 %)  B 864.1 (-0.5 %)  C 865.6 (-0.4 %)
+24 slab 3k    base 127.0 (+0.0 %)  B 126.8 (-0.2 %)  C 126.6 (-0.3 %)
+24 salt       base 165.8 (+0.0 %)  B 157.1 (-5.3 %)  C 156.2 (-5.8 %)
+24 LJ 32k     base 181.7 (+0.0 %)  B 181.5 (-0.1 %)  C 179.9 (-1.0 %)
+24 LJ 4k      base 34.0 (+0.0 %)  B 31.5 (-7.2 %)  C 30.2 (-11.2 %)
+
+## cluster-f32, 24 threads
+24 water 24k  base 709.1 (+0.0 %)  E 700.6 (-1.2 %)
+24 water 3k   base 108.0 (+0.0 %)  E 105.1 (-2.7 %)
+24 slab 24k   base 849.4 (+0.0 %)  E 841.4 (-0.9 %)
+24 slab 3k    base 126.3 (+0.0 %)  E 123.4 (-2.3 %)
+24 salt       base 166.4 (+0.0 %)  E 157.9 (-5.1 %)
+24 LJ 32k     base 185.1 (+0.0 %)  E 182.1 (-1.6 %)
+24 LJ 4k      base 34.7 (+0.0 %)  E 30.5 (-12.0 %)
+
+## cluster-f32, 8 threads
+ 8 water 24k  base 1014.2 (+0.0 %)  E 1017.3 (+0.3 %)
+ 8 water 3k   base 143.3 (+0.0 %)  E 142.3 (-0.7 %)
+ 8 slab 24k   base 1162.7 (+0.0 %)  E 1169.2 (+0.6 %)
+ 8 slab 3k    base 157.7 (+0.0 %)  E 155.0 (-1.7 %)
+ 8 salt       base 220.2 (+0.0 %)  E 218.9 (-0.6 %)
+ 8 LJ 32k     base 237.1 (+0.0 %)  E 234.1 (-1.3 %)
+ 8 LJ 4k      base 36.9 (+0.0 %)  E 35.9 (-2.8 %)
+
+## cluster-f64, 24 threads
+24 water 24k  base 1708.3 (+0.0 %)  E 1717.2 (+0.5 %)
+24 water 3k   base 242.9 (+0.0 %)  E 238.7 (-1.7 %)
+24 slab 24k   base 2298.5 (+0.0 %)  E 2282.3 (-0.7 %)
+24 slab 3k    base 275.6 (+0.0 %)  E 268.2 (-2.7 %)
+24 salt       base 352.6 (+0.0 %)  E 346.2 (-1.8 %)
+24 LJ 32k     base 373.0 (+0.0 %)  E 372.3 (-0.2 %)
+24 LJ 4k      base 64.1 (+0.0 %)  E 55.0 (-14.3 %)
+
+## cluster-f64, 8 threads
+ 8 water 24k  base 2619.2 (+0.0 %)  E 2636.7 (+0.7 %)
+ 8 water 3k   base 337.4 (+0.0 %)  E 337.6 (+0.1 %)
+ 8 slab 24k   base 3209.0 (+0.0 %)  E 3242.2 (+1.0 %)
+ 8 slab 3k    base 364.7 (+0.0 %)  E 361.6 (-0.9 %)
+ 8 salt       base 526.2 (+0.0 %)  E 527.6 (+0.3 %)
+ 8 LJ 32k     base 521.1 (+0.0 %)  E 522.9 (+0.3 %)
+ 8 LJ 4k      base 76.6 (+0.0 %)  E 73.9 (-3.5 %)
+
+## the sort, cluster-f32, 24 threads
+24 water 24k  E 712.7 (+0.0 %)  F 706.4 (-0.9 %)
+24 water 3k   E 107.3 (+0.0 %)  F 106.8 (-0.4 %)
+24 slab 24k   E 863.9 (+0.0 %)  F 853.6 (-1.2 %)
+24 slab 3k    E 126.5 (+0.0 %)  F 125.4 (-0.8 %)
+24 salt       E 158.8 (+0.0 %)  F 157.5 (-0.8 %)
+24 LJ 32k     E 183.0 (+0.0 %)  F 176.5 (-3.6 %)
+24 LJ 4k      E 30.4 (+0.0 %)  F 30.0 (-1.2 %)
+24 LJ 108k    E 578.1 (+0.0 %)  F 567.4 (-1.9 %)
+
+## the sort, cluster-f32, 8 threads
+ 8 water 24k  E 1015.6 (+0.0 %)  F 1011.8 (-0.4 %)
+ 8 water 3k   E 140.7 (+0.0 %)  F 139.8 (-0.6 %)
+ 8 slab 24k   E 1166.7 (+0.0 %)  F 1154.1 (-1.1 %)
+ 8 slab 3k    E 158.1 (+0.0 %)  F 156.3 (-1.1 %)
+ 8 salt       E 218.5 (+0.0 %)  F 219.2 (+0.4 %)
+ 8 LJ 32k     E 235.4 (+0.0 %)  F 227.6 (-3.3 %)
+ 8 LJ 4k      E 36.2 (+0.0 %)  F 35.4 (-2.1 %)
+ 8 LJ 108k    E 770.0 (+0.0 %)  F 756.7 (-1.7 %)
+
+## the sort, cluster-f64, 24 threads
+24 water 24k  E 1721.3 (+0.0 %)  G 1706.3 (-0.9 %)
+24 water 3k   E 237.9 (+0.0 %)  G 236.6 (-0.6 %)
+24 slab 24k   E 2286.3 (+0.0 %)  G 2272.6 (-0.6 %)
+24 slab 3k    E 269.6 (+0.0 %)  G 266.0 (-1.3 %)
+24 salt       E 342.3 (+0.0 %)  G 339.2 (-0.9 %)
+24 LJ 32k     E 363.6 (+0.0 %)  G 355.7 (-2.2 %)
+24 LJ 4k      E 54.2 (+0.0 %)  G 53.3 (-1.6 %)
+24 LJ 108k    E 1327.0 (+0.0 %)  G 1299.2 (-2.1 %)
+
+## the sort, cluster-f64, 8 threads
+ 8 water 24k  E 2636.4 (+0.0 %)  G 2613.2 (-0.9 %)
+ 8 water 3k   E 340.4 (+0.0 %)  G 339.8 (-0.2 %)
+ 8 slab 24k   E 3239.1 (+0.0 %)  G 3249.6 (+0.3 %)
+ 8 slab 3k    E 361.5 (+0.0 %)  G 357.6 (-1.1 %)
+ 8 salt       E 527.0 (+0.0 %)  G 520.2 (-1.3 %)
+ 8 LJ 32k     E 522.7 (+0.0 %)  G 517.9 (-0.9 %)
+ 8 LJ 4k      E 72.8 (+0.0 %)  G 72.0 (-1.2 %)
+ 8 LJ 108k    E 1854.7 (+0.0 %)  G 1817.6 (-2.0 %)
+
+## the force arrays, cluster-f32, 24 threads
+24 water 24k  E 710.8 (+0.0 %)  G 706.4 (-0.6 %)  H 706.9 (-0.6 %)
+24 water 3k   E 106.9 (+0.0 %)  G 106.6 (-0.3 %)  H 105.9 (-1.0 %)
+24 slab 24k   E 862.5 (+0.0 %)  G 859.6 (-0.3 %)  H 853.6 (-1.0 %)
+24 slab 3k    E 123.6 (+0.0 %)  G 123.6 (-0.0 %)  H 122.8 (-0.6 %)
+24 salt       E 156.2 (+0.0 %)  G 154.5 (-1.1 %)  H 155.1 (-0.7 %)
+24 LJ 32k     E 179.9 (+0.0 %)  G 175.1 (-2.7 %)  H 167.5 (-6.9 %)
+24 LJ 4k      E 30.5 (+0.0 %)  G 30.0 (-1.8 %)  H 29.2 (-4.4 %)
+24 LJ 108k    E 569.9 (+0.0 %)  G 560.1 (-1.7 %)  H 547.8 (-3.9 %)
+
+## the force arrays, cluster-f32, 4 threads
+ 4 water 24k  base 1930.6 (+0.0 %)  G 1911.4 (-1.0 %)  H 1983.5 (+2.7 %)  K 1919.6 (-0.6 %)
+ 4 water 3k   base 237.6 (+0.0 %)  G 238.6 (+0.4 %)  H 246.8 (+3.8 %)  K 240.3 (+1.1 %)
+ 4 slab 24k   base 2191.9 (+0.0 %)  G 2184.0 (-0.4 %)  H 2237.5 (+2.1 %)  K 2199.2 (+0.3 %)
+ 4 slab 3k    base 270.7 (+0.0 %)  G 271.9 (+0.4 %)  H 281.5 (+4.0 %)  K 272.3 (+0.6 %)
+ 4 salt       base 374.9 (+0.0 %)  G 373.2 (-0.4 %)  H 388.3 (+3.6 %)  K 373.7 (-0.3 %)
+ 4 LJ 32k     base 423.2 (+0.0 %)  G 420.2 (-0.7 %)  H 435.9 (+3.0 %)  K 425.3 (+0.5 %)
+ 4 LJ 4k      base 61.2 (+0.0 %)  G 60.2 (-1.7 %)  H 63.0 (+2.9 %)  K 60.7 (-0.9 %)
+ 4 LJ 108k    base 1456.8 (+0.0 %)  G 1444.6 (-0.8 %)  H 1488.0 (+2.1 %)  K 1445.8 (-0.8 %)
+
+## the force arrays, cluster-f32, 8 threads
+ 8 water 24k  base 1016.5 (+0.0 %)  G 1002.1 (-1.4 %)  H 1033.9 (+1.7 %)  K 1006.7 (-1.0 %)
+ 8 water 3k   base 142.5 (+0.0 %)  G 139.9 (-1.8 %)  H 141.2 (-0.9 %)  K 139.6 (-2.0 %)
+ 8 slab 24k   base 1174.6 (+0.0 %)  G 1150.4 (-2.1 %)  H 1187.6 (+1.1 %)  K 1154.0 (-1.8 %)
+ 8 slab 3k    base 154.5 (+0.0 %)  G 154.4 (-0.0 %)  H 157.1 (+1.7 %)  K 154.8 (+0.2 %)
+ 8 salt       base 218.8 (+0.0 %)  G 216.9 (-0.9 %)  H 221.4 (+1.2 %)  K 218.8 (-0.0 %)
+ 8 LJ 32k     base 236.1 (+0.0 %)  G 230.1 (-2.6 %)  H 238.9 (+1.2 %)  K 228.1 (-3.4 %)
+ 8 LJ 4k      base 36.9 (+0.0 %)  G 35.5 (-3.9 %)  H 36.2 (-1.8 %)  K 35.6 (-3.5 %)
+ 8 LJ 108k    base 774.1 (+0.0 %)  G 759.2 (-1.9 %)  H 772.0 (-0.3 %)  K 758.0 (-2.1 %)
+
+## the force arrays, cluster-f32, 24 threads
+24 water 24k  base 703.4 (+0.0 %)  H 696.0 (-1.1 %)  K 692.8 (-1.5 %)
+24 water 3k   base 108.9 (+0.0 %)  H 104.4 (-4.1 %)  K 104.5 (-4.0 %)
+24 slab 24k   base 844.8 (+0.0 %)  H 840.7 (-0.5 %)  K 839.2 (-0.7 %)
+24 slab 3k    base 128.7 (+0.0 %)  H 123.1 (-4.3 %)  K 123.1 (-4.3 %)
+24 salt       base 162.5 (+0.0 %)  H 157.9 (-2.8 %)  K 157.5 (-3.0 %)
+24 LJ 32k     base 187.1 (+0.0 %)  H 169.3 (-9.5 %)  K 171.9 (-8.1 %)
+24 LJ 4k      base 34.4 (+0.0 %)  H 29.5 (-14.4 %)  K 29.2 (-15.2 %)
+24 LJ 108k    base 594.9 (+0.0 %)  H 558.9 (-6.1 %)  K 550.3 (-7.5 %)
+
+## smaller blocks of the FFT, 24 threads
+24 water 24k  H 703.5 (+0.0 %)  I 698.9 (-0.7 %)  J 697.1 (-0.9 %)
+24 water 3k   H 104.0 (+0.0 %)  I 105.1 (+1.1 %)  J 105.0 (+1.0 %)
+24 slab 24k   H 840.8 (+0.0 %)  I 842.5 (+0.2 %)  J 830.3 (-1.3 %)
+24 slab 3k    H 123.7 (+0.0 %)  I 123.3 (-0.3 %)  J 122.1 (-1.3 %)
+24 salt       H 157.6 (+0.0 %)  I 156.8 (-0.5 %)  J 155.5 (-1.4 %)
+
+## smaller blocks of the FFT, 8 threads
+ 8 water 24k  H 1030.2 (+0.0 %)  I 1029.6 (-0.1 %)  J 1046.7 (+1.6 %)
+ 8 water 3k   H 142.6 (+0.0 %)  I 143.5 (+0.6 %)  J 142.6 (-0.0 %)
+ 8 slab 24k   H 1170.7 (+0.0 %)  I 1172.7 (+0.2 %)  J 1170.2 (-0.0 %)
+ 8 slab 3k    H 157.6 (+0.0 %)  I 161.6 (+2.5 %)  J 163.0 (+3.4 %)
+ 8 salt       H 222.9 (+0.0 %)  I 224.5 (+0.7 %)  J 225.2 (+1.0 %)
+
+## the number of threads that start with PME (--pme-threads), version H
+24 water24k  auto: 730.7  4: 713.4  5: 716.0  6: 720.3  7: 728.7  8: 727.6  10: 733.9  12: 737.9
+24 water3k   auto: 106.1  4: 105.0  5: 105.7  6: 107.8  7: 108.5  8: 109.3  10: 110.9  12: 111.3
+24 slab24k   auto: 877.4  4: 1107.6  5: 1024.5  6: 883.1  7: 867.8  8: 838.3  10: 873.4  12: 901.6
+24 salt      auto: 158.8  4: 156.0  5: 159.0  6: 160.8  7: 159.1  8: 162.7  10: 163.1  12: 163.4
+ 8 water24k  auto: 1065.4  1: 1539.3  2: 1061.9  3: 1057.9  4: 1065.0
+ 8 water3k   auto: 144.5  1: 179.6  2: 143.2  3: 146.7  4: 152.9
+ 8 slab24k   auto: 1214.3  1: 3079.5  2: 1709.1  3: 1320.9  4: 1214.4
+ 8 salt      auto: 223.4  1: 231.5  2: 223.4  3: 225.9  4: 232.6
+
+## the buffers of the lists, version C
+LJ32k 24 threads; rows: outer, columns: inner 0.2 0.25 0.3 0.36
+   1.3    187.4    189.9    186.4    194.8
+   1.7    182.5    185.4    188.7    192.1
+   2.1    188.7    185.3    186.0    188.3
+   2.6    195.7    192.7    189.6    191.9
+LJ4k 24 threads; rows: outer, columns: inner 0.2 0.25 0.3 0.36
+   1.3     30.6     31.2     30.9     31.8
+   1.7     29.8     30.1     30.6     30.9
+   2.1     30.1     30.0     31.1     30.8
+water24k 24 threads; rows: outer, columns: inner 0.05 0.06 0.08
+   0.4    762.3    740.8    727.1
+   0.5    746.0    740.1    735.6
+   0.6    746.2    743.0    747.1
+
+## The sum of one thread after the other (D against B), cluster-f32, a test with short runs (0.15 s), 24 threads and 8 threads
+24 water 24k  B 853.8  D 868.1
+24 water 3k   B 112.0  D 115.5
+24 slab 24k   B 1077.3  D 1071.2
+24 slab 3k    B 131.5  D 132.7
+24 salt       B 166.9  D 173.9
+24 LJ 32k     B 206.2  D 200.4
+24 LJ 4k      B 31.8  D 36.3
+ 8 water 24k  B 1154.7  D 1134.2
+ 8 water 3k   B 143.9  D 149.0
+ 8 slab 24k   B 1367.1  D 1372.0
+ 8 slab 3k    B 156.5  D 162.3
+ 8 salt       B 221.5  D 227.7
+ 8 LJ 32k     B 244.8  D 244.4
+ 8 LJ 4k      B 36.8  D 40.4
+
+## All changes, cluster-f32
+24 water 24k  base 708.9 (+0.0 %)  K 698.3 (-1.5 %)
+24 water 3k   base 108.7 (+0.0 %)  K 104.6 (-3.7 %)
+24 slab 24k   base 853.4 (+0.0 %)  K 840.8 (-1.5 %)
+24 slab 3k    base 126.8 (+0.0 %)  K 123.0 (-3.0 %)
+24 salt       base 159.8 (+0.0 %)  K 155.1 (-2.9 %)
+24 LJ 32k     base 184.8 (+0.0 %)  K 169.6 (-8.2 %)
+24 LJ 4k      base 34.0 (+0.0 %)  K 28.5 (-16.1 %)
+24 LJ 108k    base 573.0 (+0.0 %)  K 550.5 (-3.9 %)
+ 8 water 24k  base 1025.3 (+0.0 %)  K 1011.6 (-1.3 %)
+ 8 water 3k   base 142.8 (+0.0 %)  K 142.6 (-0.1 %)
+ 8 slab 24k   base 1163.0 (+0.0 %)  K 1151.8 (-1.0 %)
+ 8 slab 3k    base 154.9 (+0.0 %)  K 154.9 (+0.0 %)
+ 8 salt       base 223.9 (+0.0 %)  K 217.6 (-2.8 %)
+ 8 LJ 32k     base 231.9 (+0.0 %)  K 228.7 (-1.4 %)
+ 8 LJ 4k      base 37.0 (+0.0 %)  K 35.2 (-4.6 %)
+ 8 LJ 108k    base 764.6 (+0.0 %)  K 762.0 (-0.3 %)
+
+## All changes, cluster-f64
+24 water 24k  base 1712.8 (+0.0 %)  K 1702.6 (-0.6 %)
+24 water 3k   base 244.3 (+0.0 %)  K 233.5 (-4.4 %)
+24 slab 24k   base 2287.1 (+0.0 %)  K 2269.7 (-0.8 %)
+24 slab 3k    base 274.8 (+0.0 %)  K 265.3 (-3.4 %)
+24 salt       base 357.6 (+0.0 %)  K 344.0 (-3.8 %)
+24 LJ 32k     base 377.9 (+0.0 %)  K 359.2 (-5.0 %)
+24 LJ 4k      base 63.7 (+0.0 %)  K 53.4 (-16.1 %)
+24 LJ 108k    base 1349.5 (+0.0 %)  K 1340.3 (-0.7 %)
+ 8 water 24k  base 2630.1 (+0.0 %)  K 2609.0 (-0.8 %)
+ 8 water 3k   base 339.3 (+0.0 %)  K 342.8 (+1.0 %)
+ 8 slab 24k   base 3241.7 (+0.0 %)  K 3253.7 (+0.4 %)
+ 8 slab 3k    base 363.9 (+0.0 %)  K 363.2 (-0.2 %)
+ 8 salt       base 527.5 (+0.0 %)  K 523.3 (-0.8 %)
+ 8 LJ 32k     base 521.7 (+0.0 %)  K 528.9 (+1.4 %)
+ 8 LJ 4k      base 76.8 (+0.0 %)  K 73.7 (-4.1 %)
+ 8 LJ 108k    base 1833.1 (+0.0 %)  K 1859.2 (+1.4 %)
+
+## All changes, one thread on a fast CPU (0) and on a slow CPU (8)
+cluster-f32 CPU 0 water 3k 836.1 -> 833.3 (-0.3 %)
+cluster-f32 CPU 0 LJ 32k 1429.3 -> 1426.0 (-0.2 %)
+cluster-f32 CPU 0 LJ 4k 175.9 -> 176.1 (+0.2 %)
+cluster-f32 CPU 8 water 3k 1815.4 -> 1819.5 (+0.2 %)
+cluster-f32 CPU 8 LJ 32k 3131.9 -> 3145.0 (+0.4 %)
+cluster-f32 CPU 8 LJ 4k 384.1 -> 383.9 (-0.0 %)
+cluster-f64 CPU 0 water 3k 2097.7 -> 2093.1 (-0.2 %)
+cluster-f64 CPU 0 LJ 32k 2824.3 -> 2820.7 (-0.1 %)
+cluster-f64 CPU 0 LJ 4k 339.7 -> 338.8 (-0.3 %)
+cluster-f64 CPU 8 water 3k 4463.9 -> 4469.4 (+0.1 %)
+cluster-f64 CPU 8 LJ 32k 5541.9 -> 5549.6 (+0.1 %)
+cluster-f64 CPU 8 LJ 4k 683.2 -> 682.8 (-0.1 %)

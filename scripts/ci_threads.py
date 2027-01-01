@@ -56,7 +56,7 @@ def run(name: str, tmp: str, remove: str | None, tests: list[str]) -> int:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
         end = text.index(remove)
-        start = text.rindex("\n", 0, text.rindex("barrier.wait();", 0, end))
+        start = text.rindex("\n", 0, text.rindex("barrier.wait(tid);", 0, end))
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text[:start] + text[text.index("\n", start + 1) :])
     tool = os.path.join(folder, "md_test")

@@ -11,16 +11,16 @@ import sys
 
 # The text after each part of the step, and the name of the part.
 MARKS = [
-    ('                // Thread 0 changes this value only at the end of the step.', "wait_end"),
-    ('                if has_settle {\n                    barrier.wait();\n                    // SETTLE reads', "kick_drift"),
+    ('                // Phase 0: each thread calculates', "end_step"),
+    ('                if has_settle {\n                    barrier.wait(tid);\n                    // SETTLE reads', "kick_drift"),
     ('                largest_move.fetch_max(', "settle_pos"),
-    ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write();\n                    let sim: &mut Self = &mut *sim_guard;\n                    let mut action', "moves"),
-    ('                    for q in [&next_self', "publish"),
+    ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write();\n                    let sim: &mut Self = &mut *sim_guard;\n                    if count_step {\n                        sim.thermostat_step(0.0);\n                        count_step = false;', "moves"),
+    ('                    for n in [&next_p1', "publish"),
     ('                        let b: Vec<_> = sort_blocks.iter()', "sort"),
     ('                        // The clusters are new, thus each', "sort_join"),
     ('                // Phase 1: Parallel nonbonded', "outer_list"),
     # Thread 0 is one of the threads that do the PME part first. Then it calculates pairs.
-    ('                        pme_barrier.wait();\n\n                        // Phase 2a', "spread"),
+    ('                        pme_barrier.wait(tid);\n\n                        // Phase 2a', "spread"),
     ('                        // Phase 2a', "wait_spread"),
     ('                        // Phase 2b', "fft1"),
     ('                        // Phase 2c', "fft2"),

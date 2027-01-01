@@ -75,10 +75,21 @@ impl WorkQueue {
         WorkQueue { done: (0..nt).map(|_| Counter(AtomicUsize::new(0))).collect() }
     }
 
-    fn reset(&self) {
-        for c in &self.done {
-            c.0.store(0, Ordering::Relaxed);
+    /// Sets the work of thread `tid` to zero. Each thread does this before the subsequent phase, after a barrier.
+    fn reset(&self, tid: usize) {
+        self.done[tid].0.store(0, Ordering::Relaxed);
+    }
+
+    /// The first item of the subsequent chunk in the work of thread `v`, which has `n` items. If there are no more items, the thread only
+    /// reads the counter. This is much faster than a change, because all threads can have the value in their caches at the same time.
+    #[inline]
+    fn take(&self, v: usize, n: usize, ch: usize) -> Option<usize> {
+        let c = &self.done[v].0;
+        if c.load(Ordering::Relaxed) >= n {
+            return None;
         }
+        let s = c.fetch_add(ch, Ordering::Relaxed);
+        if s < n { Some(s) } else { None }
     }
 
     /// The subsequent chunk of thread `tid`: the first item and the end. `n` is the number of items and `ch` that of a chunk. `k` is
@@ -94,9 +105,8 @@ impl WorkQueue {
         while *k < nt {
             let v = (tid + *k) % nt;
             let (lo, hi) = ((v * n) / nt, ((v + 1) * n) / nt);
-            let s = lo + self.done[v].0.fetch_add(ch, Ordering::Relaxed);
-            if s < hi {
-                return Some((s, (s + ch).min(hi)));
+            if let Some(s) = self.take(v, hi - lo, ch) {
+                return Some((lo + s, (lo + s + ch).min(hi)));
             }
             *k += 1;
         }
@@ -112,8 +122,8 @@ impl WorkQueue {
         let nt = self.done.len();
         while *k < nt {
             let v = (tid + *k) % nt;
-            let (s, n) = (self.done[v].0.fetch_add(ch, Ordering::Relaxed), len(v));
-            if s < n {
+            let n = len(v);
+            if let Some(s) = self.take(v, n, ch) {
                 return Some((v, s, (s + ch).min(n)));
             }
             *k = if det { nt } else { *k + 1 };
@@ -159,31 +169,37 @@ impl InnerList {
     }
 }
 
-/// Low-latency (`~0.4 us`) spin barrier with zero `unsafe` code for MD steps on multiple CPU cores.
+/// The signals that one thread gets at a `SpinBarrier`, and the number of its last barrier.
+struct Signals {
+    from: Vec<Counter>,
+    last: Counter,
+}
+
+/// A barrier without locks and without `unsafe` code. In step `k`, each thread sends a signal to the thread that is `2^k` after it. Then
+/// it waits for the signal of the thread that is `2^k` before it. After the last step, each thread has a signal from all threads, possibly
+/// through other threads. Each signal has one cache line, and only two threads use it. A counter for all threads is 5 times slower with 24 threads.
 struct SpinBarrier {
-    n: usize,
-    count: AtomicUsize,
-    epoch: AtomicUsize,
+    threads: Vec<Signals>,
 }
 
 impl SpinBarrier {
     fn new(n: usize) -> SpinBarrier {
-        SpinBarrier {
-            n,
-            count: AtomicUsize::new(0),
-            epoch: AtomicUsize::new(0),
-        }
+        let counter = || Counter(AtomicUsize::new(0));
+        let n_steps = n.next_power_of_two().trailing_zeros();
+        SpinBarrier { threads: (0..n).map(|_| Signals { from: (0..n_steps).map(|_| counter()).collect(), last: counter() }).collect() }
     }
 
     #[inline]
-    fn wait(&self) {
-        let ep = self.epoch.load(Ordering::Acquire);
-        if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
-            self.count.store(0, Ordering::Release);
-            self.epoch.fetch_add(1, Ordering::Release);
-        } else {
+    fn wait(&self, tid: usize) {
+        let n = self.threads.len();
+        let this = &self.threads[tid];
+        let now = this.last.0.load(Ordering::Relaxed) + 1;
+        this.last.0.store(now, Ordering::Relaxed);
+        for (k, signal) in this.from.iter().enumerate() {
+            self.threads[(tid + (1 << k)) % n].from[k].0.store(now, Ordering::Release);
+            // The other thread is possibly at the subsequent barrier. Then its number is larger.
             let mut spins = 0u32;
-            while self.epoch.load(Ordering::Acquire) == ep {
+            while signal.0.load(Ordering::Acquire) < now {
                 if spins < 4000 {
                     core::hint::spin_loop();
                     spins += 1;
@@ -556,18 +572,18 @@ impl PartF32 {
     ) {
         let kdt_v = V8::splat(kick_dt);
         let (lo, hi) = (self.lo, self.hi);
-        force_buf[0].with_slice(|fx| {
-            force_buf[1].with_slice(|fy| {
-                force_buf[2].with_slice(|fz| {
+        force_buf[0].with_slice_mut(lo, hi, |fx| {
+            force_buf[1].with_slice_mut(lo, hi, |fy| {
+                force_buf[2].with_slice_mut(lo, hi, |fz| {
                     vel_buf[0].with_slice_mut(lo, hi, |vx| {
                         vel_buf[1].with_slice_mut(lo, hi, |vy| {
                             vel_buf[2].with_slice_mut(lo, hi, |vz| {
                                 for i in 0..hi - lo {
                                     let jc = lo + i;
                                     let h = kdt_v.mul(V8::from_array(sim.inv_m[jc].0));
-                                    vx[i] = F32x8(V8::from_array(fx[jc].0).fmadd(h, V8::from_array(vx[i].0)).to_array());
-                                    vy[i] = F32x8(V8::from_array(fy[jc].0).fmadd(h, V8::from_array(vy[i].0)).to_array());
-                                    vz[i] = F32x8(V8::from_array(fz[jc].0).fmadd(h, V8::from_array(vz[i].0)).to_array());
+                                    vx[i] = F32x8(V8::from_array(fx[i].0).fmadd(h, V8::from_array(vx[i].0)).to_array());
+                                    vy[i] = F32x8(V8::from_array(fy[i].0).fmadd(h, V8::from_array(vy[i].0)).to_array());
+                                    vz[i] = F32x8(V8::from_array(fz[i].0).fmadd(h, V8::from_array(vz[i].0)).to_array());
                                 }
                             });
                         });
@@ -614,9 +630,9 @@ impl PartF32 {
         let kdt_v = V8::splat(kick_dt);
         let ddt_v = V8::splat(drift_dt);
         let mut max_out = 0.0_f32;
-        force_buf[0].with_slice(|fx| {
-            force_buf[1].with_slice(|fy| {
-                force_buf[2].with_slice(|fz| {
+        force_buf[0].with_slice_mut(lo, hi, |fx| {
+            force_buf[1].with_slice_mut(lo, hi, |fy| {
+                force_buf[2].with_slice_mut(lo, hi, |fz| {
                     vel_buf[0].with_slice_mut(lo, hi, |vx_s| {
                         vel_buf[1].with_slice_mut(lo, hi, |vy_s| {
                             vel_buf[2].with_slice_mut(lo, hi, |vz_s| {
@@ -627,9 +643,9 @@ impl PartF32 {
                                             for i in 0..hi - lo {
                                                 let jc = lo + i;
                                                 let h = kdt_v.mul(V8::from_array(sim.inv_m[jc].0));
-                                                let vx = V8::from_array(fx[jc].0).fmadd(h, V8::from_array(vx_s[i].0));
-                                                let vy = V8::from_array(fy[jc].0).fmadd(h, V8::from_array(vy_s[i].0));
-                                                let vz = V8::from_array(fz[jc].0).fmadd(h, V8::from_array(vz_s[i].0));
+                                                let vx = V8::from_array(fx[i].0).fmadd(h, V8::from_array(vx_s[i].0));
+                                                let vy = V8::from_array(fy[i].0).fmadd(h, V8::from_array(vy_s[i].0));
+                                                let vz = V8::from_array(fz[i].0).fmadd(h, V8::from_array(vz_s[i].0));
                                                 vx_s[i] = F32x8(vx.to_array());
                                                 vy_s[i] = F32x8(vy.to_array());
                                                 vz_s[i] = F32x8(vz.to_array());
@@ -1172,9 +1188,9 @@ impl PartF64 {
         let ddt_v = V4::splat(drift_dt);
         let (lo, hi) = (self.lo, self.hi);
         let mut max_out = 0.0_f64;
-        force_buf[0].with_slice(|fx| {
-            force_buf[1].with_slice(|fy| {
-                force_buf[2].with_slice(|fz| {
+        force_buf[0].with_slice_mut(lo, hi, |fx| {
+            force_buf[1].with_slice_mut(lo, hi, |fy| {
+                force_buf[2].with_slice_mut(lo, hi, |fz| {
                     vel_buf[0].with_slice_mut(lo, hi, |vx_s| {
                         vel_buf[1].with_slice_mut(lo, hi, |vy_s| {
                             vel_buf[2].with_slice_mut(lo, hi, |vz_s| {
@@ -1185,9 +1201,9 @@ impl PartF64 {
                                             for i in 0..hi - lo {
                                                 let c = lo + i;
                                                 let h = kdt_v.mul(V4::from_array(sim.inv_m[c].0));
-                                                let vx = V4::from_array(fx[c].0).fmadd(h, V4::from_array(vx_s[i].0));
-                                                let vy = V4::from_array(fy[c].0).fmadd(h, V4::from_array(vy_s[i].0));
-                                                let vz = V4::from_array(fz[c].0).fmadd(h, V4::from_array(vz_s[i].0));
+                                                let vx = V4::from_array(fx[i].0).fmadd(h, V4::from_array(vx_s[i].0));
+                                                let vy = V4::from_array(fy[i].0).fmadd(h, V4::from_array(vy_s[i].0));
+                                                let vz = V4::from_array(fz[i].0).fmadd(h, V4::from_array(vz_s[i].0));
                                                 vx_s[i] = F64x4(vx.to_array());
                                                 vy_s[i] = F64x4(vy.to_array());
                                                 vz_s[i] = F64x4(vz.to_array());
@@ -5093,9 +5109,15 @@ impl ClusterSystemF32 {
 
             // `true`: the velocities of rigid molecules are those of the full step (see `end_inner_step`).
             let mut full_rigid = true;
+            // `true`: the velocities of atoms are those of the full step.
+            let mut full = sim_lock.read().full_step;
+            // `true`: thread 0 must do `thermostat_step` for the step before, which changes only its counters.
+            let mut count_step = false;
             for sub in 1..=n_sub {
-                // Each thread must be at the end of the step before.
-                barrier.wait();
+                if sub == first_of_last {
+                    // Each thread must be at the end of the step before.
+                    barrier.wait(tid);
+                }
                 if sub == first_of_last && tid != 0 {
                     // The energy starts other threads. Thus this thread must not wait at a barrier.
                     break;
@@ -5103,6 +5125,9 @@ impl ClusterSystemF32 {
                 if sub == first_of_last {
                     let mut sim_guard = sim_lock.write();
                     let sim: &mut Self = &mut *sim_guard;
+                    if count_step {
+                        sim.thermostat_step(0.0);
+                    }
                     sim.take_velocities(&vel_buf, &master);
                     sim.take_forces(&force_buf);
                     sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
@@ -5119,36 +5144,43 @@ impl ClusterSystemF32 {
                     *final_metrics.write() = Some(m);
                     break;
                 }
-                // Thread 0 changes this value only at the end of the step. Thus all threads get the same value here.
-                let change = sim_lock.read().velocities_change();
-                // SETTLE of the velocities is necessary only if the thermostat uses them, and for the energies of the last step.
-                let settle_vel = has_settle && plan.ends_step(sub) && (change || sub == n_sub || sub + 1 == first_of_last);
+                for q in [&next_self, &next_slab, &next_excl] {
+                    q.reset(tid);
+                }
+                if tid < n_pme {
+                    next_spread.reset(tid);
+                    next_gather.reset(tid);
+                }
                 // Phase 0: each thread calculates the new velocities and positions of its atoms.
                 let mut local_move = {
                     let sim = sim_lock.read();
-                    let merge = if has_settle { !full_rigid } else { !sim.full_step };
+                    let merge = if has_settle { !full_rigid } else { !full };
                     parts[tid].write().kick_drift(&sim, &force_buf, &vel_buf, &pos_next, &master, plan.pre_kick(sub, merge), plan.drift, !has_settle)
                 };
                 if has_settle {
-                    barrier.wait();
+                    barrier.wait(tid);
                     // SETTLE reads the new positions of all threads. The engine continues to have the positions before the change.
                     parts[tid].read().settle(&sim_lock.read(), drift_f64, &master, &pos_next, &vel_buf);
-                    barrier.wait();
+                    barrier.wait(tid);
                     local_move = parts[tid].read().largest_move(&pos_next);
                 }
                 largest_move.fetch_max(local_move.to_bits(), Ordering::Relaxed);
-                barrier.wait();
+                barrier.wait(tid);
                 let examine = f32::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
                 if examine {
                     {
                         let sim = sim_lock.read();
                         *moves[tid].write() = parts[tid].read().two_largest(&sim, &pos_next);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                 }
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write();
                     let sim: &mut Self = &mut *sim_guard;
+                    if count_step {
+                        sim.thermostat_step(0.0);
+                        count_step = false;
+                    }
                     let mut action = 0u8;
                     if examine {
                         let mut top = [0.0_f32; 4];
@@ -5165,9 +5197,6 @@ impl ClusterSystemF32 {
                         pos_next[1].swap_vec(&mut sim.y);
                         pos_next[2].swap_vec(&mut sim.z);
                     }
-                    for q in [&next_self, &next_slab, &next_excl, &next_spread, &next_gather] {
-                        q.reset();
-                    }
                     for n in [&next_p1, &next_p2, &next_p3] {
                         n.store(0, Ordering::Relaxed);
                     }
@@ -5175,11 +5204,16 @@ impl ClusterSystemF32 {
                     step_action.store(action as usize, Ordering::Release);
                 }
 
-                barrier.wait();
+                barrier.wait(tid);
                 let act = step_action.load(Ordering::Acquire);
+                // Thread 0 changes this value only between the two barriers before this line, and at the end of a step with `change`.
+                let change = sim_lock.read().velocities_change();
+                // SETTLE of the velocities is necessary only if the thermostat uses them, and for the energies of the last step.
+                let settle_vel = has_settle && plan.ends_step(sub) && (change || sub == n_sub || sub + 1 == first_of_last);
 
                 // Examine outer column AABBs with parallel threads when `act == 2` (approximately 1 in 20 steps).
                 if act == 2 {
+                    next_col.reset(tid);
                     // Each thread sorts its atoms into the columns. Then it makes the clusters of some columns.
                     {
                         let sim = sim_lock.read();
@@ -5206,22 +5240,22 @@ impl ClusterSystemF32 {
                         });
                         a.count_cells(&sim);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
                         *col_plan.write() = sim_lock.read().plan_columns(&a);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     sort_atoms[tid].write().sort_columns(&sim_lock.read(), &col_plan.read());
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
                         let columns: Vec<_> = a.iter().map(|a| (a.start.as_slice(), a.n_first.as_slice())).collect();
                         col_plan.write().place(&columns, 8);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
@@ -5229,7 +5263,7 @@ impl ClusterSystemF32 {
                         let (cs, ce) = (plan.first_column(tid, nt), plan.first_column(tid + 1, nt));
                         sim_lock.read().build_clusters(&a, &plan, cs, ce, &mut sort_blocks[tid].write());
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let b: Vec<_> = sort_blocks.iter().map(|b| b.read()).collect();
                         let b: Vec<&ClustersF32> = b.iter().map(|b| &**b).collect();
@@ -5252,9 +5286,8 @@ impl ClusterSystemF32 {
                         reb_reach_x.store(d_col[0], Ordering::Relaxed);
                         reb_reach_y.store(d_col[1], Ordering::Relaxed);
                         reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
-                        next_col.reset();
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     {
                         // The clusters are new, thus each thread gets its new atoms.
                         let sim = sim_lock.read();
@@ -5280,7 +5313,7 @@ impl ClusterSystemF32 {
                         }
                         outer_lists[tid].write().take(&mut w.outer_slabs_tmp, &mut w.outer_j_tmp);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let mut sim_guard = sim_lock.write();
                         let sim: &mut Self = &mut *sim_guard;
@@ -5291,7 +5324,7 @@ impl ClusterSystemF32 {
                         outer_divided.store(true, Ordering::Relaxed);
                         sim.outer_rebuilds += 1;
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                 }
 
                 // Phase 1: Parallel nonbonded forces (one-cluster, pair slabs, `excl_tiles`), bonded forces, and PME.
@@ -5324,7 +5357,7 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        pme_barrier.wait();
+                        pme_barrier.wait(tid);
 
                         // Phase 2a: Do PME Pass 1 on parallel slab groups with active grid sums.
                         {
@@ -5351,7 +5384,7 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        pme_barrier.wait();
+                        pme_barrier.wait(tid);
 
                         // Phase 2b: Do PME Pass 2 on parallel `iy` pencil groups.
                         {
@@ -5386,7 +5419,7 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        pme_barrier.wait();
+                        pme_barrier.wait(tid);
 
                         // Phase 2c: Do PME Pass 3 on parallel `ix` slab groups into potential slabs.
                         {
@@ -5419,7 +5452,7 @@ impl ClusterSystemF32 {
                             }
                         }
 
-                        pme_barrier.wait();
+                        pme_barrier.wait(tid);
 
                         // Phase 2d: Parallel PME force gather into `workers[tid]`.
                         {
@@ -5568,7 +5601,7 @@ impl ClusterSystemF32 {
                     }
                 } // Release the `sim` read lock on each thread.
 
-                barrier.wait();
+                barrier.wait(tid);
 
                 // Phase 3a: each thread adds the forces of all threads (read-only on workers) and changes rigid water velocities.
                 let fuse_kick = settle_vel && n_vsites == 0;
@@ -5628,11 +5661,11 @@ impl ClusterSystemF32 {
                 // The forces on the virtual sites go to the atoms of their molecules. Without virtual sites, no thread uses the forces
                 // of a different thread here, thus a barrier is not necessary.
                 if n_vsites > 0 {
-                    barrier.wait();
+                    barrier.wait(tid);
                     if let Some(topo) = sim_lock.read().topology.as_ref() {
                         parts[tid].read().spread_sites(topo, &force_buf);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                 }
 
                 // Phase 3b: each thread keeps its part of the outer list with the clusters that are near. No thread uses these lists at this time.
@@ -5652,35 +5685,38 @@ impl ClusterSystemF32 {
                         let sim = sim_lock.read();
                         parts[tid].read().kick(&sim, &force_buf, &vel_buf, plan.open);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     parts[tid].read().settle_velocities(&sim_lock.read(), &vel_buf);
                 }
 
                 // The thermostat and the removal of the total momentum use one thread, but not in each step.
                 let last = sub == n_sub;
                 if settle_vel || change || last {
-                    barrier.wait();
+                    barrier.wait(tid);
+                }
+                full = change;
+                if !change && !last {
+                    count_step = true;
+                    continue;
                 }
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write();
                     let sim: &mut Self = &mut *sim_guard;
-                    if change || last {
-                        sim.take_velocities(&vel_buf, &master);
-                        sim.take_forces(&force_buf);
-                    }
+                    sim.take_velocities(&vel_buf, &master);
+                    sim.take_forces(&force_buf);
                     let open = if has_settle { 0.0 } else { plan.open };
                     let full = sim.thermostat_step(open);
                     if last && !full && !has_settle {
                         sim.kick(open);
                     }
-                    if change && !last {
+                    if !last {
                         vel_buf[0].with_vec_mut(|v| v.copy_from_slice(&sim.vx));
                         vel_buf[1].with_vec_mut(|v| v.copy_from_slice(&sim.vy));
                         vel_buf[2].with_vec_mut(|v| v.copy_from_slice(&sim.vz));
                     }
                 }
-                if change && !last {
-                    barrier.wait();
+                if !last {
+                    barrier.wait(tid);
                     parts[tid].write().load(&sim_lock.read(), &master, tid, nt);
                 }
             }
@@ -8632,46 +8668,58 @@ impl ClusterSystemF64 {
             }
             // `true`: the velocities of rigid molecules are those of the full step.
             let mut full_rigid = true;
+            // As in `cluster-f32`.
+            let mut full = sim_lock.read().full_step;
+            let mut count_step = false;
             for step in 1..=steps {
-                // Each thread must be at the end of the step before.
-                barrier.wait();
                 // Thread 0 does the last step without the other threads. Without the energy, all threads do all steps.
                 let alone = step == steps && !quiet;
+                if alone {
+                    // Each thread must be at the end of the step before.
+                    barrier.wait(tid);
+                }
                 if alone && tid != 0 {
                     // The energy starts other threads. Thus this thread must not wait at a barrier.
                     break;
                 }
-                // Thread 0 changes this value only at the end of the step. Thus all threads get the same value here.
-                let change = sim_lock.read().velocities_change();
-                // See `end_inner_step` of `cluster-f32`.
-                let settle_vel = has_settle && (change || step == steps || (step + 1 == steps && !quiet));
+                for q in [&next_self, &next_slab, &next_excl] {
+                    q.reset(tid);
+                }
+                if tid < n_pme {
+                    next_spread.reset(tid);
+                    next_gather.reset(tid);
+                }
                 let mut examine = false;
                 if !alone {
                     // Each thread calculates the new velocities and positions of its atoms. The engine continues to have the
                     // positions before the change.
                     let mut local_move = {
                         let sim = sim_lock.read();
-                        let full = if has_settle { full_rigid } else { sim.full_step };
+                        let full = if has_settle { full_rigid } else { full };
                         let kick_dt = if step == 1 || full { hdt } else { dt };
                         parts[tid].read().kick_drift(&sim, &force_buf, &vel_buf, &pos_next, kick_dt, dt, !has_settle)
                     };
                     if has_settle {
-                        barrier.wait();
+                        barrier.wait(tid);
                         parts[tid].read().settle(&sim_lock.read(), dt, &pos_next, &vel_buf);
-                        barrier.wait();
+                        barrier.wait(tid);
                         local_move = parts[tid].read().largest_move(&pos_next);
                     }
                     largest_move.fetch_max(local_move.to_bits(), Ordering::Relaxed);
-                    barrier.wait();
+                    barrier.wait(tid);
                     examine = f64::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
                     if examine {
                         *moves[tid].write() = parts[tid].read().two_largest(&sim_lock.read(), &pos_next);
-                        barrier.wait();
+                        barrier.wait(tid);
                     }
                 }
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write();
                     let sim: &mut Self = &mut *sim_guard;
+                    if count_step {
+                        sim.thermostat_step(0.0);
+                        count_step = false;
+                    }
                     let action = if !alone {
                         let mut top = [0.0_f64; 4];
                         for m in &moves {
@@ -8764,9 +8812,6 @@ impl ClusterSystemF64 {
                         }
                         break;
                     } else {
-                        for q in [&next_slab, &next_spread, &next_gather, &next_self, &next_excl] {
-                            q.reset();
-                        }
                         for n in [&next_p1, &next_p2, &next_p3] {
                             n.store(0, Ordering::Relaxed);
                         }
@@ -8774,8 +8819,11 @@ impl ClusterSystemF64 {
                     }
                 }
 
-                barrier.wait();
+                barrier.wait(tid);
                 let act = step_action.load(Ordering::Acquire);
+                let change = sim_lock.read().velocities_change();
+                // See `end_inner_step` of `cluster-f32`.
+                let settle_vel = has_settle && (change || step == steps || (step + 1 == steps && !quiet));
 
                 // Find the outer-list pairs on all threads (approximately 1 in 20 steps). Each thread examines adjacent
                 // columns in sequence. Thus the joined lists are the same as the lists of the serial method.
@@ -8805,22 +8853,22 @@ impl ClusterSystemF64 {
                         });
                         a.count_cells(&sim);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF64> = a.iter().map(|a| &**a).collect();
                         *col_plan.write() = sim_lock.read().plan_columns(&a);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     sort_atoms[tid].write().sort_columns(&sim_lock.read(), &col_plan.read());
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF64> = a.iter().map(|a| &**a).collect();
                         let columns: Vec<_> = a.iter().map(|a| (a.start.as_slice(), a.n_first.as_slice())).collect();
                         col_plan.write().place(&columns, 4);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF64> = a.iter().map(|a| &**a).collect();
@@ -8828,7 +8876,7 @@ impl ClusterSystemF64 {
                         let (cs, ce) = (plan.first_column(tid, nt), plan.first_column(tid + 1, nt));
                         sim_lock.read().build_clusters(&a, &plan, cs, ce, &mut sort_blocks[tid].write());
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let b: Vec<_> = sort_blocks.iter().map(|b| b.read()).collect();
                         let b: Vec<&ClustersF64> = b.iter().map(|b| &**b).collect();
@@ -8849,7 +8897,7 @@ impl ClusterSystemF64 {
                         reb_reach_y.store(d_col[1], Ordering::Relaxed);
                         reb_multi_z.store(if multi_z { 1 } else { 0 }, Ordering::Relaxed);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     {
                         let sim = sim_lock.read();
                         // The clusters are new, thus each thread gets its new atoms.
@@ -8870,7 +8918,7 @@ impl ClusterSystemF64 {
                             &mut w.buckets, &mut w.outer_slabs_tmp, &mut w.outer_j_tmp, &mut w.reb_excl_tiles,
                         );
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     if tid == 0 {
                         let mut sim_guard = sim_lock.write();
                         let sim: &mut Self = &mut *sim_guard;
@@ -8889,7 +8937,7 @@ impl ClusterSystemF64 {
                         sim.outer_rebuilds += 1;
                         sim.outer_tiles = sim.outer_j.len() as u64;
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                 }
 
                 {
@@ -8919,7 +8967,7 @@ impl ClusterSystemF64 {
                         }
                     }
 
-                    pme_barrier.wait();
+                    pme_barrier.wait(tid);
 
                     {
                         let sim = sim_lock.read();
@@ -8947,7 +8995,7 @@ impl ClusterSystemF64 {
                         }
                     }
 
-                    pme_barrier.wait();
+                    pme_barrier.wait(tid);
 
                     {
                         let sim = sim_lock.read();
@@ -8983,7 +9031,7 @@ impl ClusterSystemF64 {
                         }
                     }
 
-                    pme_barrier.wait();
+                    pme_barrier.wait(tid);
 
                     {
                         let sim = sim_lock.read();
@@ -9014,7 +9062,7 @@ impl ClusterSystemF64 {
                         }
                     }
 
-                    pme_barrier.wait();
+                    pme_barrier.wait(tid);
 
                     {
                         let sim = sim_lock.read();
@@ -9352,7 +9400,7 @@ impl ClusterSystemF64 {
                     sim.eval_bonded_exclusions_slice_into(&parts[tid].read().bonded, &mut w.touched, &mut w.fx, &mut w.fy, &mut w.fz);
                 }
 
-                barrier.wait();
+                barrier.wait(tid);
 
                 // Each thread adds the forces of all threads (read-only on workers) and changes rigid water velocities.
                 let fuse_kick = settle_vel && !has_vsites;
@@ -9409,11 +9457,11 @@ impl ClusterSystemF64 {
                 }
                 // The forces on the virtual sites, as in `cluster-f32`.
                 if has_vsites {
-                    barrier.wait();
+                    barrier.wait(tid);
                     if let Some(topo) = sim_lock.read().topology.as_ref() {
                         parts[tid].read().spread_sites(topo, &force_buf);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                 }
 
                 // Thread 0 puts together the outer list. Each thread keeps its part of the inner list.
@@ -9433,7 +9481,7 @@ impl ClusterSystemF64 {
                         }
                         sim.outer_tiles = sim.outer_j.len() as u64;
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                 }
 
                 // The end of the step. For rigid water, this is the last velocity change and SETTLE of the velocities, if it is necessary.
@@ -9442,35 +9490,38 @@ impl ClusterSystemF64 {
                     if !fuse_kick {
                         parts[tid].read().kick(&sim_lock.read(), &force_buf, &vel_buf, hdt);
                     }
-                    barrier.wait();
+                    barrier.wait(tid);
                     parts[tid].read().settle_velocities(&sim_lock.read(), &vel_buf);
                 }
 
                 // The thermostat and the removal of the total momentum use one thread, but not in each step.
                 let last = step == steps;
                 if settle_vel || change || last {
-                    barrier.wait();
+                    barrier.wait(tid);
+                }
+                full = change;
+                if !change && !last {
+                    count_step = true;
+                    continue;
                 }
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write();
                     let sim: &mut Self = &mut *sim_guard;
-                    if change || last {
-                        sim.take_velocities(&vel_buf);
-                        sim.take_forces(&force_buf);
-                    }
+                    sim.take_velocities(&vel_buf);
+                    sim.take_forces(&force_buf);
                     let open = if has_settle { 0.0 } else { hdt };
                     let full = sim.thermostat_step(open);
                     if last && !full && !has_settle {
                         sim.kick(hdt);
                     }
-                    if change && !last {
+                    if !last {
                         vel_buf[0].with_vec_mut(|v| v.copy_from_slice(&sim.vx));
                         vel_buf[1].with_vec_mut(|v| v.copy_from_slice(&sim.vy));
                         vel_buf[2].with_vec_mut(|v| v.copy_from_slice(&sim.vz));
                     }
                 }
-                if change && !last {
-                    barrier.wait();
+                if !last {
+                    barrier.wait(tid);
                     parts[tid].write().load(&sim_lock.read(), tid, nt, &mol_of, &bonded_of);
                 }
             }

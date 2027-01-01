@@ -469,6 +469,8 @@ technical_nouns:
   - core
   - pool
   - barrier
+  - signal
+  - signals
   - spin
   - lock
   - atomic
