@@ -68,6 +68,8 @@ struct RunSummary {
     final_virial: f64,
     final_temp: f64,
     final_press: f64,
+    /// The energy that the thermostat gave to the system.
+    heat: f64,
     /// The comparison with a different engine at the first and the last step. An error at the first step stops the simulation.
     start_check: Option<Difference>,
     end_check: Result<Option<Difference>, String>,
@@ -1151,6 +1153,9 @@ fn cmd_run(args: &[String]) -> i32 {
         print_summary_json(&summary, &built);
     } else {
         println!();
+        if spec.integrator.thermostat.csvr {
+            println!("# heat from the thermostat: {:.6}", summary.heat);
+        }
         if let Some(nsd) = summary.ns_per_day {
             println!(
                 "# summary ({} steps, {}): <KE>={:.6} <PE>={:.6} <T>={:.5} <P>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.4} ({:.2} ns/day)",
@@ -1435,6 +1440,7 @@ fn run_engine(
     );
     summary.final_temp = last_half.temperature;
     summary.final_press = last_half.pressure;
+    summary.heat = engine.bath_energy();
     summary.start_check = start_check;
     summary.end_check = end_check;
     Ok(summary)
@@ -1653,6 +1659,7 @@ fn make_summary(
         final_virial,
         final_temp: m0.temperature,
         final_press: m0.pressure,
+        heat: 0.0,
         start_check: None,
         end_check: Ok(None),
     }
@@ -1700,6 +1707,7 @@ fn print_summary_json(s: &RunSummary, built: &BuiltSimulation) {
         ("final_virial", s.final_virial),
         ("final_temperature", s.final_temp),
         ("final_pressure", s.final_press),
+        ("heat", s.heat),
         ("max_rel_energy_drift", s.max_rel_drift),
         ("momentum_norm", s.momentum_norm),
         ("wall_s", s.wall_s),

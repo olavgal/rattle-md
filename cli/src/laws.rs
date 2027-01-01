@@ -29,6 +29,14 @@ struct State {
     forces: Vec<Vec3>,
 }
 
+/// The result of `Laws::step`.
+struct Step {
+    f0: Vec<Vec3>,
+    r1: Vec<Vec3>,
+    v1: Vec<Vec3>,
+    f1: Vec<Vec3>,
+}
+
 type Make<'a> = dyn Fn(&System) -> Result<Box<dyn Engine>, String> + 'a;
 
 /// A random number from -0.5 to 0.5 (`SplitMix64`).
@@ -94,6 +102,23 @@ impl Laws<'_> {
             .clone()
             .map(|i| (r[i] - first).min_image(l) * self.system.mass_of(i)));
         (first + shift * (1.0 / mass), mass)
+    }
+
+    /// One step: the forces before it, and the positions, velocities and forces after it.
+    fn step(&self, r: &[Vec3], v: &[Vec3], dt: f64) -> Result<Step, String> {
+        let mut params = *self.system.params();
+        params.dt = dt;
+        let system = copy_of(self.system, r.to_vec(), v.to_vec(), params, false);
+        let mut engine = (self.make)(&system)?;
+        engine.metrics()?;
+        let f0 = engine.forces();
+        engine.advance(1, true)?;
+        Ok(Step {
+            f0,
+            r1: engine.positions(),
+            v1: engine.velocities(),
+            f1: engine.forces(),
+        })
     }
 
     /// Positions after `steps` steps, without the periodic images.
@@ -324,25 +349,130 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         limit(1e-11, 1e-5) + edge,
     );
 
-    // Newton's second law: the change of the momentum of a body is the force on it times the time.
-    let start = copy_of(system, r.clone(), v.clone(), p, false);
-    let mut engine = make(&start)?;
-    engine.metrics()?;
-    let (f0, v0) = (engine.forces(), engine.velocities());
-    engine.advance(1, true)?;
-    let (f1, v1) = (engine.forces(), engine.velocities());
-    let (mut wrong, mut all) = (0.0, 0.0);
+    // The balances of mass and momentum for each body, in one step. If they are correct for each body, and the forces cancel, they are
+    // also correct for each part of the space.
+    let step = laws.step(&r, &v, p.dt)?;
+    let (mut mass, mut momentum, mut all) = (0.0, 0.0, 0.0);
     for body in &laws.bodies {
-        let change = sum(body.clone().map(|i| (v1[i] - v0[i]) * system.mass_of(i)));
-        let force = sum(body.clone().map(|i| (f0[i] + f1[i]) * (0.5 * p.dt)));
-        wrong += (change - force).norm_sq();
-        all += change.norm_sq() + (size * p.dt).powi(2);
+        let (c0, m) = laws.center(body, &r, l);
+        if m == 0.0 {
+            continue;
+        }
+        let (c1, _) = laws.center(body, &step.r1, l);
+        let amount = |v: &[Vec3]| sum(body.clone().map(|i| v[i] * system.mass_of(i)));
+        let force = |f: &[Vec3]| sum(body.clone().map(|i| f[i]));
+        let (p0, p1) = (amount(&v), amount(&step.v1));
+        let (f0, f1) = (force(&step.f0), force(&step.f1));
+        let way = (p0 + f0 * (0.5 * p.dt)) * (p.dt / m);
+        mass += ((c1 - c0).min_image(l) - way).norm_sq();
+        momentum += (p1 - p0 - (f0 + f1) * (0.5 * p.dt)).norm_sq();
+        all += (p1 - p0).norm_sq() + (size * p.dt).powi(2);
+    }
+    let usual_way = rms(&v) * p.dt * (laws.bodies.len() as f64).sqrt();
+    add(
+        "mass",
+        "each body moves with its momentum (the balance of mass)",
+        mass.sqrt() / usual_way,
+        limit(1e-10, 5e-3),
+    );
+    add(
+        "momentum",
+        "the change of the momentum is the force times the time (Newton 2)",
+        (momentum / all).sqrt(),
+        limit(1e-9, 3e-5),
+    );
+
+    // The balances of energy and angular momentum are correct for a small time step. The forces of the constraints do no work on a rigid
+    // molecule, and do not turn it.
+    let dt = p.dt / 16.0;
+    let step = laws.step(&r, &v, dt)?;
+    let (mut energy, mut work, mut spin, mut torque) = (0.0, 0.0, 0.0, 0.0);
+    for body in &laws.bodies {
+        let kinetic = |v: &[Vec3]| -> f64 {
+            body.clone()
+                .map(|i| 0.5 * system.mass_of(i) * v[i].norm_sq())
+                .sum()
+        };
+        let power = |f: &[Vec3], v: &[Vec3]| -> f64 { body.clone().map(|i| f[i].dot(v[i])).sum() };
+        let done = 0.5 * dt * (power(&step.f0, &v) + power(&step.f1, &step.v1));
+        energy += (kinetic(&step.v1) - kinetic(&v) - done).powi(2);
+        work += done * done;
+        if body.len() == 1 {
+            continue;
+        }
+        let around = |r: &[Vec3], a: &dyn Fn(usize) -> Vec3| {
+            let (c, _) = laws.center(body, r, l);
+            sum(body.clone().map(|i| (r[i] - c).min_image(l).cross(a(i))))
+        };
+        let momentum = |v: &'_ [Vec3], i: usize| v[i] * system.mass_of(i);
+        let l0 = around(&r, &|i| momentum(&v, i));
+        let l1 = around(&step.r1, &|i| momentum(&step.v1, i));
+        let turn = (around(&r, &|i| step.f0[i]) + around(&step.r1, &|i| step.f1[i])) * (0.5 * dt);
+        spin += (l1 - l0 - turn).norm_sq();
+        torque += turn.norm_sq();
     }
     add(
-        "motion",
-        "the change of the momentum is the force times the time (Newton 2)",
-        (wrong / all).sqrt(),
-        limit(1e-9, 3e-5),
+        "energy of a body",
+        "the change of the kinetic energy of each body is the work on it",
+        (energy / (work + f64::MIN_POSITIVE)).sqrt(),
+        limit(1e-3, 1e-2),
+    );
+    if torque > 0.0 {
+        add(
+            "angular momentum",
+            "the change of the angular momentum of each molecule is the torque times the time",
+            (spin / torque).sqrt(),
+            limit(1e-6, 1e-2),
+        );
+    }
+
+    // The theorem of Liouville: the movement keeps the volume in the space of all positions and momenta. Thus the entropy is constant
+    // without heat. Two small changes of the start state have an area, and this area must stay the same.
+    // The force of LJ has a small step at the cutoff. Thus the changes must not be very small.
+    let small = 1.0e-3;
+    let (dr, dv) = (small * 0.1 * p.cutoff, small * rms(&v));
+    let mut change = || {
+        let mut a = (
+            vec![Vec3::new(0.0, 0.0, 0.0); n],
+            vec![Vec3::new(0.0, 0.0, 0.0); n],
+        );
+        for body in &laws.bodies {
+            let mut any = || Vec3::new(random(&mut seed), random(&mut seed), random(&mut seed));
+            let (x, w) = (any() * dr, any() * dv);
+            for i in body.clone() {
+                (a.0[i], a.1[i]) = (x, w);
+            }
+        }
+        a
+    };
+    let (a, b) = (change(), change());
+    let area = |a: &(Vec<Vec3>, Vec<Vec3>), b: &(Vec<Vec3>, Vec<Vec3>)| -> f64 {
+        (0..n)
+            .map(|i| system.mass_of(i) * (a.0[i].dot(b.1[i]) - b.0[i].dot(a.1[i])))
+            .sum()
+    };
+    let after = |a: &(Vec<Vec3>, Vec<Vec3>)| -> Result<(Vec<Vec3>, Vec<Vec3>), String> {
+        let side = |sign: f64| {
+            let add = |x: &[Vec3], d: &[Vec3]| -> Vec<Vec3> {
+                x.iter().zip(d).map(|(x, d)| *x + *d * sign).collect()
+            };
+            laws.path(&add(&r, &a.0), &add(&v, &a.1), 10)
+        };
+        let ((r1, v1), (r2, v2)) = (side(1.0)?, side(-1.0)?);
+        let half = |a: &[Vec3], b: &[Vec3]| -> Vec<Vec3> {
+            let d = a.iter().zip(b).map(|(a, b)| (*a - *b).min_image(l) * 0.5);
+            d.collect()
+        };
+        let velocity = v1.iter().zip(&v2).map(|(a, b)| (*a - *b) * 0.5).collect();
+        Ok((half(&r1, &r2), velocity))
+    };
+    let (before, later) = (area(&a, &b), area(&after(&a)?, &after(&b)?));
+    let mass: f64 = (0..n).map(|i| system.mass_of(i)).sum();
+    add(
+        "phase space",
+        "the movement keeps the volume of the phase space, thus the entropy (Liouville)",
+        (later - before).abs() / (mass * dr * dv / (laws.bodies.len() as f64).sqrt()),
+        limit(3e-2, 3e-2),
     );
 
     // The laws are the same with opposite time, and for an observer who moves.

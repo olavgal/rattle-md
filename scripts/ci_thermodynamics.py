@@ -5,7 +5,9 @@
 - `lattice energy`: the energy of a NaCl lattice agrees with the Madelung number.
 - `zeroth law`: after some time, atoms with different masses have the same temperature.
 - `first law`: the change of the energy is the heat from the thermostat.
-- `second law`: the heat goes from the hot atoms to the cold atoms, and the entropy increases.
+- `second law`: the heat goes from the hot atoms to the cold atoms, and the entropy source has the correct value.
+- `cycle`: the balance of the entropy (Clausius). A system becomes hot and then cold again. The sum of `Q / T` is below zero.
+- `droplet`: the momentum, the angular momentum and the number of atoms of a free droplet are constant.
 - `velocities`: the velocities have the distribution of Maxwell and Boltzmann.
 - `virial gas`: the energy and the pressure of a gas with a low density agree with the integrals for two atoms.
 - `heat capacity`: the fluctuations of the energy agree with its change with the temperature.
@@ -71,7 +73,7 @@ class Engine:
             "engine": {"backend": self.name, "threads": 1},
             "forcefield": {"potential": "lj-cut", "cutoff": more.get("cutoff", CUTOFF), "include": ["top.itp"]},
             "system": system,
-            "integrator": {"dt": dt, "steps": steps, "equil_steps": more.get("equil", 0)},
+            "integrator": {"dt": dt, "steps": steps, "equil_steps": more.get("equil", 0), "comm_every": more.get("comm", 100)},
             "output": {"print_every": every, **({"trajectory": "path.extxyz", "trajectory_every": more["frames"]} if "frames" in more else {})},
         }
         if "bath" in more:
@@ -84,7 +86,9 @@ class Engine:
         if done.returncode != 0:
             raise AssertionError(f"{self.name}, {title}: {(done.stderr or done.stdout)[-400:]}")
         rows = [[float(x) for x in line.split()] for line in done.stdout.splitlines() if line.split() and line.split()[0].isdigit()]
-        return {"text": done.stdout}, rows, here
+        line = next((x for x in done.stdout.splitlines() if x.startswith("# heat")), ": 0")
+        out = {"text": done.stdout, "heat": float(line.split(":")[1])}
+        return out, rows, here
 
 
 def mean(values: list[float], blocks: int = 20) -> tuple[float, float]:
@@ -158,7 +162,7 @@ def heat_flow(e: Engine, seed: int) -> list[tuple]:
     v = [[r.gauss(0.0, math.sqrt((hot if k == "A" else cold) / masses[k])) for _ in range(3)] for k in names]
     momentum = [sum(masses[k] * u[x] for k, u in zip(names, v)) / sum(masses[k] for k in names) for x in range(3)]
     v = [[u[x] - momentum[x] for x in range(3)] for u in v]
-    _, rows, here = e.run("heat flow", top, parts, 20000, 1000, start=structure([side] * 3, names, place, v), frames=100, seed=seed)
+    _, rows, here = e.run("heat flow", top, parts, 20000, 100, start=structure([side] * 3, names, place, v), frames=100, seed=seed)
     temperature = lambda u, k: masses[k] * statistics.fmean(x * x for a, b in zip(names, u) if a == k for x in b)  # noqa: E731
     path = [(temperature(u, "A"), temperature(u, "B")) for _, u in frames(here / "path.extxyz")]
     # The heat goes from the hot atoms to the cold atoms. This is clear only while the difference is much larger than its fluctuations.
@@ -170,9 +174,18 @@ def heat_flow(e: Engine, seed: int) -> list[tuple]:
     square = statistics.fmean(x * x for x in speeds)
     fourth = statistics.fmean(x**4 for x in speeds) / (3.0 * square * square)
     drift = max(abs(x[4] - rows[0][4]) for x in rows) / (3.0 * half)
+    # The positions are those of the mean temperature. Thus the last temperature is approximately the mean of the two first temperatures.
+    # The heat between the atoms gives the entropy source: the integral of `dQ (1 / T_cold - 1 / T_hot)`. A small part of the heat goes
+    # to the potential energy, and `dU / T` is the entropy of this part.
+    first = (temperature(v, "A"), temperature(v, "B"))
+    middle = 0.5 * (first[0] + first[1])
+    potential = statistics.fmean(x[3] for x in rows[len(rows) // 3 :]) - rows[0][3]
+    source = 0.75 * math.log(a[0] * b[0] / (first[0] * first[1])) + potential / (2 * half * middle)
+    exact = 0.75 * math.log(middle * middle / (first[0] * first[1]))
     return [
         ("second law", "parts of the path with heat from cold to hot", float(wrong), 0.0, 0.5 if large else -1.0),
         ("second law", "change of the entropy for each atom (above 0)", min(0.0, entropy(path[-1]) - entropy((hot, cold))), 0.0, 1e-9),
+        ("second law", "entropy source for each atom", source, exact, 0.01),
         ("zeroth law", "T(light) - T(heavy)", a[0] - b[0], 0.0, SIGMAS * math.hypot(a[1], b[1])),
         ("first law", "change of the total energy without heat", drift, 0.0, 2e-3),
         ("velocities", "<v^4> / (3 <v^2>^2)", fourth, 1.0, SIGMAS * math.sqrt(24.0 / len(speeds)) + 1e-3),
@@ -186,6 +199,67 @@ def heating(e: Engine, seed: int) -> list[tuple]:
     heat = (rows[-1][4] - rows[0][4]) / n
     error = float(out["text"].split("max|dE/E0|=")[1].split()[0]) * max(1.0, abs(rows[0][4])) / n
     return [("first law", "energy minus heat, relative to the heat", error / heat, 0.0, 5e-3)]
+
+
+def cycle(e: Engine, seed: int) -> list[tuple]:
+    """Increase the temperature with the thermostat, and decrease it again. The thermostat gives the value of the heat."""
+    n, cold, hot = 800, 0.9, 1.7
+    heat, rows, steps = [], [], 25_000
+    _, first, here = e.run("cycle 0", ARGON, [("A", n)], steps, 50, density=0.7, equil=1000, bath=cold, temperature=cold, seed=seed, frames=steps)
+    rows.append(first)
+    for k, bath in enumerate((hot, cold)):
+        place, speed = frames(here / "path.extxyz")[-1]
+        side = (n / 0.7) ** (1.0 / 3.0)
+        start = structure([side] * 3, ["A"] * n, place, speed)
+        out, log, here = e.run(f"cycle {k + 1}", ARGON, [("A", n)], steps, 50, start=start, bath=bath, seed=seed + k, frames=steps)
+        heat.append(out["heat"])
+        rows.append(log)
+    energy = [mean([x[4] / n for x in log[len(log) // 3 :]], 10) for log in rows]
+    total = (heat[0] / hot + heat[1] / cold) / n
+    # Without work, the heat is the change of the energy.
+    want = ((rows[1][-1][4] - rows[1][0][4]) / hot + (rows[2][-1][4] - rows[2][0][4]) / cold) / n
+    back = energy[2][0] - energy[0][0]
+    return [
+        ("cycle", "sum of Q / T for each atom", total, want, 1e-2),
+        ("cycle", "positive part of this sum (Clausius)", max(0.0, total), 0.0, 1e-9),
+        ("cycle", "energy for each atom after the cycle", back, 0.0, SIGMAS * math.hypot(energy[2][1], energy[0][1]) + 2e-3),
+    ]
+
+
+def droplet(e: Engine, seed: int) -> list[tuple]:
+    """A cold droplet that turns and moves in a large empty box."""
+    r = random.Random(seed)
+    k, a, side, turn, wind = 6, 1.6, 30.0, 0.15, (0.2, -0.1, 0.05)
+    basis = ((0.0, 0.0, 0.0), (0.5, 0.5, 0.0), (0.5, 0.0, 0.5), (0.0, 0.5, 0.5))
+    place = [[a * (c + b - 0.5 * k) for c, b in zip((x, y, z), s)] for x in range(k) for y in range(k) for z in range(k) for s in basis]
+    place = [q for q in place if sum(x * x for x in q) < 16.0]
+    n = len(place)
+    v = [[r.gauss(0.0, 0.45) + w for w in wind] for _ in place]
+    v = [[u[0] - turn * q[1], u[1] + turn * q[0], u[2]] for u, q in zip(v, place)]
+    start = structure([side] * 3, ["A"] * n, [[x + 0.5 * side for x in q] for q in place], v)
+    _, _, here = e.run("droplet", ARGON, [("A", n)], 6000, 6000, start=start, frames=500, comm=0, seed=seed)
+    path = [(place, v)]
+    for q, u in frames(here / "path.extxyz"):
+        # The periodic image that is nearest to the last position.
+        old = path[-1][0]
+        path.append(([[b + (x - 0.5 * side - b) - side * round((x - 0.5 * side - b) / side) for x, b in zip(c, d)] for c, d in zip(q, old)], u))
+
+    def amounts(state: tuple) -> tuple[list[float], list[float]]:
+        q, u = state
+        linear = [sum(w[x] for w in u) / n for x in range(3)]
+        spin = [sum(c[x - 2] * w[x - 1] - c[x - 1] * w[x - 2] for c, w in zip(q, u)) / n for x in range(3)]
+        return linear, spin
+
+    base = amounts(path[0])
+    far = lambda a, b: math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / sum(y * y for y in b))  # noqa: E731
+    linear = max(far(amounts(p)[0], base[0]) for p in path[1:])
+    spin = max(far(amounts(p)[1], base[1]) for p in path[1:])
+    atoms = max(abs(len(p[0]) - n) for p in path[1:])
+    return [
+        ("droplet", "change of the number of atoms", float(atoms), 0.0, 0.5),
+        ("droplet", "change of the momentum (relative)", linear, 0.0, 1e-4),
+        ("droplet", "change of the angular momentum (relative)", spin, 0.0, 1e-3),
+    ]
 
 
 def virial_gas(e: Engine, seed: int) -> list[tuple]:
@@ -239,7 +313,7 @@ def solid(e: Engine, seed: int) -> list[tuple]:
     return [("solid", "potential energy / (3/2 (N - 1) T)", (u - rows[0][3]) / (1.5 * (n - 1) * t), 1.0, SIGMAS * du / (1.5 * n * t) + 0.03)]
 
 
-PARTS = (ideal_gas, lattice_energy, heat_flow, heating, virial_gas, response, solid)
+PARTS = (ideal_gas, lattice_energy, heat_flow, heating, cycle, droplet, virial_gas, response, solid)
 
 
 def check_thermodynamics(binary: Path, engines: list[str], threads: int = 4) -> None:

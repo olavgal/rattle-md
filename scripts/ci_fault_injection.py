@@ -29,6 +29,7 @@ FOLDERS = ("benchmarks", "cli", "cuda", "gpu", "md", "models", "python", "schema
 TESTS = {
     "random": "ci_random_systems.py {rattle} --count 60 --engines {engines}",
     "laws": "ci_laws.py {rattle} --engines {engines}",
+    "thermodynamics": "ci_thermodynamics.py {rattle} {engines}",
     "sensitivity": "ci_input_sensitivity.py {rattle}",
     "inputs": "ci_cli_inputs.py {rattle}",
     "sizes": "ci_size_limits.py {rattle} {engines}",
@@ -56,6 +57,9 @@ FAULTS = [
     Fault("atoms-without-lj", "random", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)]),
     # The laws must find these errors without a different engine.
     Fault("laws-atoms-without-lj", "laws", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)], engines="cpu-f64"),
+    # The total force stays correct, but the movement around the center of the molecule is incorrect.
+    Fault("torque-of-the-virtual-site", "laws", [(CLUSTER, "[(v.o, f_o), (v.h1, f_h), (v.h2, f_h)]", "[(v.o, f_o), (v.h1, f_h), (v.h1, f_h)]", 2)], engines="cpu-f64"),
+    Fault("heat-of-the-thermostat", "thermodynamics", [(CLUSTER, "bath.add_heat(ke, self.kinetic_energy());", "", 2)], engines="cpu-f32"),
     Fault("laws-atoms-outside-the-box", "laws", [("md/src/neighbor.rt", "cell_of(positions[i].wrap_box(box_len), ", "cell_of(positions[i], ", 1)], engines="nlist"),
     Fault(
         "old-pme-forces",
