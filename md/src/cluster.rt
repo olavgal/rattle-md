@@ -321,6 +321,62 @@ struct WorkerBufF32 {
     near: [Vec<Vec<u32>>; 2],
 }
 
+/// The force of a pair with charges in `cluster-f32`, with the polynomials of `ewald.rt`.
+///
+/// All force kernels must use this function. There are different kernels for the pairs in one cluster and for the pairs near exclusions. Two
+/// atoms are near each other when they get into one cluster, and the distance is larger when they get out of it. Thus a small difference between the
+/// functions of two kernels causes a slow change of the total energy.
+#[derive(Clone, Copy)]
+struct ChargedPair {
+    ewald: EwaldParts,
+    five_thirds: V8,
+    third: V8,
+    c6_scale: V8,
+    c12_scale: V8,
+}
+
+impl ChargedPair {
+    /// The function calculates `1 / (1.5 r^3)`. Thus multiply the product of the charges by this value.
+    const CHARGE_SCALE: f32 = 1.5;
+
+    fn new(ewald: EwaldParts) -> ChargedPair {
+        ChargedPair {
+            ewald,
+            five_thirds: V8::splat(1.66666675_f32),
+            third: V8::splat(1.0 / 3.0),
+            c6_scale: V8::splat(1.5 * 1.5),
+            c12_scale: V8::splat(1.5 * 1.5 * 1.5 * 1.5),
+        }
+    }
+
+    /// The LJ values for `fs`.
+    #[inline(always)]
+    fn scaled(&self, lj: (V8, V8)) -> (V8, V8) {
+        (lj.0.mul(self.c6_scale), lj.1.mul(self.c12_scale))
+    }
+
+    /// The force divided by the distance. `N` is the number of coefficients of the polynomials, and `lj` is a result of `scaled`.
+    #[inline(always)]
+    fn fs<const N: usize>(&self, r2: V8, qij: V8, lj: Option<(V8, V8)>) -> V8 {
+        // `y` is an estimate of `1 / r`, and `h` is `5 / 3 - (r y)^2`. Then `y^3 h` is `1 / (1.5 r^3)`, and
+        // `y^2 (h + 1 / 3)` is `1 / r^2`. The errors are approximately the square of that of `y`.
+        let y = r2.rsqrt_estimate();
+        let y2 = y.mul(y);
+        let y3 = y2.mul(y);
+        let h = r2.fnmadd(y2, self.five_thirds);
+        let correction = self.ewald.f::<N>(r2);
+        match lj {
+            Some((c6, c12)) => {
+                let inv_r3 = y3.mul(h);
+                let inv_r6 = inv_r3.mul(inv_r3);
+                let inv_r2 = y2.mul(h.add(self.third));
+                inv_r6.mul(inv_r2).fmadd(c12.fmsub(inv_r6, c6), qij.mul(inv_r3.add(correction)))
+            }
+            None => qij.mul(y3.fmadd(h, correction)),
+        }
+    }
+}
+
 /// The value `[x, y, z]` in the slot `s` of three shared buffers.
 #[inline(always)]
 fn lane_8(r: &[SharedBuf<F32x8>; 3], s: usize) -> Vec3 {
@@ -2735,143 +2791,17 @@ impl ClusterSystemF32 {
         (V8::from_array(row.map(|r| r.0)), V8::from_array(row.map(|r| r.1)))
     }
 
-    /// The kernel evaluates all 28 atom pairs in each 8-atom cluster in 4 SIMD passes with zero lane sums.
+    /// Sets the forces to those between the atoms of each cluster, with one thread.
     fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
-        let rc2_v = V8::splat(self.rc2);
-        let c6_v = V8::splat(self.c6);
-        let c12_v = V8::splat(self.c12);
-        let spline = SplineV8::new(self.params.spline);
-        let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
-        let ke_v = V8::splat(self.coul_ke);
-        let a2_16_v = V8::splat(self.alpha2_div16);
-        let a3_v = V8::splat(self.alpha3);
-        let use_smask = !self.self_mask.is_empty();
-
-        for jc in 0..self.n_jclusters {
-            let x = V8::from_array(self.x[jc].0);
-            let y = V8::from_array(self.y[jc].0);
-            let z = V8::from_array(self.z[jc].0);
-            let q = if COUL { V8::from_array(self.q[jc].0) } else { zero_v };
-            let q_ke = if COUL { q.mul(ke_v) } else { zero_v };
-            let c6j = if WATER_LJ { V8::from_array(self.c6_j[jc].0) } else { c6_v };
-            let c12j = if WATER_LJ { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-            let lj_is_o = if WATER_LJ { c12j.gt(zero_v) } else { rc2_v.gt(zero_v) };
-            let rows = WATER_LJ && self.lj_table && (self.i_n_lj[2 * jc] == 5 || self.i_n_lj[2 * jc + 1] == 5);
-            let sm = if use_smask { self.self_mask[jc] } else { [0xFFu8; 4] };
-            let mut fx = zero_v;
-            let mut fy = zero_v;
-            let mut fz = zero_v;
-
-            macro_rules! self_rot {
-                ($k:literal, $mi:expr) => {
-                    let dx = x.sub(x.rotate_left::<$k>());
-                    let dy = y.sub(y.rotate_left::<$k>());
-                    let dz = z.sub(z.rotate_left::<$k>());
-                    let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                    let mask = if use_smask {
-                        r2.lt(rc2_v).and(M8::from_u8(sm[$mi]))
-                    } else {
-                        r2.lt(rc2_v)
-                    };
-                    let fs = if COUL {
-                        let inv_r = r2.rsqrt();
-                        let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = if rows {
-                            let (c6p, c12p) = self.lj_rot(jc, $k);
-                            inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
-                        } else if WATER_LJ {
-                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
-                            oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
-                        } else {
-                            inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
-                        };
-                        let qij = q_ke.mul(q.rotate_left::<$k>());
-                        let v = r2.mul(a2_16_v).min(one_v);
-                        let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                        fs_lj.add(mask.mask_zero(qij.mul(fc)))
-                    } else {
-                        let inv_r2 = mask.mask_zero(r2.rcp());
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        let fs_lj = if rows {
-                            let (c6p, c12p) = self.lj_rot(jc, $k);
-                            inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
-                        } else if WATER_LJ {
-                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
-                            oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
-                        } else {
-                            inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                        };
-                        if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
-                    };
-                    let dfx = dx.mul(fs);
-                    let dfy = dy.mul(fs);
-                    let dfz = dz.mul(fs);
-                    fx = fx.add(dfx.sub(dfx.rotate_right::<$k>()));
-                    fy = fy.add(dfy.sub(dfy.rotate_right::<$k>()));
-                    fz = fz.add(dfz.sub(dfz.rotate_right::<$k>()));
-                };
-            }
-            self_rot!(1, 0);
-            self_rot!(2, 1);
-            self_rot!(3, 2);
-            // A lane offset of 4 is its inverse: pairs `(0, 4)..(3, 7)` occur in the two directions.
-            {
-                let dx = x.sub(x.rotate_left::<4>());
-                let dy = y.sub(y.rotate_left::<4>());
-                let dz = z.sub(z.rotate_left::<4>());
-                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                let mask = if use_smask {
-                    r2.lt(rc2_v).and(M8::from_u8(sm[3]))
-                } else {
-                    r2.lt(rc2_v)
-                };
-                let fs = if COUL {
-                    let inv_r = r2.rsqrt();
-                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    let fs_lj = if rows {
-                        let (c6p, c12p) = self.lj_rot(jc, 4);
-                        inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
-                    } else if WATER_LJ {
-                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
-                        oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
-                    } else {
-                        inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2)
-                    };
-                    let qij = q_ke.mul(q.rotate_left::<4>());
-                    let v = r2.mul(a2_16_v).min(one_v);
-                    let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                    fs_lj.add(mask.mask_zero(qij.mul(fc)))
-                } else {
-                    let inv_r2 = mask.mask_zero(r2.rcp());
-                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    let fs_lj = if rows {
-                        let (c6p, c12p) = self.lj_rot(jc, 4);
-                        inv_r6.mul(c12p.fmsub(inv_r6, c6p)).mul(inv_r2)
-                    } else if WATER_LJ {
-                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
-                        oo_mask.mask_zero(inv_r6.mul(c12_v.fmsub(inv_r6, c6_v)).mul(inv_r2))
-                    } else {
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                    };
-                    if SPLINE { spline.fs(r2, mask, fs_lj) } else { fs_lj }
-                };
-                fx = dx.fmadd(fs, fx);
-                fy = dy.fmadd(fs, fy);
-                fz = dz.fmadd(fs, fz);
-            }
-
-            self.fx[jc] = F32x8(fx.to_array());
-            self.fy[jc] = F32x8(fy.to_array());
-            self.fz[jc] = F32x8(fz.to_array());
-        }
+        let (mut fx, mut fy, mut fz) = (core::mem::take(&mut self.fx), core::mem::take(&mut self.fy), core::mem::take(&mut self.fz));
+        [&mut fx, &mut fy, &mut fz].into_iter().for_each(|f| f.fill(F32x8([0.0; 8])));
+        self.kernel_self_range_into::<COUL, WATER_LJ, SPLINE>(0, self.n_jclusters, &mut fx, &mut fy, &mut fz);
+        (self.fx, self.fy, self.fz) = (fx, fy, fz);
     }
 
     /// Makes the inner list from the outer list and calculates the forces of its clusters, with one thread.
@@ -2949,84 +2879,9 @@ impl ClusterSystemF32 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
-        if self.excl_tiles.is_empty() {
-            return;
-        }
-        let rc2_v = V8::splat(self.rc2);
-        let zero_v = V8::zero();
-        let one_v = V8::splat(1.0_f32);
-        let a2_16_v = V8::splat(self.alpha2_div16);
-        let a3_v = V8::splat(self.alpha3);
-        let lj_tid = self.lj_type_id;
-        let water_lj = self.water_lj;
-        let has_coul = self.has_coulomb;
-
-        for idx in 0..self.excl_tiles.len() {
-            let (ci_u, sh_u, jc_u, m32) = self.excl_tiles[idx];
-            let ci = ci_u as usize;
-            let jc_i = ci >> 1;
-            let off = (ci & 1) << 2;
-            let jc = jc_u as usize;
-            let sx = self.shift_x[sh_u as usize];
-            let sy = self.shift_y[sh_u as usize];
-            let sz = self.shift_z[sh_u as usize];
-
-            let xj = V8::from_array(self.x[jc].0);
-            let yj = V8::from_array(self.y[jc].0);
-            let zj = V8::from_array(self.z[jc].0);
-            let qj = if has_coul { V8::from_array(self.q[jc].0) } else { zero_v };
-            let c6j = V8::from_array(self.c6_j[jc].0);
-            let c12j = V8::from_array(self.c12_j[jc].0);
-            let mut fxj = V8::from_array(self.fx[jc].0);
-            let mut fyj = V8::from_array(self.fy[jc].0);
-            let mut fzj = V8::from_array(self.fz[jc].0);
-
-            for a in 0..4usize {
-                let row_bits = ((m32 >> (a * 8)) & 0xFF) as u8;
-                if row_bits == 0 {
-                    continue;
-                }
-                let dx = V8::splat(self.x[jc_i].0[off + a] + sx).sub(xj);
-                let dy = V8::splat(self.y[jc_i].0[off + a] + sy).sub(yj);
-                let dz = V8::splat(self.z[jc_i].0[off + a] + sz).sub(zj);
-                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                let mask = r2.lt(rc2_v).and(M8::from_u8(row_bits));
-                if !mask.any() {
-                    continue;
-                }
-                let ti = self.atype[jc_i][off + a];
-                let row_i = self.other_lj(ti);
-                let has_lj_i = !water_lj || row_i || ti == lj_tid;
-                let (c6j, c12j) = if row_i { self.lj_row(jc, ti) } else { (c6j, c12j) };
-                let fs = if has_coul {
-                    let inv_r = r2.rsqrt();
-                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                    let v = r2.mul(a2_16_v).min(one_v);
-                    let fc = a3_v.fnmadd(ewald_fcorr_v8(v), inv_r.mul(inv_r2));
-                    let qi = V8::splat(self.q[jc_i].0[off + a] * self.coul_ke);
-                    let fs_coul = mask.mask_zero(qi.mul(qj).mul(fc));
-                    if has_lj_i {
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                    } else {
-                        fs_coul
-                    }
-                } else {
-                    let inv_r2 = mask.mask_zero(r2.rcp());
-                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                };
-                self.fx[jc_i].0[off + a] += dx.mul(fs).reduce_sum();
-                self.fy[jc_i].0[off + a] += dy.mul(fs).reduce_sum();
-                self.fz[jc_i].0[off + a] += dz.mul(fs).reduce_sum();
-                fxj = dx.fnmadd(fs, fxj);
-                fyj = dy.fnmadd(fs, fyj);
-                fzj = dz.fnmadd(fs, fzj);
-            }
-            self.fx[jc] = F32x8(fxj.to_array());
-            self.fy[jc] = F32x8(fyj.to_array());
-            self.fz[jc] = F32x8(fzj.to_array());
-        }
+        let (mut fx, mut fy, mut fz) = (core::mem::take(&mut self.fx), core::mem::take(&mut self.fy), core::mem::take(&mut self.fz));
+        self.kernel_excl_tiles_range_into(0, self.excl_tiles.len(), &mut fx, &mut fy, &mut fz);
+        (self.fx, self.fy, self.fz) = (fx, fy, fz);
     }
 
     /// Evaluates harmonic bonds, harmonic angles, and PME exclusion corrections directly on
@@ -4174,8 +4029,25 @@ impl ClusterSystemF32 {
     // Parallel simulation across multiple CPU cores (`std::thread::scope` and `SpinBarrier`, zero `unsafe`)
     // -------------------------------------------------------------------------
 
-    #[inline(never)]
+    /// The forces between the atoms of each cluster `jc_start..jc_end`: all 28 pairs in 4 SIMD passes.
     fn kernel_self_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
+        &self,
+        jc_start: usize,
+        jc_end: usize,
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        match self.ewald.as_ref().map(|e| e.coefficients) {
+            Some(6) if COUL => self.self_forces::<COUL, WATER_LJ, SPLINE, 6>(jc_start, jc_end, out_fx, out_fy, out_fz),
+            Some(_) if COUL => self.self_forces::<COUL, WATER_LJ, SPLINE, 7>(jc_start, jc_end, out_fx, out_fy, out_fz),
+            _ => self.self_forces::<COUL, WATER_LJ, SPLINE, 0>(jc_start, jc_end, out_fx, out_fy, out_fz),
+        }
+    }
+
+    /// `EWALD` is the same as for `inter_forces`.
+    #[inline(never)]
+    fn self_forces<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool, const EWALD: usize>(
         &self,
         jc_start: usize,
         jc_end: usize,
@@ -4189,7 +4061,9 @@ impl ClusterSystemF32 {
         let spline = SplineV8::new(self.params.spline);
         let zero_v = V8::zero();
         let one_v = V8::splat(1.0_f32);
-        let ke_v = V8::splat(self.coul_ke);
+        let pair = ChargedPair::new(self.ewald.unwrap_or(EwaldParts::ZERO));
+        let (c6_s, c12_s) = pair.scaled((c6_v, c12_v));
+        let ke_v = V8::splat(if EWALD > 0 { ChargedPair::CHARGE_SCALE * self.coul_ke } else { self.coul_ke });
         let a2_16_v = V8::splat(self.alpha2_div16);
         let a3_v = V8::splat(self.alpha3);
         let use_smask = !self.self_mask.is_empty();
@@ -4220,7 +4094,17 @@ impl ClusterSystemF32 {
                     } else {
                         r2.lt(rc2_v)
                     };
-                    let fs = if COUL {
+                    let fs = if EWALD > 0 && COUL {
+                        let lj = if rows {
+                            pair.scaled(self.lj_rot(jc, $k))
+                        } else if WATER_LJ {
+                            let oo_mask = lj_is_o.and(c12j.rotate_left::<$k>().gt(zero_v));
+                            (oo_mask.mask_zero(c6_s), oo_mask.mask_zero(c12_s))
+                        } else {
+                            (c6_s, c12_s)
+                        };
+                        mask.mask_zero(pair.fs::<EWALD>(r2, q_ke.mul(q.rotate_left::<$k>()), Some(lj)))
+                    } else if COUL {
                         let inv_r = r2.rsqrt();
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -4272,7 +4156,17 @@ impl ClusterSystemF32 {
                 } else {
                     r2.lt(rc2_v)
                 };
-                let fs = if COUL {
+                let fs = if EWALD > 0 && COUL {
+                    let lj = if rows {
+                        pair.scaled(self.lj_rot(jc, 4))
+                    } else if WATER_LJ {
+                        let oo_mask = lj_is_o.and(c12j.rotate_left::<4>().gt(zero_v));
+                        (oo_mask.mask_zero(c6_s), oo_mask.mask_zero(c12_s))
+                    } else {
+                        (c6_s, c12_s)
+                    };
+                    mask.mask_zero(pair.fs::<EWALD>(r2, q_ke.mul(q.rotate_left::<4>()), Some(lj)))
+                } else if COUL {
                     let inv_r = r2.rsqrt();
                     let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -4340,13 +4234,8 @@ impl ClusterSystemF32 {
         out_fy: &mut [F32x8],
         out_fz: &mut [F32x8],
     ) {
-        // With the polynomials, the loop calculates `1 / (1.5 r^3)`. The charges and the LJ values are multiplied for this.
-        let ewald = self.ewald.unwrap_or(EwaldParts::ZERO);
-        let ke = if EWALD > 0 { 1.5 * self.coul_ke } else { self.coul_ke };
-        let c6_scale = V8::splat(1.5 * 1.5);
-        let c12_scale = V8::splat(1.5 * 1.5 * 1.5 * 1.5);
-        let five_thirds = V8::splat(1.66666675_f32);
-        let third = V8::splat(1.0 / 3.0);
+        let pair = ChargedPair::new(self.ewald.unwrap_or(EwaldParts::ZERO));
+        let ke = if EWALD > 0 { ChargedPair::CHARGE_SCALE * self.coul_ke } else { self.coul_ke };
         let rc2_v = V8::splat(self.rc2);
         let c6_v = V8::splat(self.c6);
         let c12_v = V8::splat(self.c12);
@@ -4392,23 +4281,8 @@ impl ClusterSystemF32 {
                     let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
                     let mask = $r2.lt(rc2_v);
                     let fs = if EWALD > 0 && $q {
-                        // `y` is an estimate of `1 / r`, and `h` is `5 / 3 - (r y)^2`. Then `y^3 h` is `1 / (1.5 r^3)`, and
-                        // `y^2 (h + 1 / 3)` is `1 / r^2`. The errors are approximately the square of that of `y`.
-                        let y = $r2.rsqrt_estimate();
-                        let y2 = y.mul(y);
-                        let y3 = y2.mul(y);
-                        let h = $r2.fnmadd(y2, five_thirds);
-                        let correction = ewald.f::<EWALD>($r2);
-                        let qij = $qi.mul($qj);
-                        mask.mask_zero(if !WATER_LJ || $do_lj {
-                            let inv_r3 = y3.mul(h);
-                            let inv_r6 = inv_r3.mul(inv_r3);
-                            let inv_r2 = y2.mul(h.add(third));
-                            let (c6j, c12j) = if $rows { (c6j.mul(c6_scale), c12j.mul(c12_scale)) } else { (c6j, c12j) };
-                            inv_r6.mul(inv_r2).fmadd(c12j.fmsub(inv_r6, c6j), qij.mul(inv_r3.add(correction)))
-                        } else {
-                            qij.mul(y3.fmadd(h, correction))
-                        })
+                        let lj = if !WATER_LJ || $do_lj { Some(if $rows { pair.scaled((c6j, c12j)) } else { (c6j, c12j) }) } else { None };
+                        mask.mask_zero(pair.fs::<EWALD>($r2, $qi.mul($qj), lj))
                     } else if !$q {
                         let inv_r2 = mask.mask_zero($r2.rcp());
                         let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -4506,7 +4380,7 @@ impl ClusterSystemF32 {
                             let qj = V8::from_array(self.q[jc].0);
                             let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
                             let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-                            let (c6j, c12j) = if EWALD > 0 && $q && !$rows { (c6j.mul(c6_scale), c12j.mul(c12_scale)) } else { (c6j, c12j) };
+                            let (c6j, c12j) = if EWALD > 0 && $q && !$rows { pair.scaled((c6j, c12j)) } else { (c6j, c12j) };
                             let mut fxj = V8::from_array(out_fx[jc].0);
                             let mut fyj = V8::from_array(out_fy[jc].0);
                             let mut fzj = V8::from_array(out_fz[jc].0);
@@ -4641,7 +4515,24 @@ impl ClusterSystemF32 {
         self.kernel_inter_range_into::<COUL, WATER_LJ, SPLINE>(&w.inner_slabs[first..], &w.inner_j, out_fx, out_fy, out_fz);
     }
 
+    /// The forces of the pairs of clusters with exclusions.
     fn kernel_excl_tiles_range_into(
+        &self,
+        t_start: usize,
+        t_end: usize,
+        out_fx: &mut [F32x8],
+        out_fy: &mut [F32x8],
+        out_fz: &mut [F32x8],
+    ) {
+        match self.ewald.as_ref().map(|e| e.coefficients) {
+            Some(6) if self.has_coulomb => self.excl_tile_forces::<6>(t_start, t_end, out_fx, out_fy, out_fz),
+            Some(_) if self.has_coulomb => self.excl_tile_forces::<7>(t_start, t_end, out_fx, out_fy, out_fz),
+            _ => self.excl_tile_forces::<0>(t_start, t_end, out_fx, out_fy, out_fz),
+        }
+    }
+
+    /// `EWALD` is the same as for `inter_forces`.
+    fn excl_tile_forces<const EWALD: usize>(
         &self,
         t_start: usize,
         t_end: usize,
@@ -4657,6 +4548,7 @@ impl ClusterSystemF32 {
         let lj_tid = self.lj_type_id;
         let water_lj = self.water_lj;
         let has_coul = self.has_coulomb;
+        let pair = ChargedPair::new(self.ewald.unwrap_or(EwaldParts::ZERO));
 
         for idx in t_start..t_end {
             let (ci_u, sh_u, jc_u, m32) = self.excl_tiles[idx];
@@ -4695,7 +4587,11 @@ impl ClusterSystemF32 {
                 let row_i = self.other_lj(ti);
                 let has_lj_i = !water_lj || row_i || ti == lj_tid;
                 let (c6j, c12j) = if row_i { self.lj_row(jc, ti) } else { (c6j, c12j) };
-                let fs = if has_coul {
+                let fs = if EWALD > 0 {
+                    let qi = V8::splat(self.q[jc_i].0[off + a] * (ChargedPair::CHARGE_SCALE * self.coul_ke));
+                    let lj = if has_lj_i { Some(pair.scaled((c6j, c12j))) } else { None };
+                    mask.mask_zero(pair.fs::<EWALD>(r2, qi.mul(qj), lj))
+                } else if has_coul {
                     let inv_r = r2.rsqrt();
                     let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
                     let v = r2.mul(a2_16_v).min(one_v);
