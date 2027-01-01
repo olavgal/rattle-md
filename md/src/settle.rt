@@ -1,0 +1,479 @@
+//! SETTLE for rigid water (`Miyamoto` and `Kollman`, 1992), for 8 molecules at the same time.
+//!
+//! The equations have a long sequence of `sqrt` and `div` operations, and a CPU must wait for each of them. Thus the time for two SIMD
+//! values (8 molecules) is less than two times the time for one. `topology.rt` has the same equations for one molecule. These functions
+//! use them in two conditions: the 8 molecules are not of the same type, or `positions` gives `false`.
+
+#![dialect(Rust)]
+
+use crate::simd_ops::V4;
+use crate::topology::{SettleParams, Topology, place_virtual_site, settle_positions_one, settle_velocities_one};
+use crate::vec3::Vec3;
+
+/// One rigid molecule: the slots of its atoms in the clusters.
+#[derive(Clone, Copy)]
+pub struct RigidMol {
+    /// The slots of `O`, `H1` and `H2`.
+    pub atoms: [u32; 3],
+    /// The slot of the virtual site, or `NO_SITE`.
+    pub site: u32,
+    /// The index of the molecule in the topology, and that of its parameters.
+    pub id: u32,
+    pub param: u32,
+}
+
+pub const NO_SITE: u32 = u32::MAX;
+
+/// The number of molecules in each group.
+const LANES: usize = 8;
+
+/// 8 values in `f64`, one for each molecule.
+#[derive(Clone, Copy)]
+struct W8(V4, V4);
+
+impl W8 {
+    #[inline(always)]
+    fn splat(x: f64) -> W8 {
+        W8(V4::splat(x), V4::splat(x))
+    }
+
+    #[inline(always)]
+    fn from_fn(f: impl Fn(usize) -> f64) -> W8 {
+        W8(V4::from_array([f(0), f(1), f(2), f(3)]), V4::from_array([f(4), f(5), f(6), f(7)]))
+    }
+
+    #[inline(always)]
+    fn to_array(self) -> [f64; LANES] {
+        let (a, b) = (self.0.to_array(), self.1.to_array());
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    }
+
+    #[inline(always)]
+    fn add(self, b: W8) -> W8 {
+        W8(self.0.add(b.0), self.1.add(b.1))
+    }
+
+    #[inline(always)]
+    fn sub(self, b: W8) -> W8 {
+        W8(self.0.sub(b.0), self.1.sub(b.1))
+    }
+
+    #[inline(always)]
+    fn mul(self, b: W8) -> W8 {
+        W8(self.0.mul(b.0), self.1.mul(b.1))
+    }
+
+    #[inline(always)]
+    fn div(self, b: W8) -> W8 {
+        W8(self.0.div(b.0), self.1.div(b.1))
+    }
+
+    #[inline(always)]
+    fn min(self, b: W8) -> W8 {
+        W8(self.0.min(b.0), self.1.min(b.1))
+    }
+
+    #[inline(always)]
+    fn max(self, b: W8) -> W8 {
+        W8(self.0.max(b.0), self.1.max(b.1))
+    }
+
+    #[inline(always)]
+    fn fmadd(self, b: W8, c: W8) -> W8 {
+        W8(self.0.fmadd(b.0, c.0), self.1.fmadd(b.1, c.1))
+    }
+
+    #[inline(always)]
+    fn fmsub(self, b: W8, c: W8) -> W8 {
+        W8(self.0.fmsub(b.0, c.0), self.1.fmsub(b.1, c.1))
+    }
+
+    #[inline(always)]
+    fn fnmadd(self, b: W8, c: W8) -> W8 {
+        W8(self.0.fnmadd(b.0, c.0), self.1.fnmadd(b.1, c.1))
+    }
+
+    #[inline(always)]
+    fn sqrt(self) -> W8 {
+        W8(self.0.sqrt(), self.1.sqrt())
+    }
+
+    #[inline(always)]
+    fn rsqrt(self) -> W8 {
+        W8(self.0.rsqrt(), self.1.rsqrt())
+    }
+
+    /// Adds `l` to the lanes that are less than `-half`, and subtracts it from the lanes that are more than `half`.
+    #[inline(always)]
+    fn nearest(self, l: W8, half: W8) -> W8 {
+        let one = |d: V4, l: V4, half: V4| {
+            let zero = V4::zero();
+            d.sub(d.gt(half).mask_zero(l)).add(d.lt(zero.sub(half)).mask_zero(l))
+        };
+        W8(one(self.0, l.0, half.0), one(self.1, l.1, half.1))
+    }
+
+    #[inline(always)]
+    fn all_more_than(self, limit: f64) -> bool {
+        let limit = V4::splat(limit);
+        (self.0.gt(limit).to_bitmask() & self.1.gt(limit).to_bitmask()) == 0xF
+    }
+}
+
+/// The values `[x, y, z]` of 8 molecules for each of the atoms `O`, `H1` and `H2`.
+type Atoms8 = [[W8; 3]; 3];
+type Lanes8 = [[[f64; LANES]; 3]; 3];
+
+#[inline(always)]
+fn dot(a: &[W8; 3], b: &[W8; 3]) -> W8 {
+    a[0].fmadd(b[0], a[1].fmadd(b[1], a[2].mul(b[2])))
+}
+
+#[inline(always)]
+fn cross(a: &[W8; 3], b: &[W8; 3]) -> [W8; 3] {
+    [a[1].fmsub(b[2], a[2].mul(b[1])), a[2].fmsub(b[0], a[0].mul(b[2])), a[0].fmsub(b[1], a[1].mul(b[0]))]
+}
+
+#[inline(always)]
+fn sub(a: &[W8; 3], b: &[W8; 3]) -> [W8; 3] {
+    [a[0].sub(b[0]), a[1].sub(b[1]), a[2].sub(b[2])]
+}
+
+#[inline(always)]
+fn add(a: &[W8; 3], b: &[W8; 3]) -> [W8; 3] {
+    [a[0].add(b[0]), a[1].add(b[1]), a[2].add(b[2])]
+}
+
+#[inline(always)]
+fn scale(a: &[W8; 3], s: W8) -> [W8; 3] {
+    [a[0].mul(s), a[1].mul(s), a[2].mul(s)]
+}
+
+/// The values of SETTLE that are the same for all molecules of one type.
+struct Settle8 {
+    l: [W8; 3],
+    half_l: [W8; 3],
+    inv_dt: W8,
+    m_o: W8,
+    m_h: W8,
+    inv_m: W8,
+    ra: W8,
+    rb: W8,
+    rc: W8,
+    inv_ra: W8,
+    two_rc: W8,
+    inv_d_oh: W8,
+    inv_d_hh: W8,
+    inv_m_o: W8,
+    inv_m_h: W8,
+    vel_m_inv: [[W8; 3]; 3],
+}
+
+impl Settle8 {
+    /// `dt` is the time of the position change. `velocities` does not use it.
+    fn new(p: &SettleParams, box_len: Vec3, dt: f64) -> Settle8 {
+        let l = [box_len.x, box_len.y, box_len.z];
+        Settle8 {
+            l: l.map(W8::splat),
+            half_l: l.map(|l| W8::splat(0.5 * l)),
+            inv_dt: W8::splat(1.0 / dt),
+            m_o: W8::splat(p.m_o),
+            m_h: W8::splat(p.m_h),
+            inv_m: W8::splat(1.0 / p.m_tot),
+            ra: W8::splat(p.ra),
+            rb: W8::splat(p.rb),
+            rc: W8::splat(p.rc),
+            inv_ra: W8::splat(1.0 / p.ra),
+            two_rc: W8::splat(2.0 * p.rc),
+            inv_d_oh: W8::splat(1.0 / p.d_oh),
+            inv_d_hh: W8::splat(1.0 / p.d_hh),
+            inv_m_o: W8::splat(1.0 / p.m_o),
+            inv_m_h: W8::splat(1.0 / p.m_h),
+            vel_m_inv: p.vel_m_inv.map(|row| row.map(W8::splat)),
+        }
+    }
+
+    /// The vector from `b` to the nearest image of `a`.
+    #[inline(always)]
+    fn nearest(&self, a: &[W8; 3], b: &[W8; 3]) -> [W8; 3] {
+        let d = sub(a, b);
+        let image = |k: usize| d[k].nearest(self.l[k], self.half_l[k]);
+        [image(0), image(1), image(2)]
+    }
+
+    /// `old` contains the positions before the position change, and `new` those after it. The function sets the correct new positions `r` and
+    /// the changes `dv` of the velocities. The result is `false` if `a1` and `z` are parallel in one of the molecules.
+    #[inline(always)]
+    fn positions(&self, old: &Atoms8, new: &Atoms8, r: &mut Lanes8, dv: &mut Lanes8) -> bool {
+        let (zero, one, minus_one) = (W8::splat(0.0), W8::splat(1.0), W8::splat(-1.0));
+        // The atoms of a molecule can be in different images of the box. `s1` and `s2` are the vectors between these images.
+        let d1 = self.nearest(&old[1], &old[0]);
+        let d2 = self.nearest(&old[2], &old[0]);
+        let s1 = sub(&old[1], &add(&old[0], &d1));
+        let s2 = sub(&old[2], &add(&old[0], &d2));
+        let (o, h1, h2) = (&new[0], sub(&new[1], &s1), sub(&new[2], &s2));
+        let centre = |k: usize| self.m_o.fmadd(o[k], self.m_h.mul(h1[k].add(h2[k]))).mul(self.inv_m);
+        let com = [centre(0), centre(1), centre(2)];
+        let (a1, b1, c1) = (sub(o, &com), sub(&h1, &com), sub(&h2, &com));
+
+        // `z` is perpendicular to the plane of the atoms before the position change. `x` is perpendicular to the plane of `z` and `a1`.
+        let z = cross(&d1, &d2);
+        let z = scale(&z, dot(&z, &z).rsqrt());
+        let x = cross(&a1, &z);
+        let x2 = dot(&x, &x);
+        if !x2.all_more_than(1.0e-24) {
+            return false;
+        }
+        let x = scale(&x, x2.rsqrt());
+        let y = cross(&z, &x);
+
+        let (xb0, yb0, xc0, yc0) = (dot(&x, &d1), dot(&y, &d1), dot(&x, &d2), dot(&y, &d2));
+        let za1 = dot(&z, &a1);
+        let (xb1, yb1, zb1) = (dot(&x, &b1), dot(&y, &b1), dot(&z, &b1));
+        let (xc1, yc1, zc1) = (dot(&x, &c1), dot(&y, &c1), dot(&z, &c1));
+
+        let sin_phi = za1.mul(self.inv_ra).max(minus_one).min(one);
+        let cos_phi = sin_phi.fnmadd(sin_phi, one).max(W8::splat(1.0e-30)).sqrt();
+        let sin_psi = zb1.sub(zc1).div(self.two_rc.mul(cos_phi)).max(minus_one).min(one);
+        let cos_psi = sin_psi.fnmadd(sin_psi, one).max(zero).sqrt();
+
+        let ya2 = self.ra.mul(cos_phi);
+        let xb2 = zero.sub(self.rc.mul(cos_psi));
+        let rb_cos = self.rb.mul(cos_phi);
+        let rc_sin = self.rc.mul(sin_psi).mul(sin_phi);
+        let yb2 = zero.sub(rb_cos).sub(rc_sin);
+        let yc2 = rc_sin.sub(rb_cos);
+
+        let al = xb2.fmadd(xb0.sub(xc0), yb0.fmadd(yb2, yc0.mul(yc2)));
+        let be = xb2.fmadd(yc0.sub(yb0), xb0.fmadd(yb2, xc0.mul(yc2)));
+        let ga = xb0.fmsub(yb1, yb0.mul(xb1)).add(xc0.fmsub(yc1, yc0.mul(xc1)));
+        let a2b2 = al.fmadd(al, be.mul(be));
+        let root = ga.fnmadd(ga, a2b2).max(zero).sqrt();
+        let inv_a2b2 = one.div(a2b2);
+        let sin_th = al.fmsub(ga, be.mul(root)).mul(inv_a2b2);
+        let cos_th = be.fmadd(ga, al.mul(root)).mul(inv_a2b2);
+
+        let (xa3, ya3) = (zero.sub(ya2.mul(sin_th)), ya2.mul(cos_th));
+        let (xb3, yb3) = (xb2.fmsub(cos_th, yb2.mul(sin_th)), xb2.fmadd(sin_th, yb2.mul(cos_th)));
+        let (xc3, yc3) = (zero.sub(xb2.mul(cos_th)).sub(yc2.mul(sin_th)), zero.sub(xb2.mul(sin_th)).add(yc2.mul(cos_th)));
+
+        let back = |u: W8, v: W8, w: W8| {
+            let at = |k: usize| com[k].add(x[k].fmadd(u, y[k].fmadd(v, z[k].mul(w))));
+            [at(0), at(1), at(2)]
+        };
+        for (a, (q, from, image)) in [(back(xa3, ya3, za1), o, None), (back(xb3, yb3, zb1), &h1, Some(&s1)), (back(xc3, yc3, zc1), &h2, Some(&s2))].into_iter().enumerate() {
+            for k in 0..3 {
+                dv[a][k] = q[k].sub(from[k]).mul(self.inv_dt).to_array();
+                r[a][k] = image.map_or(q[k], |s| q[k].add(s[k])).to_array();
+            }
+        }
+        true
+    }
+
+    /// Removes the velocities along the bonds. `r` contains the positions, and `v` the velocities.
+    #[inline(always)]
+    fn velocities(&self, r: &Atoms8, v: &Atoms8) -> Atoms8 {
+        let (d1, d2) = (self.nearest(&r[1], &r[0]), self.nearest(&r[2], &r[0]));
+        let (e1, e2) = (scale(&d1, self.inv_d_oh), scale(&d2, self.inv_d_oh));
+        let e3 = scale(&sub(&d2, &d1), self.inv_d_hh);
+        let g = [dot(&e1, &sub(&v[1], &v[0])), dot(&e2, &sub(&v[2], &v[0])), dot(&e3, &sub(&v[2], &v[1]))];
+        let f = [dot(&self.vel_m_inv[0], &g), dot(&self.vel_m_inv[1], &g), dot(&self.vel_m_inv[2], &g)];
+        let o = |k: usize| e1[k].fmadd(f[0], e2[k].mul(f[1])).fmadd(self.inv_m_o, v[0][k]);
+        let h1 = |k: usize| e3[k].fmsub(f[2], e1[k].mul(f[0])).fmadd(self.inv_m_h, v[1][k]);
+        let h2 = |k: usize| e2[k].fmadd(f[1], e3[k].mul(f[2])).fnmadd(self.inv_m_h, v[2][k]);
+        [[o(0), o(1), o(2)], [h1(0), h1(1), h1(2)], [h2(0), h2(1), h2(2)]]
+    }
+}
+
+/// The values of the atoms of 8 molecules. `at(k, slot)` gives the value `x`, `y` or `z` (`k` from 0 to 2) in a slot.
+#[inline(always)]
+fn gather<F: Fn(usize, usize) -> f64>(mols: &[RigidMol; LANES], at: F) -> Atoms8 {
+    let atom = |a: usize| {
+        let value = |k: usize| W8::from_fn(#[inline(always)] |m| at(k, mols[m].atoms[a] as usize));
+        [value(0), value(1), value(2)]
+    };
+    [atom(0), atom(1), atom(2)]
+}
+
+/// The group of molecules that starts at `i`, and the number of its molecules. At the end of the list, the last molecule fills the other lanes.
+#[inline(always)]
+fn group<M: Fn(usize) -> RigidMol>(mol: &M, i: usize, n: usize) -> ([RigidMol; LANES], usize) {
+    let size = (n - i).min(LANES);
+    let at = |k: usize| mol(i + k.min(size - 1));
+    ([at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7)], size)
+}
+
+/// SETTLE after a position change of the time `dt`, for the molecules `mol(0)` to `mol(n - 1)`.
+///
+/// `state` contains the new positions. `k` is 0, 1 or 2, for `x`, `y` or `z`. `old(k, slot)` gives the position before the change, and
+/// `new(state, k, slot)` gives the new position. `put(state, k, slot, r, dv)` must write the position `r`, and add `dv` to the
+/// velocity. The function also uses `put` for the virtual sites.
+#[inline(always)]
+pub fn settle_positions<S, M, O, N, P>(topo: &Topology, box_len: Vec3, dt: f64, n: usize, mol: M, state: &mut S, old: O, new: N, put: P)
+where
+    M: Fn(usize) -> RigidMol,
+    O: Fn(usize, usize) -> f64,
+    N: Fn(&S, usize, usize) -> f64,
+    P: Fn(&mut S, usize, usize, f64, f64),
+{
+    if n == 0 {
+        return;
+    }
+    let mut param = mol(0).param;
+    let mut settle = Settle8::new(&topo.settle_params[param as usize], box_len, dt);
+    let (mut r, mut dv): (Lanes8, Lanes8) = ([[[0.0; LANES]; 3]; 3], [[[0.0; LANES]; 3]; 3]);
+    for i in (0..n).step_by(LANES) {
+        let (mols, size) = group(&mol, i, n);
+        let same = mols.iter().all(|m| m.param == mols[0].param);
+        if same && mols[0].param != param {
+            param = mols[0].param;
+            settle = Settle8::new(&topo.settle_params[param as usize], box_len, dt);
+        }
+        if !(same && settle.positions(&gather(&mols, &old), &gather(&mols, |k, s| new(state, k, s)), &mut r, &mut dv)) {
+            for (m, mol) in mols[..size].iter().enumerate() {
+                let r0 = mol.atoms.map(|s| Vec3::new(old(0, s as usize), old(1, s as usize), old(2, s as usize)));
+                let r1 = mol.atoms.map(|s| Vec3::new(new(state, 0, s as usize), new(state, 1, s as usize), new(state, 2, s as usize)));
+                let p = &topo.settle_params[mol.param as usize];
+                let (o, h1, h2, _) = settle_positions_one(p, r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], box_len);
+                for (a, q) in [o, h1, h2].into_iter().enumerate() {
+                    let d = (q - r1[a]) * (1.0 / dt);
+                    (r[a][0][m], r[a][1][m], r[a][2][m]) = (q.x, q.y, q.z);
+                    (dv[a][0][m], dv[a][1][m], dv[a][2][m]) = (d.x, d.y, d.z);
+                }
+            }
+        }
+        for a in 0..3 {
+            for k in 0..3 {
+                for m in 0..size {
+                    put(state, k, mols[m].atoms[a] as usize, r[a][k][m], dv[a][k][m]);
+                }
+            }
+        }
+        for m in 0..size {
+            if mols[m].site != NO_SITE {
+                let site = mols[m].site as usize;
+                let atom = |a: usize| Vec3::new(r[a][0][m], r[a][1][m], r[a][2][m]);
+                let before = Vec3::new(new(state, 0, site), new(state, 1, site), new(state, 2, site));
+                let q = place_virtual_site(topo.vsites[mols[m].id as usize].a, before, atom(0), atom(1), atom(2), box_len);
+                for (k, q) in [q.x, q.y, q.z].into_iter().enumerate() {
+                    put(state, k, site, q, 0.0);
+                }
+            }
+        }
+    }
+}
+
+/// SETTLE of the velocities for the molecules `mol(0)` to `mol(n - 1)`.
+///
+/// `state` contains the velocities. `k` is 0, 1 or 2, for `x`, `y` or `z`. `pos(k, slot)` gives a position, `vel(state, k, slot)` gives a
+/// velocity, and `put(state, k, slot, v)` must write the velocity `v`.
+#[inline(always)]
+pub fn settle_velocities<S, M, R, V, P>(topo: &Topology, box_len: Vec3, n: usize, mol: M, state: &mut S, pos: R, vel: V, put: P)
+where
+    M: Fn(usize) -> RigidMol,
+    R: Fn(usize, usize) -> f64,
+    V: Fn(&S, usize, usize) -> f64,
+    P: Fn(&mut S, usize, usize, f64),
+{
+    if n == 0 {
+        return;
+    }
+    let mut param = mol(0).param;
+    let mut settle = Settle8::new(&topo.settle_params[param as usize], box_len, 1.0);
+    for i in (0..n).step_by(LANES) {
+        let (mols, size) = group(&mol, i, n);
+        if mols.iter().all(|m| m.param == mols[0].param) {
+            if mols[0].param != param {
+                param = mols[0].param;
+                settle = Settle8::new(&topo.settle_params[param as usize], box_len, 1.0);
+            }
+            let v = settle.velocities(&gather(&mols, &pos), &gather(&mols, |k, s| vel(state, k, s)));
+            for a in 0..3 {
+                for k in 0..3 {
+                    let v = v[a][k].to_array();
+                    for m in 0..size {
+                        put(state, k, mols[m].atoms[a] as usize, v[m]);
+                    }
+                }
+            }
+        } else {
+            for mol in &mols[..size] {
+                let r = mol.atoms.map(|s| Vec3::new(pos(0, s as usize), pos(1, s as usize), pos(2, s as usize)));
+                let v = mol.atoms.map(|s| Vec3::new(vel(state, 0, s as usize), vel(state, 1, s as usize), vel(state, 2, s as usize)));
+                let p = &topo.settle_params[mol.param as usize];
+                let (o, h1, h2, _) = settle_velocities_one(p, r[0], r[1], r[2], v[0], v[1], v[2], box_len);
+                for (s, v) in mol.atoms.into_iter().zip([o, h1, h2]) {
+                    for (k, v) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        put(state, k, s as usize, v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::WaterModel;
+    use crate::vec3::ZERO;
+
+    /// 21 molecules of two types: each group of 8 molecules, and a group that is not full, must agree with the functions for one molecule.
+    #[test]
+    fn eight_molecules_agree_with_one_molecule() {
+        let (water, _) = WaterModel::Spce.build_topology(21, 0.9);
+        let other = WaterModel::Tip3p.spec();
+        let params = vec![water.settle_params[0], SettleParams::new(other.r_oh, other.d_hh, other.m_o, other.m_h)];
+        let box_len = Vec3::new(2.0, 2.3, 3.1);
+        // The groups: 8 molecules of type 0, then one of type 1 and 7 of type 0, then 5 of type 1.
+        let mut settles = water.settles.clone();
+        for m in [8, 16, 17, 18, 19, 20] {
+            settles[m].param_idx = 1;
+        }
+        let topo = Topology::new(
+            water.atom_types.clone(), water.atom_type_of.clone(), Vec::new(), Vec::new(), params, settles, water.exclusions.clone(),
+            0.9, water.kb, water.pressure_scale, water.model_name,
+        );
+        let n = topo.settles.len();
+        let wave = |k: usize, a: f64| (a * (k as f64 + 1.0)).sin();
+        let random = |k: usize, size: f64| Vec3::new(wave(3 * k, 1.7), wave(3 * k + 1, 2.9), wave(3 * k + 2, 4.3)) * size;
+        let mut old = vec![ZERO; 3 * n];
+        for (m, t) in topo.settles.iter().enumerate() {
+            let p = &topo.settle_params[t.param_idx];
+            // Some molecules are in two images of the box.
+            let o = random(m, 1.0);
+            let turn = 0.8 * m as f64;
+            let (x, y) = (Vec3::new(turn.cos(), turn.sin(), 0.0), Vec3::new(0.0, 0.0, 1.0));
+            old[t.o] = o.wrap_box(box_len);
+            old[t.h1] = (o + x * p.rc - y * (p.ra + p.rb)).wrap_box(box_len);
+            old[t.h2] = (o - x * p.rc - y * (p.ra + p.rb)).wrap_box(box_len);
+        }
+        let new: Vec<Vec3> = old.iter().enumerate().map(|(k, &r)| r + random(k + 50, 0.004)).collect();
+        let vel: Vec<Vec3> = (0..3 * n).map(|k| random(k + 90, 1.5)).collect();
+        let mol = |m: usize| {
+            let t = topo.settles[m];
+            RigidMol { atoms: [t.o as u32, t.h1 as u32, t.h2 as u32], site: NO_SITE, id: m as u32, param: t.param_idx as u32 }
+        };
+        let dt = 0.002;
+        let part = |v: &[Vec3]| -> [Vec<f64>; 3] { [v.iter().map(|v| v.x).collect(), v.iter().map(|v| v.y).collect(), v.iter().map(|v| v.z).collect()] };
+        let (r_old, v_old) = (part(&old), part(&vel));
+        let mut moved = (part(&new), v_old.clone());
+        settle_positions(&topo, box_len, dt, n, mol, &mut moved, |k, s| r_old[k][s], |q, k, s| q.0[k][s], |q, k, s, r, dv| {
+            q.0[k][s] = r;
+            q.1[k][s] += dv;
+        });
+        let mut v = v_old.clone();
+        settle_velocities(&topo, box_len, n, mol, &mut v, |k, s| r_old[k][s], |v, k, s| v[k][s], |v, k, s, new| v[k][s] = new);
+        let one = |v: &[Vec<f64>; 3], s: usize| Vec3::new(v[0][s], v[1][s], v[2][s]);
+        for t in &topo.settles {
+            let (p, a) = (&topo.settle_params[t.param_idx], [t.o, t.h1, t.h2]);
+            let (r0, r1, r2, _) = settle_positions_one(p, old[a[0]], old[a[1]], old[a[2]], new[a[0]], new[a[1]], new[a[2]], box_len);
+            let (v0, v1, v2, _) = settle_velocities_one(p, old[a[0]], old[a[1]], old[a[2]], vel[a[0]], vel[a[1]], vel[a[2]], box_len);
+            for (k, (r, w)) in a.into_iter().zip([(r0, v0), (r1, v1), (r2, v2)]) {
+                assert!((one(&moved.0, k) - r).norm() < 1e-13, "position of atom {k}");
+                assert!((one(&moved.1, k) - vel[k] - (r - new[k]) * (1.0 / dt)).norm() < 1e-10, "velocity change of atom {k}");
+                assert!((one(&v, k) - w).norm() < 1e-12, "velocity of atom {k}");
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! The fast version of `md/src/shared.rt`, without a lock (see there). `ci_check.py` compares the functions of the two versions.
 
+use crate::pme::{F32x8, F64x4};
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
@@ -92,6 +93,40 @@ impl<T: Copy> SharedBuf<T> {
     #[inline(always)]
     pub fn resize_buf(&self, len: usize, value: T) {
         self.with_vec_mut(|v| v.resize(len, value));
+    }
+}
+
+impl SharedBuf<F32x8> {
+    #[inline(always)]
+    pub fn lane(&self, s: usize) -> f32 {
+        assert!(s / 8 < self.len.load(Ordering::Relaxed));
+        // SAFETY: `F32x8` is `[f32; 8]` in memory, and the slot is in the vector. No thread changes the value in this part of the step, or
+        // only this thread uses it. There is no reference to the vector at this time.
+        unsafe { self.base.load(Ordering::Relaxed).cast::<f32>().add(s).read() }
+    }
+
+    #[inline(always)]
+    pub fn set_lane(&self, s: usize, value: f32) {
+        assert!(s / 8 < self.len.load(Ordering::Relaxed));
+        // SAFETY: as in `lane`. Only this thread uses the value in this part of the step.
+        unsafe { self.base.load(Ordering::Relaxed).cast::<f32>().add(s).write(value) }
+    }
+}
+
+impl SharedBuf<F64x4> {
+    #[inline(always)]
+    pub fn lane(&self, s: usize) -> f64 {
+        assert!(s / 4 < self.len.load(Ordering::Relaxed));
+        // SAFETY: `F64x4` is `[f64; 4]` in memory, and the slot is in the vector. No thread changes the value in this part of the step, or
+        // only this thread uses it. There is no reference to the vector at this time.
+        unsafe { self.base.load(Ordering::Relaxed).cast::<f64>().add(s).read() }
+    }
+
+    #[inline(always)]
+    pub fn set_lane(&self, s: usize, value: f64) {
+        assert!(s / 4 < self.len.load(Ordering::Relaxed));
+        // SAFETY: as in `lane`. Only this thread uses the value in this part of the step.
+        unsafe { self.base.load(Ordering::Relaxed).cast::<f64>().add(s).write(value) }
     }
 }
 

@@ -289,8 +289,6 @@ cluster-impl-ClusterSystemF64-run_nve = record {
       × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
   rigid_kick_drift = λ now. (now.self.old.n ≡ now.args.self.old.n)
       × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
-  rigid_kick = λ now. (now.self.old.n ≡ now.args.self.old.n)
-      × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
   rigid_last_kick = λ now. (now.self.old.n ≡ now.args.self.old.n)
       × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
   last_kick = λ now. (now.self.old.n ≡ now.args.self.old.n)

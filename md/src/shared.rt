@@ -7,6 +7,7 @@
 
 #![dialect(Rust)]
 
+use crate::pme::{F32x8, F64x4};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -108,6 +109,42 @@ impl<T: Copy> SharedBuf<T> {
     #[partial]
     pub fn resize_buf(&self, len: usize, value: T) {
         self.with_vec_mut(|v| v.resize(len, value));
+    }
+}
+
+impl SharedBuf<F32x8> {
+    /// The value in the slot `s` (8 slots for each item). Threads can read and set values of different slots at the same time.
+    /// Between two barriers, only one thread can use a slot that changes. `ci_threads.py` examines this.
+    #[partial]
+    pub fn lane(&self, s: usize) -> f32 {
+        assert!(self.writers.load(Ordering::Acquire) == 0, "a thread reads a shared buffer while a different thread changes it");
+        self.data.lock().unwrap()[s >> 3].0[s & 7]
+    }
+
+    /// Sets the value in the slot `s` (see `lane`).
+    #[partial]
+    pub fn set_lane(&self, s: usize, value: f32) {
+        assert!(self.readers.load(Ordering::Acquire) == 0, "a thread changes a shared buffer while a different thread reads it");
+        assert!(self.writers.load(Ordering::Acquire) == 0, "two threads change a shared buffer at the same time");
+        self.data.lock().unwrap()[s >> 3].0[s & 7] = value;
+    }
+}
+
+impl SharedBuf<F64x4> {
+    /// The value in the slot `s` (4 slots for each item). Threads can read and set values of different slots at the same time.
+    /// Between two barriers, only one thread can use a slot that changes. `ci_threads.py` examines this.
+    #[partial]
+    pub fn lane(&self, s: usize) -> f64 {
+        assert!(self.writers.load(Ordering::Acquire) == 0, "a thread reads a shared buffer while a different thread changes it");
+        self.data.lock().unwrap()[s >> 2].0[s & 3]
+    }
+
+    /// Sets the value in the slot `s` (see `lane`).
+    #[partial]
+    pub fn set_lane(&self, s: usize, value: f64) {
+        assert!(self.readers.load(Ordering::Acquire) == 0, "a thread changes a shared buffer while a different thread reads it");
+        assert!(self.writers.load(Ordering::Acquire) == 0, "two threads change a shared buffer at the same time");
+        self.data.lock().unwrap()[s >> 2].0[s & 3] = value;
     }
 }
 

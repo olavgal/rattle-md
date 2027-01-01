@@ -12,7 +12,7 @@ import sys
 # The text after each part of the step, and the name of the part.
 MARKS = [
     ('                // Thread 0 changes this value only at the end of the step.', "wait_end"),
-    ('                if has_settle {\n                    barrier.wait();\n                    {\n                        // SETTLE reads', "kick_drift"),
+    ('                if has_settle {\n                    barrier.wait();\n                    // SETTLE reads', "kick_drift"),
     ('                largest_move.fetch_max(', "settle_pos"),
     ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write();\n                    let sim: &mut Self = &mut *sim_guard;\n                    let mut action', "moves"),
     ('                    for q in [&next_self', "publish"),

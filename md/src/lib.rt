@@ -22,6 +22,7 @@ pub mod potential;
 pub mod analysis;
 pub mod csvr;
 pub mod rng;
+pub mod settle;
 pub mod shared;
 pub mod simd_ops;
 pub mod system;

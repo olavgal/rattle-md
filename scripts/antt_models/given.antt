@@ -470,7 +470,6 @@ pub record cluster-impl-ClusterSystemF64-run_nve-given {𝓁 κ} : Type (κ + 1)
   pub rigid_steps : cluster-step-loop → Type κ
   pub steps : cluster-step-loop → Type κ
   pub rigid_kick_drift : cluster-step-loop → Type κ
-  pub rigid_kick : cluster-step-loop → Type κ
   pub rigid_last_kick : cluster-step-loop → Type κ
   pub last_kick : cluster-step-loop → Type κ
   pub last_kick_lane : cluster-step-loop → Type κ
