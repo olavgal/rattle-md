@@ -105,6 +105,43 @@ impl WorkQueue {
     }
 }
 
+impl WorkQueue {
+    /// The subsequent chunk of thread `tid`, if each thread `v` has a list with `len(v)` items. The result is the thread with the list,
+    /// the first item and the end. A thread first does its list, and then those of the other threads. With `det`, it does only its list.
+    #[inline]
+    fn next_in_lists(&self, det: bool, k: &mut usize, tid: usize, len: impl Fn(usize) -> usize, ch: usize) -> Option<(usize, usize, usize)> {
+        let nt = self.done.len();
+        while *k < nt {
+            let v = (tid + *k) % nt;
+            let (s, n) = (self.done[v].0.fetch_add(ch, Ordering::Relaxed), len(v));
+            if s < n {
+                return Some((v, s, (s + ch).min(n)));
+            }
+            *k = if det { nt } else { *k + 1 };
+        }
+        None
+    }
+}
+
+/// The part of the inner list that one thread made. In the steps without a new list, all threads calculate the forces of all parts.
+#[derive(Default)]
+struct InnerList {
+    slabs: Vec<(u32, u8, u32, u32)>,
+    j: Vec<u32>,
+}
+
+impl InnerList {
+    /// Copies the part of thread `tid` from the full list.
+    fn take_part(&mut self, slabs: &[(u32, u8, u32, u32)], j: &[u32], tid: usize, nt: usize) {
+        let n = slabs.len();
+        for &(ci, sh, js, je) in &slabs[(tid * n) / nt..((tid + 1) * n) / nt] {
+            let first = self.j.len() as u32;
+            self.j.extend_from_slice(&j[js as usize..je as usize]);
+            self.slabs.push((ci, sh, first, first + je - js));
+        }
+    }
+}
+
 /// Low-latency (`~0.4 us`) spin barrier with zero `unsafe` code for MD steps on multiple CPU cores.
 struct SpinBarrier {
     n: usize,
@@ -270,6 +307,8 @@ struct PartF32 {
     fx: Vec<F32x8>,
     fy: Vec<F32x8>,
     fz: Vec<F32x8>,
+    /// The positions at the time of the last inner list. Those of the engine become correct again at the end of the parallel steps.
+    near: [Vec<F32x8>; 3],
     /// Mixed precision: the `f64` positions, and those before the position change.
     m: [Vec<f64>; 3],
     old_m: [Vec<f64>; 3],
@@ -282,7 +321,15 @@ struct PartF32 {
 impl PartF32 {
     fn new() -> PartF32 {
         let e = Vec::new;
-        PartF32 { lo: 0, hi: 0, x: e(), y: e(), z: e(), vx: e(), vy: e(), vz: e(), fx: e(), fy: e(), fz: e(), m: [Vec::new(), Vec::new(), Vec::new()], old_m: [Vec::new(), Vec::new(), Vec::new()], mols: Vec::new(), bonded: Default::default() }
+        PartF32 { lo: 0, hi: 0, x: e(), y: e(), z: e(), vx: e(), vy: e(), vz: e(), fx: e(), fy: e(), fz: e(), near: [e(), e(), e()], m: [Vec::new(), Vec::new(), Vec::new()], old_m: [Vec::new(), Vec::new(), Vec::new()], mols: Vec::new(), bonded: Default::default() }
+    }
+
+    /// Keeps `r` as the positions of the last inner list. `r` contains the values of all clusters.
+    fn set_near(&mut self, r: [&[F32x8]; 3]) {
+        for (near, x) in self.near.iter_mut().zip(r) {
+            near.clear();
+            near.extend_from_slice(&x[self.lo..self.hi]);
+        }
     }
 
     /// The first cluster of thread `tid`, for `nc` clusters and `nt` threads.
@@ -403,13 +450,12 @@ impl PartF32 {
     }
 
     /// The largest square of the displacements from the positions of the last inner list.
-    fn largest_move(&self, sim: &ClusterSystemF32) -> f32 {
+    fn largest_move(&self) -> f32 {
         let mut max_v = V8::zero();
         for i in 0..self.hi - self.lo {
-            let jc = self.lo + i;
-            let dx = V8::from_array(self.x[i].0).sub(V8::from_array(sim.ref_inner_x[jc].0));
-            let dy = V8::from_array(self.y[i].0).sub(V8::from_array(sim.ref_inner_y[jc].0));
-            let dz = V8::from_array(self.z[i].0).sub(V8::from_array(sim.ref_inner_z[jc].0));
+            let dx = V8::from_array(self.x[i].0).sub(V8::from_array(self.near[0][i].0));
+            let dy = V8::from_array(self.y[i].0).sub(V8::from_array(self.near[1][i].0));
+            let dz = V8::from_array(self.z[i].0).sub(V8::from_array(self.near[2][i].0));
             max_v = max_v.max(dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx))));
         }
         max_v.to_array().into_iter().fold(0.0_f32, f32::max)
@@ -422,7 +468,7 @@ impl PartF32 {
             let jc = self.lo + i;
             for k in 0..8 {
                 let r = [self.x[i].0[k], self.y[i].0[k], self.z[i].0[k]];
-                let near = [sim.ref_inner_x[jc].0[k], sim.ref_inner_y[jc].0[k], sim.ref_inner_z[jc].0[k]];
+                let near = [self.near[0][i].0[k], self.near[1][i].0[k], self.near[2][i].0[k]];
                 let far = [sim.ref_outer_x[jc].0[k], sim.ref_outer_y[jc].0[k], sim.ref_outer_z[jc].0[k]];
                 for (o, q) in [(0, near), (2, far)] {
                     let d = [r[0] - q[0], r[1] - q[1], r[2] - q[2]];
@@ -803,11 +849,21 @@ struct PartF64 {
     r: [Vec<F64x4>; 3],
     v: [Vec<F64x4>; 3],
     f: [Vec<F64x4>; 3],
+    /// The positions at the time of the last inner list (see `PartF32`).
+    near: [Vec<F64x4>; 3],
     /// The rigid molecules with the oxygen atom in these clusters.
     mols: Vec<u32>,
 }
 
 impl PartF64 {
+    /// Keeps `r` as the positions of the last inner list. `r` contains the values of all clusters.
+    fn set_near(&mut self, r: [&[F64x4]; 3]) {
+        for (near, x) in self.near.iter_mut().zip(r) {
+            near.clear();
+            near.extend_from_slice(&x[self.lo..self.hi]);
+        }
+    }
+
     /// Copies the state of the clusters of thread `tid`, and finds their molecules. `mol_of[a]` is the molecule with the oxygen
     /// atom `a`, or `u32::MAX`.
     fn load(&mut self, sim: &ClusterSystemF64, tid: usize, nt: usize, mol_of: &[u32]) {
@@ -857,11 +913,10 @@ impl PartF64 {
     }
 
     /// The largest square of the displacements from the positions of the last inner list.
-    fn largest_move(&self, sim: &ClusterSystemF64) -> f64 {
-        let near = [&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z];
+    fn largest_move(&self) -> f64 {
         let mut max_v = V4::zero();
         for i in 0..self.hi - self.lo {
-            let d = [0, 1, 2].map(|k| V4::from_array(self.r[k][i].0).sub(V4::from_array(near[k][self.lo + i].0)));
+            let d = [0, 1, 2].map(|k| V4::from_array(self.r[k][i].0).sub(V4::from_array(self.near[k][i].0)));
             max_v = max_v.max(d[2].fmadd(d[2], d[1].fmadd(d[1], d[0].mul(d[0]))));
         }
         max_v.to_array().into_iter().fold(0.0_f64, f64::max)
@@ -869,13 +924,12 @@ impl PartF64 {
 
     /// The two largest squares of the displacements from the positions of the inner list, and the two largest for the outer list.
     fn two_largest(&self, sim: &ClusterSystemF64) -> [f64; 4] {
-        let near = [&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z];
         let far = [&sim.ref_outer_x, &sim.ref_outer_y, &sim.ref_outer_z];
         let mut top = [0.0_f64; 4];
         for i in 0..self.hi - self.lo {
             for k in 0..4 {
-                for (o, q) in [(0, &near), (2, &far)] {
-                    let d = [0, 1, 2].map(|a| self.r[a][i].0[k] - q[a][self.lo + i].0[k]);
+                for o in [0, 2] {
+                    let d = [0, 1, 2].map(|a| self.r[a][i].0[k] - if o == 0 { self.near[a][i].0[k] } else { far[a][self.lo + i].0[k] });
                     keep_two(&mut top, o, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
                 }
             }
@@ -1829,6 +1883,29 @@ impl ClusterSystemF32 {
             self.y[p.lo..p.hi].copy_from_slice(&p.y);
             self.z[p.lo..p.hi].copy_from_slice(&p.z);
         }
+    }
+
+    /// Puts together the inner lists of all threads, and the positions of the last inner list. `prunes` is the number of new lists.
+    fn take_inner_list(&mut self, lists: &[Shared<InnerList>], parts: &[Shared<PartF32>], prunes: usize) {
+        self.inner_slabs.clear();
+        self.inner_j.clear();
+        for list in lists {
+            let l = list.read();
+            let base = self.inner_j.len() as u32;
+            self.inner_j.extend_from_slice(&l.j);
+            for &(ci, sh, js, je) in &l.slabs {
+                self.inner_slabs.push((ci, sh, base + js, base + je));
+            }
+        }
+        // The number of clusters is possibly different after a sort. The parts contain all clusters, in their sequence.
+        for (k, near) in [&mut self.ref_inner_x, &mut self.ref_inner_y, &mut self.ref_inner_z].into_iter().enumerate() {
+            near.clear();
+            for part in parts {
+                near.extend_from_slice(&part.read().near[k]);
+            }
+        }
+        self.inner_prunes += prunes as u64;
+        self.inner_tiles = self.inner_j.len() as u64;
     }
 
     /// Copies the velocities of the parts into the engine, and with mixed precision the `f64` positions.
@@ -5668,6 +5745,8 @@ impl ClusterSystemF32 {
             }));
         }
 
+        let lists: Vec<Shared<InnerList>> = (0..nt).map(|_| Shared::new(InnerList::default())).collect();
+        let prunes = AtomicUsize::new(0);
         let barrier = SpinBarrier::new(nt);
         let pme_barrier = SpinBarrier::new(n_pme);
         let det = self.deterministic;
@@ -5704,6 +5783,8 @@ impl ClusterSystemF32 {
                 part.load(&sim, tid, nt);
                 part.find_molecules(&sim, &mol_of);
                 part.find_bonded(&sim, &bonded_of);
+                part.set_near([&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z]);
+                lists[tid].write().take_part(&sim.inner_slabs, &sim.inner_j, tid, nt);
             }
 
             for sub in 1..=n_sub {
@@ -5718,6 +5799,7 @@ impl ClusterSystemF32 {
                     let sim: &mut Self = &mut *sim_guard;
                     sim.take_velocities(&parts);
                     sim.take_forces(&parts);
+                    sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
                     let m = sim.run_substeps_serial(plan, sub, n_sub);
                     *final_metrics.write() = Some(m);
                     break;
@@ -5766,10 +5848,7 @@ impl ClusterSystemF32 {
                         }
                     }
                 }
-                {
-                    let sim = sim_lock.read();
-                    largest_move.fetch_max(parts[tid].read().largest_move(&sim).to_bits(), Ordering::Relaxed);
-                }
+                largest_move.fetch_max(parts[tid].read().largest_move().to_bits(), Ordering::Relaxed);
                 barrier.wait();
                 let examine = f32::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
                 if examine {
@@ -6076,19 +6155,20 @@ impl ClusterSystemF32 {
 
                         // Phase 1b: Pair slabs between clusters or fused prune-and-force.
                         if act == 0 {
-                            let n_slabs = sim.inner_slabs.len();
+                            let of: Vec<_> = lists.iter().map(|l| l.read()).collect();
                             let mut chunk_k = 0usize;
-                            while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
-                                w.touched.lists(&sim.inner_slabs[s..e], &sim.inner_j, 2);
+                            while let Some((v, s, e)) = next_slab.next_in_lists(det, &mut chunk_k, tid, |v| of[v].slabs.len(), 8) {
+                                let (slabs, inner_j) = (&of[v].slabs[s..e], &of[v].j);
+                                w.touched.lists(slabs, inner_j, 2);
                                 if has_coul && water_lj {
-                                    sim.kernel_inter_range_into::<true, true, false>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    sim.kernel_inter_range_into::<true, true, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else if has_coul {
-                                    sim.kernel_inter_range_into::<true, false, false>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
+                                    sim.kernel_inter_range_into::<true, false, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else {
                                     if sim.params.spline.is_some() {
-                                        sim.kernel_inter_range_into::<false, false, true>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
+                                        sim.kernel_inter_range_into::<false, false, true>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                     } else {
-                                        sim.kernel_inter_range_into::<false, false, false>(&sim.inner_slabs[s..e], &sim.inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
+                                        sim.kernel_inter_range_into::<false, false, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                     }
                                 }
                             }
@@ -6117,6 +6197,13 @@ impl ClusterSystemF32 {
                             }
                             // The other clusters of the outer list are not nearer than the cutoff.
                             w.touched.lists(&w.inner_slabs, &w.inner_j, 2);
+                            let mut list = lists[tid].write();
+                            core::mem::swap(&mut list.slabs, &mut w.inner_slabs);
+                            core::mem::swap(&mut list.j, &mut w.inner_j);
+                            parts[tid].write().set_near([&sim.x, &sim.y, &sim.z]);
+                            if tid == 0 {
+                                prunes.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
 
                         // Phase 1c: Tiles with exclusion pairs.
@@ -6204,42 +6291,23 @@ impl ClusterSystemF32 {
                     barrier.wait();
                 }
 
-                // Phase 3b: Thread 0 puts together the lists.
-                if tid == 0 && act != 0 {
-                    let mut sim_guard = sim_lock.write();
-                    let sim: &mut Self = &mut *sim_guard;
-                    if act == 1 || act == 2 {
-                        let w_reads: Vec<_> = workers.iter().map(|wk| wk.read()).collect();
-                        sim.ref_inner_x.clear(); sim.ref_inner_x.extend_from_slice(&sim.x);
-                        sim.ref_inner_y.clear(); sim.ref_inner_y.extend_from_slice(&sim.y);
-                        sim.ref_inner_z.clear(); sim.ref_inner_z.extend_from_slice(&sim.z);
-                        sim.inner_slabs.clear();
-                        sim.inner_j.clear();
-                        for wk in &w_reads {
-                            let base = sim.inner_j.len() as u32;
-                            sim.inner_j.extend_from_slice(&wk.inner_j);
-                            for &(ci_u, sh_u, js, je) in &wk.inner_slabs {
-                                sim.inner_slabs.push((ci_u, sh_u, base + js, base + je));
+                // Phase 3b: Thread 0 puts together the outer list. Each thread keeps its part of the inner list.
+                if act == 2 {
+                    if tid == 0 {
+                        let mut sim_guard = sim_lock.write();
+                        let sim: &mut Self = &mut *sim_guard;
+                        sim.outer_slabs.clear();
+                        sim.outer_j.clear();
+                        for wk in &workers {
+                            let wk = wk.read();
+                            let base = sim.outer_j.len() as u32;
+                            sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
+                            for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
+                                sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
                             }
                         }
-                        sim.inner_prunes += 1;
-                        sim.inner_tiles = sim.inner_j.len() as u64;
-                        if act == 2 {
-                            sim.outer_slabs.clear();
-                            sim.outer_j.clear();
-                            for wk in &w_reads {
-                                let base = sim.outer_j.len() as u32;
-                                sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
-                                for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
-                                    sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
-                                }
-                            }
-                            sim.outer_tiles = sim.outer_j.len() as u64;
-                        }
+                        sim.outer_tiles = sim.outer_j.len() as u64;
                     }
-
-                }
-                if act != 0 {
                     barrier.wait();
                 }
                 if !plan.ends_step(sub) {
@@ -6314,6 +6382,9 @@ impl ClusterSystemF32 {
             run_thread(&run_worker, 0);
         });
 
+        if quiet {
+            self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+        }
         // The threads use the engine through a lock. The proof does not see the values in a lock, thus the code examines them again.
         assert!(self.n == n_atoms, "the number of atoms is different after the parallel steps");
         self.check_placed();
@@ -8357,6 +8428,28 @@ impl ClusterSystemF64 {
         }
     }
 
+    /// Puts together the inner lists of all threads, and the positions of the last inner list. `prunes` is the number of new lists.
+    fn take_inner_list(&mut self, lists: &[Shared<InnerList>], parts: &[Shared<PartF64>], prunes: usize) {
+        self.inner_slabs.clear();
+        self.inner_j.clear();
+        for list in lists {
+            let l = list.read();
+            let base = self.inner_j.len() as u32;
+            self.inner_j.extend_from_slice(&l.j);
+            for &(ci, sh, js, je) in &l.slabs {
+                self.inner_slabs.push((ci, sh, base + js, base + je));
+            }
+        }
+        for (k, near) in [&mut self.ref_inner_x, &mut self.ref_inner_y, &mut self.ref_inner_z].into_iter().enumerate() {
+            near.clear();
+            for part in parts {
+                near.extend_from_slice(&part.read().near[k]);
+            }
+        }
+        self.inner_prunes += prunes as u64;
+        self.inner_tiles = self.inner_j.len() as u64;
+    }
+
     /// Copies the velocities and the forces of the parts into the engine.
     fn take_velocities(&mut self, parts: &[Shared<PartF64>]) {
         for part in parts {
@@ -8999,6 +9092,8 @@ impl ClusterSystemF64 {
             }));
         }
 
+        let lists: Vec<Shared<InnerList>> = (0..nt).map(|_| Shared::new(InnerList::default())).collect();
+        let prunes = AtomicUsize::new(0);
         let barrier = SpinBarrier::new(nt);
         let pme_barrier = SpinBarrier::new(n_pme);
         let det = self.deterministic;
@@ -9025,7 +9120,13 @@ impl ClusterSystemF64 {
 
         let run_worker = |tid: usize| {
             let hdt_v = V4::splat(hdt);
-            parts[tid].write().load(&sim_lock.read(), tid, nt, &mol_of);
+            {
+                let sim = sim_lock.read();
+                let mut part = parts[tid].write();
+                part.load(&sim, tid, nt, &mol_of);
+                part.set_near([&sim.ref_inner_x, &sim.ref_inner_y, &sim.ref_inner_z]);
+                lists[tid].write().take_part(&sim.inner_slabs, &sim.inner_j, tid, nt);
+            }
             for step in 1..=steps {
                 // Each thread must be at the end of the step before.
                 barrier.wait();
@@ -9076,7 +9177,7 @@ impl ClusterSystemF64 {
                             }
                         }
                     }
-                    largest_move.fetch_max(parts[tid].read().largest_move(&sim_lock.read()).to_bits(), Ordering::Relaxed);
+                    largest_move.fetch_max(parts[tid].read().largest_move().to_bits(), Ordering::Relaxed);
                     barrier.wait();
                     examine = f64::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
                     if examine {
@@ -9103,6 +9204,7 @@ impl ClusterSystemF64 {
                         action
                     } else {
                         sim.take_velocities(&parts);
+                        sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
                         if has_settle {
                             sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
                             sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
@@ -9435,11 +9537,11 @@ impl ClusterSystemF64 {
                     let lj_tid = sim.lj_type_id;
 
                     if act == 0 {
-                        let n_slabs = sim.inner_slabs.len();
+                        let of: Vec<_> = lists.iter().map(|l| l.read()).collect();
                         let mut chunk_k = 0usize;
-                        while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
-                            for s_idx in s..e {
-                                let (ci_u, sh_u, js, je) = sim.inner_slabs[s_idx];
+                        while let Some((v, s, e)) = next_slab.next_in_lists(det, &mut chunk_k, tid, |v| of[v].slabs.len(), 8) {
+                            let inner_j = &of[v].j;
+                            for &(ci_u, sh_u, js, je) in &of[v].slabs[s..e] {
                                 let ci = ci_u as usize;
                                 let sx = sim.shift_x[sh_u as usize];
                                 let sy = sim.shift_y[sh_u as usize];
@@ -9496,7 +9598,7 @@ impl ClusterSystemF64 {
                                 macro_rules! run_slab {
                                     ($rows:expr, $q:expr, $spline:expr) => {
                                         for p in (js as usize)..(je as usize) {
-                                            let cj = sim.inner_j[p] as usize;
+                                            let cj = inner_j[p] as usize;
                                             let xj = V4::from_array(sim.x[cj].0);
                                             let yj = V4::from_array(sim.y[cj].0);
                                             let zj = V4::from_array(sim.z[cj].0);
@@ -9668,6 +9770,13 @@ impl ClusterSystemF64 {
                                 }
                             }
                         }
+                        let mut list = lists[tid].write();
+                        core::mem::swap(&mut list.slabs, &mut w.inner_slabs);
+                        core::mem::swap(&mut list.j, &mut w.inner_j);
+                        parts[tid].write().set_near([&sim.x, &sim.y, &sim.z]);
+                        if tid == 0 {
+                            prunes.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
 
@@ -9764,39 +9873,23 @@ impl ClusterSystemF64 {
                     barrier.wait();
                 }
 
-                // Thread 0 puts together the lists.
-                if tid == 0 && act != 0 {
-                    let mut sim_guard = sim_lock.write();
-                    let sim: &mut Self = &mut *sim_guard;
-                    let w_reads: Vec<_> = workers.iter().map(|wk| wk.read()).collect();
-                    if act == 1 || act == 2 {
-                        sim.ref_inner_x.clear(); sim.ref_inner_x.extend_from_slice(&sim.x);
-                        sim.ref_inner_y.clear(); sim.ref_inner_y.extend_from_slice(&sim.y);
-                        sim.ref_inner_z.clear(); sim.ref_inner_z.extend_from_slice(&sim.z);
-                        sim.inner_slabs.clear(); sim.inner_j.clear();
-                        for wk in &w_reads {
-                            let base = sim.inner_j.len() as u32;
-                            sim.inner_j.extend_from_slice(&wk.inner_j);
-                            for &(ci_u, sh_u, js, je) in &wk.inner_slabs {
-                                sim.inner_slabs.push((ci_u, sh_u, base + js, base + je));
+                // Thread 0 puts together the outer list. Each thread keeps its part of the inner list.
+                if act == 2 {
+                    if tid == 0 {
+                        let mut sim_guard = sim_lock.write();
+                        let sim: &mut Self = &mut *sim_guard;
+                        sim.outer_slabs.clear();
+                        sim.outer_j.clear();
+                        for wk in &workers {
+                            let wk = wk.read();
+                            let base = sim.outer_j.len() as u32;
+                            sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
+                            for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
+                                sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
                             }
                         }
-                        sim.inner_prunes += 1;
-                        sim.inner_tiles = sim.inner_j.len() as u64;
-                        if act == 2 {
-                            sim.outer_slabs.clear(); sim.outer_j.clear();
-                            for wk in &w_reads {
-                                let base = sim.outer_j.len() as u32;
-                                sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
-                                for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
-                                    sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
-                                }
-                            }
-                            sim.outer_tiles = sim.outer_j.len() as u64;
-                        }
+                        sim.outer_tiles = sim.outer_j.len() as u64;
                     }
-                }
-                if act != 0 {
                     barrier.wait();
                 }
 
@@ -9864,6 +9957,9 @@ impl ClusterSystemF64 {
             run_thread(&run_worker, 0);
         });
 
+        if quiet {
+            self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+        }
         // The threads use the engine through a lock. The proof does not see the values in a lock, thus the code examines them again.
         assert!(self.n == n_atoms, "the number of atoms is different after the parallel steps");
         self.check_placed();

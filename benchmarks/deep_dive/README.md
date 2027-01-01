@@ -234,6 +234,34 @@ LJ has no PME part, and its time changes by 2 % or less.
 
 **The margin of the outer list.** After these changes, a larger outer list is faster: 0.5 nm (before: 0.35) for water and 1.7 (before: 1.15) for LJ. This decreases the time by 2 to 5 % for the large systems and for hot LJ, and by 0 to 3 % for the small systems. The lists contain all pairs as before. Data: [`results/285_pme_threads.txt`](results/285_pme_threads.txt).
 
+### Each thread keeps its part of the inner list
+
+For LJ with 32 000 atoms, the pair forces become faster with more threads, but other parts do not. Time in µs for each step on thread 0:
+
+| Part | 8 threads | 24 threads |
+|---|---:|---:|
+| Pair forces | 185 | 109 |
+| Work on one thread: the copy of the positions, the inner list, and the new clusters | 45 | 43 |
+| Force arrays to zero | 11 | 23 |
+| Wait at the end of the step | 5 | 24 |
+
+One thread copied the inner lists of all threads into one list, each time the list was new (each third to fifth step). Now each thread keeps its part, and the other threads read it. Each thread also keeps the positions at the time of the list. The engine puts the parts together only at the end of the parallel steps. Time for each step in µs, before → after:
+
+| System | Engine | 4 threads | 8 threads | 16 threads | 24 threads |
+|---|---|---:|---:|---:|---:|
+| LJ, 4000 atoms | `cluster-f32` | 66.5 → 65.3 (−2 %) | 46.1 → 44.2 (−4 %) | 43.7 → 42.4 (−3 %) | 46.4 → 44.1 (−5 %) |
+| LJ, 32 000 atoms | `cluster-f32` | 481 → 470 (−2 %) | 292 → 281 (−4 %) | 255 → 240 (−6 %) | 236 → 226 (−4 %) |
+| Hot LJ, 4000 atoms | `cluster-f32` | 81.7 → 80.7 (−1 %) | 55.0 → 52.2 (−5 %) | 51.0 → 47.9 (−6 %) | 52.7 → 50.1 (−5 %) |
+| SPC/E, 3000 atoms | `cluster-f32` | 292 → 291 (0 %) | 172 → 167 (−3 %) | 146 → 142 (−2 %) | 132 → 128 (−3 %) |
+| SPC/E, 24 000 atoms | `cluster-f32` | 2421 → 2412 (0 %) | 1281 → 1246 (−3 %) | 971 → 944 (−3 %) | 821 → 809 (−2 %) |
+| Slab, SPC/E, 24 000 atoms | `cluster-f32` | 2736 → 2695 (−2 %) | 1477 → 1428 (−3 %) | 1151 → 1099 (−5 %) | 991 → 957 (−4 %) |
+| Salt water, 5054 sites | `cluster-f32` | 461 → 456 (−1 %) | 267 → 258 (−3 %) | 213 → 211 (−1 %) | 200 → 194 (−3 %) |
+| LJ, 32 000 atoms | `cluster-f64` | 1038 → 1008 (−3 %) | 627 → 600 (−4 %) | 523 → 505 (−3 %) | 498 → 480 (−4 %) |
+| SPC/E, 3000 atoms | `cluster-f64` | 680 → 673 (−1 %) | 373 → 371 (−1 %) | 296 → 293 (−1 %) | 269 → 265 (−2 %) |
+| SPC/E, 24 000 atoms | `cluster-f64` | 5507 → 5448 (−1 %) | 2964 → 2909 (−2 %) | 2299 → 2262 (−2 %) | 1977 → 1947 (−2 %) |
+
+`cluster-f64` gives the same results as before in all printed digits. The copy of the positions (20 µs for 32 000 atoms) is the largest remaining part on one thread. Data: [`results/285_lists.txt`](results/285_lists.txt).
+
 ## 2. GPU
 
 | System | rattle | GROMACS `md` | GROMACS `md-vv` | OpenMM single |
@@ -368,6 +396,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_locks.txt`](results/285_locks.txt): the runs with and without locks.
 - [`results/285_kernel.txt`](results/285_kernel.txt): the parts of the step on different CPUs, the pair kernel alone, and the time for each step before and after its changes.
 - [`results/285_pme_threads.txt`](results/285_pme_threads.txt): the runs with different numbers of PME threads and different margins of the outer list.
+- [`results/285_lists.txt`](results/285_lists.txt): the parts of a step for LJ, and the time before and after each thread keeps its part of the inner list.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.
