@@ -25,6 +25,9 @@ enum EngineKind {
     ClusterF64,
 }
 
+/// The longest time between two PME steps for water. With 12 fs, the energy of rigid water increases.
+const MAX_PME_INTERVAL_PS: f64 = 0.0085;
+
 struct Config {
     water: Option<WaterModel>,
     ion_pairs: usize,
@@ -440,6 +443,29 @@ fn parse_args() -> Result<Config, String> {
     }
     if cfg.two_stage && cfg.pme_every > 1 && !cfg.pme_every.is_multiple_of(2) {
         return Err(format!("--integrator two-stage with --pme-every > 1 needs an even --pme-every: {}", cfg.pme_every));
+    }
+    if cfg.pme_every > 1 {
+        if cfg.water.is_none() && cfg.charge == 0.0 {
+            return Err("--pme-every > 1 needs --water or --charge".to_string());
+        }
+        // Between two PME steps, the velocities contain the PME force for a longer time than the other forces. Thus the energies
+        // are correct only at the PME steps.
+        let steps = if cfg.two_stage { cfg.pme_every / 2 } else { cfg.pme_every };
+        let coupling = if cfg.csvr { cfg.tcouple_every } else { 0 };
+        for (name, value) in [
+            ("--steps", cfg.prod_steps),
+            ("--print-every", cfg.print_every),
+            ("--sample-every", cfg.analysis.sample_every),
+            ("--tcouple-every", coupling),
+        ] {
+            if !value.is_multiple_of(steps) {
+                return Err(format!("{name} {value} is not a multiple of {steps}, the number of steps between two calculations of PME"));
+            }
+        }
+        let interval = cfg.dt * (steps as f64);
+        if cfg.water.is_some() && interval > MAX_PME_INTERVAL_PS {
+            return Err(format!("PME each {:.1} fs is not stable for water (limit {:.1} fs)", 1000.0 * interval, 1000.0 * MAX_PME_INTERVAL_PS));
+        }
     }
     if cfg.lambda_set && !cfg.two_stage {
         return Err("--lambda needs --integrator two-stage".to_string());
@@ -1023,8 +1049,8 @@ fn main() {
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
             let m0_c = cl.metrics();
-            let half = |m: StepMetrics, cl: &ClusterSystemF32| system.half_step_metrics(m, kick, &cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
-            print_row("NVE", 0, 0.0, half(m0_c, &cl), cl.total_momentum().norm(), m0_c.temperature, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
+            let half = |m: StepMetrics, cl: &mut ClusterSystemF32| system.half_step_metrics(m, kick, &cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.step_forces_by_original_id());
+            print_row("NVE", 0, 0.0, half(m0_c, &mut cl), cl.total_momentum().norm(), m0_c.temperature, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
@@ -1062,7 +1088,7 @@ fn main() {
                 let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
                 let t_full = m_last.temperature;
-                let m_last = half(m_last, &cl);
+                let m_last = half(m_last, &mut cl);
                 sums[0] += m_last.kinetic_energy;
                 sums[1] += m_last.potential_energy;
                 sums[2] += m_last.temperature;
@@ -1114,8 +1140,8 @@ fn main() {
             // This decreases the memory that `md_sim` uses.
             system.set_neighbor_list(Some(cfg.skin));
             let m0_c = cl.metrics();
-            let half = |m: StepMetrics, cl: &ClusterSystemF64| system.half_step_metrics(m, kick, &cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.forces_by_original_id());
-            print_row("NVE", 0, 0.0, half(m0_c, &cl), cl.total_momentum().norm(), m0_c.temperature, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
+            let half = |m: StepMetrics, cl: &mut ClusterSystemF64| system.half_step_metrics(m, kick, &cl.positions_by_original_id(), &cl.velocities_by_original_id(), &cl.step_forces_by_original_id());
+            print_row("NVE", 0, 0.0, half(m0_c, &mut cl), cl.total_momentum().norm(), m0_c.temperature, &extra_columns(m0_c.total_energy, cl.bath_energy(), rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             let e0 = m0_c.total_energy;
             let t_start = Instant::now();
             let mut done = 0;
@@ -1153,7 +1179,7 @@ fn main() {
                 let de = (m_last.total_energy - q.unwrap_or(0.0) - e0).abs();
                 if de > max_abs_de { max_abs_de = de; }
                 let t_full = m_last.temperature;
-                let m_last = half(m_last, &cl);
+                let m_last = half(m_last, &mut cl);
                 sums[0] += m_last.kinetic_energy;
                 sums[1] += m_last.potential_energy;
                 sums[2] += m_last.temperature;

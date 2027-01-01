@@ -72,6 +72,7 @@ impl<T> SharedBuf<T> {
 
     #[inline(always)]
     pub fn with_slice_mut(&self, lo: usize, hi: usize, work: impl FnOnce(&mut [T])) {
+        assert!(lo <= hi && hi <= self.len.load(Ordering::Relaxed));
         // SAFETY: each thread writes to a disjoint range `lo..hi` of the vector.
         let slice = unsafe {
             core::slice::from_raw_parts_mut(self.base.load(Ordering::Relaxed).add(lo), hi - lo)

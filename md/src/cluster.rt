@@ -1931,7 +1931,8 @@ impl ClusterSystemF32 {
                     let idx = (lt as usize) * t.n_types() + (lt as usize);
                     (true, lt, t.c6_tab[idx] as f32, t.c12_tab[idx] as f32)
                 }
-                None => (false, 0, (24.0 * params.epsilon * sig6) as f32, (48.0 * params.epsilon * sig12) as f32),
+                // No atom type has LJ forces.
+                None => (false, 0, 0.0, 0.0),
             },
             None => (false, 0, (24.0 * params.epsilon * sig6) as f32, (48.0 * params.epsilon * sig12) as f32),
         };
@@ -2598,6 +2599,26 @@ impl ClusterSystemF32 {
     {
         assert!(self.atom_slot.len() == self.n);
         gather_8(&self.atom_slot, &self.fx, &self.fy, &self.fz)
+    }
+
+    /// The forces that change the velocities at this step. At a step with PME, r-RESPA uses `pme_scale` times the PME force, because the
+    /// next steps do not use it. These forces are necessary for the kinetic energy of the two adjacent half steps (see `System::half_step_terms`).
+    pub fn step_forces_by_original_id(&mut self) -> Vec<Vec3>
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let all = self.forces_by_original_id();
+        if !self.has_coulomb || self.pme_every <= 1 || !self.pme_sub_counter.is_multiple_of(self.pme_every) {
+            return all;
+        }
+        if self.pme_fx.len() != self.n_jclusters {
+            self.cache_pme_forces();
+        }
+        let more = (self.pme_scale() - self.force_pme_scale) as f64;
+        let slow = gather_8(&self.atom_slot, &self.pme_fx, &self.pme_fy, &self.pme_fz);
+        all.iter().zip(&slow).map(|(a, b)| *a + *b * more).collect()
     }
 
     pub fn positions_by_original_id(&self) -> Vec<Vec3>
@@ -3653,6 +3674,8 @@ impl ClusterSystemF32 {
             self.eval_forces_no_energy(0);
             return (f64::NAN, f64::NAN);
         }
+        // The positions are possibly not those of the PME forces in the memory. `cache_pme_forces` calculates them again when necessary.
+        self.pme_fx.clear();
         let (mut pe, mut vir) = self.energy_of_pairs();
         let (e_b, w_b) = self.eval_bonded_and_exclusions();
         pe += e_b;
@@ -5930,6 +5953,8 @@ impl ClusterSystemF32 {
                 self.take_outer_list(&outer_lists);
             }
             self.pme_sub_counter = pme_sub0 + n_sub;
+            // The threads did not put the last PME forces into `pme_fx`.
+            self.pme_fx.clear();
             self.force_pme_scale = if has_coul && self.pme_sub_counter.is_multiple_of(pme_every) {
                 pme_scale
             } else {
@@ -6288,7 +6313,8 @@ impl ClusterSystemF64 {
                     let tidx = (lt as usize) * t.n_types() + (lt as usize);
                     (true, lt, t.c6_tab[tidx], t.c12_tab[tidx])
                 }
-                None => (false, 0, 24.0 * params.epsilon * sig6, 48.0 * params.epsilon * sig12),
+                // No atom type has LJ forces.
+                None => (false, 0, 0.0, 0.0),
             },
             None => (false, 0, 24.0 * params.epsilon * sig6, 48.0 * params.epsilon * sig12),
         };
@@ -6599,6 +6625,26 @@ impl ClusterSystemF64 {
     {
         assert!(self.atom_slot.len() == self.n);
         gather_4(&self.atom_slot, &self.fx, &self.fy, &self.fz)
+    }
+
+    /// The forces that change the velocities at this step. At a step with PME, r-RESPA uses `pme_scale` times the PME force, because the
+    /// next steps do not use it. These forces are necessary for the kinetic energy of the two adjacent half steps (see `System::half_step_terms`).
+    pub fn step_forces_by_original_id(&mut self) -> Vec<Vec3>
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        let all = self.forces_by_original_id();
+        if !self.has_coulomb || self.pme_every <= 1 || !self.pme_sub_counter.is_multiple_of(self.pme_every) {
+            return all;
+        }
+        if self.pme_fx.len() != self.n_clusters {
+            self.cache_pme_forces();
+        }
+        let more = self.pme_scale() - self.force_pme_scale;
+        let slow = gather_4(&self.atom_slot, &self.pme_fx, &self.pme_fy, &self.pme_fz);
+        all.iter().zip(&slow).map(|(a, b)| *a + *b * more).collect()
     }
 
     pub fn positions_by_original_id(&self) -> Vec<Vec3>
@@ -7968,6 +8014,8 @@ impl ClusterSystemF64 {
             self.eval_forces_no_energy(0);
             return (f64::NAN, f64::NAN);
         }
+        // The positions are possibly not those of the PME forces in the memory. `cache_pme_forces` calculates them again when necessary.
+        self.pme_fx.clear();
         let (mut pe, mut vir) = self.energy_of_pairs();
         let (e_b, w_b) = self.eval_bonded_and_exclusions();
         pe += e_b;
@@ -9737,6 +9785,8 @@ impl ClusterSystemF64 {
         if quiet {
             self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
             self.pme_sub_counter = pme_sub0 + steps;
+            // The threads did not put the last PME forces into `pme_fx`.
+            self.pme_fx.clear();
             self.force_pme_scale = if has_coul && self.pme_sub_counter.is_multiple_of(pme_every) {
                 pme_scale
             } else {
@@ -11114,5 +11164,76 @@ mod tests {
         assert!((m64_1.total_energy - e0_64).abs() / e0_64.abs() < 3.0e-4, "F64 VV pe=2 drift");
         assert!((m64_1.total_energy - m64_4.total_energy).abs() / e0_64.abs() < 1.0e-9, "F64 1t vs 4t pe=2");
         assert!(largest_distance(&f64_1.positions_by_original_id(), &f64_4.positions_by_original_id(), l) < 1.0e-9);
+    }
+
+    /// With r-RESPA, the next steps must be the same with and without `metrics` after a part without energies. In such a part, the engine
+    /// does not keep the PME forces of the last step. Thus it must calculate them again.
+    #[test]
+    #[partial]
+    fn respa_continues_correctly_after_quiet_steps() {
+        use crate::topology::WaterModel;
+
+        let mut sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 44).ok().unwrap();
+        for _ in 0..40 {
+            let _ = sys.step_velocity_verlet();
+            sys.apply_berendsen_thermostat(300.0, 0.05);
+        }
+        sys.zero_momentum();
+        let l = sys.params().box_len;
+        // The steps before and after `metrics`: at a step with PME, and between two such steps.
+        for (threads, first) in [(1, 8), (3, 8), (1, 6), (3, 6)] {
+            let mut want = ClusterSystemF64::from_system(&sys, 0.16, 0.10);
+            want.set_pme_every(4).unwrap();
+            want.run_nve_parallel(16, threads);
+            let mut got = ClusterSystemF64::from_system(&sys, 0.16, 0.10);
+            got.set_pme_every(4).unwrap();
+            got.advance(first, threads);
+            let _ = got.metrics();
+            got.advance(16 - first, threads);
+            let d = largest_distance(&want.positions_by_original_id(), &got.positions_by_original_id(), l);
+            assert!(d < 1.0e-10, "f64, {threads} threads, metrics after {first} steps: {d:.2e}");
+
+            let mut want = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+            want.set_pme_every(4).unwrap();
+            want.run_nve_parallel(16, threads);
+            let mut got = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+            got.set_pme_every(4).unwrap();
+            got.advance(first, threads);
+            let _ = got.metrics();
+            got.advance(16 - first, threads);
+            let d = largest_distance(&want.positions_by_original_id(), &got.positions_by_original_id(), l);
+            assert!(d < 1.0e-5, "f32, {threads} threads, metrics after {first} steps: {d:.2e}");
+        }
+    }
+
+    /// The forces for the kinetic energy of the half steps contain `pme_every` times the PME force at a step with PME.
+    #[test]
+    #[partial]
+    fn respa_step_forces_contain_all_of_the_pme_force() {
+        use crate::topology::WaterModel;
+
+        let sys = System::water_box(WaterModel::Spce, 6, 0.997, 300.0, 0.002, 0.75, 45).ok().unwrap();
+        // The forces at the start, and after 8 steps without energies.
+        for steps in [0, 8] {
+            let of_64 = |every: usize| {
+                let mut c = ClusterSystemF64::from_system(&sys, 0.16, 0.10);
+                c.advance(steps, 2);
+                c.set_pme_every(every).unwrap();
+                let _ = c.metrics();
+                c.step_forces_by_original_id()
+            };
+            let of_32 = |every: usize| {
+                let mut c = ClusterSystemF32::from_system(&sys, 0.16, 0.06);
+                c.advance(steps, 2);
+                c.set_pme_every(every).unwrap();
+                let _ = c.metrics();
+                c.step_forces_by_original_id()
+            };
+            for (f1, f2, f4, tol) in [(of_64(1), of_64(2), of_64(4), 1.0e-9), (of_32(1), of_32(2), of_32(4), 1.0e-4)] {
+                let size = |a: &[Vec3], b: &[Vec3]| a.iter().zip(b).map(|(a, b)| (*a - *b).norm_sq()).sum::<f64>().sqrt();
+                let one = size(&f2, &f1);
+                assert!(one > 1.0 && (size(&f4, &f1) - 3.0 * one).abs() < tol * one, "{one} {}", size(&f4, &f1));
+            }
+        }
     }
 }
