@@ -29,9 +29,10 @@ for _name in ("spce", "spcfw", "tip4p2005-nacl"):
     RULES[_name] = {"alpha", "shift", "order", "axes", "sum", "step"}
 
 
-# The systems for the pair list check: atoms, molecules, and molecules with ions.
+# The systems for the pair list check: atoms, a box for more than 65,536 cells, molecules, and molecules with ions.
 LISTS = {
     "lj": ["--cells", "8", "--density", "0.8", "--temp", "1.5"],
+    "lj-large-box": ["--cells", "17", "--density", "0.157", "--temp", "1.5"],
     "spce": ["--water", "spce", "--molecules-side", "8", "--cutoff", "0.9"],
     "tip4p2005-nacl": ["--water", "tip4p2005", "--nacl", "20", "--molecules-side", "8", "--density", "1.05", "--cutoff", "0.9"],
 }

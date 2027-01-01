@@ -33,6 +33,7 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 
+pub const CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
@@ -227,6 +228,7 @@ pub struct CudaApi {
     pub cuModuleGetFunction:
         unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
     pub cuFuncSetAttribute: unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult,
+    pub cuFuncGetAttribute: unsafe extern "C" fn(*mut c_int, c_int, CUfunction) -> CUresult,
     pub cuLaunchKernel: unsafe extern "C" fn(
         CUfunction,
         c_uint,
@@ -375,6 +377,7 @@ impl CudaApi {
                     cuModuleUnload: load_sym(cuda_lib, "cuModuleUnload")?,
                     cuModuleGetFunction: load_sym(cuda_lib, "cuModuleGetFunction")?,
                     cuFuncSetAttribute: load_sym(cuda_lib, "cuFuncSetAttribute")?,
+                    cuFuncGetAttribute: load_sym(cuda_lib, "cuFuncGetAttribute")?,
                     cuLaunchKernel: load_sym(cuda_lib, "cuLaunchKernel")?,
 
                     cuStreamCreate: load_sym(cuda_lib, "cuStreamCreate")?,

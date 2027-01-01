@@ -775,12 +775,14 @@ impl CudaMdSystem {
             let (ncz, reach_z) = if ncx * ncy == 1 {
                 (1, 0i32)
             } else {
-                let nc = if cells(2, 4.0, 64) >= 9 {
-                    cells(2, 4.0, 64)
-                } else if cells(2, 2.0, 64) > 4 {
-                    cells(2, 2.0, 64)
+                // `cell_prefix` can use 65,536 cells or less, as in `gpu/`.
+                let max = 65_536 / (ncx * ncy);
+                let nc = if cells(2, 4.0, max) >= 9 {
+                    cells(2, 4.0, max)
+                } else if cells(2, 2.0, max) > 4 {
+                    cells(2, 2.0, max)
                 } else {
-                    cells(2, 1.0, 64).max(1)
+                    cells(2, 1.0, max).max(1)
                 };
                 let r = (r_list / (sides[2] / nc as f64)).ceil() as i32;
                 (nc, r.min(nc as i32 / 2))
@@ -987,7 +989,18 @@ impl CudaMdSystem {
                         "cuFuncSetAttribute(pme_fft_plane)",
                     )?;
                 }
-                Some(f)
+                // For a large grid, some GPUs do not have sufficient registers for the 512 threads of a block.
+                // Then the three usual passes calculate the FFT.
+                let mut threads = 0;
+                api.check(
+                    (api.cuFuncGetAttribute)(
+                        &mut threads,
+                        CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                        f,
+                    ),
+                    "cuFuncGetAttribute(pme_fft_plane)",
+                )?;
+                (threads >= 512).then_some(f)
             } else {
                 None
             };
