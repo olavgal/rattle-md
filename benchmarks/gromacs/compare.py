@@ -51,7 +51,7 @@ def table(files):
     for s, name in NAMES.items():
         for threads in sorted(k[2] for k in rows if k[:2] == ("cpu", s)):
             v = rows["cpu", s, threads]
-            print(f"| {name} | {threads} | " + " | ".join(show(v[k]) for k in ("rattle", "rattle_list_move", "gromacs", "gromacs_vv")) + f" | {min(v['gromacs'], v['gromacs_vv'] or 1e9) / v['rattle']:.2f} | {v['options']} |")
+            print(f"| {name} | {threads} | " + " | ".join(show(v[k]) for k in ("rattle", "rattle_list_move", "gromacs", "gromacs_vv")) + f" | {min(v['gromacs'], v['gromacs_vv'] or 1e9) / v['rattle']:.2f} | {re.sub(', 1 ranks$', ', 1 rank', v['options'])} |")
 
 
 if sys.argv[1] == "table":
@@ -154,7 +154,7 @@ def cpu(name, s, t):
     first = lambda o: known.get(text(o)) if known else run(o, 1)
     trials = {(k, (t, -1)): first((k, (t, -1))) for k in ((10, False), (20, False), (40, False), (80, False), (10, True))}
     lists = [o[0] for o in fastest(trials, 2)] or [(10, False)]
-    ranks = [(t // 2, -1), (1, -1)] + ([] if s["lj"] else [(t, 0), (t, max(1, t // 4)), (t, max(1, t // 3))])
+    ranks = [(r, -1) for r in (t // 2, 1) if 0 < r < t] + ([] if s["lj"] or t == 1 else [(t, 0), (t, max(1, t // 4)), (t, max(1, t // 3))])
     trials.update({(k, r): first((k, r)) for k in lists for r in ranks})
     final = {o: run(o, REPS) for o in fastest(trials, 3)}
     top = fastest(final, 1)[0]
