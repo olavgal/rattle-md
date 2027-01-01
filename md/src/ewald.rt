@@ -1,12 +1,21 @@
-//! A polynomial for the short-range part of the Ewald force, for `cluster-f32` and for the shaders of `md_gpu`.
+//! A polynomial for the short-range part of the Ewald force, for the cluster engines, `md_gpu` and `md_cuda`.
 //!
 //! The force between two charges is `q q (1 / r^3 - alpha^3 f(z)) dr`, with `z = (alpha r)^2`. The kernels calculate a polynomial for
-//! `f(z)`, which is faster than the function `P5 / Q5` of `pme.rt`.
+//! `f(z)`, which is faster than the functions `P5 / Q5` and `P8 / Q8` of `pme.rt`.
 
 #![dialect(Rust)]
 
+use crate::pme::ewald_fcorr_v4;
+use crate::simd_ops::V4;
+
 /// The largest permitted error of the force, in units of `q q alpha^2`. That of `P5 / Q5` is `7e-7`.
 const MAX_ERROR: f64 = 2.5e-7;
+
+/// The largest `n` of `x^n` in the polynomial of `cluster-f64`.
+pub const DEGREE_F64: usize = 17;
+
+/// The largest permitted error of the force in `cluster-f64`, in units of `q q alpha^2`. That of `P8 / Q8` is `1.4e-10`.
+const MAX_ERROR_F64: f64 = 5e-11;
 
 /// The function `f(z) = (erf(s) - 2 s exp(-z) / sqrt(pi)) / s^3` with `s = sqrt(z)`. It is the sum of `z^k / (1.5 * 2.5 * ... (k + 1.5))` for all `k`, multiplied by `2 exp(-z) / sqrt(pi)`.
 pub fn exact(z: f64) -> f64 {
@@ -26,34 +35,43 @@ fn value(c: &[f32], x: f32) -> f32 {
     c.iter().rev().fold(0.0, |y, &a| y.mul_add(x, a))
 }
 
-/// The coefficients of `f(z)` as a polynomial in `x = 2 z / z_max - 1` for `z` from 0 to `z_max = (alpha r_c)^2`. `c.len()` is as
-/// small as possible for `MAX_ERROR`. The result is `None` if `max_degree` is too small. The kernels then use `P5 / Q5`.
-pub fn fit(alpha: f64, cutoff: f64, max_degree: usize) -> Option<Vec<f32>> {
+/// The values `cheb[k]` in `f(z) = sum of cheb[k] * T_k(x)`, with `x = 2 z / z_max - 1`. `T_k` are the `Chebyshev` polynomials.
+fn chebyshev(z_max: f64, max_degree: usize) -> Vec<f64> {
     const NODES: usize = 64;
-    let z_max = (alpha * cutoff).powi(2);
     let angle = |j: usize| std::f64::consts::PI * (j as f64 + 0.5) / NODES as f64;
-    // The coefficients of `T_k(x)`.
-    let cheb: Vec<f64> = (0..=max_degree)
+    (0..=max_degree)
         .map(|k| {
             let sum: f64 = (0..NODES)
                 .map(|j| exact(0.5 * z_max * (angle(j).cos() + 1.0)) * (k as f64 * angle(j)).cos())
                 .sum();
             sum * if k == 0 { 1.0 } else { 2.0 } / NODES as f64
         })
-        .collect();
+        .collect()
+}
+
+/// The sum of `cheb[k] * T_k(x)` as a polynomial in `x`, with `T_(k + 1) = 2 x T_k - T_(k - 1)`.
+fn powers(cheb: &[f64]) -> Vec<f64> {
+    let n = cheb.len();
+    let mut c = vec![0.0; n];
+    let (mut now, mut next) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+    now[0] = 1.0;
+    next[1] = 1.0;
+    for &a in cheb {
+        c.iter_mut().zip(&now).for_each(|(s, t)| *s += a * t);
+        let mut after: Vec<f64> = now.iter().map(|t| -t).collect();
+        (1..n + 1).for_each(|n| after[n] += 2.0 * next[n - 1]);
+        now = std::mem::replace(&mut next, after);
+    }
+    c
+}
+
+/// The coefficients of `f(z)` as a polynomial in `x = 2 z / z_max - 1` for `z` from 0 to `z_max = (alpha r_c)^2`. `c.len()` is as
+/// small as possible for `MAX_ERROR`. The result is `None` if `max_degree` is too small. The kernels then use `P5 / Q5`.
+pub fn fit(alpha: f64, cutoff: f64, max_degree: usize) -> Option<Vec<f32>> {
+    let z_max = (alpha * cutoff).powi(2);
+    let cheb = chebyshev(z_max, max_degree);
     (6..=max_degree).find_map(|degree| {
-        // The sum of `cheb[k] * T_k(x)` as a polynomial in `x`, with `T_(k + 1) = 2 x T_k - T_(k - 1)`.
-        let mut c = vec![0.0; degree + 1];
-        let (mut now, mut next) = (vec![0.0; degree + 2], vec![0.0; degree + 2]);
-        now[0] = 1.0;
-        next[1] = 1.0;
-        for &a in &cheb[..=degree] {
-            c.iter_mut().zip(&now).for_each(|(s, t)| *s += a * t);
-            let mut after: Vec<f64> = now.iter().map(|t| -t).collect();
-            (1..degree + 2).for_each(|n| after[n] += 2.0 * next[n - 1]);
-            now = std::mem::replace(&mut next, after);
-        }
-        let c: Vec<f32> = c.iter().map(|&a| a as f32).collect();
+        let c: Vec<f32> = powers(&cheb[..=degree]).iter().map(|&a| a as f32).collect();
         // The error at 4000 distances. The distance between two atoms is always larger than `0.1 r_c`.
         let precise = (0..=4000).all(|i| {
             let r = 0.1 + 0.9 * i as f64 / 4000.0;
@@ -65,9 +83,83 @@ pub fn fit(alpha: f64, cutoff: f64, max_degree: usize) -> Option<Vec<f32>> {
     })
 }
 
+/// The same for `cluster-f64`, with `f64` values and `DEGREE_F64 + 1` coefficients. The result is `None` if the error is larger than
+/// `MAX_ERROR_F64`. The kernels then use `P8 / Q8`.
+pub fn fit_f64(alpha: f64, cutoff: f64) -> Option<[f64; DEGREE_F64 + 1]> {
+    let z_max = (alpha * cutoff).powi(2);
+    let p = powers(&chebyshev(z_max, DEGREE_F64));
+    let c: [f64; DEGREE_F64 + 1] = std::array::from_fn(|k| p[k]);
+    let precise = (0..=4000).all(|i| {
+        let r = 0.1 + 0.9 * i as f64 / 4000.0;
+        let value = c.iter().rev().fold(0.0, |y, &a| y * (2.0 * r * r - 1.0) + a);
+        ((value - exact(r * r * z_max)) * r * z_max.sqrt()).abs() < MAX_ERROR_F64
+    });
+    precise.then_some(c)
+}
+
+/// The function `f(z)` for the pair forces of `cluster-f64`.
+#[derive(Clone, Copy)]
+pub struct EwaldV4 {
+    c: [V4; DEGREE_F64 + 1],
+    scale: V4,
+    alpha2_div16: V4,
+    /// `true`: the kernels use `polynomial`. `false`: they use `rational`.
+    pub precise: bool,
+}
+
+impl EwaldV4 {
+    /// `c` is the result of `fit_f64`, and `scale` is `2 / r_c^2`. Without `c`, the function is `P8 / Q8`.
+    pub fn new(c: Option<[f64; DEGREE_F64 + 1]>, scale: f64, alpha2_div16: f64) -> EwaldV4 {
+        EwaldV4 {
+            c: c.unwrap_or([0.0; DEGREE_F64 + 1]).map(V4::splat),
+            scale: V4::splat(scale),
+            alpha2_div16: V4::splat(alpha2_div16),
+            precise: c.is_some(),
+        }
+    }
+
+    /// Gives `f((alpha r)^2)` from `r^2`. For distances larger than the cutoff, the value is not correct, and the kernels remove it.
+    #[inline(always)]
+    pub fn polynomial(&self, r2: V4) -> V4 {
+        let c = &self.c;
+        let x = r2.fmadd(self.scale, V4::splat(-1.0));
+        let x2 = x.mul(x);
+        let even = c[16].fmadd(x2, c[14]).fmadd(x2, c[12]).fmadd(x2, c[10]).fmadd(x2, c[8]).fmadd(x2, c[6]).fmadd(x2, c[4]).fmadd(x2, c[2]).fmadd(x2, c[0]);
+        let odd = c[17].fmadd(x2, c[15]).fmadd(x2, c[13]).fmadd(x2, c[11]).fmadd(x2, c[9]).fmadd(x2, c[7]).fmadd(x2, c[5]).fmadd(x2, c[3]).fmadd(x2, c[1]);
+        odd.fmadd(x, even)
+    }
+
+    /// The same with `P8 / Q8`.
+    #[inline(always)]
+    pub fn rational(&self, r2: V4) -> V4 {
+        ewald_fcorr_v4(r2.mul(self.alpha2_div16))
+    }
+
+    /// The correct one of the two functions. If a loop has many pairs, make the decision before the loop.
+    #[inline(always)]
+    pub fn f(&self, r2: V4) -> V4 {
+        if self.precise { self.polynomial(r2) } else { self.rational(r2) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f64_polynomial_and_rational_function_agree_with_the_ewald_force() {
+        for (alpha, cutoff, polynomial) in [(3.470459193712083, 0.9, true), (3.123413, 1.0, true), (2.0, 1.2, true), (4.0, 1.0, false)] {
+            let limit = if polynomial { 5e-11 } else { 1.5e-10 };
+            let c = fit_f64(alpha, cutoff);
+            assert!(c.is_some() == polynomial, "alpha {alpha}, cutoff {cutoff}");
+            let ewald = EwaldV4::new(c, 2.0 / (cutoff * cutoff), alpha * alpha / 16.0);
+            for i in 1..=100 {
+                let r = cutoff * i as f64 / 100.0;
+                let error = ewald.f(V4::splat(r * r)).to_array()[0] - exact((alpha * r).powi(2));
+                assert!((error * alpha * r).abs() < limit, "alpha {alpha}, r {r}: {error}");
+            }
+        }
+    }
 
     #[test]
     fn polynomial_agrees_with_the_ewald_force() {

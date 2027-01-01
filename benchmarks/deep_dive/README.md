@@ -277,6 +277,27 @@ In `cluster-f64`, each thread added the full force arrays of all threads, also t
 
 The results are the same as before in all printed digits. For water, the effect is small. The probable cause: the threads with the PME part have forces for all atoms.
 
+### The Ewald force in `cluster-f64`
+
+For 4 pairs of charges, the kernel had two divisions and one square root: two of them for $1/r$, and one for the rational function of the Ewald force (`P8/Q8`). A CPU has only one unit for these operations. We tested five kernels with fewer of them. Time for each step on the Core Ultra 9 285, relative to the kernel before:
+
+| Kernel | SPC/E 24 000, 1 fast CPU | 1 slow CPU | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|
+| One division for $1/r$ and `P8/Q8` | +4 % | −2 % | +4 % | −1 % |
+| $1/r$ from the `f32` estimate of the CPU and one correction | +6 % | −7 % | +4 % | 0 % |
+| No divisions, all from estimates | +16 % | +4 % | +15 % | +7 % |
+| A polynomial for the Ewald force | −3 % | −10 % | −2 % | −4 % |
+| The polynomial, and $1/r$ from the estimate | +3 % | −10 % | +2 % | −3 % |
+
+On the fast CPUs, the multiplications are the limit, and each correction of an estimate needs 6 to 9 of them. The polynomial has the same number of multiplications as `P8/Q8`, without the division. The engine now uses it, with the function of [`ewald.rt`](../../md/src/ewald.rt) in `f64` and 18 coefficients. The decision between the two functions is before the loop over the pairs. Time for each step in µs, before → after:
+
+| System | 1 fast CPU | 1 slow CPU | 4 threads | 8 threads | 24 threads |
+|---|---:|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 20792 → 19998 (−4 %) | 43111 → 39345 (−9 %) | 6039 → 5730 (−5 %) | 3084 → 2942 (−5 %) | 2173 → 2018 (−7 %) |
+| SPC/E, 3000 atoms | 2308 → 2219 (−4 %) | 5184 → 4676 (−10 %) | 682 → 641 (−6 %) | 365 → 347 (−5 %) | 268 → 251 (−6 %) |
+| Salt water, 5054 sites | 3262 → 3129 (−4 %) | 7250 → 6527 (−10 %) | 974 → 933 (−4 %) | 521 → 498 (−4 %) | 382 → 357 (−6 %) |
+
+LJ does not change. The error of the force is also smaller: 6 × 10<sup>−12</sup> for $\alpha r_c = 3.12$ (in units of $q_iq_j\alpha^2$), and 1.4 × 10<sup>−10</sup> with `P8/Q8`. If $\alpha r_c$ is larger than approximately 3.3, the error can be larger than 5 × 10<sup>−11</sup>. Then the engine uses `P8/Q8` as before. Data: [`results/285_f64_ewald.txt`](results/285_f64_ewald.txt).
 ### The stack of the SIMD kernels
 
 Two versions of the code had the same instructions in the kernels of `cluster-f32`, but one was 12 % slower for water with 8 threads. The only difference was the position of the code and the data in the memory. The water kernel writes and reads `V8` values on the stack, because a CPU has only 16 SIMD registers. In the code of the kernel, there are 1358 of these instructions. `rustc` did not align the stack for them. Thus for some binaries, each second value was in two cache lines, and this access is slower.
@@ -451,6 +472,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_pme_threads.txt`](results/285_pme_threads.txt): the runs with different numbers of PME threads and different margins of the outer list.
 - [`results/285_lists.txt`](results/285_lists.txt): the parts of a step for LJ, and the time before and after each thread keeps its part of the inner list.
 - [`results/285_parts_of_threads.txt`](results/285_parts_of_threads.txt): the sum of the forces in `cluster-f64`, and the two changes that were not faster.
+- [`results/285_f64_ewald.txt`](results/285_f64_ewald.txt): the kernels of `cluster-f64` with fewer divisions, and their accuracy.
 - [`results/285_stack.txt`](results/285_stack.txt): the time of two versions with and without an aligned stack.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.

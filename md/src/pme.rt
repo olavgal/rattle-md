@@ -275,7 +275,8 @@ pub fn ewald_ecorr_v8(v: V8) -> V8 {
 }
 
 /// Evaluates a fast branchless `f64x4` rational approximation (`P8/Q8`) for `f_corr(u)` with
-/// `v = min(u / 16, 1)`. Maximum error is `<= 3.8e-11` across `alpha * r in [0, 4.0]`.
+/// `v = min(u / 16, 1)`. Maximum error of the force is `1.4e-10` (in units of `q q alpha^2`) across `alpha * r in [0, 4.0]`.
+/// `cluster-f64` uses it only if the polynomial of `ewald.rt` is not sufficiently accurate.
 #[inline(always)]
 #[total]
 pub fn ewald_fcorr_v4(v_in: V4) -> V4 {

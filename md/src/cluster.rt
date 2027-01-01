@@ -16,9 +16,10 @@
 
 use crate::csvr::Csvr;
 use crate::params::SimParams;
+use crate::ewald::{DEGREE_F64, EwaldV4, fit_f64};
 use crate::potential::{SplineV4, SplineV8, spline_tail};
 use crate::pme::{
-    ewald_fcorr_v4, ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
+    ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
     PmeParams, PmeWorkerScratchF32, PmeWorkerScratchF64,
 };
 use crate::simd_ops::{M4, M8, V4, V8};
@@ -7133,6 +7134,9 @@ pub struct ClusterSystemF64 {
     has_coulomb: bool,
     coul_ke: f64,
     alpha2_div16: f64,
+    /// The polynomial of `ewald.rt` for `x = ewald_scale * r^2 - 1`. `None` if it is not sufficiently accurate.
+    ewald_c: Option<[f64; DEGREE_F64 + 1]>,
+    ewald_scale: f64,
     alpha3: f64,
     pme_params: Option<PmeParams>,
     pme_grid: Option<PmeGridF64>,
@@ -7431,6 +7435,8 @@ impl ClusterSystemF64 {
             ),
             None => (0.0, 0.0, 0.0, None),
         };
+        let ewald_c = pme_params.and_then(|pme| fit_f64(pme.alpha, params.cutoff));
+        let ewald_scale = 2.0 / (params.cutoff * params.cutoff);
         let mut atoms = AtomsF64::default();
         for i in 0..n {
             // Put the start position into `[0, L)`. For a position in the box, `floor` gives 0, and the position stays the same.
@@ -7482,7 +7488,7 @@ impl ClusterSystemF64 {
             q: Vec::new(), mass: Vec::new(), inv_m: Vec::new(),
             c6_j: Vec::new(), c12_j: Vec::new(), atype: Vec::new(),
             orig_id: Vec::new(), atom_slot: vec![0; n],
-            has_coulomb, coul_ke, alpha2_div16, alpha3, pme_params, pme_grid,
+            has_coulomb, coul_ke, alpha2_div16, ewald_c, ewald_scale, alpha3, pme_params, pme_grid,
             topology, water_lj, split_kinds, c_kind: Vec::new(), lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(), excl_reach_sq: 0.0,
             old_x: Vec::new(), old_y: Vec::new(), old_z: Vec::new(),
             min_x: Vec::new(), max_x: Vec::new(),
@@ -8302,7 +8308,7 @@ impl ClusterSystemF64 {
         let spline = SplineV4::new(self.params.spline);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
-        let a2_16_v = V4::splat(self.alpha2_div16);
+        let ewald = EwaldV4::new(self.ewald_c, self.ewald_scale, self.alpha2_div16);
         let a3_v = V4::splat(self.alpha3);
         let lj_tid = self.lj_type_id;
 
@@ -8345,8 +8351,7 @@ impl ClusterSystemF64 {
                     let fs = if COUL && $q {
                         let inv_r = $r2.rsqrt();
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                        let v = $r2.mul(a2_16_v).min(one_v);
-                        let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                        let fc = a3_v.fnmadd(ewald.f($r2), inv_r.mul(inv_r2));
                         let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
                         if !WATER_LJ || $has_lj {
                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -8470,7 +8475,7 @@ impl ClusterSystemF64 {
         let spline = SplineV4::new(self.params.spline);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
-        let a2_16_v = V4::splat(self.alpha2_div16);
+        let ewald = EwaldV4::new(self.ewald_c, self.ewald_scale, self.alpha2_div16);
         let a3_v = V4::splat(self.alpha3);
         let lj_tid = self.lj_type_id;
 
@@ -8515,8 +8520,7 @@ impl ClusterSystemF64 {
                     let fs = if COUL && $q {
                         let inv_r = r2.rsqrt();
                         let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                        let v = r2.mul(a2_16_v).min(one_v);
-                        let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                        let fc = a3_v.fnmadd(ewald.f(r2), inv_r.mul(inv_r2));
                         let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
                         if !WATER_LJ || $has_lj {
                             let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -8598,7 +8602,7 @@ impl ClusterSystemF64 {
         let rc2_v = V4::splat(self.rc2);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
-        let a2_16_v = V4::splat(self.alpha2_div16);
+        let ewald = EwaldV4::new(self.ewald_c, self.ewald_scale, self.alpha2_div16);
         let a3_v = V4::splat(self.alpha3);
         let lj_tid = self.lj_type_id;
         let water_lj = self.water_lj;
@@ -8642,8 +8646,7 @@ impl ClusterSystemF64 {
                 let fs = if has_coul {
                     let inv_r = r2.rsqrt();
                     let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                    let v = r2.mul(a2_16_v).min(one_v);
-                    let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                    let fc = a3_v.fnmadd(ewald.f(r2), inv_r.mul(inv_r2));
                     let qi = V4::splat(self.q[ci].0[a] * self.coul_ke);
                     let fs_coul = mask.mask_zero(qi.mul(qj).mul(fc));
                     if has_lj_i {
@@ -9722,7 +9725,7 @@ impl ClusterSystemF64 {
         let rc2_v = V4::splat(self.rc2);
         let one_v = V4::splat(1.0);
         let zero_v = V4::zero();
-        let a2_16_v = V4::splat(self.alpha2_div16);
+        let ewald = EwaldV4::new(self.ewald_c, self.ewald_scale, self.alpha2_div16);
         let a3_v = V4::splat(self.alpha3);
         let lj_tid = self.lj_type_id;
         let water_lj = self.water_lj;
@@ -9766,8 +9769,7 @@ impl ClusterSystemF64 {
                 let fs = if has_coul {
                     let inv_r = r2.rsqrt();
                     let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                    let v = r2.mul(a2_16_v).min(one_v);
-                    let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                    let fc = a3_v.fnmadd(ewald.f(r2), inv_r.mul(inv_r2));
                     let qi = V4::splat(self.q[ci].0[a] * self.coul_ke);
                     let fs_coul = mask.mask_zero(qi.mul(qj).mul(fc));
                     if has_lj_i {
@@ -10559,7 +10561,7 @@ impl ClusterSystemF64 {
                     let has_spline = sim.params.spline.is_some();
                     let one_v = V4::splat(1.0);
                     let zero_v = V4::zero();
-                    let a2_16_v = V4::splat(sim.alpha2_div16);
+                    let ewald = EwaldV4::new(sim.ewald_c, sim.ewald_scale, sim.alpha2_div16);
                     let a3_v = V4::splat(sim.alpha3);
                     let lj_tid = sim.lj_type_id;
 
@@ -10596,7 +10598,7 @@ impl ClusterSystemF64 {
                                 let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
                                 macro_rules! st4 {
-                                    ($rows:expr, $q:expr, $spline:expr, $cj:ident, $xj:ident, $yj:ident, $zj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                    ($rows:expr, $q:expr, $spline:expr, $poly:expr, $cj:ident, $xj:ident, $yj:ident, $zj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                                         let (c6j, c12j) = if $rows { sim.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
                                         let dx = V4::splat($xi).sub($xj);
                                         let dy = V4::splat($yi).sub($yj);
@@ -10606,8 +10608,8 @@ impl ClusterSystemF64 {
                                         let fs = if has_coul && $q {
                                             let inv_r = r2.rsqrt();
                                             let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                            let v = r2.mul(a2_16_v).min(one_v);
-                                            let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                            let f = if $poly { ewald.polynomial(r2) } else { ewald.rational(r2) };
+                                            let fc = a3_v.fnmadd(f, inv_r.mul(inv_r2));
                                             let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
                                             if $hlj {
                                                 let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -10624,7 +10626,7 @@ impl ClusterSystemF64 {
                                     };
                                 }
                                 macro_rules! run_slab {
-                                    ($rows:expr, $q:expr, $spline:expr) => {
+                                    ($rows:expr, $q:expr, $spline:expr, $poly:expr) => {
                                         for p in (js as usize)..(je as usize) {
                                             let cj = inner_j[p] as usize;
                                             let xj = V4::from_array(sim.x[cj].0);
@@ -10637,25 +10639,29 @@ impl ClusterSystemF64 {
                                             let mut fyj = V4::from_array(w.fy[cj].0);
                                             let mut fzj = V4::from_array(w.fz[cj].0);
 
-                                            st4!($rows, $q, $spline, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 0, xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
-                                            st4!($rows, $q, $spline, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 1, xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
-                                            st4!($rows, $q, $spline, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 2, xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
-                                            st4!($rows, $q, $spline, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 3, xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
+                                            st4!($rows, $q, $spline, $poly, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 0, xi0, yi0, zi0, qi0, lj0, fxi0, fyi0, fzi0);
+                                            st4!($rows, $q, $spline, $poly, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 1, xi1, yi1, zi1, qi1, lj1, fxi1, fyi1, fzi1);
+                                            st4!($rows, $q, $spline, $poly, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 2, xi2, yi2, zi2, qi2, lj2, fxi2, fyi2, fzi2);
+                                            st4!($rows, $q, $spline, $poly, cj, xj, yj, zj, qj, c6j, c12j, fxj, fyj, fzj, 3, xi3, yi3, zi3, qi3, lj3, fxi3, fyi3, fzi3);
                                             w.fx[cj] = F64x4(fxj.to_array());
                                             w.fy[cj] = F64x4(fyj.to_array());
                                             w.fz[cj] = F64x4(fzj.to_array());
                                         }
                                     };
                                 }
-                                if rows {
-                                    run_slab!(true, true, false);
+                                if rows && ewald.precise {
+                                    run_slab!(true, true, false, true);
+                                } else if rows {
+                                    run_slab!(true, true, false, false);
                                 } else if sim.split_kinds && lj0 {
                                     // Atoms with LJ and no charge.
-                                    run_slab!(false, false, false);
+                                    run_slab!(false, false, false, false);
                                 } else if has_spline {
-                                    run_slab!(false, false, true);
+                                    run_slab!(false, false, true, false);
+                                } else if ewald.precise {
+                                    run_slab!(false, true, false, true);
                                 } else {
-                                    run_slab!(false, true, false);
+                                    run_slab!(false, true, false, false);
                                 }
                                 let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
                                 let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
@@ -10706,14 +10712,14 @@ impl ClusterSystemF64 {
                                 let out_start = w.outer_j_tmp.len() as u32;
 
                                 macro_rules! fp4 {
-                                    ($rows:expr, $q:expr, $spline:expr, $cj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
+                                    ($rows:expr, $q:expr, $spline:expr, $poly:expr, $cj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                                         let (c6j, c12j) = if $rows { sim.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
                                         let mask = $r2.lt(rc2_v);
                                         let fs = if has_coul && $q {
                                             let inv_r = $r2.rsqrt();
                                             let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                                            let v = $r2.mul(a2_16_v).min(one_v);
-                                            let fc = a3_v.fnmadd(ewald_fcorr_v4(v), inv_r.mul(inv_r2));
+                                            let f = if $poly { ewald.polynomial($r2) } else { ewald.rational($r2) };
+                                            let fc = a3_v.fnmadd(f, inv_r.mul(inv_r2));
                                             let fs_coul = mask.mask_zero($qi.mul($qj).mul(fc));
                                             if $hlj {
                                                 let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
@@ -10730,7 +10736,7 @@ impl ClusterSystemF64 {
                                     };
                                 }
                                 macro_rules! run_slab {
-                                    ($rows:expr, $q:expr, $spline:expr) => {
+                                    ($rows:expr, $q:expr, $spline:expr, $poly:expr) => {
                                         for p in (js as usize)..(je as usize) {
                                             let cj_u = sim.outer_j[p];
                                             let cj = cj_u as usize;
@@ -10758,10 +10764,10 @@ impl ClusterSystemF64 {
                                                     let mut fxj = V4::from_array(w.fx[cj].0);
                                                     let mut fyj = V4::from_array(w.fy[cj].0);
                                                     let mut fzj = V4::from_array(w.fz[cj].0);
-                                                    fp4!($rows, $q, $spline, cj, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
-                                                    fp4!($rows, $q, $spline, cj, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
-                                                    fp4!($rows, $q, $spline, cj, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
-                                                    fp4!($rows, $q, $spline, cj, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
+                                                    fp4!($rows, $q, $spline, $poly, cj, qj, c6j, c12j, fxj, fyj, fzj, 0, dx0, dy0, dz0, r2_0, qi0, lj0, fxi0, fyi0, fzi0);
+                                                    fp4!($rows, $q, $spline, $poly, cj, qj, c6j, c12j, fxj, fyj, fzj, 1, dx1, dy1, dz1, r2_1, qi1, lj1, fxi1, fyi1, fzi1);
+                                                    fp4!($rows, $q, $spline, $poly, cj, qj, c6j, c12j, fxj, fyj, fzj, 2, dx2, dy2, dz2, r2_2, qi2, lj2, fxi2, fyi2, fzi2);
+                                                    fp4!($rows, $q, $spline, $poly, cj, qj, c6j, c12j, fxj, fyj, fzj, 3, dx3, dy3, dz3, r2_3, qi3, lj3, fxi3, fyi3, fzi3);
                                                     w.fx[cj] = F64x4(fxj.to_array());
                                                     w.fy[cj] = F64x4(fyj.to_array());
                                                     w.fz[cj] = F64x4(fzj.to_array());
@@ -10770,15 +10776,19 @@ impl ClusterSystemF64 {
                                         }
                                     };
                                 }
-                                if rows {
-                                    run_slab!(true, true, false);
+                                if rows && ewald.precise {
+                                    run_slab!(true, true, false, true);
+                                } else if rows {
+                                    run_slab!(true, true, false, false);
                                 } else if sim.split_kinds && lj0 {
                                     // Atoms with LJ and no charge.
-                                    run_slab!(false, false, false);
+                                    run_slab!(false, false, false, false);
                                 } else if has_spline {
-                                    run_slab!(false, false, true);
+                                    run_slab!(false, false, true, false);
+                                } else if ewald.precise {
+                                    run_slab!(false, true, false, true);
                                 } else {
-                                    run_slab!(false, true, false);
+                                    run_slab!(false, true, false, false);
                                 }
                                 let in_end = w.inner_j.len() as u32;
                                 if in_end > in_start {
