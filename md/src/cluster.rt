@@ -31,7 +31,7 @@ use crate::topology::{
 };
 use crate::neighbor::images_near;
 use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::shared::{run_thread, Pinned, Shared, SharedBuf};
 
 /// The number of threads for the PME part, if there are `nt` threads. At the same time, the other threads calculate the pairs.
@@ -122,7 +122,7 @@ impl WorkQueue {
     }
 }
 
-/// The part of the inner list that one thread made. In the steps without a new list, all threads calculate the forces of all parts.
+/// The part of the inner list (or of the outer list) that one thread made. All threads use all parts, and each thread starts with its part.
 #[derive(Default)]
 struct InnerList {
     slabs: Vec<(u32, u8, u32, u32)>,
@@ -130,6 +130,24 @@ struct InnerList {
 }
 
 impl InnerList {
+    /// Replaces the list with `slabs` and `j`, which get the values of this list.
+    fn take(&mut self, slabs: &mut Vec<(u32, u8, u32, u32)>, j: &mut Vec<u32>) {
+        core::mem::swap(&mut self.slabs, slabs);
+        core::mem::swap(&mut self.j, j);
+    }
+
+    /// Puts together the parts of all threads.
+    fn join(lists: &[Shared<InnerList>], slabs: &mut Vec<(u32, u8, u32, u32)>, j: &mut Vec<u32>) {
+        slabs.clear();
+        j.clear();
+        for list in lists {
+            let l = list.read();
+            let base = j.len() as u32;
+            j.extend_from_slice(&l.j);
+            slabs.extend(l.slabs.iter().map(|&(ci, sh, js, je)| (ci, sh, base + js, base + je)));
+        }
+    }
+
     /// Copies the part of thread `tid` from the full list.
     fn take_part(&mut self, slabs: &[(u32, u8, u32, u32)], j: &[u32], tid: usize, nt: usize) {
         let n = slabs.len();
@@ -299,8 +317,8 @@ struct WorkerBufF32 {
     outer_slabs_tmp: Vec<(u32, u8, u32, u32)>,
     outer_j_tmp: Vec<u32>,
     reb_excl_tiles: Vec<(u32, u8, u32, u32)>,
-    b0: Vec<Vec<u32>>,
-    b1: Vec<Vec<u32>>,
+    /// The clusters that are near slots 0 to 3, or 4 to 7, of a cluster, for each image of the box.
+    near: [Vec<Vec<u32>>; 2],
 }
 
 /// The value `[x, y, z]` in the slot `s` of three shared buffers.
@@ -1471,8 +1489,6 @@ pub struct ClusterSystemF32 {
     shift_z: [f32; 27],
 
     col_jc_start: Vec<usize>,
-    buckets0: [Vec<u32>; 27],
-    buckets1: [Vec<u32>; 27],
 
     outer_rebuilds: u64,
     inner_prunes: u64,
@@ -1780,20 +1796,6 @@ impl ClusterSystemF32 {
             shift_y,
             shift_z,
             col_jc_start: Vec::new(),
-            buckets0: [
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(),
-            ],
-            buckets1: [
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
-                Vec::new(), Vec::new(), Vec::new(),
-            ],
             outer_rebuilds: 0,
             inner_prunes: 0,
             outer_tiles: 0,
@@ -2227,16 +2229,7 @@ impl ClusterSystemF32 {
 
     /// Puts together the inner lists of all threads, and the positions of the last inner list. `prunes` is the number of new lists.
     fn take_inner_list(&mut self, lists: &[Shared<InnerList>], parts: &[Shared<PartF32>], prunes: usize) {
-        self.inner_slabs.clear();
-        self.inner_j.clear();
-        for list in lists {
-            let l = list.read();
-            let base = self.inner_j.len() as u32;
-            self.inner_j.extend_from_slice(&l.j);
-            for &(ci, sh, js, je) in &l.slabs {
-                self.inner_slabs.push((ci, sh, base + js, base + je));
-            }
-        }
+        InnerList::join(lists, &mut self.inner_slabs, &mut self.inner_j);
         // The number of clusters is possibly different after a sort. The parts contain all clusters, in their sequence.
         for (k, near) in [&mut self.ref_inner_x, &mut self.ref_inner_y, &mut self.ref_inner_z].into_iter().enumerate() {
             near.clear();
@@ -2246,6 +2239,12 @@ impl ClusterSystemF32 {
         }
         self.inner_prunes += prunes as u64;
         self.inner_tiles = self.inner_j.len() as u64;
+    }
+
+    /// Puts together the outer lists of all threads.
+    fn take_outer_list(&mut self, lists: &[Shared<InnerList>]) {
+        InnerList::join(lists, &mut self.outer_slabs, &mut self.outer_j);
+        self.outer_tiles = self.outer_j.len() as u64;
     }
 
     /// Copies the velocities from `vel_buf`, and with mixed precision the `f64` positions, into the engine.
@@ -2675,327 +2674,25 @@ impl ClusterSystemF32 {
         let multi_z_shift = 2.0 * (r_outer + max_z_span) >= l;
         (ncx, ncy, d_col, multi_z_shift)
     }
+
+    /// Makes the outer list and the exclusion tiles on one thread. `install_clusters` removed the values of the last list.
     fn rebuild_outer_pairs_serial(&mut self, ncx: usize, ncy: usize, d_col: [usize; 2], multi_z_shift: bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
-        // `l` is the length along `Z`. The columns are along `Z`.
-        let (lx, ly, l) = (self.params.box_len.x as f32, self.params.box_len.y as f32, self.params.box_len.z as f32);
-        let r_outer = (self.params.cutoff + self.skin_outer) as f32;
-        let r_outer_sq = r_outer * r_outer;
-        let half_l = 0.5 * l;
-        let col_wx = lx / (ncx as f32);
-        let col_wy = ly / (ncy as f32);
-        let water_lj = self.water_lj;
-        let has_excl = match self.topology.as_ref() {
-            Some(t) => t.has_exclusions(),
-            None => false,
+        let mut w = WorkerBufF32 {
+            outer_slabs_tmp: core::mem::take(&mut self.outer_slabs),
+            outer_j_tmp: core::mem::take(&mut self.outer_j),
+            reb_excl_tiles: core::mem::take(&mut self.excl_tiles),
+            near: [vec![Vec::new(); 27], vec![Vec::new(); 27]],
+            ..WorkerBufF32::default()
         };
-
-        let r_outer_sq_v = V8::splat(r_outer_sq);
-        let zero_v = V8::zero();
-        let l_v = V8::splat(l);
-        let neg_l_v = V8::splat(-l);
-        let half_l_v = V8::splat(half_l);
-        let neg_half_l_v = V8::splat(-half_l);
-        let half_v = V8::splat(0.5);
-
-        let [reach_x, reach_y] = d_col;
-        let mut near_x = Vec::new();
-        let mut near_y = Vec::new();
-        let mut nbr_cols: Vec<(usize, f32, f32, isize, isize)> = Vec::new();
-        for cx in 0..ncx {
-            for cy in 0..ncy {
-                let col_i = cx * ncy + cy;
-                let jc_i_start = self.col_jc_start[col_i];
-                let jc_i_end = self.col_jc_start[col_i + 1];
-
-                images_near(cx, ncx, reach_x, &mut near_x);
-                images_near(cy, ncy, reach_y, &mut near_y);
-                nbr_cols.clear();
-                for kx in 0..near_x.len() {
-                    let (nx_u, box_x) = near_x[kx];
-                    let adx = kx.abs_diff(reach_x);
-                    let min_dx = (if adx > 1 { adx - 1 } else { 0 } as f32) * col_wx;
-                    // Pairs of columns are in the list one time. The column with the smaller number has the pair.
-                    if min_dx >= r_outer || nx_u < cx { continue; }
-                    let sx_i = 1 - box_x as isize;
-                    for ky in 0..near_y.len() {
-                        let (ny_u, box_y) = near_y[ky];
-                        let ady = ky.abs_diff(reach_y);
-                        let min_dy = (if ady > 1 { ady - 1 } else { 0 } as f32) * col_wy;
-                        if min_dx * min_dx + min_dy * min_dy >= r_outer_sq || (nx_u == cx && ny_u < cy) { continue; }
-                        let sy_i = 1 - box_y as isize;
-                        nbr_cols.push((nx_u * ncy + ny_u, (sx_i as f32) * lx, (sy_i as f32) * ly, sx_i, sy_i));
-                    }
-                }
-
-                for jc_i in jc_i_start..jc_i_end {
-                    let iminx_j = self.j_min_x[jc_i];
-                    let imaxx_j = self.j_max_x[jc_i];
-                    let iminy_j = self.j_min_y[jc_i];
-                    let imaxy_j = self.j_max_y[jc_i];
-                    let iminz_j = self.j_min_z[jc_i];
-                    let imaxz_j = self.j_max_z[jc_i];
-                    let mid_iz_v = V8::splat(0.5 * (iminz_j + imaxz_j));
-                    let iminz_v = V8::splat(iminz_j);
-                    let imaxz_v = V8::splat(imaxz_j);
-
-                    let ci0 = jc_i * 2;
-                    let ci1 = ci0 + 1;
-                    let i0_minx = self.i_min_x[ci0]; let i0_maxx = self.i_max_x[ci0];
-                    let i0_miny = self.i_min_y[ci0]; let i0_maxy = self.i_max_y[ci0];
-                    let i0_minz = self.i_min_z[ci0]; let i0_maxz = self.i_max_z[ci0];
-                    let i1_minx = self.i_min_x[ci1]; let i1_maxx = self.i_max_x[ci1];
-                    let i1_miny = self.i_min_y[ci1]; let i1_maxy = self.i_max_y[ci1];
-                    let i1_minz = self.i_min_z[ci1]; let i1_maxz = self.i_max_z[ci1];
-                    let has1 = i1_minx <= i1_maxx;
-
-                    let mut mask0: u32 = 0;
-                    let mut mask1: u32 = 0;
-
-                    for nb in 0..nbr_cols.len() {
-                        let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
-                        // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
-                        let j_start = if col_j == col_i { if multi_z_shift { jc_i } else { jc_i + 1 } } else { self.col_jc_start[col_j] };
-                        let j_end = self.col_jc_start[col_j + 1];
-                        if j_start >= j_end { continue; }
-                        let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
-                        let iminx_s = V8::splat(iminx_j + sx);
-                        let imaxx_s = V8::splat(imaxx_j + sx);
-                        let iminy_s = V8::splat(iminy_j + sy);
-                        let imaxy_s = V8::splat(imaxy_j + sy);
-
-                        let mut jb = j_start;
-                        while jb < j_end {
-                            let rem = j_end - jb;
-                            let valid_bits: u32 = if rem >= 8 { 0xFF } else { (1u32 << rem) - 1 };
-
-                            let jminx = V8::from_slice(&self.j_min_x[jb..jb + 8]);
-                            let jmaxx = V8::from_slice(&self.j_max_x[jb..jb + 8]);
-                            let jminy = V8::from_slice(&self.j_min_y[jb..jb + 8]);
-                            let jmaxy = V8::from_slice(&self.j_max_y[jb..jb + 8]);
-                            let jminz = V8::from_slice(&self.j_min_z[jb..jb + 8]);
-                            let jmaxz = V8::from_slice(&self.j_max_z[jb..jb + 8]);
-
-                            let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
-                            let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
-                            let d2_xy = dy.fmadd(dy, dx.mul(dx));
-
-                            if multi_z_shift {
-                                // Small box: a cluster pair can be less than `r_outer` apart in multiple `Z` images.
-                                for sz_i in -1_isize..=1_isize {
-                                    let sz = (sz_i as f32) * l;
-                                    let sz_v = V8::splat(sz);
-                                    let dz = zero_v.max(
-                                        iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
-                                    );
-                                    let d2 = dz.fmadd(dz, d2_xy);
-                                    let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
-                                    let s_idx = ((s_base as isize) + sz_i) as usize;
-                                    while hit_bits != 0 {
-                                        let lane = hit_bits.trailing_zeros() as usize;
-                                        hit_bits &= hit_bits - 1;
-                                        let jc_j = jb + lane;
-                                        if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
-                                            continue;
-                                        }
-                                        // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
-                                        if jc_j == jc_i && sz_i != 1 {
-                                            continue;
-                                        }
-                                        let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
-                                        let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
-                                        let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
-
-                                        let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
-                                        let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
-                                        let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
-                                        if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
-                                            if (mask0 & (1 << s_idx)) == 0 {
-                                                self.buckets0[s_idx].clear();
-                                                mask0 |= 1 << s_idx;
-                                            }
-                                            self.buckets0[s_idx].push(jc_j as u32);
-                                        }
-                                        if has1 {
-                                            let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
-                                            let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
-                                            let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
-                                            if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
-                                                if (mask1 & (1 << s_idx)) == 0 {
-                                                    self.buckets1[s_idx].clear();
-                                                    mask1 |= 1 << s_idx;
-                                                }
-                                                self.buckets1[s_idx].push(jc_j as u32);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let mid_jz = half_v.mul(jminz.add(jmaxz));
-                                let dz_mid = mid_iz_v.sub(mid_jz);
-                                let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
-                                    .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
-                                let dz = zero_v.max(
-                                    iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
-                                );
-                                let d2 = dz.fmadd(dz, d2_xy);
-                                let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
-
-                                if hit_bits != 0 {
-                                    let sz_arr = sz_v.to_array();
-                                    while hit_bits != 0 {
-                                        let lane = hit_bits.trailing_zeros() as usize;
-                                        hit_bits &= hit_bits - 1;
-                                        let jc_j = jb + lane;
-                                        if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
-                                            continue;
-                                        }
-                                        let sz = sz_arr[lane];
-                                        let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
-                                        let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
-                                        let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
-                                        let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
-
-                                        let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
-                                        let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
-                                        let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
-                                        if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
-                                            if (mask0 & (1 << s_idx)) == 0 {
-                                                self.buckets0[s_idx].clear();
-                                                mask0 |= 1 << s_idx;
-                                            }
-                                            self.buckets0[s_idx].push(jc_j as u32);
-                                        }
-                                        if has1 {
-                                            let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
-                                            let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
-                                            let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
-                                            if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
-                                                if (mask1 & (1 << s_idx)) == 0 {
-                                                    self.buckets1[s_idx].clear();
-                                                    mask1 |= 1 << s_idx;
-                                                }
-                                                self.buckets1[s_idx].push(jc_j as u32);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            jb += 8;
-                        }
-                    }
-
-                    let mut m0 = mask0;
-                    while m0 != 0 {
-                        let su = m0.trailing_zeros() as usize;
-                        m0 &= m0 - 1;
-                        let start = self.outer_j.len() as u32;
-                        if has_excl {
-                            if let Some(topo) = self.topology.as_ref() {
-                                let i_base = jc_i * 8;
-                                let shx = self.shift_x[su];
-                                let shy = self.shift_y[su];
-                                let shz = self.shift_z[su];
-                                let i0x0 = i0_minx + shx; let i0x1 = i0_maxx + shx;
-                                let i0y0 = i0_miny + shy; let i0y1 = i0_maxy + shy;
-                                let i0z0 = i0_minz + shz; let i0z1 = i0_maxz + shz;
-                                for &jc_j_u in &self.buckets0[su] {
-                                    let j_idx = jc_j_u as usize;
-                                    if water_lj {
-                                        let dx = (i0x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i0x1).max(0.0);
-                                        let dy = (i0y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i0y1).max(0.0);
-                                        let dz = (i0z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i0z1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
-                                            self.outer_j.push(jc_j_u);
-                                            continue;
-                                        }
-                                    }
-                                    let j_base = j_idx * 8;
-                                    let mut m32 = 0xFFFF_FFFFu32;
-                                    for a in 0..4usize {
-                                        let ia = self.orig_id[i_base + a];
-                                        if ia != usize::MAX {
-                                            for b in 0..8usize {
-                                                let ib = self.orig_id[j_base + b];
-                                                if ib != usize::MAX && topo.is_excluded(ia, ib) {
-                                                    m32 &= !(1u32 << (a * 8 + b));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if m32 == 0xFFFF_FFFFu32 {
-                                        self.outer_j.push(jc_j_u);
-                                    } else if m32 != 0 {
-                                        self.excl_tiles.push((ci0 as u32, su as u8, jc_j_u, m32));
-                                    }
-                                }
-                            }
-                        } else {
-                            self.outer_j.extend_from_slice(&self.buckets0[su]);
-                        }
-                        if (self.outer_j.len() as u32) > start {
-                            self.outer_slabs.push((ci0 as u32, su as u8, start, self.outer_j.len() as u32));
-                        }
-                    }
-                    let mut m1 = mask1;
-                    while m1 != 0 {
-                        let su = m1.trailing_zeros() as usize;
-                        m1 &= m1 - 1;
-                        let start = self.outer_j.len() as u32;
-                        if has_excl {
-                            if let Some(topo) = self.topology.as_ref() {
-                                let i_base = jc_i * 8 + 4;
-                                let shx = self.shift_x[su];
-                                let shy = self.shift_y[su];
-                                let shz = self.shift_z[su];
-                                let i1x0 = i1_minx + shx; let i1x1 = i1_maxx + shx;
-                                let i1y0 = i1_miny + shy; let i1y1 = i1_maxy + shy;
-                                let i1z0 = i1_minz + shz; let i1z1 = i1_maxz + shz;
-                                for &jc_j_u in &self.buckets1[su] {
-                                    let j_idx = jc_j_u as usize;
-                                    if water_lj {
-                                        let dx = (i1x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i1x1).max(0.0);
-                                        let dy = (i1y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i1y1).max(0.0);
-                                        let dz = (i1z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i1z1).max(0.0);
-                                        if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
-                                            self.outer_j.push(jc_j_u);
-                                            continue;
-                                        }
-                                    }
-                                    let j_base = j_idx * 8;
-                                    let mut m32 = 0xFFFF_FFFFu32;
-                                    for a in 0..4usize {
-                                        let ia = self.orig_id[i_base + a];
-                                        if ia != usize::MAX {
-                                            for b in 0..8usize {
-                                                let ib = self.orig_id[j_base + b];
-                                                if ib != usize::MAX && topo.is_excluded(ia, ib) {
-                                                    m32 &= !(1u32 << (a * 8 + b));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if m32 == 0xFFFF_FFFFu32 {
-                                        self.outer_j.push(jc_j_u);
-                                    } else if m32 != 0 {
-                                        self.excl_tiles.push((ci1 as u32, su as u8, jc_j_u, m32));
-                                    }
-                                }
-                            }
-                        } else {
-                            self.outer_j.extend_from_slice(&self.buckets1[su]);
-                        }
-                        if (self.outer_j.len() as u32) > start {
-                            self.outer_slabs.push((ci1 as u32, su as u8, start, self.outer_j.len() as u32));
-                        }
-                    }
-                }
-            }
-        }
+        self.rebuild_outer_cols_range_into(0, ncx * ncy, ncx, ncy, d_col, multi_z_shift, &mut w);
+        self.outer_slabs = w.outer_slabs_tmp;
+        self.outer_j = w.outer_j_tmp;
+        self.excl_tiles = w.reb_excl_tiles;
         self.outer_rebuilds += 1;
         self.outer_tiles = self.outer_j.len() as u64;
     }
@@ -3203,8 +2900,8 @@ impl ClusterSystemF32 {
         let n_slabs = self.outer_slabs.len();
         for c in 0..n_slabs.div_ceil(8) {
             self.kernel_prune_range_into::<COUL, WATER_LJ, SPLINE>(
-                8 * c,
-                (8 * c + 8).min(n_slabs),
+                &self.outer_slabs[8 * c..(8 * c + 8).min(n_slabs)],
+                &self.outer_j,
                 compact_outer,
                 &mut w,
                 &mut fx,
@@ -4879,8 +4576,8 @@ impl ClusterSystemF32 {
     /// new outer list with the clusters that are near.
     fn kernel_prune_range_into<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(
         &self,
-        s_start: usize,
-        s_end: usize,
+        outer_slabs: &[(u32, u8, u32, u32)],
+        outer_j: &[u32],
         compact_outer: bool,
         w: &mut WorkerBufF32,
         out_fx: &mut [F32x8],
@@ -4893,7 +4590,7 @@ impl ClusterSystemF32 {
         let r_out2_v = V8::splat(r_outer * r_outer);
         let first = w.inner_slabs.len();
 
-        for &(ci_u, sh_u, js, je) in &self.outer_slabs[s_start..s_end] {
+        for &(ci_u, sh_u, js, je) in outer_slabs {
             let jc_i = ci_u as usize >> 1;
             let off = (ci_u as usize & 1) << 2;
             let (x, y, z) = (&self.x[jc_i].0, &self.y[jc_i].0, &self.z[jc_i].0);
@@ -4901,7 +4598,7 @@ impl ClusterSystemF32 {
             let xi = [0, 1, 2, 3].map(|a| V8::splat(x[off + a] + self.shift_x[s]));
             let yi = [0, 1, 2, 3].map(|a| V8::splat(y[off + a] + self.shift_y[s]));
             let zi = [0, 1, 2, 3].map(|a| V8::splat(z[off + a] + self.shift_z[s]));
-            let list = &self.outer_j[js as usize..je as usize];
+            let list = &outer_j[js as usize..je as usize];
 
             // Each cluster goes to the end of the list, and the length increases only if the cluster is near. Thus the loop does not
             // contain an `if` with a different result for each cluster, which is slow.
@@ -5148,7 +4845,6 @@ impl ClusterSystemF32 {
         let (lx, ly, l) = (self.params.box_len.x as f32, self.params.box_len.y as f32, self.params.box_len.z as f32);
         let r_outer = (self.params.cutoff + self.skin_outer) as f32;
         let r_outer_sq = r_outer * r_outer;
-        let half_l = 0.5 * l;
         let col_wx = lx / (ncx as f32);
         let col_wy = ly / (ncy as f32);
         let water_lj = self.water_lj;
@@ -5159,11 +4855,9 @@ impl ClusterSystemF32 {
 
         let r_outer_sq_v = V8::splat(r_outer_sq);
         let zero_v = V8::zero();
-        let l_v = V8::splat(l);
-        let neg_l_v = V8::splat(-l);
-        let half_l_v = V8::splat(half_l);
-        let neg_half_l_v = V8::splat(-half_l);
-        let half_v = V8::splat(0.5);
+        let (half_l_v, neg_half_l_v, half_v) = (V8::splat(0.5 * l), V8::splat(-0.5 * l), V8::splat(0.5));
+        // The `Z` images of the box: `-L`, 0 and `+L`.
+        let images = [V8::splat(-l), zero_v, V8::splat(l)];
 
         let [reach_x, reach_y] = d_col;
         let mut near_x = Vec::new();
@@ -5197,188 +4891,104 @@ impl ClusterSystemF32 {
             }
 
             for jc_i in jc_i_start..jc_i_end {
-                let iminx_j = self.j_min_x[jc_i]; let imaxx_j = self.j_max_x[jc_i];
-                let iminy_j = self.j_min_y[jc_i]; let imaxy_j = self.j_max_y[jc_i];
-                let iminz_j = self.j_min_z[jc_i]; let imaxz_j = self.j_max_z[jc_i];
-                let mid_iz_v = V8::splat(0.5 * (iminz_j + imaxz_j));
-                let iminz_v = V8::splat(iminz_j);
-                let imaxz_v = V8::splat(imaxz_j);
+                let mid_iz_v = V8::splat(0.5 * (self.j_min_z[jc_i] + self.j_max_z[jc_i]));
+                // The boxes around slots 0 to 3 and slots 4 to 7: `[min x, max x, min y, max y, min z, max z]`. Slots 4 to 7 can be empty.
+                let halves = [2 * jc_i, 2 * jc_i + 1].map(|c| [self.i_min_x[c], self.i_max_x[c], self.i_min_y[c], self.i_max_y[c], self.i_min_z[c], self.i_max_z[c]]);
+                let has = [true, halves[1][0] <= halves[1][1]];
+                // Bit `s` of `found[h]`: the list `w.near[h][s]` contains clusters.
+                let mut found = [0u32; 2];
 
-                let ci0 = jc_i * 2;
-                let ci1 = ci0 + 1;
-                let i0_minx = self.i_min_x[ci0]; let i0_maxx = self.i_max_x[ci0];
-                let i0_miny = self.i_min_y[ci0]; let i0_maxy = self.i_max_y[ci0];
-                let i0_minz = self.i_min_z[ci0]; let i0_maxz = self.i_max_z[ci0];
-                let i1_minx = self.i_min_x[ci1]; let i1_maxx = self.i_max_x[ci1];
-                let i1_miny = self.i_min_y[ci1]; let i1_maxy = self.i_max_y[ci1];
-                let i1_minz = self.i_min_z[ci1]; let i1_maxz = self.i_max_z[ci1];
-                let has1 = i1_minx <= i1_maxx;
-
-                let mut mask0: u32 = 0;
-                let mut mask1: u32 = 0;
-
-                for nb in 0..nbr_cols.len() {
-                    let (col_j, sx, sy, sx_i, sy_i) = nbr_cols[nb];
+                for &(col_j, sx, sy, sx_i, sy_i) in &nbr_cols {
                     // With `multi_z_shift`, a cluster can also be near the `+L` `Z` image of the same cluster.
                     let j_start = if col_j == col_i { if multi_z_shift { jc_i } else { jc_i + 1 } } else { self.col_jc_start[col_j] };
                     let j_end = self.col_jc_start[col_j + 1];
-                    if j_start >= j_end { continue; }
-                    let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3 + 1) as usize;
-                    let iminx_s = V8::splat(iminx_j + sx);
-                    let imaxx_s = V8::splat(imaxx_j + sx);
-                    let iminy_s = V8::splat(iminy_j + sy);
-                    let imaxy_s = V8::splat(imaxy_j + sy);
+                    let s_base = ((sx_i + 1) * 9 + (sy_i + 1) * 3) as usize;
+                    let b = halves.map(|b| [b[0] + sx, b[1] + sx, b[2] + sy, b[3] + sy, b[4], b[5]].map(V8::splat));
 
-                    let mut jb = j_start;
-                    while jb < j_end {
-                        let rem = j_end - jb;
-                        let valid_bits: u32 = if rem >= 8 { 0xFF } else { (1u32 << rem) - 1 };
-
+                    for jb in (j_start..j_end).step_by(8) {
                         let jminx = V8::from_slice(&self.j_min_x[jb..jb + 8]);
                         let jmaxx = V8::from_slice(&self.j_max_x[jb..jb + 8]);
                         let jminy = V8::from_slice(&self.j_min_y[jb..jb + 8]);
                         let jmaxy = V8::from_slice(&self.j_max_y[jb..jb + 8]);
                         let jminz = V8::from_slice(&self.j_min_z[jb..jb + 8]);
                         let jmaxz = V8::from_slice(&self.j_max_z[jb..jb + 8]);
-
-                        let dx = zero_v.max(iminx_s.sub(jmaxx).max(jminx.sub(imaxx_s)));
-                        let dy = zero_v.max(iminy_s.sub(jmaxy).max(jminy.sub(imaxy_s)));
-                        let d2_xy = dy.fmadd(dy, dx.mul(dx));
-
+                        // The clusters `jb..jb + 8` in the column with atoms of the correct types.
+                        let mut valid = 0u32;
+                        for lane in 0..(j_end - jb).min(8) {
+                            valid |= ((self.jc_kind[jc_i] & self.jc_kind[jb + lane] != 0) as u32) << lane;
+                        }
+                        // The clusters that are near box `h` of cluster `jc_i`, in the image `sz` along `Z`.
+                        let near = |h: usize, sz: V8| -> u32 {
+                            let b = &b[h];
+                            let dx = b[0].sub(jmaxx).max(jminx.sub(b[1])).max(zero_v);
+                            let dy = b[2].sub(jmaxy).max(jminy.sub(b[3])).max(zero_v);
+                            let dz = b[4].add(sz).sub(jmaxz).max(jminz.sub(b[5].add(sz))).max(zero_v);
+                            dx.mul(dx).add(dy.mul(dy)).add(dz.mul(dz)).lt(r_outer_sq_v).to_bitmask() & valid
+                        };
+                        let mut put = |h: usize, image: usize, mut bits: u32| {
+                            if bits == 0 {
+                                return;
+                            }
+                            let list = &mut w.near[h][s_base + image];
+                            if found[h] & (1 << (s_base + image)) == 0 {
+                                found[h] |= 1 << (s_base + image);
+                                list.clear();
+                            }
+                            while bits != 0 {
+                                list.push(jb as u32 + bits.trailing_zeros());
+                                bits &= bits - 1;
+                            }
+                        };
                         if multi_z_shift {
-                            for sz_i in -1_isize..=1_isize {
-                                let sz = (sz_i as f32) * l;
-                                let sz_v = V8::splat(sz);
-                                let dz = zero_v.max(
-                                    iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
-                                );
-                                let d2 = dz.fmadd(dz, d2_xy);
-                                let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
-                                let s_idx = ((s_base as isize) + sz_i) as usize;
-                                while hit_bits != 0 {
-                                    let lane = hit_bits.trailing_zeros() as usize;
-                                    hit_bits &= hit_bits - 1;
-                                    let jc_j = jb + lane;
-                                    if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
-                                        continue;
-                                    }
-                                    // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
-                                    if jc_j == jc_i && sz_i != 1 {
-                                        continue;
-                                    }
-                                    let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
-                                    let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
-                                    let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
-
-                                    let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
-                                    let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
-                                    let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
-                                    if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
-                                        if (mask0 & (1 << s_idx)) == 0 {
-                                            w.b0[s_idx].clear();
-                                            mask0 |= 1 << s_idx;
-                                        }
-                                        w.b0[s_idx].push(jc_j as u32);
-                                    }
-                                    if has1 {
-                                        let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
-                                        let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
-                                        let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
-                                        if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
-                                            if (mask1 & (1 << s_idx)) == 0 {
-                                                w.b1[s_idx].clear();
-                                                mask1 |= 1 << s_idx;
-                                            }
-                                            w.b1[s_idx].push(jc_j as u32);
-                                        }
-                                    }
+                            // Small box: a pair of clusters can be near in two or three `Z` images.
+                            for image in 0..3 {
+                                // The kernel for one cluster calculates the pairs with no `Z` image. The `-L` pairs are the `+L` pairs in the opposite sequence.
+                                let same = if jb == jc_i && image != 2 { 1 } else { 0 };
+                                for h in (0..2).filter(|&h| has[h]) {
+                                    put(h, image, near(h, images[image]) & !same);
                                 }
                             }
                         } else {
-                            let mid_jz = half_v.mul(jminz.add(jmaxz));
-                            let dz_mid = mid_iz_v.sub(mid_jz);
-                            let sz_v = dz_mid.gt(half_l_v).mask_zero(neg_l_v)
-                                .add(dz_mid.lt(neg_half_l_v).mask_zero(l_v));
-                            let dz = zero_v.max(
-                                iminz_v.add(sz_v).sub(jmaxz).max(jminz.sub(imaxz_v.add(sz_v))),
-                            );
-                            let d2 = dz.fmadd(dz, d2_xy);
-                            let mut hit_bits = d2.lt(r_outer_sq_v).to_bitmask() & valid_bits;
-
-                            if hit_bits != 0 {
-                                let sz_arr = sz_v.to_array();
-                                while hit_bits != 0 {
-                                    let lane = hit_bits.trailing_zeros() as usize;
-                                    hit_bits &= hit_bits - 1;
-                                    let jc_j = jb + lane;
-                                    if self.jc_kind[jc_i] & self.jc_kind[jc_j] == 0 {
-                                        continue;
-                                    }
-                                    let sz = sz_arr[lane];
-                                    let s_idx = if sz < 0.0 { s_base - 1 } else if sz > 0.0 { s_base + 1 } else { s_base };
-                                    let jmx = self.j_min_x[jc_j]; let j_max_x = self.j_max_x[jc_j];
-                                    let jmy = self.j_min_y[jc_j]; let j_max_y = self.j_max_y[jc_j];
-                                    let jmz = self.j_min_z[jc_j]; let j_max_z = self.j_max_z[jc_j];
-
-                                    let d0x = (i0_minx + sx - j_max_x).max(jmx - (i0_maxx + sx)).max(0.0);
-                                    let d0y = (i0_miny + sy - j_max_y).max(jmy - (i0_maxy + sy)).max(0.0);
-                                    let d0z = (i0_minz + sz - j_max_z).max(jmz - (i0_maxz + sz)).max(0.0);
-                                    if d0x * d0x + d0y * d0y + d0z * d0z < r_outer_sq {
-                                        if (mask0 & (1 << s_idx)) == 0 {
-                                            w.b0[s_idx].clear();
-                                            mask0 |= 1 << s_idx;
-                                        }
-                                        w.b0[s_idx].push(jc_j as u32);
-                                    }
-                                    if has1 {
-                                        let d1x = (i1_minx + sx - j_max_x).max(jmx - (i1_maxx + sx)).max(0.0);
-                                        let d1y = (i1_miny + sy - j_max_y).max(jmy - (i1_maxy + sy)).max(0.0);
-                                        let d1z = (i1_minz + sz - j_max_z).max(jmz - (i1_maxz + sz)).max(0.0);
-                                        if d1x * d1x + d1y * d1y + d1z * d1z < r_outer_sq {
-                                            if (mask1 & (1 << s_idx)) == 0 {
-                                                w.b1[s_idx].clear();
-                                                mask1 |= 1 << s_idx;
-                                            }
-                                            w.b1[s_idx].push(jc_j as u32);
-                                        }
-                                    }
-                                }
+                            let dz_mid = mid_iz_v.sub(half_v.mul(jminz.add(jmaxz)));
+                            let (minus, plus) = (dz_mid.gt(half_l_v), dz_mid.lt(neg_half_l_v));
+                            let sz = minus.mask_zero(images[0]).add(plus.mask_zero(images[2]));
+                            let (minus, plus) = (minus.to_bitmask(), plus.to_bitmask());
+                            for h in (0..2).filter(|&h| has[h]) {
+                                let bits = near(h, sz);
+                                put(h, 1, bits & !(minus | plus));
+                                put(h, 0, bits & minus);
+                                put(h, 2, bits & plus);
                             }
                         }
-                        jb += 8;
                     }
                 }
 
-                let mut m0 = mask0;
-                while m0 != 0 {
-                    let su = m0.trailing_zeros() as usize;
-                    m0 &= m0 - 1;
-                    let start = w.outer_j_tmp.len() as u32;
-                    if has_excl {
-                        if let Some(topo) = self.topology.as_ref() {
-                            let i_base = jc_i * 8;
-                            let shx = self.shift_x[su]; let shy = self.shift_y[su]; let shz = self.shift_z[su];
-                            let i0x0 = i0_minx + shx; let i0x1 = i0_maxx + shx;
-                            let i0y0 = i0_miny + shy; let i0y1 = i0_maxy + shy;
-                            let i0z0 = i0_minz + shz; let i0z1 = i0_maxz + shz;
-                            for &jc_j_u in &w.b0[su] {
-                                let j_idx = jc_j_u as usize;
+                for h in 0..2 {
+                    let b = &halves[h];
+                    let ci = (2 * jc_i + h) as u32;
+                    while found[h] != 0 {
+                        let su = found[h].trailing_zeros() as usize;
+                        found[h] &= found[h] - 1;
+                        let start = w.outer_j_tmp.len() as u32;
+                        if let Some(topo) = self.topology.as_ref().filter(|_| has_excl) {
+                            let (shx, shy, shz) = (self.shift_x[su], self.shift_y[su], self.shift_z[su]);
+                            for &jc_j_u in &w.near[h][su] {
+                                let jc_j = jc_j_u as usize;
                                 if water_lj {
-                                    let dx = (i0x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i0x1).max(0.0);
-                                    let dy = (i0y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i0y1).max(0.0);
-                                    let dz = (i0z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i0z1).max(0.0);
+                                    let dx = (b[0] + shx - self.j_max_x[jc_j]).max(self.j_min_x[jc_j] - (b[1] + shx)).max(0.0);
+                                    let dy = (b[2] + shy - self.j_max_y[jc_j]).max(self.j_min_y[jc_j] - (b[3] + shy)).max(0.0);
+                                    let dz = (b[4] + shz - self.j_max_z[jc_j]).max(self.j_min_z[jc_j] - (b[5] + shz)).max(0.0);
                                     if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
                                         w.outer_j_tmp.push(jc_j_u);
                                         continue;
                                     }
                                 }
-                                let j_base = j_idx * 8;
                                 let mut m32 = 0xFFFF_FFFFu32;
                                 for a in 0..4usize {
-                                    let ia = self.orig_id[i_base + a];
+                                    let ia = self.orig_id[8 * jc_i + 4 * h + a];
                                     if ia != usize::MAX {
                                         for b in 0..8usize {
-                                            let ib = self.orig_id[j_base + b];
+                                            let ib = self.orig_id[8 * jc_j + b];
                                             if ib != usize::MAX && topo.is_excluded(ia, ib) {
                                                 m32 &= !(1u32 << (a * 8 + b));
                                             }
@@ -5388,65 +4998,15 @@ impl ClusterSystemF32 {
                                 if m32 == 0xFFFF_FFFFu32 {
                                     w.outer_j_tmp.push(jc_j_u);
                                 } else if m32 != 0 {
-                                    w.reb_excl_tiles.push((ci0 as u32, su as u8, jc_j_u, m32));
+                                    w.reb_excl_tiles.push((ci, su as u8, jc_j_u, m32));
                                 }
                             }
+                        } else {
+                            w.outer_j_tmp.extend_from_slice(&w.near[h][su]);
                         }
-                    } else {
-                        w.outer_j_tmp.extend_from_slice(&w.b0[su]);
-                    }
-                    if (w.outer_j_tmp.len() as u32) > start {
-                        w.outer_slabs_tmp.push((ci0 as u32, su as u8, start, w.outer_j_tmp.len() as u32));
-                    }
-                }
-                let mut m1 = mask1;
-                while m1 != 0 {
-                    let su = m1.trailing_zeros() as usize;
-                    m1 &= m1 - 1;
-                    let start = w.outer_j_tmp.len() as u32;
-                    if has_excl {
-                        if let Some(topo) = self.topology.as_ref() {
-                            let i_base = jc_i * 8 + 4;
-                            let shx = self.shift_x[su]; let shy = self.shift_y[su]; let shz = self.shift_z[su];
-                            let i1x0 = i1_minx + shx; let i1x1 = i1_maxx + shx;
-                            let i1y0 = i1_miny + shy; let i1y1 = i1_maxy + shy;
-                            let i1z0 = i1_minz + shz; let i1z1 = i1_maxz + shz;
-                            for &jc_j_u in &w.b1[su] {
-                                let j_idx = jc_j_u as usize;
-                                if water_lj {
-                                    let dx = (i1x0 - self.j_max_x[j_idx]).max(self.j_min_x[j_idx] - i1x1).max(0.0);
-                                    let dy = (i1y0 - self.j_max_y[j_idx]).max(self.j_min_y[j_idx] - i1y1).max(0.0);
-                                    let dz = (i1z0 - self.j_max_z[j_idx]).max(self.j_min_z[j_idx] - i1z1).max(0.0);
-                                    if dx * dx + dy * dy + dz * dz > self.excl_reach_sq {
-                                        w.outer_j_tmp.push(jc_j_u);
-                                        continue;
-                                    }
-                                }
-                                let j_base = j_idx * 8;
-                                let mut m32 = 0xFFFF_FFFFu32;
-                                for a in 0..4usize {
-                                    let ia = self.orig_id[i_base + a];
-                                    if ia != usize::MAX {
-                                        for b in 0..8usize {
-                                            let ib = self.orig_id[j_base + b];
-                                            if ib != usize::MAX && topo.is_excluded(ia, ib) {
-                                                m32 &= !(1u32 << (a * 8 + b));
-                                            }
-                                        }
-                                    }
-                                }
-                                if m32 == 0xFFFF_FFFFu32 {
-                                    w.outer_j_tmp.push(jc_j_u);
-                                } else if m32 != 0 {
-                                    w.reb_excl_tiles.push((ci1 as u32, su as u8, jc_j_u, m32));
-                                }
-                            }
+                        if (w.outer_j_tmp.len() as u32) > start {
+                            w.outer_slabs_tmp.push((ci, su as u8, start, w.outer_j_tmp.len() as u32));
                         }
-                    } else {
-                        w.outer_j_tmp.extend_from_slice(&w.b1[su]);
-                    }
-                    if (w.outer_j_tmp.len() as u32) > start {
-                        w.outer_slabs_tmp.push((ci1 as u32, su as u8, start, w.outer_j_tmp.len() as u32));
                     }
                 }
             }
@@ -5585,12 +5145,15 @@ impl ClusterSystemF32 {
                 outer_slabs_tmp: Vec::with_capacity(1024),
                 outer_j_tmp: Vec::with_capacity(16384),
                 reb_excl_tiles: Vec::with_capacity(512),
-                b0: vec![Vec::new(); 27],
-                b1: vec![Vec::new(); 27],
+                near: [vec![Vec::new(); 27], vec![Vec::new(); 27]],
             }));
         }
 
         let lists: Vec<Shared<InnerList>> = (0..nt).map(|_| Shared::new(InnerList::default())).collect();
+        // The parts of the outer list. Before the first new outer list, `outer_divided` is `false`, and the engine has the list.
+        let outer_lists: Vec<Shared<InnerList>> = (0..nt).map(|_| Shared::new(InnerList::default())).collect();
+        let new_outer: Vec<Shared<InnerList>> = (0..nt).map(|_| Shared::new(InnerList::default())).collect();
+        let outer_divided = AtomicBool::new(false);
         let prunes = AtomicUsize::new(0);
         let barrier = SpinBarrier::new(nt);
         let pme_barrier = SpinBarrier::new(n_pme);
@@ -5647,6 +5210,9 @@ impl ClusterSystemF32 {
                     sim.take_velocities(&vel_buf, &master);
                     sim.take_forces(&force_buf);
                     sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+                    if outer_divided.load(Ordering::Relaxed) {
+                        sim.take_outer_list(&outer_lists);
+                    }
                     sim.pme_sub_counter = pme_sub0 + sub - 1;
                     sim.force_pme_scale = if has_coul && sim.pme_sub_counter.is_multiple_of(pme_every) {
                         pme_scale
@@ -5816,25 +5382,18 @@ impl ClusterSystemF32 {
                         while let Some((cs, ce)) = next_col.next(det, &mut chunk_k, tid, ncols, 4) {
                             sim.rebuild_outer_cols_range_into(cs, ce, ncx, ncy, d_col, multi_z, w);
                         }
+                        outer_lists[tid].write().take(&mut w.outer_slabs_tmp, &mut w.outer_j_tmp);
                     }
                     barrier.wait();
                     if tid == 0 {
                         let mut sim_guard = sim_lock.write();
                         let sim: &mut Self = &mut *sim_guard;
-                        sim.outer_slabs.clear();
-                        sim.outer_j.clear();
                         sim.excl_tiles.clear();
                         for wk in &workers {
-                            let w = wk.read();
-                            let base = sim.outer_j.len() as u32;
-                            sim.outer_j.extend_from_slice(&w.outer_j_tmp);
-                            for &(ci_u, sh_u, js, je) in &w.outer_slabs_tmp {
-                                sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
-                            }
-                            sim.excl_tiles.extend_from_slice(&w.reb_excl_tiles);
+                            sim.excl_tiles.extend_from_slice(&wk.read().reb_excl_tiles);
                         }
+                        outer_divided.store(true, Ordering::Relaxed);
                         sim.outer_rebuilds += 1;
-                        sim.outer_tiles = sim.outer_j.len() as u64;
                     }
                     barrier.wait();
                 }
@@ -6053,20 +5612,30 @@ impl ClusterSystemF32 {
                             let mut w_fx = core::mem::take(&mut w.fx);
                             let mut w_fy = core::mem::take(&mut w.fy);
                             let mut w_fz = core::mem::take(&mut w.fz);
+                            // After the first new outer list, each thread has a part of it.
+                            let of: Vec<_> = outer_lists.iter().map(|l| l.read()).collect();
+                            let divided = outer_divided.load(Ordering::Relaxed);
                             let n_slabs = sim.outer_slabs.len();
                             let mut chunk_k = 0usize;
-                            while let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) {
+                            loop {
+                                let (slabs, outer_j) = if divided {
+                                    let Some((v, s, e)) = next_slab.next_in_lists(det, &mut chunk_k, tid, |v| of[v].slabs.len(), 8) else { break };
+                                    (&of[v].slabs[s..e], &of[v].j)
+                                } else {
+                                    let Some((s, e)) = next_slab.next(det, &mut chunk_k, tid, n_slabs, 8) else { break };
+                                    (&sim.outer_slabs[s..e], &sim.outer_j)
+                                };
                                 if has_coul && water_lj {
-                                    sim.kernel_prune_range_into::<true, true, false>(s, e, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
+                                    sim.kernel_prune_range_into::<true, true, false>(slabs, outer_j, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
                                 } else if has_coul {
-                                    sim.kernel_prune_range_into::<true, false, false>(s, e, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
+                                    sim.kernel_prune_range_into::<true, false, false>(slabs, outer_j, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
                                 } else if water_lj {
-                                    sim.kernel_prune_range_into::<false, true, false>(s, e, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
+                                    sim.kernel_prune_range_into::<false, true, false>(slabs, outer_j, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
                                 } else {
                                     if sim.params.spline.is_some() {
-                                        sim.kernel_prune_range_into::<false, false, true>(s, e, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
+                                        sim.kernel_prune_range_into::<false, false, true>(slabs, outer_j, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
                                     } else {
-                                        sim.kernel_prune_range_into::<false, false, false>(s, e, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
+                                        sim.kernel_prune_range_into::<false, false, false>(slabs, outer_j, compact, w, &mut w_fx, &mut w_fy, &mut w_fz);
                                     }
                                 }
                             }
@@ -6075,9 +5644,10 @@ impl ClusterSystemF32 {
                             w.fz = w_fz;
                             // The other clusters of the outer list are not nearer than the cutoff.
                             w.touched.lists(&w.inner_slabs, &w.inner_j, 2);
-                            let mut list = lists[tid].write();
-                            core::mem::swap(&mut list.slabs, &mut w.inner_slabs);
-                            core::mem::swap(&mut list.j, &mut w.inner_j);
+                            lists[tid].write().take(&mut w.inner_slabs, &mut w.inner_j);
+                            if compact {
+                                new_outer[tid].write().take(&mut w.outer_slabs_tmp, &mut w.outer_j_tmp);
+                            }
                             parts[tid].write().set_near([&sim.x, &sim.y, &sim.z]);
                             if tid == 0 {
                                 prunes.fetch_add(1, Ordering::Relaxed);
@@ -6169,24 +5739,11 @@ impl ClusterSystemF32 {
                     barrier.wait();
                 }
 
-                // Phase 3b: Thread 0 puts together the outer list. Each thread keeps its part of the inner list.
+                // Phase 3b: each thread keeps its part of the outer list with the clusters that are near. No thread uses these lists at this time.
                 if act == 2 {
-                    if tid == 0 {
-                        let mut sim_guard = sim_lock.write();
-                        let sim: &mut Self = &mut *sim_guard;
-                        sim.outer_slabs.clear();
-                        sim.outer_j.clear();
-                        for wk in &workers {
-                            let wk = wk.read();
-                            let base = sim.outer_j.len() as u32;
-                            sim.outer_j.extend_from_slice(&wk.outer_j_tmp);
-                            for &(ci_u, sh_u, js, je) in &wk.outer_slabs_tmp {
-                                sim.outer_slabs.push((ci_u, sh_u, base + js, base + je));
-                            }
-                        }
-                        sim.outer_tiles = sim.outer_j.len() as u64;
-                    }
-                    barrier.wait();
+                    let mut new = new_outer[tid].write();
+                    let InnerList { slabs, j } = &mut *new;
+                    outer_lists[tid].write().take(slabs, j);
                 }
                 if !plan.ends_step(sub) {
                     continue;
@@ -6243,6 +5800,9 @@ impl ClusterSystemF32 {
 
         if quiet {
             self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+            if outer_divided.load(Ordering::Relaxed) {
+                self.take_outer_list(&outer_lists);
+            }
             self.pme_sub_counter = pme_sub0 + n_sub;
             self.force_pme_scale = if has_coul && self.pme_sub_counter.is_multiple_of(pme_every) {
                 pme_scale

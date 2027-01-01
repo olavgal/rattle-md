@@ -29,7 +29,7 @@ MARKS = [
     ('                } // Release the `sim` read lock', "pairs"),
     ('                // Phase 3a: each thread', "wait_pairs"),
     ('                // The forces on the virtual sites go', "reduce"),
-    ('                // Phase 3b: Thread 0 puts', "vsites"),
+    ('                // Phase 3b: each thread keeps', "vsites"),
     ('                if !plan.ends_step(sub) {', "lists"),
     ('                // The thermostat and the removal of the total momentum use one thread', "settle_vel"),
 ]
