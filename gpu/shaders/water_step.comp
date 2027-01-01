@@ -36,6 +36,7 @@ const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
 layout(constant_id = 15) const uint KX = 32u;
 layout(constant_id = 16) const uint KY = 32u;
 layout(constant_id = 17) const uint KZ = 32u;
+layout(constant_id = 53) const uint WATER_STEP_SPREAD = 1u;
 
 layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
@@ -198,7 +199,7 @@ vec3 pme_force(vec4 pq) {
 }
 
 // Adds a charge to the PME grid.
-void pme_add(vec4 pq) {
+void pme_add(vec4 pq, uint site, uint lx) {
     float q = pq.w;
     if (q == 0.0) return;
     const vec3 kf = vec3(KX, KY, KZ);
@@ -225,12 +226,16 @@ void pme_add(vec4 pq) {
     }
 
     float qscale = q * pc.q_fixed_scale;
-    for (uint a = 0u; a < 4u; a++) {
+    uint rot_a = site + (lx & 3u);
+    uint rot_b = site + ((lx >> 2u) & 3u);
+    for (uint aa = 0u; aa < 4u; aa++) {
+        uint a = (aa + rot_a) & 3u;
         uint ix = ix0 + a;
         if (ix >= KX) ix -= KX;
         uint ox = ix * KY;
         float qx = qscale * wx[a];
-        for (uint b = 0u; b < 4u; b++) {
+        for (uint bb = 0u; bb < 4u; bb++) {
+            uint b = (bb + rot_b) & 3u;
             uint iy = iy0 + b;
             if (iy >= KY) iy -= KY;
             uint oxy = (ox + iy) * KZ;
@@ -428,7 +433,7 @@ void main() {
         }
     }
     barrier();
-    if (has_site && pc.q_fixed_scale > 0.0) pme_add(s_site[id]);
+    if (WATER_STEP_SPREAD != 0u && has_site && pc.q_fixed_scale > 0.0) pme_add(s_site[id], site, lx);
     vec4 m = vec4(0.0);
     if (valid && site == 3u) m = pack_item(item, dst, lx);
     subgroupBarrier();

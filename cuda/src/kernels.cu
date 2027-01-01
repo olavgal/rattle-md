@@ -336,6 +336,31 @@ extern "C" __global__ void water_pack(
     if (mode == 1u) write_max_warp(m, ls);
 }
 
+#if !ROW_MAJOR_NLIST
+__device__ __forceinline__ unsigned int scan_cell_run_1(
+    unsigned int s, float3 pi, unsigned int row, int z0, int z1,
+    unsigned int pos,
+    const unsigned int * __restrict__ cell_offsets,
+    const float4 * __restrict__ list_ref,
+    unsigned int * __restrict__ nlist_idx,
+    unsigned int max_nbr, float rlist_sq
+) {
+    unsigned int jb = cell_offsets[row + (unsigned int)z0];
+    unsigned int je = cell_offsets[row + (unsigned int)z1];
+    for (unsigned int j = jb; j < je; j++) {
+        if (j != s) {
+            float4 pj = list_ref[j];
+            float3 dr = min_image3(make_float3(pi.x - pj.x, pi.y - pj.y, pi.z - pj.z));
+            if (dot3(dr, dr) < rlist_sq) {
+                if (pos < max_nbr) nlist_idx[(size_t)pos * (size_t)N_ITEMS_PAD + (size_t)s] = j;
+                pos++;
+            }
+        }
+    }
+    return pos;
+}
+#endif
+
 __device__ __forceinline__ unsigned int scan_cell_run_ballot(
     unsigned int s, float3 pi, unsigned int row, int z0, int z1,
     unsigned int ly, unsigned int lanes, unsigned int sub_mask, unsigned int lt_mask,
@@ -371,10 +396,8 @@ __device__ __forceinline__ unsigned int scan_cell_run_ballot(
     return pos;
 }
 
-// Single-pass warp-ballot neighbor list builder with exact spherical Z-bounds.
-// Zero shared memory, zero `__syncthreads()`. Writes row-major (`s * max_nbr + off`) when
-// `ROW_MAJOR_NLIST == 1` (water + ions and small atomic boxes) and column-major
-// (`off * N_ITEMS_PAD + s`) for large atomic boxes (`(32, 4)` `nb_forces`).
+// Single-pass neighbor list builder with exact spherical Z-bounds.
+// Zero shared memory, zero `__syncthreads()`.
 extern "C" __global__ void nlist_build(
     const uint4 * __restrict__ sorted_meta,
     const unsigned int * __restrict__ cell_offsets,
@@ -390,10 +413,58 @@ extern "C" __global__ void nlist_build(
     int reach_y,
     int reach_z
 ) {
+#if !ROW_MAJOR_NLIST && (LANES_LIST == 0u)
+    (void)lanes_log2;
+    unsigned int s = blockIdx.x * 128u + threadIdx.x;
+    if (s >= n_items) return;
+    float4 pi4 = list_ref[s];
+    float3 pi = make_float3(pi4.x, pi4.y, pi4.z);
+    unsigned int cid = sorted_meta[s].w;
+    unsigned int pos = 0u;
+
+    if (NCX * NCY * NCZ == 1u) {
+        pos = scan_cell_run_1(s, pi, 0u, 0, 1, pos, cell_offsets, list_ref, nlist_idx, max_nbr, rlist_sq);
+    } else {
+        int nz = (int)NCZ;
+        int cz = (int)(cid % NCZ);
+        unsigned int tmp = cid / NCZ;
+        int cy = (int)(tmp % NCY);
+        int cx = (int)(tmp / NCY);
+
+        for (int dx = -reach_x; dx <= reach_x; dx++) {
+            int adx = (dx < 0) ? -dx : dx;
+            float gx = (adx > 1) ? ((float)(adx - 1) * CELL_WX) : 0.0f;
+            float rem_x = rlist_sq - gx * gx;
+            if (rem_x <= 0.0f) continue;
+            unsigned int nx = (unsigned int)(cx + dx + (int)NCX) % NCX;
+            for (int dy = -reach_y; dy <= reach_y; dy++) {
+                int ady = (dy < 0) ? -dy : dy;
+                float gy = (ady > 1) ? ((float)(ady - 1) * CELL_WY) : 0.0f;
+                float rem2 = rem_x - gy * gy;
+                if (rem2 <= 0.0f) continue;
+                int rz_col = min(reach_z, (int)ceilf(sqrtf(rem2) * INV_CELL_WZ + 1.0e-5f));
+                int z0 = cz - rz_col;
+                int z1 = cz + rz_col + 1;
+                unsigned int ny = (unsigned int)(cy + dy + (int)NCY) % NCY;
+                unsigned int row = (nx * NCY + ny) * NCZ;
+                if (2 * rz_col + 1 >= nz) {
+                    pos = scan_cell_run_1(s, pi, row, 0, nz, pos, cell_offsets, list_ref, nlist_idx, max_nbr, rlist_sq);
+                } else {
+                    pos = scan_cell_run_1(s, pi, row, max(z0, 0), min(z1, nz), pos, cell_offsets, list_ref, nlist_idx, max_nbr, rlist_sq);
+                    if (z0 < 0) pos = scan_cell_run_1(s, pi, row, z0 + nz, nz, pos, cell_offsets, list_ref, nlist_idx, max_nbr, rlist_sq);
+                    if (z1 > nz) pos = scan_cell_run_1(s, pi, row, 0, z1 - nz, pos, cell_offsets, list_ref, nlist_idx, max_nbr, rlist_sq);
+                }
+            }
+        }
+    }
+    nlist_count[s] = min(pos, max_nbr);
+    if (pos > max_nbr) atomicAdd(&ls[32], 1u);
+#else
+    (void)lanes_log2;
     unsigned int id = threadIdx.x;
-    unsigned int lanes = 1u << lanes_log2; // 4, 8, 16, or 32 (always fits inside 1 warp!)
-    unsigned int items = 128u >> lanes_log2;
-    unsigned int lx = id >> lanes_log2;
+    const unsigned int lanes = 1u << LANES_LIST;
+    const unsigned int items = 128u >> LANES_LIST;
+    unsigned int lx = id >> LANES_LIST;
     unsigned int ly = id & (lanes - 1u);
     unsigned int s = blockIdx.x * items + lx;
     if (s >= n_items) return;
@@ -453,6 +524,7 @@ extern "C" __global__ void nlist_build(
         nlist_count[s] = min(pos, max_nbr);
         if (pos > max_nbr) atomicAdd(&ls[32], 1u);
     }
+#endif
 }
 
 // =========================================================================
@@ -913,6 +985,65 @@ __device__ void ion_pair_eval(
     }
 }
 
+// Evaluates three independent Horner polynomials in lockstep for FMA pipeline overlap.
+#define EWALD_TERM3(n, c) if (EWALD_DEG == n) { y0 = c; y1 = c; y2 = c; } else if (EWALD_DEG > n) { y0 = fmaf(y0, x0, c); y1 = fmaf(y1, x1, c); y2 = fmaf(y2, x2, c); }
+__device__ __forceinline__ void ewald_fcorr_r2_x3(
+    float r2_0, float r2_1, float r2_2, float alpha2_div16,
+    float &y0, float &y1, float &y2
+) {
+    if (EWALD_DEG != 0u) {
+        float x0 = fmaf(r2_0, EWALD_R2_SCALE, -1.0f);
+        float x1 = fmaf(r2_1, EWALD_R2_SCALE, -1.0f);
+        float x2 = fmaf(r2_2, EWALD_R2_SCALE, -1.0f);
+        y0 = 0.0f; y1 = 0.0f; y2 = 0.0f;
+        EWALD_TERM3(14u, EC14)
+        EWALD_TERM3(13u, EC13)
+        EWALD_TERM3(12u, EC12)
+        EWALD_TERM3(11u, EC11)
+        EWALD_TERM3(10u, EC10)
+        EWALD_TERM3(9u, EC9)
+        EWALD_TERM3(8u, EC8)
+        EWALD_TERM3(7u, EC7)
+        EWALD_TERM3(6u, EC6)
+        EWALD_TERM3(5u, EC5)
+        EWALD_TERM3(4u, EC4)
+        EWALD_TERM3(3u, EC3)
+        EWALD_TERM3(2u, EC2)
+        EWALD_TERM3(1u, EC1)
+        EWALD_TERM3(0u, EC0)
+        return;
+    }
+    y0 = ewald_fcorr(r2_0 * alpha2_div16);
+    y1 = ewald_fcorr(r2_1 * alpha2_div16);
+    y2 = ewald_fcorr(r2_2 * alpha2_div16);
+}
+#undef EWALD_TERM3
+
+__device__ __forceinline__ void eval_coul_row3(
+    float3 pi_s, float3 p0, float3 p1, float3 p2,
+    float qq0, float qq1, float qq2,
+    float rc2, float alpha2_div16, float alpha3,
+    float3 &fi
+) {
+    float3 d0 = sub3(pi_s, p0);
+    float3 d1 = sub3(pi_s, p1);
+    float3 d2 = sub3(pi_s, p2);
+    float r2_0 = dot3(d0, d0);
+    float r2_1 = dot3(d1, d1);
+    float r2_2 = dot3(d2, d2);
+    float y0, y1, y2;
+    ewald_fcorr_r2_x3(r2_0, r2_1, r2_2, alpha2_div16, y0, y1, y2);
+    float ir0 = rsqrtf(fmaxf(r2_0, 1.0e-12f));
+    float ir1 = rsqrtf(fmaxf(r2_1, 1.0e-12f));
+    float ir2 = rsqrtf(fmaxf(r2_2, 1.0e-12f));
+    float fs0 = (r2_0 < rc2) ? (qq0 * fmaf(-alpha3, y0, ir0 * ir0 * ir0)) : 0.0f;
+    float fs1 = (r2_1 < rc2) ? (qq1 * fmaf(-alpha3, y1, ir1 * ir1 * ir1)) : 0.0f;
+    float fs2 = (r2_2 < rc2) ? (qq2 * fmaf(-alpha3, y2, ir2 * ir2 * ir2)) : 0.0f;
+    fi.x = fmaf(d0.x, fs0, fmaf(d1.x, fs1, fmaf(d2.x, fs2, fi.x)));
+    fi.y = fmaf(d0.y, fs0, fmaf(d1.y, fs1, fmaf(d2.y, fs2, fi.y)));
+    fi.z = fmaf(d0.z, fs0, fmaf(d1.z, fs1, fmaf(d2.z, fs2, fi.z)));
+}
+
 template <bool CALC_E>
 __device__ __forceinline__ void water_nb_impl(
     float4 * __restrict__ force_pe,
@@ -999,6 +1130,33 @@ __device__ __forceinline__ void water_nb_impl(
         float3 ois = add3(oi, shift);
         float3 h1is = add3(h1i, shift);
         float3 h2is = add3(h2i, shift);
+
+        if (!CALC_E && SITES == 3u) {
+            float3 d0 = sub3(ois, oj);
+            float3 d1 = sub3(ois, h1j);
+            float3 d2 = sub3(ois, h2j);
+            float r2_0 = dot3(d0, d0);
+            float r2_1 = dot3(d1, d1);
+            float r2_2 = dot3(d2, d2);
+            float y0, y1, y2;
+            ewald_fcorr_r2_x3(r2_0, r2_1, r2_2, alpha2_div16, y0, y1, y2);
+            float ir0 = rsqrtf(fmaxf(r2_0, 1.0e-12f));
+            float ir1 = rsqrtf(fmaxf(r2_1, 1.0e-12f));
+            float ir2 = rsqrtf(fmaxf(r2_2, 1.0e-12f));
+            float ir2_0 = ir0 * ir0;
+            float ir6_0 = ir2_0 * ir2_0 * ir2_0;
+            float fs0 = (r2_0 < rc2)
+                ? (qq_oo * fmaf(-alpha3, y0, ir0 * ir2_0) + ir6_0 * fmaf(c12, ir6_0, -c6) * ir2_0)
+                : 0.0f;
+            float fs1 = (r2_1 < rc2) ? (qq_oh * fmaf(-alpha3, y1, ir1 * ir1 * ir1)) : 0.0f;
+            float fs2 = (r2_2 < rc2) ? (qq_oh * fmaf(-alpha3, y2, ir2 * ir2 * ir2)) : 0.0f;
+            fo.x = fmaf(d0.x, fs0, fmaf(d1.x, fs1, fmaf(d2.x, fs2, fo.x)));
+            fo.y = fmaf(d0.y, fs0, fmaf(d1.y, fs1, fmaf(d2.y, fs2, fo.y)));
+            fo.z = fmaf(d0.z, fs0, fmaf(d1.z, fs1, fmaf(d2.z, fs2, fo.z)));
+            eval_coul_row3(h1is, oj, h1j, h2j, qq_oh, qq_hh, qq_hh, rc2, alpha2_div16, alpha3, fh1);
+            eval_coul_row3(h2is, oj, h1j, h2j, qq_oh, qq_hh, qq_hh, rc2, alpha2_div16, alpha3, fh2);
+            continue;
+        }
 
         float3 droo = sub3(ois, oj);
         float r2_oo = dot3(droo, droo);
@@ -1293,54 +1451,46 @@ extern "C" __global__ void pme_spread(
     unsigned int n_atoms,
     float q_fixed_scale
 ) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_atoms) return;
-    float4 pq = pos_q[i];
-    float q = pq.w;
-    if (q == 0.0f) return;
+    unsigned int lane = threadIdx.x & 15u;
+    unsigned int b = lane >> 2u;
+    unsigned int c = lane & 3u;
+    unsigned int stride = gridDim.x * 8u;
+    for (unsigned int atom = blockIdx.x * 8u + (threadIdx.x >> 4u); atom < n_atoms; atom += stride) {
+        float4 pq = pos_q[atom];
+        float q = pq.w;
+        if (q == 0.0f) continue;
 
-    float sx = pq.x * INV_X, sy = pq.y * INV_Y, sz = pq.z * INV_Z;
-    float ux = (sx - floorf(sx)) * (float)KX;
-    float uy = (sy - floorf(sy)) * (float)KY;
-    float uz = (sz - floorf(sz)) * (float)KZ;
-    float ix0f = fminf(floorf(ux), (float)(KX - 1u));
-    float iy0f = fminf(floorf(uy), (float)(KY - 1u));
-    float iz0f = fminf(floorf(uz), (float)(KZ - 1u));
+        float sx = pq.x * INV_X, sy = pq.y * INV_Y, sz = pq.z * INV_Z;
+        float ux = (sx - floorf(sx)) * (float)KX;
+        float uy = (sy - floorf(sy)) * (float)KY;
+        float uz = (sz - floorf(sz)) * (float)KZ;
+        float ix0f = fminf(floorf(ux), (float)(KX - 1u));
+        float iy0f = fminf(floorf(uy), (float)(KY - 1u));
+        float iz0f = fminf(floorf(uz), (float)(KZ - 1u));
 
-    unsigned int ix0 = (unsigned int)ix0f;
-    unsigned int iy0 = (unsigned int)iy0f;
-    unsigned int iz0 = (unsigned int)iz0f;
+        unsigned int ix0 = (unsigned int)ix0f;
+        unsigned int iy0 = (unsigned int)iy0f;
+        unsigned int iz0 = (unsigned int)iz0f;
 
-    float wx[4], wy[4], wz[4];
-    bspline4_w(ux - ix0f, wx);
-    bspline4_w(uy - iy0f, wy);
-    bspline4_w(uz - iz0f, wz);
+        float wx[4], wy[4], wz[4];
+        bspline4_w(ux - ix0f, wx);
+        bspline4_w(uy - iy0f, wy);
+        bspline4_w(uz - iz0f, wz);
 
-    unsigned int iz_idx[4];
-    #pragma unroll
-    for (unsigned int c = 0u; c < 4u; c++) {
+        unsigned int iy = iy0 + b;
+        if (iy >= KY) iy -= KY;
         unsigned int iz = iz0 + c;
-        iz_idx[c] = (iz < KZ) ? iz : (iz - KZ);
-    }
+        if (iz >= KZ) iz -= KZ;
 
-    float qscale = q * q_fixed_scale;
-    #pragma unroll
-    for (unsigned int a = 0u; a < 4u; a++) {
-        unsigned int ix = ix0 + a;
-        if (ix >= KX) ix -= KX;
-        unsigned int ox = ix * KY;
-        float qx = qscale * wx[a];
+        float qbc = q * q_fixed_scale * wy[b] * wz[c];
+        unsigned int rot = atom & 3u;
         #pragma unroll
-        for (unsigned int b = 0u; b < 4u; b++) {
-            unsigned int iy = iy0 + b;
-            if (iy >= KY) iy -= KY;
-            unsigned int oxy = (ox + iy) * KZ;
-            float qxy = qx * wy[b];
-            #pragma unroll
-            for (unsigned int c = 0u; c < 4u; c++) {
-                int val = __float2int_rn(qxy * wz[c]);
-                if (val != 0) atomicAdd(&pme_q_i32[oxy + iz_idx[c]], val);
-            }
+        for (unsigned int aa = 0u; aa < 4u; aa++) {
+            unsigned int a = (aa + rot) & 3u;
+            unsigned int ix = ix0 + a;
+            if (ix >= KX) ix -= KX;
+            int val = __float2int_rn(qbc * wx[a]);
+            if (val != 0) atomicAdd(&pme_q_i32[(ix * KY + iy) * KZ + iz], val);
         }
     }
 }
@@ -1376,7 +1526,6 @@ __device__ __forceinline__ float3 pme_force_eval(float4 pq, const float2 * __res
     float4 fyv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 fzv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    #pragma unroll
     for (unsigned int a = 0u; a < 4u; a++) {
         unsigned int ix = ix0 + a;
         if (ix >= KX) ix -= KX;
@@ -1420,7 +1569,9 @@ extern "C" __global__ void pme_gather(
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_atoms) return;
-    float3 df = pme_force_eval(pos_q[i], pme_fft_a);
+    float4 pq = pos_q[i];
+    if (pq.w == 0.0f) return;
+    float3 df = pme_force_eval(pq, pme_fft_a);
     float4 cur = force_pe[i];
     force_pe[i] = make_float4(fmaf(scale, df.x, cur.x), fmaf(scale, df.y, cur.y), fmaf(scale, df.z, cur.z), cur.w);
 }
@@ -1485,7 +1636,7 @@ __device__ unsigned int run_stockham_tile(
                 #pragma unroll
                 for (unsigned int n = 0u; n < 8u; n++) a[n] = T(cur, p, ib + n * qm);
                 if (m > 1u && k > 0u) {
-                    float sn, cs; sincosf(base_ang, &sn, &cs);
+                    float sn, cs; __sincosf(base_ang, &sn, &cs);
                     float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1), w4 = cmul(w2, w2);
                     a[1] = cmul(a[1], w1);
                     a[2] = cmul(a[2], w2);
@@ -1501,7 +1652,7 @@ __device__ unsigned int run_stockham_tile(
             } else if (r == 2u) {
                 float2 a0 = T(cur, p, ib), a1 = T(cur, p, ib + qm);
                 if (m > 1u && k > 0u) {
-                    float sn, cs; sincosf(base_ang, &sn, &cs);
+                    float sn, cs; __sincosf(base_ang, &sn, &cs);
                     a1 = cmul(a1, make_float2(cs, sn));
                 }
                 T(nxt, p, ob) = cadd(a0, a1);
@@ -1510,7 +1661,7 @@ __device__ unsigned int run_stockham_tile(
                 float2 a0 = T(cur, p, ib), a1 = T(cur, p, ib + qm);
                 float2 a2 = T(cur, p, ib + 2u * qm), a3 = T(cur, p, ib + 3u * qm);
                 if (m > 1u && k > 0u) {
-                    float sn, cs; sincosf(base_ang, &sn, &cs);
+                    float sn, cs; __sincosf(base_ang, &sn, &cs);
                     float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1), w3 = cmul(w2, w1);
                     a1 = cmul(a1, w1); a2 = cmul(a2, w2); a3 = cmul(a3, w3);
                 }
@@ -1523,7 +1674,7 @@ __device__ unsigned int run_stockham_tile(
             } else if (r == 3u) {
                 float2 a0 = T(cur, p, ib), a1 = T(cur, p, ib + qm), a2 = T(cur, p, ib + 2u * qm);
                 if (m > 1u && k > 0u) {
-                    float sn, cs; sincosf(base_ang, &sn, &cs);
+                    float sn, cs; __sincosf(base_ang, &sn, &cs);
                     float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1);
                     a1 = cmul(a1, w1); a2 = cmul(a2, w2);
                 }
@@ -1538,7 +1689,7 @@ __device__ unsigned int run_stockham_tile(
                 float2 a0 = T(cur, p, ib), a1 = T(cur, p, ib + qm), a2 = T(cur, p, ib + 2u * qm);
                 float2 a3 = T(cur, p, ib + 3u * qm), a4 = T(cur, p, ib + 4u * qm);
                 if (m > 1u && k > 0u) {
-                    float sn, cs; sincosf(base_ang, &sn, &cs);
+                    float sn, cs; __sincosf(base_ang, &sn, &cs);
                     float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1), w3 = cmul(w2, w1), w4 = cmul(w2, w2);
                     a1 = cmul(a1, w1); a2 = cmul(a2, w2); a3 = cmul(a3, w3); a4 = cmul(a4, w4);
                 }
@@ -1765,9 +1916,11 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
         unsigned int rm = r * m;
         unsigned int qm = len / r;
         unsigned int total_bf = lines * qm;
+        unsigned int n_bf = (total_bf + NT - 1u) / NT;
         float2 o[PLANE_REG_SLOTS];
         #pragma unroll
         for (unsigned int j = 0u; j < PLANE_MAX_BF; j++) {
+            if (j >= n_bf) break;
             unsigned int bf = tid + j * NT;
             if (bf < total_bf) {
                 unsigned int l = (AXIS == 0u) ? (bf / qm) : (bf % lines);
@@ -1784,7 +1937,7 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
                     #pragma unroll
                     for (unsigned int n = 2u; n < 8u; n++) a[n] = s_plane[plane_addr(AXIS, l, ib + n * qm)];
                     if (m > 1u && k > 0u) {
-                        float sn, cs; sincosf(base_ang, &sn, &cs);
+                        float sn, cs; __sincosf(base_ang, &sn, &cs);
                         float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1), w4 = cmul(w2, w2);
                         a[1] = cmul(a[1], w1); a[2] = cmul(a[2], w2); a[3] = cmul(a[3], cmul(w2, w1));
                         a[4] = cmul(a[4], w4); a[5] = cmul(a[5], cmul(w4, w1));
@@ -1794,13 +1947,13 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
                     #pragma unroll
                     for (unsigned int n = 0u; n < 8u; n++) o[j * 8u + n] = a[n];
                 } else if (r == 2u) {
-                    if (m > 1u && k > 0u) { float sn, cs; sincosf(base_ang, &sn, &cs); a1 = cmul(a1, make_float2(cs, sn)); }
+                    if (m > 1u && k > 0u) { float sn, cs; __sincosf(base_ang, &sn, &cs); a1 = cmul(a1, make_float2(cs, sn)); }
                     o[j * 2u] = cadd(a0, a1); o[j * 2u + 1u] = csub(a0, a1);
                 } else if (r == 4u) {
                     float2 a2 = s_plane[plane_addr(AXIS, l, ib + 2u * qm)];
                     float2 a3 = s_plane[plane_addr(AXIS, l, ib + 3u * qm)];
                     if (m > 1u && k > 0u) {
-                        float sn, cs; sincosf(base_ang, &sn, &cs);
+                        float sn, cs; __sincosf(base_ang, &sn, &cs);
                         float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1), w3 = cmul(w2, w1);
                         a1 = cmul(a1, w1); a2 = cmul(a2, w2); a3 = cmul(a3, w3);
                     }
@@ -1811,7 +1964,7 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
                 } else if (r == 3u) {
                     float2 a2 = s_plane[plane_addr(AXIS, l, ib + 2u * qm)];
                     if (m > 1u && k > 0u) {
-                        float sn, cs; sincosf(base_ang, &sn, &cs);
+                        float sn, cs; __sincosf(base_ang, &sn, &cs);
                         float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1);
                         a1 = cmul(a1, w1); a2 = cmul(a2, w2);
                     }
@@ -1825,7 +1978,7 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
                     float2 a3 = s_plane[plane_addr(AXIS, l, ib + 3u * qm)];
                     float2 a4 = s_plane[plane_addr(AXIS, l, ib + 4u * qm)];
                     if (m > 1u && k > 0u) {
-                        float sn, cs; sincosf(base_ang, &sn, &cs);
+                        float sn, cs; __sincosf(base_ang, &sn, &cs);
                         float2 w1 = make_float2(cs, sn), w2 = cmul(w1, w1), w3 = cmul(w2, w1), w4 = cmul(w2, w2);
                         a1 = cmul(a1, w1); a2 = cmul(a2, w2); a3 = cmul(a3, w3); a4 = cmul(a4, w4);
                     }
@@ -1845,6 +1998,7 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
         __syncthreads();
         #pragma unroll
         for (unsigned int j = 0u; j < PLANE_MAX_BF; j++) {
+            if (j >= n_bf) break;
             unsigned int bf = tid + j * NT;
             if (bf < total_bf) {
                 unsigned int l = (AXIS == 0u) ? (bf / qm) : (bf % lines);
@@ -1863,7 +2017,7 @@ __device__ void plane_fft(float2 *s_plane, unsigned int tid, float dir) {
     }
 }
 
-extern "C" __global__ void pme_fft_plane(
+extern "C" __global__ __launch_bounds__(512, 1) void pme_fft_plane(
     const float2 * __restrict__ pme_fft_a, float2 * __restrict__ pme_fft_b,
     const float2 * __restrict__ pme_g_table, unsigned int n_ev, unsigned int compute_energy, unsigned int ev_offset
 ) {
@@ -1991,7 +2145,7 @@ __device__ __forceinline__ float3 settle_newton(Bonds q, Bonds n, float3 f, floa
     float3 c0 = cross3(r1, r2);
     float3 c1 = cross3(r2, r0);
     float3 c2 = cross3(r0, r1);
-    float inv_det = -1.0f / dot3(r0, c0);
+    float inv_det = __fdiv_rn(-1.0f, dot3(r0, c0));
     return mul3(add3(add3(mul3(c0, f.x), mul3(c1, f.y)), mul3(c2, f.z)), inv_det);
 }
 
@@ -2120,7 +2274,7 @@ extern "C" __global__ void settle(
         );
         l = add3(l, settle_newton(q, n, f, inv_mo, inv_mh));
     }
-    add_constraint(q, mul3(l, 1.0f / drift_dt), inv_mo, inv_mh, dv);
+    add_constraint(q, mul3(l, __fdiv_rn(1.0f, drift_dt)), inv_mo, inv_mh, dv);
     if (mode == 1u) {
         old_pos_vir[io].x = 0.5f * (dot3(dv[0], dv[0]) / inv_mo + (dot3(dv[1], dv[1]) + dot3(dv[2], dv[2])) / inv_mh);
         for (unsigned int k = 1u; k < SITES; k++) old_pos_vir[io + k].x = 0.0f;
@@ -2140,7 +2294,7 @@ extern "C" __global__ void settle(
     }
 }
 
-__device__ __forceinline__ void pme_add_packed64(float4 pq, unsigned long long *pme_q64, float q_fixed_scale) {
+__device__ __forceinline__ void pme_add_packed64(float4 pq, unsigned long long *pme_q64, float q_fixed_scale, unsigned int site, unsigned int lx) {
     float q = pq.w;
     if (q == 0.0f) return;
     float sx = pq.x * INV_X, sy = pq.y * INV_Y, sz = pq.z * INV_Z;
@@ -2169,14 +2323,17 @@ __device__ __forceinline__ void pme_add_packed64(float4 pq, unsigned long long *
     }
 
     float qscale = q * q_fixed_scale;
-    #pragma unroll
-    for (unsigned int a = 0u; a < 4u; a++) {
+    unsigned int rot_a = site + (lx & 3u);
+    unsigned int rot_b = site + ((lx >> 2u) & 3u);
+    for (unsigned int aa = 0u; aa < 4u; aa++) {
+        unsigned int a = (aa + rot_a) & 3u;
         unsigned int ix = ix0 + a;
         if (ix >= KX) ix -= KX;
         unsigned int ox = ix * KY;
         float qx = qscale * wx[a];
         #pragma unroll
-        for (unsigned int b = 0u; b < 4u; b++) {
+        for (unsigned int bb = 0u; bb < 4u; bb++) {
+            unsigned int b = (bb + rot_b) & 3u;
             unsigned int iy = iy0 + b;
             if (iy >= KY) iy -= KY;
             unsigned int oxy = (ox + iy) * KZ;
@@ -2333,7 +2490,7 @@ extern "C" __global__ void water_step(
                 );
                 l = add3(l, settle_newton(q, n, f, inv_mo, inv_mh));
             }
-            add_constraint(q, mul3(l, 1.0f / drift_dt), inv_mo, inv_mh, dv);
+            add_constraint(q, mul3(l, __fdiv_rn(1.0f, drift_dt)), inv_mo, inv_mh, dv);
             #pragma unroll
             for (unsigned int k = 0u; k < 3u; k++) {
                 v[k] = add3(v[k], dv[k]);
@@ -2356,7 +2513,12 @@ extern "C" __global__ void water_step(
     }
     __syncthreads();
 
-    if (has_site && q_fixed_scale > 0.0f) pme_add_packed64(s_site[id], pme_q64, q_fixed_scale);
+#if WATER_STEP_SPREAD
+    if (has_site && q_fixed_scale > 0.0f) pme_add_packed64(s_site[id], pme_q64, q_fixed_scale, site, lx);
+#else
+    (void)pme_q64;
+    (void)q_fixed_scale;
+#endif
     float4 m = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (valid && site == 3u) {
         float4 po = s_site[lx];

@@ -70,6 +70,7 @@ layout(constant_id = 36) const float EC14 = 0.0;
 layout(constant_id = 44) const uint TYPED_LJ = 0u;
 layout(constant_id = 48) const uint ROW_MAJOR_NLIST = 0u;
 layout(constant_id = 49) const float EWALD_R2_SCALE = 1.0;
+layout(constant_id = 54) const uint LANES_LIST = 2u;
 
 shared vec4 s_fp[4][32]; // `xyz = fi`, `w = pe` (used when `ROW_MAJOR_NLIST == 0`).
 shared float s_vir[4][32];
@@ -150,10 +151,13 @@ void main() {
         uint ti = TYPED_LJ != 0u ? sorted_meta[s].y : 0u;
         uint cnt = nlist_count[s];
         uint row_base = s * pc.max_nbr;
+        uint blk_base = (s >> 5u) * pc.max_nbr * 32u + (s & 31u);
 
         if (!has_coul) {
             for (uint k = ly; k < cnt; k += stride_k) {
-                uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[row_base + k] : nlist_idx[k * pc.n_pad + s];
+                uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[row_base + k]
+                    : (LANES_LIST == 0u) ? nlist_idx[blk_base + k * 32u]
+                    : nlist_idx[k * pc.n_pad + s];
                 vec3 dr = pi - sorted_pos_q[j].xyz;
                 dr -= BOX * round(dr * INV_BOX);
                 float r2 = dot(dr, dr);
@@ -191,7 +195,9 @@ void main() {
             }
         } else {
             for (uint k = ly; k < cnt; k += stride_k) {
-                uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[row_base + k] : nlist_idx[k * pc.n_pad + s];
+                uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[row_base + k]
+                    : (LANES_LIST == 0u) ? nlist_idx[blk_base + k * 32u]
+                    : nlist_idx[k * pc.n_pad + s];
                 vec4 pjq = sorted_pos_q[j];
                 vec3 dr = pi - pjq.xyz;
                 dr -= BOX * round(dr * INV_BOX);

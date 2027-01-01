@@ -27,9 +27,9 @@ const MERGE_ATOMS_MAX: usize = 200_000;
 const LIST_STATE_LEN: usize = 40;
 const N_BUFS: usize = 22;
 
-fn lanes_log2(n_items: usize) -> u32 {
+fn lanes_log2(n_items: usize, target_threads: usize) -> u32 {
     let mut l = 2u32;
-    while l < 5 && (n_items << l) < (1 << 17) {
+    while l < 5 && (n_items << l) < target_threads {
         l += 1;
     }
     l
@@ -160,10 +160,14 @@ pub struct CudaProfile {
     pub parts: Vec<(&'static str, f64, u64)>,
 }
 
+/// At or above this number of atoms, `water_step` does not do 64-bit `pme_add`. The GPU uses the 16-thread 32-bit `pme_spread` pass.
+const SPLIT_SPREAD_MIN_ATOMS: usize = 16_000;
+
 #[derive(Clone, Copy, Default)]
 struct Merged {
     step: Option<(f32, f32)>,
     packed: bool,
+    spread_packed: bool,
     gather_later: bool,
     run_pme: bool,
     gather_scale: f32,
@@ -212,6 +216,7 @@ pub struct CudaMdSystem {
     pme_sub_counter: usize,
     force_has_pme: bool,
     lanes_list: u32,
+    lanes_water: u32,
 
     box_len: Vec3,
     dt: f64,
@@ -358,7 +363,16 @@ fn compile_ptx(api: &CudaApi, source: &str, cc: (i32, i32)) -> Result<Vec<u8>, S
 
     let arch_opt = CString::new(format!("--gpu-architecture=compute_{}{}", cc.0, cc.1)).unwrap();
     let std_opt = CString::new("--std=c++17").unwrap();
-    let opts = [arch_opt.as_ptr(), std_opt.as_ptr()];
+    let ftz_opt = CString::new("--ftz=true").unwrap();
+    let div_opt = CString::new("--prec-div=false").unwrap();
+    let sqrt_opt = CString::new("--prec-sqrt=false").unwrap();
+    let opts = [
+        arch_opt.as_ptr(),
+        std_opt.as_ptr(),
+        ftz_opt.as_ptr(),
+        div_opt.as_ptr(),
+        sqrt_opt.as_ptr(),
+    ];
     let comp_rc = unsafe { (api.nvrtcCompileProgram)(prog, opts.len() as i32, opts.as_ptr()) };
 
     let mut log_sz = 0usize;
@@ -615,15 +629,21 @@ impl CudaMdSystem {
                         .to_string(),
                 );
             }
-            let (pme_k, fft, fft_min_r, e_self_bg, e_bg) = if let Some(pme) = pme_opt {
+            let (pme_k, fft, fft_min_r, fft_plane_facs, e_self_bg, e_bg) = if let Some(pme) =
+                pme_opt
+            {
                 let k = pme.grid_n;
                 let mut fft = [(0u32, 0u32, 0u32); 3];
                 let mut min_r = 8usize;
+                let mut plane_facs = Vec::new();
                 for a in 0..3 {
                     let facs = factorize_fft(k[a])?;
                     if a < 2 {
                         for &r in &facs {
                             min_r = min_r.min(r as usize);
+                            if !plane_facs.contains(&(r as usize)) {
+                                plane_facs.push(r as usize);
+                            }
                         }
                     }
                     let (f0, f1) = pack_factors(&facs);
@@ -639,9 +659,9 @@ impl CudaMdSystem {
                 let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
                 let e_bg =
                     -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
-                (k, fft, min_r, e_self + e_bg, e_bg)
+                (k, fft, min_r, plane_facs, e_self + e_bg, e_bg)
             } else {
-                ([4; 3], [(1, 4, 0); 3], 4, 0.0, 0.0)
+                ([4; 3], [(1, 4, 0); 3], 4, vec![4], 0.0, 0.0)
             };
 
             let vsite = topo.and_then(|t| t.vsites.first());
@@ -856,9 +876,9 @@ impl CudaMdSystem {
             let plane_max_bf = ((pme_k[0] * pme_k[1]) / fft_min_r.max(1))
                 .div_ceil(512)
                 .max(1);
-            let plane_reg_slots = [2usize, 3, 4, 5, 8]
-                .into_iter()
-                .map(|r| ((pme_k[0] * pme_k[1]).div_ceil(r)).div_ceil(512) * r)
+            let plane_reg_slots = fft_plane_facs
+                .iter()
+                .map(|&r| ((pme_k[0] * pme_k[1]).div_ceil(r)).div_ceil(512) * r)
                 .max()
                 .unwrap_or(8)
                 .max(8);
@@ -870,16 +890,25 @@ impl CudaMdSystem {
             let _ = writeln!(defs, "#define VSITE_A {:.9e}f", vsite_a);
             let _ = writeln!(defs, "#define M_ON_LINE {:.9e}f", m_on_line);
             let row_major_nlist = use_water_mol || n_items <= 16_384;
+            let lanes_water = lanes_log2(n_items, 1 << 16);
             let lanes_list = if use_water_mol {
-                lanes_log2(n_items)
+                lanes_log2(n_items, 1 << 17)
             } else if row_major_nlist {
                 3
+            } else if n_items >= 65_536 {
+                0
             } else {
-                lanes_log2(n_items)
+                lanes_log2(n_items, 1 << 17)
             };
             let _ = writeln!(defs, "#define N_WATER {}u", n_water);
             let _ = writeln!(defs, "#define N_IONS {}u", n_ions);
             let _ = writeln!(defs, "#define ROW_MAJOR_NLIST {}u", row_major_nlist as u32);
+            let _ = writeln!(defs, "#define LANES_LIST {}u", lanes_list);
+            let _ = writeln!(
+                defs,
+                "#define WATER_STEP_SPREAD {}u",
+                (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32
+            );
             let _ = writeln!(defs, "#define N_ITEMS_PAD {}u", n_items_pad);
             let _ = writeln!(
                 defs,
@@ -1207,6 +1236,7 @@ impl CudaMdSystem {
                 pme_sub_counter: 0,
                 force_has_pme: has_coul,
                 lanes_list,
+                lanes_water,
                 box_len,
                 dt,
                 cutoff,
@@ -1315,7 +1345,7 @@ impl CudaMdSystem {
     }
 
     fn wg_water_nb(&self) -> u32 {
-        self.n_items.div_ceil(128 >> self.lanes_list) as u32
+        self.n_items.div_ceil(128 >> self.lanes_water) as u32
     }
 
     fn tile_smem(&self) -> u32 {
@@ -1736,7 +1766,6 @@ impl CudaMdSystem {
         add_vir: bool,
         merged: Merged,
     ) -> Result<(), String> {
-        let wg_atoms = self.n_atoms.div_ceil(128) as u32;
         let wg_mol = self.n_mol.div_ceil(128) as u32;
         let do_pme = self.has_coul && merged.run_pme;
         let (coul_ke, alpha, a2_16, a3) = self.coul_params();
@@ -1856,10 +1885,11 @@ impl CudaMdSystem {
                         &mut n_atoms as *mut _ as *mut c_void,
                         &mut qfs as *mut _ as *mut c_void,
                     ];
+                    let wg_spread = self.n_atoms.div_ceil(8).min(65_535) as u32;
                     launch_kernel(
                         &self.api,
                         self.k.pme_spread,
-                        (wg_atoms, 1, 1),
+                        (wg_spread, 1, 1),
                         (128, 1, 1),
                         0,
                         self.stream,
@@ -1880,6 +1910,27 @@ impl CudaMdSystem {
                 } else {
                     "position sync"
                 })?;
+            } else if do_pme && !merged.spread_packed {
+                let mut n_atoms = self.n_atoms as u32;
+                let mut qfs = Q_FIXED_SCALE;
+                let mut args: [*mut c_void; 4] = [
+                    &mut b0 as *mut _ as *mut c_void,
+                    &mut b12 as *mut _ as *mut c_void,
+                    &mut n_atoms as *mut _ as *mut c_void,
+                    &mut qfs as *mut _ as *mut c_void,
+                ];
+                let wg_spread = self.n_atoms.div_ceil(8).min(65_535) as u32;
+                launch_kernel(
+                    &self.api,
+                    self.k.pme_spread,
+                    (wg_spread, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    self.stream,
+                    &mut args,
+                    "pme_spread",
+                )?;
+                self.prof_mark("PME spread")?;
             }
 
             let early = list == Some(false) && !self.has_coul;
@@ -1920,7 +1971,7 @@ impl CudaMdSystem {
                 let mut al = alpha;
                 let mut a2 = a2_16;
                 let mut al3 = a3;
-                let mut lw = self.lanes_list;
+                let mut lw = self.lanes_water;
                 let mut ke = coul_ke;
                 let mut args: [*mut c_void; 25] = [
                     &mut b2 as *mut _ as *mut c_void,
@@ -2018,7 +2069,7 @@ impl CudaMdSystem {
 
             if do_pme {
                 let mut inv_qf = INV_Q_FIXED_SCALE;
-                let mut pairs = merged.packed as u32;
+                let mut pairs = merged.spread_packed as u32;
                 let mut a0: [*mut c_void; 4] = [
                     &mut b12 as *mut _ as *mut c_void,
                     &mut b13 as *mut _ as *mut c_void,
@@ -2232,7 +2283,6 @@ impl CudaMdSystem {
     }
 
     fn launch_pme_only(&self, compute_energy: bool, gather_scale: f32) -> Result<(), String> {
-        let wg_atoms = self.n_atoms.div_ceil(128) as u32;
         let [kx, ky, _] = self.pme_k.map(|k| k as u32);
         let kh = self.pme_kh as u32;
         let gy_modes = [
@@ -2256,10 +2306,11 @@ impl CudaMdSystem {
                 &mut n_atoms as *mut _ as *mut c_void,
                 &mut qfs as *mut _ as *mut c_void,
             ];
+            let wg_spread = self.n_atoms.div_ceil(8).min(65_535) as u32;
             launch_kernel(
                 &self.api,
                 self.k.pme_spread,
-                (wg_atoms, 1, 1),
+                (wg_spread, 1, 1),
                 (128, 1, 1),
                 0,
                 self.stream,
@@ -2991,6 +3042,7 @@ impl CudaMdSystem {
                 )?;
 
                 if self.is_rigid && self.has_coul && self.use_water_mol {
+                    let split_spread = self.n_atoms >= SPLIT_SPREAD_MIN_ATOMS;
                     let mut n_items = self.n_items as u32;
                     let mut mode = if st == 0 { 2u32 } else { 3u32 };
                     let mut cv = 0u32;
@@ -3004,7 +3056,11 @@ impl CudaMdSystem {
                     let mut cw = self.center_w as f32;
                     let mut sc = self.steps_check();
                     let mut mm = self.move_max as f32;
-                    let mut qfs = if end_is_pme { Q_FIXED_SCALE } else { 0.0 };
+                    let mut qfs = if end_is_pme && !split_spread {
+                        Q_FIXED_SCALE
+                    } else {
+                        0.0
+                    };
                     let mut gs = if start_is_pme { pme_scale } else { 0.0 };
                     let mut ws_args: [*mut c_void; 26] = [
                         &mut b0 as *mut _ as *mut c_void,
@@ -3061,7 +3117,7 @@ impl CudaMdSystem {
                     let mut al = alpha;
                     let mut a2 = a2_16;
                     let mut al3 = a3;
-                    let mut lw = self.lanes_list;
+                    let mut lw = self.lanes_water;
                     let mut ke = coul_ke;
                     let mut wnb_args: [*mut c_void; 25] = [
                         &mut b2 as *mut _ as *mut c_void,
@@ -3128,8 +3184,32 @@ impl CudaMdSystem {
                     )?;
 
                     let n_f4 = if end_is_pme {
+                        let f0_dep = if split_spread {
+                            let mut n_atoms = self.n_atoms as u32;
+                            let mut qfs_sp = Q_FIXED_SCALE;
+                            let mut sp_args: [*mut c_void; 4] = [
+                                &mut b0 as *mut _ as *mut c_void,
+                                &mut b12 as *mut _ as *mut c_void,
+                                &mut n_atoms as *mut _ as *mut c_void,
+                                &mut qfs_sp as *mut _ as *mut c_void,
+                            ];
+                            let wg_spread = self.n_atoms.div_ceil(8).min(65_535) as u32;
+                            add_kernel_node(
+                                &self.api,
+                                body_g,
+                                &[n_ws],
+                                self.k.pme_spread,
+                                (wg_spread, 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &mut sp_args,
+                                "graph:pme_spread",
+                            )?
+                        } else {
+                            n_ws
+                        };
                         let mut inv_qf = INV_Q_FIXED_SCALE;
-                        let mut pairs = 1u32;
+                        let mut pairs = (!split_spread) as u32;
                         let mut f0_args: [*mut c_void; 4] = [
                             &mut b12 as *mut _ as *mut c_void,
                             &mut b13 as *mut _ as *mut c_void,
@@ -3139,7 +3219,7 @@ impl CudaMdSystem {
                         let n_f0 = add_kernel_node(
                             &self.api,
                             body_g,
-                            &[n_ws],
+                            &[f0_dep],
                             self.k.pme_fft[0],
                             (kx, gy_modes[0], 1),
                             (128, 1, 1),
@@ -3539,7 +3619,7 @@ impl CudaMdSystem {
                         let mut al = alpha;
                         let mut a2 = a2_16;
                         let mut al3 = a3;
-                        let mut lw = self.lanes_list;
+                        let mut lw = self.lanes_water;
                         let mut ke = coul_ke;
                         let mut wnb_args: [*mut c_void; 25] = [
                             &mut b2 as *mut _ as *mut c_void,
@@ -3715,12 +3795,13 @@ impl CudaMdSystem {
                             &mut n_atoms as *mut _ as *mut c_void,
                             &mut qfs as *mut _ as *mut c_void,
                         ];
+                        let wg_spread = self.n_atoms.div_ceil(8).min(65_535) as u32;
                         let n_spread = add_kernel_node(
                             &self.api,
                             body_g,
                             &[n_vv],
                             self.k.pme_spread,
-                            (wg_atoms, 1, 1),
+                            (wg_spread, 1, 1),
                             (128, 1, 1),
                             0,
                             &mut sp_pme,
@@ -4385,8 +4466,13 @@ impl CudaMdSystem {
                         0.0_f32
                     };
 
+                    let split_spread = self.n_atoms >= SPLIT_SPREAD_MIN_ATOMS;
                     if merged {
-                        let qfs = if end_is_pme { Q_FIXED_SCALE } else { 0.0 };
+                        let qfs = if end_is_pme && !split_spread {
+                            Q_FIXED_SCALE
+                        } else {
+                            0.0
+                        };
                         self.launch_water_step(
                             mode,
                             with_energy,
@@ -4396,9 +4482,11 @@ impl CudaMdSystem {
                             qfs,
                             start_gather,
                         )?;
-                        self.prof_mark(
-                            "water step: PME gather, SETTLE, list positions, PME spread",
-                        )?;
+                        self.prof_mark(if split_spread {
+                            "water step: PME gather, SETTLE, list positions"
+                        } else {
+                            "water step: PME gather, SETTLE, list positions, PME spread"
+                        })?;
                     } else {
                         if is_first && start_gather != 0.0 {
                             self.launch_pme_gather(start_gather)?;
@@ -4416,6 +4504,7 @@ impl CudaMdSystem {
                         with_energy,
                         Merged {
                             packed: merged,
+                            spread_packed: merged && !split_spread,
                             gather_later: merged && !close_here,
                             run_pme: end_is_pme,
                             gather_scale: if end_is_pme { pme_scale } else { 0.0 },

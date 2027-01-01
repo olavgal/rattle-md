@@ -1,8 +1,7 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
 // The forward Y-axis pass, the X-axis pass with `G(k)` and the inverse Y-axis pass of `pme_fft.comp` (Modes 1, 2 and 3) in one pass.
-// Each workgroup keeps one complete `iz` plane (`KX x KY` complex values) in shared memory. Thus this pass is for `KX <= 64` and
-// `KY <= 64` only. `KZ` has no limit.
+// Each workgroup keeps one complete `iz` plane (`KX x KY` complex values) in shared memory. `KZ` has no limit.
 // The FFT operations and the twiddle values are the same as in `pme_fft.comp`.
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
@@ -18,6 +17,10 @@ layout(constant_id = 40) const uint F1 = 0u;
 layout(constant_id = 41) const uint N_STAGES_X = 1u;
 layout(constant_id = 42) const uint F0_X = 0u;
 layout(constant_id = 43) const uint F1_X = 0u;
+// Plane shared-memory length, butterfly count, and slot count from the host.
+layout(constant_id = 50) const uint PLANE_SMEM = 4160u;
+layout(constant_id = 51) const uint PLANE_MAX_BF = 4u;
+layout(constant_id = 52) const uint PLANE_REG_SLOTS = 32u;
 
 layout(std430, set = 0, binding = 13) buffer PmeFftA { vec2 pme_fft_a[]; };
 layout(std430, set = 0, binding = 14) buffer PmeFftB { vec2 pme_fft_b[]; };
@@ -30,11 +33,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint NT = 512u;
-const uint K_MAX = 64u;
-// The maximum number of butterflies of one thread in one stage: `K_MAX * K_MAX / 2 / NT`.
-const uint MAX_BF = 4u;
 // The plane: the value `(ix, iy)` is at the index `ix * (KY + 1) + iy`. The row stride `KY + 1` gives faster shared memory access than `KY`.
-shared vec2 s_plane[K_MAX * (K_MAX + 1u)];
+shared vec2 s_plane[PLANE_SMEM];
 shared vec2 s_ev[NT];
 
 const float TWO_PI = 6.28318530717958647692;
@@ -84,8 +84,10 @@ void plane_fft(uint tid, uint axis, float dir) {
         uint rm = r * m;
         uint qm = len / r;
         uint total_bf = lines * qm;
-        vec2 o[MAX_BF * 8u];
-        [[unroll]] for (uint j = 0u; j < MAX_BF; j++) {
+        uint n_bf = (total_bf + NT - 1u) / NT;
+        vec2 o[PLANE_REG_SLOTS];
+        [[unroll]] for (uint j = 0u; j < PLANE_MAX_BF; j++) {
+            if (j >= n_bf) break;
             uint bf = tid + j * NT;
             if (bf < total_bf) {
                 // Axis `0`: adjacent threads do adjacent butterflies of one line. Axis `1`: adjacent threads do adjacent lines.
@@ -119,8 +121,8 @@ void plane_fft(uint tid, uint axis, float dir) {
                     if (m > 1u && k > 0u) {
                         a1 = cmul(a1, vec2(cos(base_ang), sin(base_ang)));
                     }
-                    o[j * 8u] = a0 + a1;
-                    o[j * 8u + 1u] = a0 - a1;
+                    o[j * 2u] = a0 + a1;
+                    o[j * 2u + 1u] = a0 - a1;
                 } else if (r == 4u) {
                     vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm)];
@@ -137,10 +139,10 @@ void plane_fft(uint tid, uint axis, float dir) {
                     vec2 t2 = a1 + a3;
                     vec2 t3 = a1 - a3;
                     vec2 t3r = vec2(-dir * t3.y, dir * t3.x);
-                    o[j * 8u] = t0 + t2;
-                    o[j * 8u + 1u] = t1 + t3r;
-                    o[j * 8u + 2u] = t0 - t2;
-                    o[j * 8u + 3u] = t1 - t3r;
+                    o[j * 4u] = t0 + t2;
+                    o[j * 4u + 1u] = t1 + t3r;
+                    o[j * 4u + 2u] = t0 - t2;
+                    o[j * 4u + 3u] = t1 - t3r;
                 } else if (r == 3u) {
                     vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     if (m > 1u && k > 0u) {
@@ -154,9 +156,9 @@ void plane_fft(uint tid, uint axis, float dir) {
                     vec2 mid = a0 - 0.5 * sum12;
                     float s3 = dir * 0.8660254037844386;
                     vec2 rot = vec2(-s3 * dif12.y, s3 * dif12.x);
-                    o[j * 8u] = a0 + sum12;
-                    o[j * 8u + 1u] = mid + rot;
-                    o[j * 8u + 2u] = mid - rot;
+                    o[j * 3u] = a0 + sum12;
+                    o[j * 3u + 1u] = mid + rot;
+                    o[j * 3u + 2u] = mid - rot;
                 } else {
                     vec2 a2 = s_plane[plane_addr(axis, l, ib + 2u * qm)];
                     vec2 a3 = s_plane[plane_addr(axis, l, ib + 3u * qm)];
@@ -183,16 +185,17 @@ void plane_fft(uint tid, uint axis, float dir) {
                     vec2 r1 = vec2(-(s51 * d14.y + s52 * d23.y), (s51 * d14.x + s52 * d23.x));
                     vec2 m2 = a0 + c52 * s14 + c51 * s23;
                     vec2 r2 = vec2(-(s52 * d14.y - s51 * d23.y), (s52 * d14.x - s51 * d23.x));
-                    o[j * 8u] = a0 + s14 + s23;
-                    o[j * 8u + 1u] = m1 + r1;
-                    o[j * 8u + 2u] = m2 + r2;
-                    o[j * 8u + 3u] = m2 - r2;
-                    o[j * 8u + 4u] = m1 - r1;
+                    o[j * 5u] = a0 + s14 + s23;
+                    o[j * 5u + 1u] = m1 + r1;
+                    o[j * 5u + 2u] = m2 + r2;
+                    o[j * 5u + 3u] = m2 - r2;
+                    o[j * 5u + 4u] = m1 - r1;
                 }
             }
         }
         barrier();
-        [[unroll]] for (uint j = 0u; j < MAX_BF; j++) {
+        [[unroll]] for (uint j = 0u; j < PLANE_MAX_BF; j++) {
+            if (j >= n_bf) break;
             uint bf = tid + j * NT;
             if (bf < total_bf) {
                 uint l = axis == 0u ? bf / qm : bf % lines;
@@ -202,7 +205,7 @@ void plane_fft(uint tid, uint axis, float dir) {
                 uint ob = jj * rm + k;
                 [[unroll]] for (uint n = 0u; n < 8u; n++) {
                     if (n < r) {
-                        s_plane[plane_addr(axis, l, ob + n * m)] = o[j * 8u + n];
+                        s_plane[plane_addr(axis, l, ob + n * m)] = o[j * r + n];
                     }
                 }
             }

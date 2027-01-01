@@ -1,7 +1,9 @@
 #version 450
-// Each workgroup has 128 threads: `128 / L` adjacent items with `L` lanes each (`L = 1 << lanes_log2`, `L >= 4`).
-// - All `L` lanes of item `s` examine cell Z-axis slices in one pass and write hits with one shared atomic counter for each item.
-// - The spherical Z-axis limits ignore corner cells at a distance more than `r_list`.
+// Each workgroup has 128 threads:
+// - Row-layout systems (`ROW_MAJOR_NLIST != 0`) or column-layout systems with `LANES_LIST > 0`:
+//   `128 / L` adjacent items with `L` lanes each (`L = 1 << LANES_LIST`, `L >= 4`) and shared memory atomic counters.
+// - Large column-layout systems (`ROW_MAJOR_NLIST == 0 && LANES_LIST == 0`):
+//   128 adjacent sorted atoms with 1 thread for each atom that writes coalesced 32-atom tiles `((s >> 5) * max_nbr + pos) * 32 + (s & 31)`.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 // The lengths of the box and their inverse values, from the host. All shaders use the same `f32` values.
@@ -21,6 +23,7 @@ layout(constant_id = 45) const float CELL_WX = 1.0;
 layout(constant_id = 46) const float CELL_WY = 1.0;
 layout(constant_id = 47) const float INV_CELL_WZ = 1.0;
 layout(constant_id = 48) const uint ROW_MAJOR_NLIST = 0u;
+layout(constant_id = 54) const uint LANES_LIST = 2u;
 
 layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_meta[]; };
 layout(std430, set = 0, binding = 8) readonly buffer CellOffsets { uint cell_offsets[]; };
@@ -41,6 +44,23 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared uint s_pos[32];
+
+void scan_run_1(uint s, vec3 pi, uint row, int z0, int z1, uint blk_base, inout uint pos) {
+    uint jb = cell_offsets[row + uint(z0)];
+    uint je = cell_offsets[row + uint(z1)];
+    for (uint j = jb; j < je; j++) {
+        if (j != s) {
+            vec3 dr = pi - list_ref[j].xyz;
+            dr -= BOX * round(dr * INV_BOX);
+            if (dot(dr, dr) < pc.rlist_sq) {
+                if (pos < pc.max_nbr) {
+                    nlist_idx[blk_base + pos * 32u] = j;
+                }
+                pos++;
+            }
+        }
+    }
+}
 
 void scan_run(uint s, vec3 pi, uint row, int z0, int z1, uint lx, uint ly, uint lanes) {
     uint jb = cell_offsets[row + uint(z0)];
@@ -66,9 +86,55 @@ void scan_run(uint s, vec3 pi, uint row, int z0, int z1, uint lx, uint ly, uint 
 
 void main() {
     uint id = gl_LocalInvocationID.x;
-    uint lanes = 1u << pc.lanes_log2;
-    uint items = 128u >> pc.lanes_log2;
-    uint lx = id >> pc.lanes_log2;
+    if (ROW_MAJOR_NLIST == 0u && LANES_LIST == 0u) {
+        uint s = gl_WorkGroupID.x * 128u + id;
+        if (s >= pc.n_items) return;
+        vec3 pi = list_ref[s].xyz;
+        uint cid = sorted_meta[s].w;
+        uint blk_base = (s >> 5u) * pc.max_nbr * 32u + (s & 31u);
+        uint pos = 0u;
+        if (NCX * NCY * NCZ == 1u) {
+            scan_run_1(s, pi, 0u, 0, 1, blk_base, pos);
+        } else {
+            int nz = int(NCZ);
+            int cz = int(cid % NCZ);
+            uint tmp = cid / NCZ;
+            int cy = int(tmp % NCY);
+            int cx = int(tmp / NCY);
+            for (int dx = -pc.reach_x; dx <= pc.reach_x; dx++) {
+                int adx = abs(dx);
+                float gx = (adx > 1) ? float(adx - 1) * CELL_WX : 0.0;
+                float rem_x = pc.rlist_sq - gx * gx;
+                if (rem_x <= 0.0) continue;
+                uint nx = uint(cx + dx + int(NCX)) % NCX;
+                for (int dy = -pc.reach_y; dy <= pc.reach_y; dy++) {
+                    int ady = abs(dy);
+                    float gy = (ady > 1) ? float(ady - 1) * CELL_WY : 0.0;
+                    float rem2 = rem_x - gy * gy;
+                    if (rem2 <= 0.0) continue;
+                    int rz_col = min(pc.reach_z, int(ceil(sqrt(rem2) * INV_CELL_WZ + 1.0e-5)));
+                    int z0 = cz - rz_col;
+                    int z1 = cz + rz_col + 1;
+                    uint ny = uint(cy + dy + int(NCY)) % NCY;
+                    uint row = (nx * NCY + ny) * NCZ;
+                    if (2 * rz_col + 1 >= nz) {
+                        scan_run_1(s, pi, row, 0, nz, blk_base, pos);
+                    } else {
+                        scan_run_1(s, pi, row, max(z0, 0), min(z1, nz), blk_base, pos);
+                        if (z0 < 0) scan_run_1(s, pi, row, z0 + nz, nz, blk_base, pos);
+                        if (z1 > nz) scan_run_1(s, pi, row, 0, z1 - nz, blk_base, pos);
+                    }
+                }
+            }
+        }
+        nlist_count[s] = min(pos, pc.max_nbr);
+        if (pos > pc.max_nbr) atomicAdd(ls[32], 1u);
+        return;
+    }
+
+    uint lanes = 1u << LANES_LIST;
+    uint items = 128u >> LANES_LIST;
+    uint lx = id >> LANES_LIST;
     uint ly = id & (lanes - 1u);
     uint s = gl_WorkGroupID.x * items + lx;
 

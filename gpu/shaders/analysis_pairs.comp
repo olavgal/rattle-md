@@ -14,6 +14,7 @@ layout(constant_id = 10) const float INV_Y = 1.0;
 layout(constant_id = 11) const float INV_Z = 1.0;
 const vec3 INV_BOX = vec3(INV_X, INV_Y, INV_Z);
 layout(constant_id = 48) const uint ROW_MAJOR_NLIST = 0u;
+layout(constant_id = 54) const uint LANES_LIST = 2u;
 
 layout(std430, set = 0, binding = 5) readonly buffer SortedPosQ { vec4 sorted_pos_q[]; };
 layout(std430, set = 0, binding = 10) readonly buffer NlistCount { uint nlist_count[]; };
@@ -177,8 +178,11 @@ void main() {
     float r_max = float(max(pc.n_shell, pc.n_ring)) * pc.dr;
     uint cnt = nlist_count[s];
     vec3 virial = vec3(0.0);
+    uint blk_base = (s >> 5u) * pc.max_nbr * 32u + (s & 31u);
     for (uint k = gl_LocalInvocationID.y; k < cnt; k += 4u) {
-        uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[s * pc.max_nbr + k] : nlist_idx[k * pc.n_pad + s];
+        uint j = (ROW_MAJOR_NLIST != 0u) ? nlist_idx[s * pc.max_nbr + k]
+            : (LANES_LIST == 0u) ? nlist_idx[blk_base + k * 32u]
+            : nlist_idx[k * pc.n_pad + s];
         // The list contains each pair two times.
         if (j <= s) continue;
         vec3 pj = sorted_pos_q[j].xyz;

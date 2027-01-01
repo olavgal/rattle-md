@@ -201,14 +201,19 @@ unsafe fn has_atomic64(phys: VkPhysicalDevice) -> Result<bool, String> {
     }
 }
 
+/// At or above this number of atoms, `water_step` does not do 64-bit `pme_add`. The GPU uses the 16-thread 32-bit `pme_spread` pass.
+const SPLIT_SPREAD_MIN_ATOMS: usize = 16_000;
+
 /// The parts of a step that are in the same pass as the movement of the atoms. After each pass, the GPU waits for the end of all work.
 /// This time is up to 2 us. Thus a step with a smaller number of passes is faster.
 #[derive(Clone, Copy, Default)]
 struct Merged {
     /// `sync_sorted_pos.comp` moves the atoms with these time steps of the velocities and of the positions.
     step: Option<(f32, f32)>,
-    /// `water_step.comp` wrote the positions for the pair list and the charges on the PME grid.
+    /// `water_step.comp` wrote the positions for the pair list.
     packed: bool,
+    /// `water_step.comp` wrote the 64-bit packed charges on the PME grid.
+    spread_packed: bool,
     /// `water_step.comp` of the next step calculates the PME forces from the grid.
     gather_later: bool,
     /// If `true`, evaluates reciprocal PME during this stage (always `true` when `pme_every == 1`).
@@ -768,11 +773,21 @@ impl VulkanMdSystem {
                     .to_string(),
             );
         }
-        let (pme_k, fft, e_self_bg, e_bg) = if let Some(pme) = pme_opt {
+        let (pme_k, fft, fft_min_r, fft_plane_facs, e_self_bg, e_bg) = if let Some(pme) = pme_opt {
             let k = pme.grid_n;
             let mut fft = [(0, 0, 0); 3];
+            let mut min_r = 8usize;
+            let mut plane_facs = Vec::new();
             for a in 0..3 {
                 let facs = factorize_fft(k[a])?;
+                if a < 2 {
+                    for &r in &facs {
+                        min_r = min_r.min(r as usize);
+                        if !plane_facs.contains(&(r as usize)) {
+                            plane_facs.push(r as usize);
+                        }
+                    }
+                }
                 let (f0, f1) = pack_factors(&facs);
                 fft[a] = (facs.len() as u32, f0, f1);
             }
@@ -786,9 +801,9 @@ impl VulkanMdSystem {
             let e_self = -pme.coulomb_const * (pme.alpha * INV_SQRT_PI) * sum_q2;
             let e_bg =
                 -pme.coulomb_const * (PI / (2.0 * pme.alpha * pme.alpha * vol)) * sum_q * sum_q;
-            (k, fft, e_self + e_bg, e_bg)
+            (k, fft, min_r, plane_facs, e_self + e_bg, e_bg)
         } else {
-            ([4; 3], [(1, 4, 0); 3], 0.0, 0.0)
+            ([4; 3], [(1, 4, 0); 3], 4, vec![4], 0.0, 0.0)
         };
 
         // The SETTLE molecules and the virtual sites have the same sequence. All sites have the same weight.
@@ -1071,12 +1086,35 @@ impl VulkanMdSystem {
                 lanes_water
             } else if row_major_nlist {
                 3u32
+            } else if n_items >= 65_536 {
+                0u32
             } else {
-                lanes_log2(n_items)
+                lanes_water
             };
-            // The shared memory of `pme_fft_plane.comp`: one `64 x 65` plane and 512 energy entries, 8 bytes each.
-            let fft_plane =
-                has_coul && pme_k[0] <= 64 && pme_k[1] <= 64 && max_shared >= (64 * 65 + 512) * 8;
+            // The shared memory of `pme_fft_plane.comp`: one `KX x (KY + 1)` plane and 512 energy entries, 8 bytes each.
+            let plane_smem = pme_k[0] * (pme_k[1] + 1);
+            let fft_plane = has_coul
+                && pme_k[0] <= 96
+                && pme_k[1] <= 96
+                && (plane_smem + 512) * 8 <= max_shared as usize;
+            let plane_smem_spec = if fft_plane { plane_smem } else { 1056 };
+            let plane_max_bf_spec = if fft_plane {
+                ((pme_k[0] * pme_k[1]) / fft_min_r.max(1))
+                    .div_ceil(512)
+                    .max(1)
+            } else {
+                1
+            };
+            let plane_reg_slots_spec = if fft_plane {
+                fft_plane_facs
+                    .iter()
+                    .map(|&r| ((pme_k[0] * pme_k[1]).div_ceil(r)).div_ceil(512) * r)
+                    .max()
+                    .unwrap_or(8)
+                    .max(8)
+            } else {
+                8
+            };
             // The shared memory of `pme_fft.comp`: two tiles of 8 lines, and 128 energy entries.
             let fft_tile = (pme_k[0].max(pme_k[1]).max(pme_k[2]) + 1).max(129);
             if has_coul && fft_tile > 129 {
@@ -1517,6 +1555,11 @@ impl VulkanMdSystem {
                 ((ncz as f64 / box_len.z) as f32).to_bits(),
                 row_major_nlist as u32,
                 ((2.0 / (cutoff * cutoff)) as f32).to_bits(),
+                plane_smem_spec as u32,
+                plane_max_bf_spec as u32,
+                plane_reg_slots_spec as u32,
+                (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32,
+                lanes_list,
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
@@ -2353,7 +2396,7 @@ impl VulkanMdSystem {
                             n_atoms: self.n_atoms as u32,
                             q_fixed_scale: Q_FIXED_SCALE,
                         },
-                        wg_atoms,
+                        self.n_atoms.div_ceil(8).min(65_535) as u32,
                     );
                 }
                 self.mark(match (self.use_water_mol, do_pme) {
@@ -2366,6 +2409,7 @@ impl VulkanMdSystem {
                 });
                 self.barrier_compute();
             }
+            let overlap_spread = merged.packed && do_pme && !merged.spread_packed;
 
             // Without PME, there are no passes that can operate at the same time as the passes of the list. Then the check and the
             // new list come before the pair forces. Thus the GPU can use each list for one more step.
@@ -2471,21 +2515,35 @@ impl VulkanMdSystem {
             if !early {
                 self.examine_moves((list == Some(false)) as u32);
             }
-            if do_pme {
+            if overlap_spread {
+                self.split_mark("pair forces");
+                self.dispatch(
+                    &self.p_pme_spread,
+                    &PcPmeSpread {
+                        n_atoms: self.n_atoms as u32,
+                        q_fixed_scale: Q_FIXED_SCALE,
+                    },
+                    self.n_atoms.div_ceil(8).min(65_535) as u32,
+                );
+            } else if do_pme {
                 self.split_mark("pair forces");
                 self.dispatch_2d(
                     &self.p_pme_fft[0],
                     &PcPmeFft {
                         compute_energy: 0,
                         inv_q_fixed: INV_Q_FIXED_SCALE,
-                        pairs: merged.packed as u32,
+                        pairs: merged.spread_packed as u32,
                         ev_offset: self.pme_ev_offset as u32,
                     },
                     gx_modes[0],
                     gy_modes[0],
                 );
             }
-            self.mark(if do_pme && self.profile_split() {
+            self.mark(if overlap_spread && self.profile_split() {
+                "PME spread"
+            } else if overlap_spread {
+                "pair forces + PME spread"
+            } else if do_pme && self.profile_split() {
                 "FFT pass 0"
             } else if do_pme {
                 "pair forces + FFT pass 0"
@@ -2501,7 +2559,7 @@ impl VulkanMdSystem {
                 self.list_pass(false);
             }
 
-            // Stage C: calculate bonds and PME exclusions at the same time as PME FFT Mode 1 (forward Y-axis pass).
+            // Stage C: calculate bonds and PME exclusions at the same time as the next PME FFT pass.
             let run_bonded = self.is_water && (self.is_flexible || self.has_coul);
             if run_bonded {
                 let mut bflags = 0u32;
@@ -2534,7 +2592,29 @@ impl VulkanMdSystem {
                 );
             }
             if do_pme {
-                if run_bonded {
+                if overlap_spread {
+                    if run_bonded {
+                        self.split_mark("bonds and exclusions");
+                    }
+                    self.dispatch_2d(
+                        &self.p_pme_fft[0],
+                        &PcPmeFft {
+                            compute_energy: 0,
+                            inv_q_fixed: INV_Q_FIXED_SCALE,
+                            pairs: 0,
+                            ev_offset: self.pme_ev_offset as u32,
+                        },
+                        gx_modes[0],
+                        gy_modes[0],
+                    );
+                    self.mark(if run_bonded && !self.profile_split() {
+                        "bonds and exclusions + FFT pass 0"
+                    } else {
+                        "FFT pass 0"
+                    });
+                    self.barrier_compute();
+                    self.list_pass(false);
+                } else if run_bonded {
                     self.split_mark("bonds and exclusions");
                 }
                 if self.fft_plane {
@@ -2547,7 +2627,7 @@ impl VulkanMdSystem {
                         },
                         kh,
                     );
-                    self.mark(if run_bonded && !self.profile_split() {
+                    self.mark(if run_bonded && !overlap_spread && !self.profile_split() {
                         "bonds and exclusions + FFT passes 1, 2, 3"
                     } else {
                         "FFT passes 1, 2, 3"
@@ -2571,7 +2651,7 @@ impl VulkanMdSystem {
                         gy_modes[mode as usize],
                     );
                     self.mark(match mode {
-                        1 if run_bonded && !self.profile_split() => {
+                        1 if run_bonded && !overlap_spread && !self.profile_split() => {
                             "bonds and exclusions + FFT pass 1"
                         }
                         1 => "FFT pass 1",
@@ -2625,7 +2705,7 @@ impl VulkanMdSystem {
                     n_atoms: self.n_atoms as u32,
                     q_fixed_scale: Q_FIXED_SCALE,
                 },
-                wg_atoms,
+                self.n_atoms.div_ceil(8).min(65_535) as u32,
             );
             self.barrier_compute();
             self.dispatch_2d(
@@ -3065,16 +3145,26 @@ impl VulkanMdSystem {
         let n = self.n_items;
         let meta = self.download_buf::<[u32; 4]>(6, 0, n)?;
         let cnt = self.download_buf::<u32>(10, 0, n)?;
-        let idx = self.download_buf::<u32>(11, 0, self.n_items_pad * self.max_nbr)?;
         let mut out = vec![Vec::new(); n];
         if self.row_major_nlist {
+            let idx = self.download_buf::<u32>(11, 0, n * self.max_nbr)?;
             for s in 0..n {
                 let base = s * self.max_nbr;
                 out[meta[s][0] as usize] = (0..cnt[s] as usize)
                     .map(|k| meta[idx[base + k] as usize][0])
                     .collect();
             }
+        } else if self.lanes_list == 0 {
+            let idx = self.download_buf::<u32>(11, 0, self.n_items_pad * self.max_nbr)?;
+            for s in 0..n {
+                let blk = (s >> 5) * self.max_nbr * 32 + (s & 31);
+                out[meta[s][0] as usize] = (0..cnt[s] as usize)
+                    .map(|k| meta[idx[blk + k * 32] as usize][0])
+                    .collect();
+            }
         } else {
+            let max_k = cnt.iter().copied().max().unwrap_or(0) as usize;
+            let idx = self.download_buf::<u32>(11, 0, max_k * self.n_items_pad)?;
             for s in 0..n {
                 out[meta[s][0] as usize] = (0..cnt[s] as usize)
                     .map(|k| meta[idx[k * self.n_items_pad + s] as usize][0])
@@ -3442,6 +3532,7 @@ impl VulkanMdSystem {
                                 0.0_f32
                             };
 
+                            let split_spread = self.n_atoms >= SPLIT_SPREAD_MIN_ATOMS;
                             if let Some(p_water_step) = water_step {
                                 let s = self.settle_pc(mode, with_energy, pre_k, post_k, drift);
                                 self.dispatch(
@@ -3460,14 +3551,20 @@ impl VulkanMdSystem {
                                         center_w: self.center_w as f32,
                                         steps_check: self.steps_check(),
                                         move_max: self.move_max as f32,
-                                        q_fixed_scale: if end_is_pme { Q_FIXED_SCALE } else { 0.0 },
+                                        q_fixed_scale: if end_is_pme && !split_spread {
+                                            Q_FIXED_SCALE
+                                        } else {
+                                            0.0
+                                        },
                                         gather_scale: start_gather,
                                     },
                                     self.n_items.div_ceil(32) as u32,
                                 );
-                                self.mark(
-                                    "water step: PME gather, SETTLE, list positions, PME spread",
-                                );
+                                self.mark(if split_spread {
+                                    "water step: PME gather, SETTLE, list positions"
+                                } else {
+                                    "water step: PME gather, SETTLE, list positions, PME spread"
+                                });
                             } else {
                                 if is_first && start_gather != 0.0 {
                                     self.dispatch(
@@ -3499,6 +3596,7 @@ impl VulkanMdSystem {
                                 with_energy,
                                 Merged {
                                     packed: merged,
+                                    spread_packed: merged && !split_spread,
                                     gather_later: merged && !close_here,
                                     run_pme: end_is_pme,
                                     gather_scale: if end_is_pme { pme_scale } else { 0.0 },
