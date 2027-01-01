@@ -137,8 +137,13 @@ def cpu_has_avx2() -> bool:
 
 
 def rustc_target_flags() -> list[str]:
+    """Give the options for the fast binaries.
+
+    Without `force-frame-pointers`, `rustc` does not align the stack of the SIMD kernels. In some binaries, many `V8` and `V4`
+    values are then in two cache lines. This makes water up to 15 % slower.
+    """
     if cpu_has_avx2():
-        return ["-C", "target-feature=+avx2,+fma"]
+        return ["-C", "target-feature=+avx2,+fma", "-C", "force-frame-pointers=yes"]
     return []
 
 

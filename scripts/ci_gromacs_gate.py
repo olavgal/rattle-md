@@ -350,7 +350,7 @@ def build_native_md_sim(build_dir: str) -> str:
     md_lib, sim_main = ci_check.stage_rust_sources(build_dir, use_real_simd=False)
     lib_md = os.path.join(build_dir, "libmd.rlib")
     bin_sim = os.path.join(build_dir, "md_sim")
-    flags = ["--edition=2024", "-C", "opt-level=3", "-C", "target-cpu=native", "-A", "warnings"]
+    flags = ["--edition=2024", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "force-frame-pointers=yes", "-A", "warnings"]
     subprocess.run(["rustc", *flags, "--crate-type=lib", "--crate-name=md", md_lib, "-o", lib_md], check=True)
     subprocess.run(["rustc", *flags, "--extern", f"md={lib_md}", sim_main, "-o", bin_sim], check=True)
     return bin_sim

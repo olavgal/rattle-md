@@ -277,6 +277,25 @@ In `cluster-f64`, each thread added the full force arrays of all threads, also t
 
 The results are the same as before in all printed digits. For water, the effect is small. The probable cause: the threads with the PME part have forces for all atoms.
 
+### The stack of the SIMD kernels
+
+Two versions of the code had the same instructions in the kernels of `cluster-f32`, but one was 12 % slower for water with 8 threads. The only difference was the position of the code and the data in the memory. The water kernel writes and reads `V8` values on the stack, because a CPU has only 16 SIMD registers. In the code of the kernel, there are 1358 of these instructions. `rustc` did not align the stack for them. Thus for some binaries, each second value was in two cache lines, and this access is slower.
+
+LLVM can align the stack only if one register is free for the frame, and it decides this too late. With the option `-C force-frame-pointers=yes`, the register is always free. Then all these values are in one cache line. The results have the same bits. Time for each step of `cluster-f32` in µs, for the two versions:
+
+| System | Threads | Version 1 | Version 2 | Version 1, aligned | Version 2, aligned |
+|---|---:|---:|---:|---:|---:|
+| SPC/E, 24 000 atoms | 4 | 2511 | 2809 | 2377 | 2360 |
+| SPC/E, 24 000 atoms | 8 | 1286 | 1433 | 1220 | 1218 |
+| SPC/E, 24 000 atoms | 24 | 841 | 849 | 835 | 823 |
+| SPC/E, 3000 atoms | 4 | 300 | 336 | 285 | 287 |
+| SPC/E, 3000 atoms | 8 | 170 | 186 | 165 | 168 |
+| LJ, 32 000 atoms | 8 | 257 | 256 | 256 | 257 |
+
+LJ has fewer values on the stack, and its time does not change. All build scripts now use this option. Small differences between two versions in the older tables of this document can also come from the stack.
+
+We also tested kernels that add the forces with separate additions, because the fast CPUs have more units for additions than for FMA. With an aligned stack, water is 0 to 3 % faster, but LJ is 16 % slower on a slow CPU. The code does not use this change. Data: [`results/285_stack.txt`](results/285_stack.txt).
+
 ### Two changes that were not faster
 
 With 24 threads, the 16 slow CPUs need 2.7 times as much time as the fast ones to add the forces of their clusters, and the other threads wait. We tested two changes for this, but the code does not contain them. The results were correct. The table gives the change of the time for each step of `cluster-f32`.
@@ -432,6 +451,7 @@ With `--analysis-pairs gpu`, the GPU calculates the pressure of the pairs in `f3
 - [`results/285_pme_threads.txt`](results/285_pme_threads.txt): the runs with different numbers of PME threads and different margins of the outer list.
 - [`results/285_lists.txt`](results/285_lists.txt): the parts of a step for LJ, and the time before and after each thread keeps its part of the inner list.
 - [`results/285_parts_of_threads.txt`](results/285_parts_of_threads.txt): the sum of the forces in `cluster-f64`, and the two changes that were not faster.
+- [`results/285_stack.txt`](results/285_stack.txt): the time of two versions with and without an aligned stack.
 - [`results/285_list_move.txt`](results/285_list_move.txt): the tests of `--list-move`, the parts of the CPU step and the pair kernel.
 - [`results/5070_list.txt`](results/5070_list.txt): the tests of the pair list of the GPU.
 - [`results/5070_passes.txt`](results/5070_passes.txt): the times of the passes and barriers of the GPU.

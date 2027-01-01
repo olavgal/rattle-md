@@ -371,7 +371,7 @@ def build_with_simd():
     lib_out = os.path.join(build_dir, "libmd.rlib")
     test_out = os.path.join(build_dir, "md_test")
     bin_out = os.path.join(build_dir, "md_sim")
-    flags = ["--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "target-cpu=native", "-A", "warnings"]
+    flags = ["--edition=2024", "-C", "opt-level=3", "-C", "codegen-units=1", "-C", "target-cpu=native", "-C", "force-frame-pointers=yes", "-A", "warnings"]
 
     subprocess.run(["rustc", *flags, "--crate-type=lib", "--crate-name=md",
                     os.path.join(build_dir, "md/src/lib.rs"), "-o", lib_out], check=True)

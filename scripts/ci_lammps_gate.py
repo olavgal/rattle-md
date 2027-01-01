@@ -84,7 +84,7 @@ def main() -> None:
     failed = False
     with tempfile.TemporaryDirectory(prefix="rattle_lammps_") as tmp:
         md_rs, sim_rs = ci_check.stage_rust_sources(os.path.join(tmp, "src"), use_real_simd=False)
-        flags = ["--edition=2024", "-C", "opt-level=3", "-C", "target-feature=+avx2,+fma", "-A", "warnings"]
+        flags = ["--edition=2024", "-C", "opt-level=3", "-C", "target-feature=+avx2,+fma", "-C", "force-frame-pointers=yes", "-A", "warnings"]
         lib = os.path.join(tmp, "libmd.rlib")
         subprocess.run(["rustc", *flags, "--crate-type=lib", "--crate-name=md", md_rs, "-o", lib], check=True)
         sim, tool = os.path.join(tmp, "md_sim"), os.path.join(tmp, "engine_forces")

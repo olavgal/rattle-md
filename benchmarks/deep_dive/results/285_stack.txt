@@ -1,0 +1,24 @@
+# Core Ultra 9 285, time (us) for each step, shortest of 3 runs, one version after the other. 1 slow: CPU 8; 4 fast, 8 fast: CPUs 0-3 and 0-7; 24: all CPUs
+# a: b7b63ec. p: a8d6866, which changes only cluster-f64. E: p, and the kernels add the forces with an addition (x * fs, then + and -) and not with FMA
+# F: the same versions with -C force-frame-pointers=yes
+f32 water 24k  1 slow  a 17986.8  p 18476.0  E 18500.9  aF 18105.0  pF 18115.0  EF 18460.1
+f32 water 24k  4 fast  a 2511.4  p 2809.4  E 2361.5  aF 2377.0  pF 2360.4  EF 2343.6
+f32 water 24k  8 fast  a 1286.4  p 1432.7  E 1243.2  aF 1219.8  pF 1218.2  EF 1210.2
+f32 water 24k  24      a 840.9  p 848.8  E 840.2  aF 835.3  pF 823.3  EF 830.1
+f32 water 3k   1 slow  a 1934.5  p 1928.6  E 1987.4  aF 1928.9  pF 1926.2  EF 1968.2
+f32 water 3k   4 fast  a 300.2  p 335.9  E 283.1  aF 285.2  pF 286.6  EF 278.4
+f32 water 3k   8 fast  a 169.5  p 185.6  E 163.8  aF 165.4  pF 168.3  EF 160.4
+f32 water 3k   24      a 127.7  p 122.9  E 120.5  aF 120.7  pF 119.1  EF 120.3
+f32 LJ 32k     1 slow  a 3367.9  p 3345.9  E 3916.0  aF 3344.8  pF 3295.0  EF 3889.2
+f32 LJ 32k     4 fast  a 454.1  p 449.5  E 455.7  aF 448.0  pF 451.1  EF 459.5
+f32 LJ 32k     8 fast  a 256.8  p 256.3  E 255.1  aF 255.7  pF 256.5  EF 257.3
+f32 LJ 32k     24      a 206.4  p 207.0  E 216.7  aF 205.4  pF 204.6  EF 215.9
+f64 water 24k  1 slow  a 43136.8  p 39403.4  E 40147.9  aF 43321.8  pF 39327.9  EF 40227.6
+f64 water 24k  8 fast  a 2907.7  p 2800.7  E 2800.4  aF 2928.9  pF 2792.9  EF 2796.8
+f64 water 24k  24      a 1973.7  p 1874.1  E 1874.2  aF 2009.0  pF 1880.8  EF 1908.6
+f64 water 3k   1 slow  a 5126.3  p 4604.9  E 4719.7  aF 5133.8  pF 4616.8  EF 4729.6
+f64 water 3k   8 fast  a 360.9  p 346.8  E 345.9  aF 363.4  pF 346.6  EF 348.3
+f64 water 3k   24      a 264.0  p 249.5  E 248.5  aF 266.6  pF 247.8  EF 250.5
+f64 LJ 32k     1 slow  a 5704.4  p 5730.8  E 5999.0  aF 5729.8  pF 5726.9  EF 5964.6
+f64 LJ 32k     8 fast  a 542.1  p 541.4  E 532.9  aF 537.3  pF 535.3  EF 535.4
+f64 LJ 32k     24      a 387.1  p 382.3  E 387.0  aF 381.7  pF 381.7  EF 389.6
