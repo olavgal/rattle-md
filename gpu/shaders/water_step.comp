@@ -37,6 +37,7 @@ layout(constant_id = 15) const uint KX = 32u;
 layout(constant_id = 16) const uint KY = 32u;
 layout(constant_id = 17) const uint KZ = 32u;
 layout(constant_id = 53) const uint WATER_STEP_SPREAD = 1u;
+layout(constant_id = 55) const uint WATER_STEP_GATHER = 1u;
 
 layout(std430, set = 0, binding = 0) buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 1) buffer VelIm { vec4 vel_im[]; };
@@ -48,7 +49,7 @@ layout(std430, set = 0, binding = 6) readonly buffer SortedMeta { uvec4 sorted_m
 // Each value is `lo + 2^32 hi`, with the charges at `iz` and `iz + 1`. Thus one atomic operation adds the two charges. If `lo` is
 // negative, the bits of `hi` are those of `hi - 1`. `pme_fft.comp` corrects this.
 layout(std430, set = 0, binding = 12) buffer PmeGridQ { int64_t pme_q[]; };
-layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { vec2 pme_fft_a[]; };
+layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { float pme_phi[]; };
 layout(std430, set = 0, binding = 16) buffer ListState { uint ls[]; };
 layout(std430, set = 0, binding = 17) readonly buffer ListRef { vec4 list_ref[]; };
 
@@ -179,10 +180,10 @@ vec3 pme_force(vec4 pq) {
             if (iy >= KY) iy -= KY;
             uint oxy = (ox + iy) * KZ;
             vec4 pv = vec4(
-                pme_fft_a[oxy + iz_idx[0]].x,
-                pme_fft_a[oxy + iz_idx[1]].x,
-                pme_fft_a[oxy + iz_idx[2]].x,
-                pme_fft_a[oxy + iz_idx[3]].x
+                pme_phi[oxy + iz_idx[0]],
+                pme_phi[oxy + iz_idx[1]],
+                pme_phi[oxy + iz_idx[2]],
+                pme_phi[oxy + iz_idx[3]]
             );
             s_a += wy[b] * pv;
             d_a += dwy[b] * pv;
@@ -421,7 +422,9 @@ void main() {
 
     if (has_site) {
         vec3 f = force_pe[io + site].xyz;
-        if (pc.gather_scale != 0.0) f += pc.gather_scale * pme_force(pos_q[io + site]);
+        if (WATER_STEP_GATHER != 0u && pc.gather_scale != 0.0) {
+            f += pc.gather_scale * pme_force(pos_q[io + site]);
+        }
         s_site[id] = vec4(f, 0.0);
     }
     barrier();

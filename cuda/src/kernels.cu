@@ -1495,7 +1495,7 @@ extern "C" __global__ void pme_spread(
     }
 }
 
-__device__ __forceinline__ float3 pme_force_eval(float4 pq, const float2 * __restrict__ pme_fft_a) {
+__device__ __forceinline__ float3 pme_force_eval(float4 pq, const float * __restrict__ pme_phi) {
     float q = pq.w;
     if (q == 0.0f) return make_float3(0.0f, 0.0f, 0.0f);
     float sx = pq.x * INV_X, sy = pq.y * INV_Y, sz = pq.z * INV_Z;
@@ -1537,10 +1537,10 @@ __device__ __forceinline__ float3 pme_force_eval(float4 pq, const float2 * __res
             unsigned int iy = iy0 + b;
             if (iy >= KY) iy -= KY;
             unsigned int oxy = (ox + iy) * KZ;
-            float p0 = pme_fft_a[oxy + iz_idx[0]].x;
-            float p1 = pme_fft_a[oxy + iz_idx[1]].x;
-            float p2 = pme_fft_a[oxy + iz_idx[2]].x;
-            float p3 = pme_fft_a[oxy + iz_idx[3]].x;
+            float p0 = pme_phi[oxy + iz_idx[0]];
+            float p1 = pme_phi[oxy + iz_idx[1]];
+            float p2 = pme_phi[oxy + iz_idx[2]];
+            float p3 = pme_phi[oxy + iz_idx[3]];
             s_a.x = fmaf(wy[b], p0, s_a.x); s_a.y = fmaf(wy[b], p1, s_a.y);
             s_a.z = fmaf(wy[b], p2, s_a.z); s_a.w = fmaf(wy[b], p3, s_a.w);
             d_a.x = fmaf(dwy[b], p0, d_a.x); d_a.y = fmaf(dwy[b], p1, d_a.y);
@@ -1563,17 +1563,79 @@ __device__ __forceinline__ float3 pme_force_eval(float4 pq, const float2 * __res
 extern "C" __global__ void pme_gather(
     const float4 * __restrict__ pos_q,
     float4 * __restrict__ force_pe,
-    const float2 * __restrict__ pme_fft_a,
+    const float * __restrict__ pme_phi,
     unsigned int n_atoms,
     float scale
 ) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_atoms) return;
-    float4 pq = pos_q[i];
-    if (pq.w == 0.0f) return;
-    float3 df = pme_force_eval(pq, pme_fft_a);
-    float4 cur = force_pe[i];
-    force_pe[i] = make_float4(fmaf(scale, df.x, cur.x), fmaf(scale, df.y, cur.y), fmaf(scale, df.z, cur.z), cur.w);
+    // 4 threads for each atom (32 atoms in each 128-thread block) read 4 adjacent `iz` floats together.
+    unsigned int c = threadIdx.x & 3u;
+    unsigned int i = blockIdx.x * 32u + (threadIdx.x >> 2u);
+    float4 pq = (i < n_atoms) ? pos_q[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float q = pq.w;
+
+    float fx_c = 0.0f, fy_c = 0.0f, fz_c = 0.0f;
+    if (q != 0.0f) {
+        float sx = pq.x * INV_X, sy = pq.y * INV_Y, sz = pq.z * INV_Z;
+        float ux = (sx - floorf(sx)) * (float)KX;
+        float uy = (sy - floorf(sy)) * (float)KY;
+        float uz = (sz - floorf(sz)) * (float)KZ;
+        float ix0f = fminf(floorf(ux), (float)(KX - 1u));
+        float iy0f = fminf(floorf(uy), (float)(KY - 1u));
+        float iz0f = fminf(floorf(uz), (float)(KZ - 1u));
+
+        unsigned int ix0 = (unsigned int)ix0f;
+        unsigned int iy0 = (unsigned int)iy0f;
+        unsigned int iz0 = (unsigned int)iz0f;
+
+        float wx[4], wy[4], wz[4], dwx[4], dwy[4], dwz[4];
+        bspline4_wd(ux - ix0f, wx, dwx);
+        bspline4_wd(uy - iy0f, wy, dwy);
+        bspline4_wd(uz - iz0f, wz, dwz);
+
+        unsigned int iz = iz0 + c;
+        if (iz >= KZ) iz -= KZ;
+
+        float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+        #pragma unroll
+        for (unsigned int a = 0u; a < 4u; a++) {
+            unsigned int ix = ix0 + a;
+            if (ix >= KX) ix -= KX;
+            unsigned int ox = ix * KY;
+            float s_a = 0.0f, d_a = 0.0f;
+            #pragma unroll
+            for (unsigned int b = 0u; b < 4u; b++) {
+                unsigned int iy = iy0 + b;
+                if (iy >= KY) iy -= KY;
+                float p = pme_phi[(ox + iy) * KZ + iz];
+                s_a = fmaf(wy[b], p, s_a);
+                d_a = fmaf(dwy[b], p, d_a);
+            }
+            fx = fmaf(dwx[a], s_a, fx);
+            fy = fmaf(wx[a], d_a, fy);
+            fz = fmaf(wx[a], s_a, fz);
+        }
+        fx_c = fx * wz[c];
+        fy_c = fy * wz[c];
+        fz_c = fz * dwz[c];
+    }
+
+    fx_c += __shfl_xor_sync(0xffffffffu, fx_c, 2);
+    fy_c += __shfl_xor_sync(0xffffffffu, fy_c, 2);
+    fz_c += __shfl_xor_sync(0xffffffffu, fz_c, 2);
+    fx_c += __shfl_xor_sync(0xffffffffu, fx_c, 1);
+    fy_c += __shfl_xor_sync(0xffffffffu, fy_c, 1);
+    fz_c += __shfl_xor_sync(0xffffffffu, fz_c, 1);
+
+    if (c == 0u && q != 0.0f) {
+        float sc = -q * scale;
+        float4 cur = force_pe[i];
+        force_pe[i] = make_float4(
+            fmaf(sc * (float)KX * INV_X, fx_c, cur.x),
+            fmaf(sc * (float)KY * INV_Y, fy_c, cur.y),
+            fmaf(sc * (float)KZ * INV_Z, fz_c, cur.z),
+            cur.w
+        );
+    }
 }
 
 // =========================================================================
@@ -1889,12 +1951,15 @@ extern "C" __global__ void pme_fft_4(float2 * __restrict__ pme_fft_a, const floa
     }
     __syncthreads();
     unsigned int cur = run_stockham_tile<FFT_STAGES_Z, FFT_F0_Z, FFT_F1_Z>(s_tile, tid, KZ, lines >> 1u, 1.0f, 0u);
-    unsigned int total_out = lines * KZ;
+    unsigned int total_out = lines * half_k;
     for (unsigned int idx = tid; idx < total_out; idx += 128u) {
-        unsigned int l = idx / KZ;
-        unsigned int iz = idx - l * KZ;
-        float2 val = T(cur, l >> 1u, iz);
-        pme_fft_a[((z0 + l) * KY + a) * KZ + iz] = make_float2(((l & 1u) == 0u) ? val.x : val.y, 0.0f);
+        unsigned int l = idx / half_k;
+        unsigned int izp = idx - l * half_k;
+        unsigned int iz = izp << 1u;
+        float2 v0 = T(cur, l >> 1u, iz);
+        float2 v1 = T(cur, l >> 1u, iz + 1u);
+        pme_fft_a[((z0 + l) * KY + a) * half_k + izp] =
+            ((l & 1u) == 0u) ? make_float2(v0.x, v1.x) : make_float2(v0.y, v1.y);
     }
     #undef T
 }
@@ -2368,7 +2433,7 @@ extern "C" __global__ void water_step(
     float4 * __restrict__ sorted_pos_q,
     const uint4 * __restrict__ sorted_meta,
     unsigned long long * __restrict__ pme_q64,
-    const float2 * __restrict__ pme_fft_a,
+    const float * __restrict__ pme_phi,
     unsigned int * __restrict__ ls,
     const float4 * __restrict__ list_ref,
     unsigned int n_items,
@@ -2401,10 +2466,15 @@ extern "C" __global__ void water_step(
     if (has_site) {
         float4 f4 = force_pe[io + site];
         float3 f = make_float3(f4.x, f4.y, f4.z);
+#if WATER_STEP_GATHER
         if (gather_scale != 0.0f) {
-            float3 df = pme_force_eval(pos_q[io + site], pme_fft_a);
+            float3 df = pme_force_eval(pos_q[io + site], pme_phi);
             f = make_float3(fmaf(gather_scale, df.x, f.x), fmaf(gather_scale, df.y, f.y), fmaf(gather_scale, df.z, f.z));
         }
+#else
+        (void)pme_phi;
+        (void)gather_scale;
+#endif
         s_site[id] = make_float4(f.x, f.y, f.z, 0.0f);
     }
     __syncthreads();

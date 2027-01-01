@@ -723,8 +723,8 @@ impl CudaMdSystem {
 
             let plane_smem_need = pme_k[0] * (pme_k[1] + 1) * 8;
             let fft_plane = has_coul
-                && pme_k[0] <= 96
-                && pme_k[1] <= 96
+                && pme_k[0] <= 64
+                && pme_k[1] <= 64
                 && (plane_smem_need + 512 * 8) <= (max_smem_optin as usize);
             let fft_tile = (pme_k[0].max(pme_k[1]).max(pme_k[2]) + 1).max(129);
             let tile_smem_need = 16 * fft_tile * 8;
@@ -907,6 +907,11 @@ impl CudaMdSystem {
             let _ = writeln!(
                 defs,
                 "#define WATER_STEP_SPREAD {}u",
+                (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32
+            );
+            let _ = writeln!(
+                defs,
+                "#define WATER_STEP_GATHER {}u",
                 (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32
             );
             let _ = writeln!(defs, "#define N_ITEMS_PAD {}u", n_items_pad);
@@ -1326,6 +1331,10 @@ impl CudaMdSystem {
 
     fn wg_water_step(&self) -> u32 {
         self.n_items.div_ceil(32) as u32
+    }
+
+    fn wg_gather(&self) -> u32 {
+        self.n_atoms.div_ceil(32) as u32
     }
 
     fn wg_nb(&self) -> u32 {
@@ -2272,7 +2281,7 @@ impl CudaMdSystem {
             launch_kernel(
                 &self.api,
                 self.k.pme_gather,
-                (self.n_atoms.div_ceil(128) as u32, 1, 1),
+                (self.wg_gather(), 1, 1),
                 (128, 1, 1),
                 0,
                 self.stream,
@@ -3043,6 +3052,7 @@ impl CudaMdSystem {
 
                 if self.is_rigid && self.has_coul && self.use_water_mol {
                     let split_spread = self.n_atoms >= SPLIT_SPREAD_MIN_ATOMS;
+                    let split_gather = split_spread;
                     let mut n_items = self.n_items as u32;
                     let mut mode = if st == 0 { 2u32 } else { 3u32 };
                     let mut cv = 0u32;
@@ -3061,7 +3071,11 @@ impl CudaMdSystem {
                     } else {
                         0.0
                     };
-                    let mut gs = if start_is_pme { pme_scale } else { 0.0 };
+                    let mut gs = if start_is_pme && !split_gather {
+                        pme_scale
+                    } else {
+                        0.0
+                    };
                     let mut ws_args: [*mut c_void; 26] = [
                         &mut b0 as *mut _ as *mut c_void,
                         &mut b1 as *mut _ as *mut c_void,
@@ -3360,6 +3374,29 @@ impl CudaMdSystem {
                     )?;
                     let n_if = add_if_rebuild(if_h, &[n_wnb, n_be, n_ls])?;
                     prev_deps = match n_f4 {
+                        Some(nf) if split_gather => {
+                            let mut n_atoms_g = self.n_atoms as u32;
+                            let mut g_scale = pme_scale;
+                            let mut g_args: [*mut c_void; 5] = [
+                                &mut b0 as *mut _ as *mut c_void,
+                                &mut b2 as *mut _ as *mut c_void,
+                                &mut b13 as *mut _ as *mut c_void,
+                                &mut n_atoms_g as *mut _ as *mut c_void,
+                                &mut g_scale as *mut _ as *mut c_void,
+                            ];
+                            let n_g = add_kernel_node(
+                                &self.api,
+                                body_g,
+                                &[nf, n_be],
+                                self.k.pme_gather,
+                                (self.wg_gather(), 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &mut g_args,
+                                "graph:pme_gather",
+                            )?;
+                            vec![n_if, n_g]
+                        }
                         Some(nf) => vec![n_if, nf],
                         None => vec![n_if],
                     };
@@ -3932,7 +3969,7 @@ impl CudaMdSystem {
                             body_g,
                             &[n_f4, n_force_done],
                             self.k.pme_gather,
-                            (wg_atoms, 1, 1),
+                            (self.wg_gather(), 1, 1),
                             (128, 1, 1),
                             0,
                             &mut g_args,
@@ -4467,7 +4504,11 @@ impl CudaMdSystem {
                     };
 
                     let split_spread = self.n_atoms >= SPLIT_SPREAD_MIN_ATOMS;
+                    let split_gather = split_spread;
                     if merged {
+                        if split_gather && is_first && start_gather != 0.0 {
+                            self.launch_pme_gather(start_gather)?;
+                        }
                         let qfs = if end_is_pme && !split_spread {
                             Q_FIXED_SCALE
                         } else {
@@ -4480,9 +4521,11 @@ impl CudaMdSystem {
                             post_k,
                             drift,
                             qfs,
-                            start_gather,
+                            if split_gather { 0.0 } else { start_gather },
                         )?;
-                        self.prof_mark(if split_spread {
+                        self.prof_mark(if split_gather {
+                            "water step: SETTLE, list positions"
+                        } else if split_spread {
                             "water step: PME gather, SETTLE, list positions"
                         } else {
                             "water step: PME gather, SETTLE, list positions, PME spread"
@@ -4505,7 +4548,7 @@ impl CudaMdSystem {
                         Merged {
                             packed: merged,
                             spread_packed: merged && !split_spread,
-                            gather_later: merged && !close_here,
+                            gather_later: merged && !close_here && !split_gather,
                             run_pme: end_is_pme,
                             gather_scale: if end_is_pme { pme_scale } else { 0.0 },
                             ..Merged::default()

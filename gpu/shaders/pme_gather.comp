@@ -13,7 +13,9 @@ layout(constant_id = 17) const uint KZ = 32u;
 
 layout(std430, set = 0, binding = 0) readonly buffer PosQ { vec4 pos_q[]; };
 layout(std430, set = 0, binding = 2) buffer ForcePe { vec4 force_pe[]; };
-layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { vec2 pme_fft_a[]; };
+layout(std430, set = 0, binding = 13) readonly buffer PmeFftA { float pme_phi[]; };
+
+shared vec3 s_g[128];
 
 layout(push_constant) uniform PC {
     uint n_atoms;
@@ -36,68 +38,63 @@ void bspline4_wd(float f, out float w[4], out float dw[4]) {
 }
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.n_atoms) return;
-
-    vec4 pq = pos_q[i];
+    // 4 threads for each atom (32 atoms in each workgroup) read 4 adjacent `iz` floats together.
+    uint id = gl_LocalInvocationID.x;
+    uint c = id & 3u;
+    uint i = gl_WorkGroupID.x * 32u + (id >> 2u);
+    vec4 pq = (i < pc.n_atoms) ? pos_q[i] : vec4(0.0);
     float q = pq.w;
-    if (q == 0.0) return;
 
-    const vec3 kf = vec3(KX, KY, KZ);
-    vec3 s = pq.xyz * INV_BOX;
-    vec3 u = (s - floor(s)) * kf;
-    vec3 i0f = min(floor(u), kf - 1.0);
-    vec3 f = u - i0f;
+    vec3 df_c = vec3(0.0);
+    if (q != 0.0) {
+        const vec3 kf = vec3(KX, KY, KZ);
+        vec3 s = pq.xyz * INV_BOX;
+        vec3 u = (s - floor(s)) * kf;
+        vec3 i0f = min(floor(u), kf - 1.0);
+        vec3 f = u - i0f;
 
-    uint ix0 = uint(i0f.x);
-    uint iy0 = uint(i0f.y);
-    uint iz0 = uint(i0f.z);
+        uint ix0 = uint(i0f.x);
+        uint iy0 = uint(i0f.y);
+        uint iz0 = uint(i0f.z);
 
-    float wx[4], wy[4], wz[4];
-    float dwx[4], dwy[4], dwz[4];
-    bspline4_wd(f.x, wx, dwx);
-    bspline4_wd(f.y, wy, dwy);
-    bspline4_wd(f.z, wz, dwz);
+        float wx[4], wy[4], wz[4];
+        float dwx[4], dwy[4], dwz[4];
+        bspline4_wd(f.x, wx, dwx);
+        bspline4_wd(f.y, wy, dwy);
+        bspline4_wd(f.z, wz, dwz);
 
-    uint iz_idx[4];
-    for (uint c = 0u; c < 4u; c++) {
         uint iz = iz0 + c;
-        iz_idx[c] = (iz < KZ) ? iz : (iz - KZ);
-    }
+        if (iz >= KZ) iz -= KZ;
 
-    vec4 wzv = vec4(wz[0], wz[1], wz[2], wz[3]);
-    vec4 dwzv = vec4(dwz[0], dwz[1], dwz[2], dwz[3]);
-
-    vec4 fxv = vec4(0.0);
-    vec4 fyv = vec4(0.0);
-    vec4 fzv = vec4(0.0);
-
-    for (uint a = 0u; a < 4u; a++) {
-        uint ix = ix0 + a;
-        if (ix >= KX) ix -= KX;
-        uint ox = ix * KY;
-        vec4 s_a = vec4(0.0);
-        vec4 d_a = vec4(0.0);
-        for (uint b = 0u; b < 4u; b++) {
-            uint iy = iy0 + b;
-            if (iy >= KY) iy -= KY;
-            uint oxy = (ox + iy) * KZ;
-            vec4 pv = vec4(
-                pme_fft_a[oxy + iz_idx[0]].x,
-                pme_fft_a[oxy + iz_idx[1]].x,
-                pme_fft_a[oxy + iz_idx[2]].x,
-                pme_fft_a[oxy + iz_idx[3]].x
-            );
-            s_a += wy[b] * pv;
-            d_a += dwy[b] * pv;
+        float fx = 0.0;
+        float fy = 0.0;
+        float fz = 0.0;
+        for (uint a = 0u; a < 4u; a++) {
+            uint ix = ix0 + a;
+            if (ix >= KX) ix -= KX;
+            uint ox = ix * KY;
+            float s_a = 0.0;
+            float d_a = 0.0;
+            for (uint b = 0u; b < 4u; b++) {
+                uint iy = iy0 + b;
+                if (iy >= KY) iy -= KY;
+                float p = pme_phi[(ox + iy) * KZ + iz];
+                s_a = fma(wy[b], p, s_a);
+                d_a = fma(dwy[b], p, d_a);
+            }
+            fx = fma(dwx[a], s_a, fx);
+            fy = fma(wx[a], d_a, fy);
+            fz = fma(wx[a], s_a, fz);
         }
-        fxv += dwx[a] * s_a;
-        fyv += wx[a] * d_a;
-        fzv += wx[a] * s_a;
+        df_c = vec3(fx * wz[c], fy * wz[c], fz * dwz[c]);
     }
 
-    // `kf * INV_BOX` is the number of grid points for one unit of length.
-    vec3 fac = -q * (kf * INV_BOX);
-    vec3 df = vec3(dot(fxv, wzv), dot(fyv, wzv), dot(fzv, dwzv)) * fac;
-    force_pe[i].xyz += pc.scale * df;
+    s_g[id] = df_c;
+    barrier();
+    if (c == 0u && q != 0.0) {
+        vec3 sum = s_g[id] + s_g[id + 1u] + s_g[id + 2u] + s_g[id + 3u];
+        const vec3 kf = vec3(KX, KY, KZ);
+        vec3 fac = -q * (kf * INV_BOX);
+        force_pe[i].xyz += (pc.scale * fac) * sum;
+    }
 }

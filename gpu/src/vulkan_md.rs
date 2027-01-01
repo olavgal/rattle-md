@@ -1560,6 +1560,7 @@ impl VulkanMdSystem {
                 plane_reg_slots_spec as u32,
                 (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32,
                 lanes_list,
+                (n_atoms < SPLIT_SPREAD_MIN_ATOMS) as u32,
             ];
             let mut spec_forces = spec_data;
             spec_forces[19] = 0;
@@ -2183,6 +2184,11 @@ impl VulkanMdSystem {
         self.n_items.div_ceil(128 >> self.lanes_list) as u32
     }
 
+    /// The number of workgroups for 4-thread `pme_gather` (32 atoms in each 128-thread workgroup).
+    fn wg_gather(&self) -> u32 {
+        self.n_atoms.div_ceil(32) as u32
+    }
+
     /// Records the next pass that makes a new list. The passes are:
     /// - 0: count the items of each cell.
     /// - 1 to 3: calculate the start of each cell in memory.
@@ -2671,7 +2677,7 @@ impl VulkanMdSystem {
                             n_atoms: self.n_atoms as u32,
                             scale: merged.gather_scale,
                         },
-                        wg_atoms,
+                        self.wg_gather(),
                     );
                     self.mark("PME gather");
                     self.barrier_compute();
@@ -2687,7 +2693,6 @@ impl VulkanMdSystem {
 
     /// Evaluates only reciprocal PME (spread + FFT + gather) when an output step is in a RESPA macro-step.
     unsafe fn record_pme_only(&self, compute_energy: bool, gather_scale: f32) {
-        let wg_atoms = ((self.n_atoms + 127) / 128) as u32;
         let [kx, ky, _] = self.pme_k.map(|k| k as u32);
         let kh = self.pme_kh as u32;
         let gx_modes = [kx, kh, kh, kh, ky];
@@ -2754,7 +2759,7 @@ impl VulkanMdSystem {
                         n_atoms: self.n_atoms as u32,
                         scale: gather_scale,
                     },
-                    wg_atoms,
+                    self.wg_gather(),
                 );
                 self.barrier_compute();
             }
@@ -3533,7 +3538,19 @@ impl VulkanMdSystem {
                             };
 
                             let split_spread = self.n_atoms >= SPLIT_SPREAD_MIN_ATOMS;
+                            let split_gather = split_spread;
                             if let Some(p_water_step) = water_step {
+                                if split_gather && is_first && start_gather != 0.0 {
+                                    self.dispatch(
+                                        &self.p_pme_gather,
+                                        &PcPmeGather {
+                                            n_atoms: self.n_atoms as u32,
+                                            scale: start_gather,
+                                        },
+                                        self.wg_gather(),
+                                    );
+                                    self.barrier_compute();
+                                }
                                 let s = self.settle_pc(mode, with_energy, pre_k, post_k, drift);
                                 self.dispatch(
                                     p_water_step,
@@ -3556,11 +3573,13 @@ impl VulkanMdSystem {
                                         } else {
                                             0.0
                                         },
-                                        gather_scale: start_gather,
+                                        gather_scale: if split_gather { 0.0 } else { start_gather },
                                     },
                                     self.n_items.div_ceil(32) as u32,
                                 );
-                                self.mark(if split_spread {
+                                self.mark(if split_gather {
+                                    "water step: SETTLE, list positions"
+                                } else if split_spread {
                                     "water step: PME gather, SETTLE, list positions"
                                 } else {
                                     "water step: PME gather, SETTLE, list positions, PME spread"
@@ -3573,7 +3592,7 @@ impl VulkanMdSystem {
                                             n_atoms: self.n_atoms as u32,
                                             scale: start_gather,
                                         },
-                                        wg_atoms,
+                                        self.wg_gather(),
                                     );
                                     self.barrier_compute();
                                 }
@@ -3597,7 +3616,7 @@ impl VulkanMdSystem {
                                 Merged {
                                     packed: merged,
                                     spread_packed: merged && !split_spread,
-                                    gather_later: merged && !close_here,
+                                    gather_later: merged && !close_here && !split_gather,
                                     run_pme: end_is_pme,
                                     gather_scale: if end_is_pme { pme_scale } else { 0.0 },
                                     ..Merged::default()
@@ -3623,7 +3642,7 @@ impl VulkanMdSystem {
                                                 n_atoms: self.n_atoms as u32,
                                                 scale: 1.0 - pme_scale,
                                             },
-                                            wg_atoms,
+                                            self.wg_gather(),
                                         );
                                         self.barrier_compute();
                                         self.force_has_pme = true;
@@ -3654,7 +3673,7 @@ impl VulkanMdSystem {
                                             n_atoms: self.n_atoms as u32,
                                             scale: delta,
                                         },
-                                        wg_atoms,
+                                        self.wg_gather(),
                                     );
                                     self.barrier_compute();
                                 }
@@ -3716,7 +3735,7 @@ impl VulkanMdSystem {
                                                 n_atoms: self.n_atoms as u32,
                                                 scale: 1.0 - pme_scale,
                                             },
-                                            wg_atoms,
+                                            self.wg_gather(),
                                         );
                                         self.barrier_compute();
                                         self.force_has_pme = true;

@@ -337,13 +337,16 @@ void main() {
         }
         barrier();
         uint cur = run_stockham_tile(tid, KZ, lines >> 1u, 1.0, 0u);
-        // Write scalar `phi` into the `pme_fft_a[(ix*KY + iy)*KZ + iz]` array with coalesced access.
-        uint total_out = lines * KZ;
+        // Write two scalar `phi` values into each `vec2` in `pme_fft_a` for adjacent `pme_phi[(ix*KY + iy)*KZ + iz]` reads.
+        uint total_out = lines * half_k;
         for (uint idx = tid; idx < total_out; idx += 128u) {
-            uint l = idx / KZ;
-            uint iz = idx - l * KZ;
-            vec2 val = T(cur, l >> 1u, iz);
-            pme_fft_a[((z0 + l) * KY + a) * KZ + iz] = vec2((l & 1u) == 0u ? val.x : val.y, 0.0);
+            uint l = idx / half_k;
+            uint izp = idx - l * half_k;
+            uint iz = izp << 1u;
+            vec2 v0 = T(cur, l >> 1u, iz);
+            vec2 v1 = T(cur, l >> 1u, iz + 1u);
+            pme_fft_a[((z0 + l) * KY + a) * half_k + izp] =
+                ((l & 1u) == 0u) ? vec2(v0.x, v1.x) : vec2(v0.y, v1.y);
         }
     }
 }
