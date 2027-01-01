@@ -214,65 +214,80 @@ impl SpinBarrier {
 /// The clusters in one block of `Touched`.
 const TOUCH: usize = 8;
 
-/// The blocks of clusters for which a thread has forces. The other blocks of its force arrays are zero. Thus a thread clears only these
-/// blocks, and the sum of the forces of all threads reads only these blocks.
+/// The blocks of clusters for which a thread has forces in this step. The sum of the forces of all threads reads only these blocks.
+///
+/// A thread sets a block of its force arrays to zero immediately before its first use in a step. The memory of a block is usually in the
+/// cache of the CPU that added its forces in the last step. Thus some time is necessary to get it, and the CPU calculates during this time. If a
+/// thread sets all blocks to zero at the start of the step, it must wait.
 #[derive(Default)]
 struct Touched {
     blocks: Vec<bool>,
+    /// The blocks with forces of a step before this one. All other blocks are zero or have forces of this step.
+    old: Vec<bool>,
 }
 
 impl Touched {
-    /// Sets the forces of the last step to zero, for `nc` clusters.
-    fn clear<T: Copy>(&mut self, nc: usize, zero: T, forces: [&mut Vec<T>; 3]) {
-        let [fx, fy, fz] = forces;
-        let len = fx.len();
-        let nb = self.blocks.len();
-        let mut b = 0usize;
-        while b < nb {
-            if !self.blocks[b] {
-                b += 1;
-                continue;
+    /// Starts a step with `nc` clusters. With `all`, all blocks become zero. This is necessary if a thread uses blocks that it does not record.
+    fn start<T: Copy + Default>(&mut self, nc: usize, all: bool, mut forces: [&mut Vec<T>; 3]) {
+        for (now, old) in self.blocks.iter_mut().zip(&mut self.old) {
+            *old |= *now;
+            *now = false;
+        }
+        if all || forces[0].len() != nc || self.blocks.len() != nc.div_ceil(TOUCH) {
+            let [fx, fy, fz] = &mut forces;
+            for b in 0..self.old.len() {
+                self.clean(b, &mut [&mut fx[..], &mut fy[..], &mut fz[..]]);
             }
-            let b0 = b;
-            while b < nb && self.blocks[b] {
-                b += 1;
+            for f in forces {
+                f.resize(nc, T::default());
             }
-            let s = (b0 * TOUCH).min(len);
-            let e = (b * TOUCH).min(len);
-            if s < e {
-                fx[s..e].fill(zero);
-                fy[s..e].fill(zero);
-                fz[s..e].fill(zero);
+            self.blocks.resize(nc.div_ceil(TOUCH), false);
+            self.old.resize(nc.div_ceil(TOUCH), false);
+        }
+    }
+
+    /// Makes sure that the block `b` has no forces of a step before this one.
+    #[inline]
+    fn clean<T: Copy + Default>(&mut self, b: usize, forces: &mut [&mut [T]; 3]) {
+        if self.old[b] {
+            self.old[b] = false;
+            for f in forces {
+                let end = ((b + 1) * TOUCH).min(f.len());
+                f[b * TOUCH..end].fill(T::default());
             }
         }
-        if len != nc {
-            fx.resize(nc, zero);
-            fy.resize(nc, zero);
-            fz.resize(nc, zero);
+    }
+
+    #[inline]
+    fn block<T: Copy + Default>(&mut self, b: usize, forces: &mut [&mut [T]; 3]) {
+        if !self.blocks[b] {
+            self.blocks[b] = true;
+            self.clean(b, forces);
         }
-        self.blocks.clear();
-        self.blocks.resize(nc.div_ceil(TOUCH), false);
     }
 
     /// Records the clusters `s..e`.
     #[inline]
-    fn range(&mut self, s: usize, e: usize) {
+    fn range<T: Copy + Default>(&mut self, s: usize, e: usize, mut forces: [&mut [T]; 3]) {
         if s < e {
-            self.blocks[s / TOUCH..=(e - 1) / TOUCH].fill(true);
+            for b in s / TOUCH..=(e - 1) / TOUCH {
+                self.block(b, &mut forces);
+            }
         }
     }
 
+    /// Records the cluster `c`.
     #[inline]
-    fn one(&mut self, c: usize) {
-        self.blocks[c / TOUCH] = true;
+    fn one<T: Copy + Default>(&mut self, c: usize, mut forces: [&mut [T]; 3]) {
+        self.block(c / TOUCH, &mut forces);
     }
 
     /// Records all clusters in the lists `slabs` and `js`. `per_j` is the number of `i` clusters in one `j` cluster.
-    fn lists(&mut self, slabs: &[(u32, u8, u32, u32)], js: &[u32], per_j: usize) {
+    fn lists<T: Copy + Default>(&mut self, slabs: &[(u32, u8, u32, u32)], js: &[u32], per_j: usize, mut forces: [&mut [T]; 3]) {
         for &(ci, _, s, e) in slabs {
-            self.one(ci as usize / per_j);
+            self.block(ci as usize / per_j / TOUCH, &mut forces);
             for &j in &js[s as usize..e as usize] {
-                self.one(j as usize);
+                self.block(j as usize / TOUCH, &mut forces);
             }
         }
     }
@@ -4836,8 +4851,8 @@ impl ClusterSystemF32 {
                 )
                 .min_image(box_len);
                 let ev = eval_bond(dr, b.r0, b.kb);
-                touched.one(ci);
-                touched.one(cj);
+                touched.one(ci, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+                touched.one(cj, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
                 out_fx[ci].0[li] += ev.force.x as f32; out_fy[ci].0[li] += ev.force.y as f32; out_fz[ci].0[li] += ev.force.z as f32;
                 out_fx[cj].0[lj] -= ev.force.x as f32; out_fy[cj].0[lj] -= ev.force.y as f32; out_fz[cj].0[lj] -= ev.force.z as f32;
             }
@@ -4863,7 +4878,7 @@ impl ClusterSystemF32 {
                 .min_image(box_len);
                 let (fi, fj, fk, _) = eval_angle(u, v, a.theta0, a.ktheta);
                 for c in [ci, cj, ck] {
-                    touched.one(c);
+                    touched.one(c, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
                 }
                 out_fx[ci].0[li] += fi.x as f32; out_fy[ci].0[li] += fi.y as f32; out_fz[ci].0[li] += fi.z as f32;
                 out_fx[cj].0[lj] += fj.x as f32; out_fy[cj].0[lj] += fj.y as f32; out_fz[cj].0[lj] += fj.z as f32;
@@ -4898,8 +4913,8 @@ impl ClusterSystemF32 {
                     for b in 0..batch {
                         let (ci, li) = (s_i[b] >> 3, s_i[b] & 7);
                         let (cj, lj) = (s_j[b] >> 3, s_j[b] & 7);
-                        touched.one(ci);
-                        touched.one(cj);
+                        touched.one(ci, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+                        touched.one(cj, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
                         out_fx[ci].0[li] += fxa[b]; out_fy[ci].0[li] += fya[b]; out_fz[ci].0[li] += fza[b];
                         out_fx[cj].0[lj] -= fxa[b]; out_fy[cj].0[lj] -= fya[b]; out_fz[cj].0[lj] -= fza[b];
                     }
@@ -5513,7 +5528,7 @@ impl ClusterSystemF32 {
                     {
                         let mut w_guard = workers[tid].write();
                         let w: &mut WorkerBufF32 = &mut *w_guard;
-                        w.touched.clear(nc, zero_f32, [&mut w.fx, &mut w.fy, &mut w.fz]);
+                        w.touched.start(nc, act > 0, [&mut w.fx, &mut w.fy, &mut w.fz]);
                     }
 
                     // The first `n_pme` threads do the PME part and then help the other threads with the pairs.
@@ -5648,7 +5663,7 @@ impl ClusterSystemF32 {
                             let w: &mut WorkerBufF32 = &mut *w_guard;
                             let mut chunk_k = 0usize;
                             while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
-                                w.touched.range(s, e);
+                                w.touched.range(s, e, [&mut w.fx, &mut w.fy, &mut w.fz]);
                                 for jc in s..e {
                                     pme.gather_cluster_from_slabs(
                                         &sim.x[jc], &sim.y[jc], &sim.z[jc], &sim.q[jc],
@@ -5672,7 +5687,7 @@ impl ClusterSystemF32 {
                         // Phase 1a: Evaluate pairs in each cluster.
                         let mut chunk_k = 0usize;
                         while let Some((s, e)) = next_self.next(det, &mut chunk_k, tid, nc, 16) {
-                            w.touched.range(s, e);
+                            w.touched.range(s, e, [&mut w.fx, &mut w.fy, &mut w.fz]);
                             if has_coul && water_lj {
                                 sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             } else if has_coul {
@@ -5694,7 +5709,7 @@ impl ClusterSystemF32 {
                             let mut chunk_k = 0usize;
                             while let Some((v, s, e)) = next_slab.next_in_lists(det, &mut chunk_k, tid, |v| of[v].slabs.len(), 8) {
                                 let (slabs, inner_j) = (&of[v].slabs[s..e], &of[v].j);
-                                w.touched.lists(slabs, inner_j, 2);
+                                w.touched.lists(slabs, inner_j, 2, [&mut w.fx, &mut w.fy, &mut w.fz]);
                                 if has_coul && water_lj {
                                     sim.kernel_inter_range_into::<true, true, false>(slabs, inner_j, &mut w.fx, &mut w.fy, &mut w.fz);
                                 } else if has_coul {
@@ -5751,7 +5766,7 @@ impl ClusterSystemF32 {
                             w.fy = w_fy;
                             w.fz = w_fz;
                             // The other clusters of the outer list are not nearer than the cutoff.
-                            w.touched.lists(&w.inner_slabs, &w.inner_j, 2);
+                            w.touched.lists(&w.inner_slabs, &w.inner_j, 2, [&mut w.fx, &mut w.fy, &mut w.fz]);
                             lists[tid].write().take(&mut w.inner_slabs, &mut w.inner_j);
                             if compact {
                                 new_outer[tid].write().take(&mut w.outer_slabs_tmp, &mut w.outer_j_tmp);
@@ -5768,8 +5783,8 @@ impl ClusterSystemF32 {
                             let mut chunk_k = 0usize;
                             while let Some((s, e)) = next_excl.next(det, &mut chunk_k, tid, n_et, 32) {
                                 for &(ci, _, jc, _) in &sim.excl_tiles[s..e] {
-                                    w.touched.one(ci as usize / 2);
-                                    w.touched.one(jc as usize);
+                                    w.touched.one(ci as usize / 2, [&mut w.fx, &mut w.fy, &mut w.fz]);
+                                    w.touched.one(jc as usize, [&mut w.fx, &mut w.fy, &mut w.fz]);
                                 }
                                 sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                             }
@@ -8617,8 +8632,8 @@ impl ClusterSystemF64 {
             )
             .min_image(box_len);
             let ev = eval_bond(dr, b.r0, b.kb);
-            touched.one(ci);
-            touched.one(cj);
+            touched.one(ci, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+            touched.one(cj, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
             out_fx[ci].0[li] += ev.force.x; out_fy[ci].0[li] += ev.force.y; out_fz[ci].0[li] += ev.force.z;
             out_fx[cj].0[lj] -= ev.force.x; out_fy[cj].0[lj] -= ev.force.y; out_fz[cj].0[lj] -= ev.force.z;
         }
@@ -8643,9 +8658,9 @@ impl ClusterSystemF64 {
             )
             .min_image(box_len);
             let (fi, fj, fk, _) = eval_angle(u, v, a.theta0, a.ktheta);
-            touched.one(ci);
-            touched.one(cj);
-            touched.one(ck);
+            touched.one(ci, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+            touched.one(cj, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+            touched.one(ck, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
             out_fx[ci].0[li] += fi.x; out_fy[ci].0[li] += fi.y; out_fz[ci].0[li] += fi.z;
             out_fx[cj].0[lj] += fj.x; out_fy[cj].0[lj] += fj.y; out_fz[cj].0[lj] += fj.z;
             out_fx[ck].0[lk] += fk.x; out_fy[ck].0[lk] += fk.y; out_fz[ck].0[lk] += fk.z;
@@ -8666,8 +8681,8 @@ impl ClusterSystemF64 {
                     )
                     .min_image(box_len);
                     let ev = eval_pme_exclusion(dr, qij, pme);
-                    touched.one(ci);
-                    touched.one(cj);
+                    touched.one(ci, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+                    touched.one(cj, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
                     out_fx[ci].0[li] += ev.force.x; out_fy[ci].0[li] += ev.force.y; out_fz[ci].0[li] += ev.force.z;
                     out_fx[cj].0[lj] -= ev.force.x; out_fy[cj].0[lj] -= ev.force.y; out_fz[cj].0[lj] -= ev.force.z;
                 }
@@ -9128,7 +9143,7 @@ impl ClusterSystemF64 {
                     let nc = sim_lock.read().n_clusters;
                     let mut w_guard = workers[tid].write();
                     let w: &mut WorkerBufF64 = &mut *w_guard;
-                    w.touched.clear(nc, zero_f64, [&mut w.fx, &mut w.fy, &mut w.fz]);
+                    w.touched.start(nc, act > 0, [&mut w.fx, &mut w.fy, &mut w.fz]);
                 }
 
                 // PME: spread, three FFT passes, and gather into `workers[tid]`. The first `n_pme` threads do this part and then help the
@@ -9265,7 +9280,7 @@ impl ClusterSystemF64 {
                         let w: &mut WorkerBufF64 = &mut *w_guard;
                         let mut chunk_k = 0usize;
                         while let Some((s, e)) = next_gather.next(det, &mut chunk_k, tid, nc, 16) {
-                            w.touched.range(s, e);
+                            w.touched.range(s, e, [&mut w.fx, &mut w.fy, &mut w.fz]);
                             for c in s..e {
                                 pme.gather_cluster_from_slabs(
                                     &sim.x[c], &sim.y[c], &sim.z[c], &sim.q[c], &r_slices,
@@ -9304,7 +9319,7 @@ impl ClusterSystemF64 {
                         let mut chunk_k = 0usize;
                         while let Some((v, s, e)) = next_slab.next_in_lists(det, &mut chunk_k, tid, |v| of[v].slabs.len(), 8) {
                             let inner_j = &of[v].j;
-                            w.touched.lists(&of[v].slabs[s..e], inner_j, 1);
+                            w.touched.lists(&of[v].slabs[s..e], inner_j, 1, [&mut w.fx, &mut w.fy, &mut w.fz]);
                             for &(ci_u, sh_u, js, je) in &of[v].slabs[s..e] {
                                 let ci = ci_u as usize;
                                 let sx = sim.shift_x[sh_u as usize];
@@ -9543,7 +9558,7 @@ impl ClusterSystemF64 {
                             }
                         }
                         // The other clusters of the outer list are not nearer than the cutoff.
-                        w.touched.lists(&w.inner_slabs, &w.inner_j, 1);
+                        w.touched.lists(&w.inner_slabs, &w.inner_j, 1, [&mut w.fx, &mut w.fy, &mut w.fz]);
                         let mut list = lists[tid].write();
                         core::mem::swap(&mut list.slabs, &mut w.inner_slabs);
                         core::mem::swap(&mut list.j, &mut w.inner_j);
@@ -9557,7 +9572,7 @@ impl ClusterSystemF64 {
                     let nc = sim.n_clusters;
                     let mut chunk_k = 0usize;
                     while let Some((s, e)) = next_self.next(det, &mut chunk_k, tid, nc, 16) {
-                        w.touched.range(s, e);
+                        w.touched.range(s, e, [&mut w.fx, &mut w.fy, &mut w.fz]);
                         if has_coul && water_lj {
                             sim.kernel_self_range_into::<true, true, false>(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                         } else if has_coul {
@@ -9576,8 +9591,8 @@ impl ClusterSystemF64 {
                     let mut chunk_k = 0usize;
                     while let Some((s, e)) = next_excl.next(det, &mut chunk_k, tid, n_et, 32) {
                         for &(ci, _, cj, _) in &sim.excl_tiles[s..e] {
-                            w.touched.one(ci as usize);
-                            w.touched.one(cj as usize);
+                            w.touched.one(ci as usize, [&mut w.fx, &mut w.fy, &mut w.fz]);
+                            w.touched.one(cj as usize, [&mut w.fx, &mut w.fy, &mut w.fz]);
                         }
                         sim.kernel_excl_tiles_range_into(s, e, &mut w.fx, &mut w.fy, &mut w.fz);
                     }

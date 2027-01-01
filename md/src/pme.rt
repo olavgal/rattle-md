@@ -20,12 +20,12 @@ use core::f64::consts::PI;
 
 /// 32-byte aligned array of 8 `f32` lanes shared between `cluster` and `pme`.
 #[repr(C, align(32))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct F32x8(pub [f32; 8]);
 
 /// 32-byte aligned array of 4 `f64` lanes shared between `cluster` and `pme`.
 #[repr(C, align(32))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct F64x4(pub [f64; 4]);
 
 const MIN_R2: f64 = 1.0e-12;
