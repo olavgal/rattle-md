@@ -789,6 +789,110 @@ impl ClustersF32 {
     }
 }
 
+/// Puts the values `part` of one thread into `all`, from the item `lo`.
+fn put<T: Copy>(all: &SharedBuf<T>, part: &[T], lo: usize) {
+    if !part.is_empty() {
+        all.with_slice_mut(lo, lo + part.len(), |to| to.copy_from_slice(part));
+    }
+}
+
+/// The arrays of `ClustersF32` for the new clusters of all threads. Each thread writes the values of its clusters. Thus these values are in
+/// the cache of its CPU, and no thread copies the values of other threads.
+struct JoinedF32 {
+    lanes: [SharedBuf<F32x8>; 11],
+    half_box: [SharedBuf<f32>; 6],
+    full_box: [SharedBuf<f32>; 6],
+    m: [SharedBuf<f64>; 3],
+    row_c6: SharedBuf<F32x8>,
+    row_c12: SharedBuf<F32x8>,
+    atype: SharedBuf<[u8; 8]>,
+    i_n_lj: SharedBuf<u8>,
+    jc_kind: SharedBuf<u8>,
+    self_mask: SharedBuf<[u8; 4]>,
+    orig_id: SharedBuf<usize>,
+}
+
+impl JoinedF32 {
+    fn new() -> JoinedF32 {
+        JoinedF32 {
+            lanes: core::array::from_fn(|_| SharedBuf::from_vec(Vec::new())),
+            half_box: core::array::from_fn(|_| SharedBuf::from_vec(Vec::new())),
+            full_box: core::array::from_fn(|_| SharedBuf::from_vec(Vec::new())),
+            m: core::array::from_fn(|_| SharedBuf::from_vec(Vec::new())),
+            row_c6: SharedBuf::from_vec(Vec::new()),
+            row_c12: SharedBuf::from_vec(Vec::new()),
+            atype: SharedBuf::from_vec(Vec::new()),
+            i_n_lj: SharedBuf::from_vec(Vec::new()),
+            jc_kind: SharedBuf::from_vec(Vec::new()),
+            self_mask: SharedBuf::from_vec(Vec::new()),
+            orig_id: SharedBuf::from_vec(Vec::new()),
+        }
+    }
+
+    /// Sets the lengths for `nc` clusters. Each cluster has `rows` rows of the pair table.
+    fn resize(&self, nc: usize, rows: usize, mixed: bool, masks: bool) {
+        let zero = F32x8([0.0; 8]);
+        self.lanes.iter().for_each(|a| a.resize_buf(nc, zero));
+        self.half_box.iter().for_each(|a| a.resize_buf(2 * nc, 0.0));
+        self.full_box.iter().for_each(|a| a.resize_buf(nc, 0.0));
+        self.m.iter().for_each(|a| a.resize_buf(if mixed { 8 * nc } else { 0 }, 0.0));
+        self.row_c6.resize_buf(rows * nc, zero);
+        self.row_c12.resize_buf(rows * nc, zero);
+        self.atype.resize_buf(nc, [0; 8]);
+        self.i_n_lj.resize_buf(2 * nc, 0);
+        self.jc_kind.resize_buf(nc, 0);
+        self.self_mask.resize_buf(if masks { nc } else { 0 }, [0; 4]);
+        self.orig_id.resize_buf(8 * nc, 0);
+    }
+
+    /// Writes the clusters `b` of one thread. `first` is the number of clusters before them.
+    fn put(&self, b: &ClustersF32, first: usize) {
+        let rows = b.row_c6.len() / b.jc_kind.len().max(1);
+        for (a, v) in self.lanes.iter().zip(&b.lanes) {
+            put(a, v, first);
+        }
+        for (a, v) in self.half_box.iter().zip(&b.half_box) {
+            put(a, v, 2 * first);
+        }
+        for (a, v) in self.full_box.iter().zip(&b.full_box) {
+            put(a, v, first);
+        }
+        for (a, v) in self.m.iter().zip(&b.m) {
+            put(a, v, 8 * first);
+        }
+        put(&self.row_c6, &b.row_c6, rows * first);
+        put(&self.row_c12, &b.row_c12, rows * first);
+        put(&self.atype, &b.atype, first);
+        put(&self.i_n_lj, &b.i_n_lj, 2 * first);
+        put(&self.jc_kind, &b.jc_kind, first);
+        put(&self.self_mask, &b.self_mask, first);
+        put(&self.orig_id, &b.orig_id, 8 * first);
+    }
+
+    /// Interchanges the arrays with those of `b`.
+    fn exchange(&self, b: &mut ClustersF32) {
+        for (a, v) in self.lanes.iter().zip(&mut b.lanes) {
+            a.swap_vec(v);
+        }
+        for (a, v) in self.half_box.iter().zip(&mut b.half_box) {
+            a.swap_vec(v);
+        }
+        for (a, v) in self.full_box.iter().zip(&mut b.full_box) {
+            a.swap_vec(v);
+        }
+        for (a, v) in self.m.iter().zip(&mut b.m) {
+            a.swap_vec(v);
+        }
+        self.row_c6.swap_vec(&mut b.row_c6);
+        self.row_c12.swap_vec(&mut b.row_c12);
+        self.atype.swap_vec(&mut b.atype);
+        self.i_n_lj.swap_vec(&mut b.i_n_lj);
+        self.jc_kind.swap_vec(&mut b.jc_kind);
+        self.self_mask.swap_vec(&mut b.self_mask);
+        self.orig_id.swap_vec(&mut b.orig_id);
+    }
+}
+
 /// The cells along each side of the grid for `packing_density`, with a mean of approximately 32 atoms or more in each cell.
 fn cells_per_side(n: usize) -> usize {
     ((n as f64 / 32.0).cbrt() as usize).clamp(1, 8)
@@ -999,6 +1103,74 @@ impl ClustersF64 {
         self.atype.clear();
         self.c_kind.clear();
         self.orig_id.clear();
+    }
+}
+
+/// `JoinedF32` for `ClustersF64`.
+struct JoinedF64 {
+    lanes: [SharedBuf<F64x4>; 11],
+    bounds: [SharedBuf<f64>; 6],
+    row_c6: SharedBuf<F64x4>,
+    row_c12: SharedBuf<F64x4>,
+    atype: SharedBuf<[u8; 4]>,
+    c_kind: SharedBuf<u8>,
+    orig_id: SharedBuf<usize>,
+}
+
+impl JoinedF64 {
+    fn new() -> JoinedF64 {
+        JoinedF64 {
+            lanes: core::array::from_fn(|_| SharedBuf::from_vec(Vec::new())),
+            bounds: core::array::from_fn(|_| SharedBuf::from_vec(Vec::new())),
+            row_c6: SharedBuf::from_vec(Vec::new()),
+            row_c12: SharedBuf::from_vec(Vec::new()),
+            atype: SharedBuf::from_vec(Vec::new()),
+            c_kind: SharedBuf::from_vec(Vec::new()),
+            orig_id: SharedBuf::from_vec(Vec::new()),
+        }
+    }
+
+    /// Sets the lengths for `nc` clusters. Each cluster has `rows` rows of the pair table.
+    fn resize(&self, nc: usize, rows: usize) {
+        let zero = F64x4([0.0; 4]);
+        self.lanes.iter().for_each(|a| a.resize_buf(nc, zero));
+        self.bounds.iter().for_each(|a| a.resize_buf(nc, 0.0));
+        self.row_c6.resize_buf(rows * nc, zero);
+        self.row_c12.resize_buf(rows * nc, zero);
+        self.atype.resize_buf(nc, [0; 4]);
+        self.c_kind.resize_buf(nc, 0);
+        self.orig_id.resize_buf(4 * nc, 0);
+    }
+
+    /// Writes the clusters `b` of one thread. `first` is the number of clusters before them.
+    fn put(&self, b: &ClustersF64, first: usize) {
+        let rows = b.row_c6.len() / b.c_kind.len().max(1);
+        for (a, v) in self.lanes.iter().zip(&b.lanes) {
+            put(a, v, first);
+        }
+        for (a, v) in self.bounds.iter().zip(&b.bounds) {
+            put(a, v, first);
+        }
+        put(&self.row_c6, &b.row_c6, rows * first);
+        put(&self.row_c12, &b.row_c12, rows * first);
+        put(&self.atype, &b.atype, first);
+        put(&self.c_kind, &b.c_kind, first);
+        put(&self.orig_id, &b.orig_id, 4 * first);
+    }
+
+    /// Interchanges the arrays with those of `b`.
+    fn exchange(&self, b: &mut ClustersF64) {
+        for (a, v) in self.lanes.iter().zip(&mut b.lanes) {
+            a.swap_vec(v);
+        }
+        for (a, v) in self.bounds.iter().zip(&mut b.bounds) {
+            a.swap_vec(v);
+        }
+        self.row_c6.swap_vec(&mut b.row_c6);
+        self.row_c12.swap_vec(&mut b.row_c12);
+        self.atype.swap_vec(&mut b.atype);
+        self.c_kind.swap_vec(&mut b.c_kind);
+        self.orig_id.swap_vec(&mut b.orig_id);
     }
 }
 
@@ -2455,7 +2627,7 @@ impl ClusterSystemF32 {
         plan.place(&[(&atoms.start, &atoms.n_first)], 8);
         let mut block = ClustersF32::default();
         self.build_clusters(&[&*atoms], &plan, 0, plan.ncx * plan.ncy, &mut block);
-        let (ncx, ncy, d_col, multi_z_shift) = self.install_clusters(&plan, &[&block]);
+        let (ncx, ncy, d_col, multi_z_shift) = self.install_clusters(&plan, &mut block);
         self.rebuild_outer_pairs_serial(ncx, ncy, d_col, multi_z_shift);
     }
 
@@ -2661,44 +2833,39 @@ impl ClusterSystemF32 {
         b.order = order;
     }
 
-    /// Puts the clusters of all blocks into the engine. It gives `(ncx, ncy, d_col, multi_z_shift)` for the outer list.
-    fn install_clusters(&mut self, plan: &ColumnPlan, blocks: &[&ClustersF32]) -> (usize, usize, [usize; 2], bool)
+    /// Interchanges the arrays of the engine with those of `new`, which has all new clusters. It gives `(ncx, ncy, d_col, multi_z_shift)` for
+    /// the outer list.
+    fn install_clusters(&mut self, plan: &ColumnPlan, new: &mut ClustersF32) -> (usize, usize, [usize; 2], bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures placed { specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
     {
         // `l` is the length along `Z`. The columns are along `Z`.
         let (lx, ly, l) = (self.params.box_len.x as f32, self.params.box_len.y as f32, self.params.box_len.z as f32);
         let (ncx, ncy) = (plan.ncx, plan.ncy);
-        fn join<T: Copy>(to: &mut Vec<T>, blocks: &[&ClustersF32], from: impl Fn(&ClustersF32) -> &Vec<T>) {
-            to.clear();
-            for b in blocks {
-                to.extend_from_slice(from(b));
-            }
-        }
-        for (k, to) in [
+        for (a, v) in [
             &mut self.x, &mut self.y, &mut self.z, &mut self.vx, &mut self.vy, &mut self.vz, &mut self.q, &mut self.mass, &mut self.inv_m,
             &mut self.c6_j, &mut self.c12_j,
-        ].into_iter().enumerate() {
-            join(to, blocks, |b| &b.lanes[k]);
+        ].into_iter().zip(&mut new.lanes) {
+            core::mem::swap(a, v);
         }
-        for (k, to) in [&mut self.i_min_x, &mut self.i_max_x, &mut self.i_min_y, &mut self.i_max_y, &mut self.i_min_z, &mut self.i_max_z].into_iter().enumerate() {
-            join(to, blocks, |b| &b.half_box[k]);
+        for (a, v) in [&mut self.i_min_x, &mut self.i_max_x, &mut self.i_min_y, &mut self.i_max_y, &mut self.i_min_z, &mut self.i_max_z].into_iter().zip(&mut new.half_box) {
+            core::mem::swap(a, v);
         }
-        for (k, to) in [&mut self.j_min_x, &mut self.j_max_x, &mut self.j_min_y, &mut self.j_max_y, &mut self.j_min_z, &mut self.j_max_z].into_iter().enumerate() {
-            join(to, blocks, |b| &b.full_box[k]);
+        for (a, v) in [&mut self.j_min_x, &mut self.j_max_x, &mut self.j_min_y, &mut self.j_max_y, &mut self.j_min_z, &mut self.j_max_z].into_iter().zip(&mut new.full_box) {
+            core::mem::swap(a, v);
         }
         if self.mixed {
-            for (k, to) in [&mut self.mx, &mut self.my, &mut self.mz].into_iter().enumerate() {
-                join(to, blocks, |b| &b.m[k]);
+            for (a, v) in [&mut self.mx, &mut self.my, &mut self.mz].into_iter().zip(&mut new.m) {
+                core::mem::swap(a, v);
             }
         }
-        join(&mut self.row_c6, blocks, |b| &b.row_c6);
-        join(&mut self.row_c12, blocks, |b| &b.row_c12);
-        join(&mut self.atype, blocks, |b| &b.atype);
-        join(&mut self.i_n_lj, blocks, |b| &b.i_n_lj);
-        join(&mut self.jc_kind, blocks, |b| &b.jc_kind);
-        join(&mut self.self_mask, blocks, |b| &b.self_mask);
-        join(&mut self.orig_id, blocks, |b| &b.orig_id);
+        core::mem::swap(&mut self.row_c6, &mut new.row_c6);
+        core::mem::swap(&mut self.row_c12, &mut new.row_c12);
+        core::mem::swap(&mut self.atype, &mut new.atype);
+        core::mem::swap(&mut self.i_n_lj, &mut new.i_n_lj);
+        core::mem::swap(&mut self.jc_kind, &mut new.jc_kind);
+        core::mem::swap(&mut self.self_mask, &mut new.self_mask);
+        core::mem::swap(&mut self.orig_id, &mut new.orig_id);
         self.excl_tiles.clear();
         self.col_jc_start.clear();
         self.col_jc_start.extend_from_slice(&plan.jc);
@@ -5043,6 +5210,7 @@ impl ClusterSystemF32 {
         let sort_atoms: Vec<Shared<AtomsF32>> = (0..nt).map(|_| Shared::new(AtomsF32::default())).collect();
         let col_plan = Shared::new(ColumnPlan::default());
         let sort_blocks: Vec<Shared<ClustersF32>> = (0..nt).map(|_| Shared::new(ClustersF32::default())).collect();
+        let joined = JoinedF32::new();
         // The largest displacements of each thread (see `two_largest`).
         let moves: Vec<Shared<[f32; 4]>> = (0..nt).map(|_| Shared::new([0.0; 4])).collect();
         let bonded_of = BondedOf::new(self.topology.as_ref(), n_atoms);
@@ -5253,7 +5421,22 @@ impl ClusterSystemF32 {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
                         let columns: Vec<_> = a.iter().map(|a| (a.start.as_slice(), a.n_first.as_slice())).collect();
-                        col_plan.write().place(&columns, 8);
+                        let mut plan = col_plan.write();
+                        plan.place(&columns, 8);
+                        // The lengths for the new clusters. Each thread then writes the values of its clusters.
+                        let new_nc = plan.jc[plan.ncx * plan.ncy];
+                        let sim = sim_lock.read();
+                        let masks = sim.topology.as_ref().is_some_and(|t| t.has_exclusions());
+                        joined.resize(new_nc, if sim.lj_table { sim.lj_nt + 1 } else { 0 }, mixed, masks);
+                        for d in 0..3 {
+                            pos_next[d].resize_buf(new_nc, zero_f32);
+                            force_buf[d].resize_buf(new_nc, zero_f32);
+                            vel_buf[d].resize_buf(new_nc, zero_f32);
+                        }
+                        inv_m_buf.resize_buf(new_nc, zero_f32);
+                        if mixed {
+                            master.resize(8 * new_nc);
+                        }
                     }
                     barrier.wait(tid);
                     {
@@ -5261,26 +5444,22 @@ impl ClusterSystemF32 {
                         let a: Vec<&AtomsF32> = a.iter().map(|a| &**a).collect();
                         let plan = col_plan.read();
                         let (cs, ce) = (plan.first_column(tid, nt), plan.first_column(tid + 1, nt));
-                        sim_lock.read().build_clusters(&a, &plan, cs, ce, &mut sort_blocks[tid].write());
+                        let mut b = sort_blocks[tid].write();
+                        sim_lock.read().build_clusters(&a, &plan, cs, ce, &mut b);
+                        joined.put(&b, plan.jc[cs]);
+                        for d in 0..3 {
+                            put(&vel_buf[d], &b.lanes[3 + d], plan.jc[cs]);
+                        }
+                        put(&inv_m_buf, &b.lanes[8], plan.jc[cs]);
                     }
                     barrier.wait(tid);
                     if tid == 0 {
-                        let b: Vec<_> = sort_blocks.iter().map(|b| b.read()).collect();
-                        let b: Vec<&ClustersF32> = b.iter().map(|b| &**b).collect();
+                        // The block of this thread gets the arrays of all clusters. Then it gets those of the clusters before the sort.
+                        let mut b = sort_blocks[0].write();
+                        joined.exchange(&mut b);
                         let mut sim_guard = sim_lock.write();
-                        let (ncx, ncy, d_col, multi_z) = sim_guard.install_clusters(&col_plan.read(), &b);
-                        let new_nc = sim_guard.n_jclusters;
-                        for d in 0..3 {
-                            pos_next[d].resize_buf(new_nc, zero_f32);
-                            force_buf[d].resize_buf(new_nc, zero_f32);
-                        }
-                        if mixed {
-                            master.resize(8 * new_nc);
-                        }
-                        vel_buf[0].with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.vx); });
-                        vel_buf[1].with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.vy); });
-                        vel_buf[2].with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.vz); });
-                        inv_m_buf.with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.inv_m); });
+                        let (ncx, ncy, d_col, multi_z) = sim_guard.install_clusters(&col_plan.read(), &mut b);
+                        joined.exchange(&mut b);
                         reb_ncx.store(ncx, Ordering::Relaxed);
                         reb_ncy.store(ncy, Ordering::Relaxed);
                         reb_reach_x.store(d_col[0], Ordering::Relaxed);
@@ -6445,7 +6624,7 @@ impl ClusterSystemF64 {
         plan.place(&[(&atoms.start, &atoms.n_first)], 4);
         let mut block = ClustersF64::default();
         self.build_clusters(&[&*atoms], &plan, 0, plan.ncx * plan.ncy, &mut block);
-        let (ncx, ncy, d_col, multi_z_shift) = self.install_clusters(&plan, &[&block]);
+        let (ncx, ncy, d_col, multi_z_shift) = self.install_clusters(&plan, &mut block);
         let mut buckets = std::mem::take(&mut self.buckets);
         let mut outer_slabs = std::mem::take(&mut self.outer_slabs);
         let mut outer_j = std::mem::take(&mut self.outer_j);
@@ -6585,34 +6764,28 @@ impl ClusterSystemF64 {
         b.order = order;
     }
 
-    /// Puts the clusters of all blocks into the engine. The result is `(ncx, ncy, d_col, multi_z_shift)` for
-    /// `rebuild_outer_cols_range_into`.
-    fn install_clusters(&mut self, plan: &ColumnPlan, blocks: &[&ClustersF64]) -> (usize, usize, [usize; 2], bool)
+    /// Interchanges the arrays of the engine with those of `new`, which has all new clusters. The result is `(ncx, ncy, d_col, multi_z_shift)`
+    /// for `rebuild_outer_cols_range_into`.
+    fn install_clusters(&mut self, plan: &ColumnPlan, new: &mut ClustersF64) -> (usize, usize, [usize; 2], bool)
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures placed { specs.Placed 4 self.new.n self.new.n_clusters self.new.orig_id self.new.atom_slot }
     {
         // `l` is the length along `Z`. The columns are along `Z`.
         let (lx, ly, l) = (self.params.box_len.x, self.params.box_len.y, self.params.box_len.z);
-        fn join<T: Copy>(to: &mut Vec<T>, blocks: &[&ClustersF64], from: impl Fn(&ClustersF64) -> &Vec<T>) {
-            to.clear();
-            for b in blocks {
-                to.extend_from_slice(from(b));
-            }
-        }
-        for (k, to) in [
+        for (a, v) in [
             &mut self.x, &mut self.y, &mut self.z, &mut self.vx, &mut self.vy, &mut self.vz, &mut self.q, &mut self.mass, &mut self.inv_m,
             &mut self.c6_j, &mut self.c12_j,
-        ].into_iter().enumerate() {
-            join(to, blocks, |b| &b.lanes[k]);
+        ].into_iter().zip(&mut new.lanes) {
+            core::mem::swap(a, v);
         }
-        for (k, to) in [&mut self.min_x, &mut self.max_x, &mut self.min_y, &mut self.max_y, &mut self.min_z, &mut self.max_z].into_iter().enumerate() {
-            join(to, blocks, |b| &b.bounds[k]);
+        for (a, v) in [&mut self.min_x, &mut self.max_x, &mut self.min_y, &mut self.max_y, &mut self.min_z, &mut self.max_z].into_iter().zip(&mut new.bounds) {
+            core::mem::swap(a, v);
         }
-        join(&mut self.row_c6, blocks, |b| &b.row_c6);
-        join(&mut self.row_c12, blocks, |b| &b.row_c12);
-        join(&mut self.atype, blocks, |b| &b.atype);
-        join(&mut self.c_kind, blocks, |b| &b.c_kind);
-        join(&mut self.orig_id, blocks, |b| &b.orig_id);
+        core::mem::swap(&mut self.row_c6, &mut new.row_c6);
+        core::mem::swap(&mut self.row_c12, &mut new.row_c12);
+        core::mem::swap(&mut self.atype, &mut new.atype);
+        core::mem::swap(&mut self.c_kind, &mut new.c_kind);
+        core::mem::swap(&mut self.orig_id, &mut new.orig_id);
         self.col_c_start.clear();
         self.col_c_start.extend_from_slice(&plan.jc);
         self.n_clusters = self.x.len();
@@ -8612,6 +8785,7 @@ impl ClusterSystemF64 {
         let sort_atoms: Vec<Shared<AtomsF64>> = (0..nt).map(|_| Shared::new(AtomsF64::default())).collect();
         let col_plan = Shared::new(ColumnPlan::default());
         let sort_blocks: Vec<Shared<ClustersF64>> = (0..nt).map(|_| Shared::new(ClustersF64::default())).collect();
+        let joined = JoinedF64::new();
         // The largest displacements of each thread (see `two_largest`).
         let moves: Vec<Shared<[f64; 4]>> = (0..nt).map(|_| Shared::new([0.0; 4])).collect();
         let mut workers: Vec<Shared<WorkerBufF64>> = Vec::with_capacity(nt);
@@ -8866,7 +9040,18 @@ impl ClusterSystemF64 {
                         let a: Vec<_> = sort_atoms.iter().map(|a| a.read()).collect();
                         let a: Vec<&AtomsF64> = a.iter().map(|a| &**a).collect();
                         let columns: Vec<_> = a.iter().map(|a| (a.start.as_slice(), a.n_first.as_slice())).collect();
-                        col_plan.write().place(&columns, 4);
+                        let mut plan = col_plan.write();
+                        plan.place(&columns, 4);
+                        // The lengths for the new clusters. Each thread then writes the values of its clusters.
+                        let new_nc = plan.jc[plan.ncx * plan.ncy];
+                        let sim = sim_lock.read();
+                        joined.resize(new_nc, if sim.lj_table { sim.lj_nt + 1 } else { 0 });
+                        for d in 0..3 {
+                            pos_next[d].resize_buf(new_nc, zero_f64);
+                            force_buf[d].resize_buf(new_nc, zero_f64);
+                            vel_buf[d].resize_buf(new_nc, zero_f64);
+                        }
+                        inv_m_buf.resize_buf(new_nc, zero_f64);
                     }
                     barrier.wait(tid);
                     {
@@ -8874,23 +9059,22 @@ impl ClusterSystemF64 {
                         let a: Vec<&AtomsF64> = a.iter().map(|a| &**a).collect();
                         let plan = col_plan.read();
                         let (cs, ce) = (plan.first_column(tid, nt), plan.first_column(tid + 1, nt));
-                        sim_lock.read().build_clusters(&a, &plan, cs, ce, &mut sort_blocks[tid].write());
+                        let mut b = sort_blocks[tid].write();
+                        sim_lock.read().build_clusters(&a, &plan, cs, ce, &mut b);
+                        joined.put(&b, plan.jc[cs]);
+                        for d in 0..3 {
+                            put(&vel_buf[d], &b.lanes[3 + d], plan.jc[cs]);
+                        }
+                        put(&inv_m_buf, &b.lanes[8], plan.jc[cs]);
                     }
                     barrier.wait(tid);
                     if tid == 0 {
-                        let b: Vec<_> = sort_blocks.iter().map(|b| b.read()).collect();
-                        let b: Vec<&ClustersF64> = b.iter().map(|b| &**b).collect();
+                        // As in `cluster-f32`.
+                        let mut b = sort_blocks[0].write();
+                        joined.exchange(&mut b);
                         let mut sim_guard = sim_lock.write();
-                        let (ncx, ncy, d_col, multi_z) = sim_guard.install_clusters(&col_plan.read(), &b);
-                        let new_nc = sim_guard.n_clusters;
-                        for d in 0..3 {
-                            pos_next[d].resize_buf(new_nc, zero_f64);
-                            force_buf[d].resize_buf(new_nc, zero_f64);
-                        }
-                        vel_buf[0].with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.vx); });
-                        vel_buf[1].with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.vy); });
-                        vel_buf[2].with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.vz); });
-                        inv_m_buf.with_vec_mut(|v| { v.clear(); v.extend_from_slice(&sim_guard.inv_m); });
+                        let (ncx, ncy, d_col, multi_z) = sim_guard.install_clusters(&col_plan.read(), &mut b);
+                        joined.exchange(&mut b);
                         reb_ncx.store(ncx, Ordering::Relaxed);
                         reb_ncy.store(ncy, Ordering::Relaxed);
                         reb_reach_x.store(d_col[0], Ordering::Relaxed);

@@ -16,7 +16,7 @@ MARKS = [
     ('                largest_move.fetch_max(', "settle_pos"),
     ('                if tid == 0 {\n                    let mut sim_guard = sim_lock.write();\n                    let sim: &mut Self = &mut *sim_guard;\n                    if count_step {\n                        sim.thermostat_step(0.0);\n                        count_step = false;', "moves"),
     ('                    for n in [&next_p1', "publish"),
-    ('                        let b: Vec<_> = sort_blocks.iter()', "sort"),
+    ('                        // The block of this thread gets the arrays', "sort"),
     ('                        // The clusters are new, thus each', "sort_join"),
     ('                // Phase 1: Parallel nonbonded', "outer_list"),
     # Thread 0 is one of the threads that do the PME part first. Then it calculates pairs.
