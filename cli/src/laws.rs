@@ -6,7 +6,10 @@
 use crate::builder::BuiltSimulation;
 use crate::engines::{Engine, copy_of, force_at_cutoff, force_size};
 use md::topology::place_virtual_site;
-use md::{PmeParams, SimParams, System, Vec3};
+use md::{
+    Angle, Bond, PmeParams, SettleParams, SettleTriplet, SimParams, System, Topology, Vec3,
+    VirtualSite,
+};
 
 /// One law, its value and the largest permitted value.
 pub struct Law {
@@ -145,6 +148,143 @@ fn refined(system: &System) -> System {
         }
     }
     new
+}
+
+/// A system from all its parts.
+fn assemble(
+    (r, v): (Vec<Vec3>, Vec<Vec3>),
+    params: SimParams,
+    topology: Option<Topology>,
+    charges: Vec<f64>,
+    pme: Option<PmeParams>,
+) -> System {
+    let mut new = System::from_state_without_forces(r, v, params);
+    match (topology, pme) {
+        (Some(t), Some(pme)) => new.install_topology_and_pme(t, charges, pme),
+        (Some(t), None) => new.install_topology(t),
+        (None, Some(pme)) => new.install_charges_and_pme(charges, pme),
+        (None, None) => {}
+    }
+    new
+}
+
+/// Two copies of the system along `X`, in a box with two times the length. The two copies of each molecule come one after the other, and
+/// the result also has the two new numbers of each atom.
+fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<[usize; 2]>) {
+    let (n, mut params) = (system.len(), *system.params());
+    let small = params.box_len;
+    let shift = Vec3::new(small.x, 0.0, 0.0);
+    params.box_len.x *= 2.0;
+    let mut place = vec![[0usize; 2]; n];
+    let mut old: Vec<usize> = Vec::with_capacity(2 * n);
+    let mut r = Vec::with_capacity(2 * n);
+    for m in molecules {
+        for copy in 0..2 {
+            for i in m.clone() {
+                place[i][copy] = r.len();
+                old.push(i);
+                // A molecule can be at the two sides of the box. In the long box, its atoms must be together.
+                let first = system.positions()[m.start];
+                let whole = first + (system.positions()[i] - first).min_image(small);
+                r.push(whole + shift * copy as f64);
+            }
+        }
+    }
+    let topology = system.topology().map(|t| {
+        // For each molecule, the parts of the first copy come before those of the second copy.
+        let mut bonds: Vec<Bond> = Vec::new();
+        let mut angles: Vec<Angle> = Vec::new();
+        let mut settles: Vec<SettleTriplet> = Vec::new();
+        let mut vsites: Vec<VirtualSite> = Vec::new();
+        for c in 0..2 {
+            let at = |i: usize| place[i][c];
+            bonds.extend(t.bonds.iter().map(|b| Bond {
+                i: at(b.i),
+                j: at(b.j),
+                ..*b
+            }));
+            angles.extend(t.angles.iter().map(|a| Angle {
+                i: at(a.i),
+                j: at(a.j),
+                k: at(a.k),
+                ..*a
+            }));
+            settles.extend(t.settles.iter().map(|s| SettleTriplet {
+                o: at(s.o),
+                h1: at(s.h1),
+                h2: at(s.h2),
+                ..*s
+            }));
+            vsites.extend(t.vsites.iter().map(|v| VirtualSite {
+                m: at(v.m),
+                o: at(v.o),
+                h1: at(v.h1),
+                h2: at(v.h2),
+                a: v.a,
+            }));
+        }
+        bonds.sort_by_key(|b| b.i.min(b.j));
+        angles.sort_by_key(|a| a.i.min(a.j).min(a.k));
+        settles.sort_by_key(|s| s.o);
+        vsites.sort_by_key(|v| v.m);
+        let pairs = t.exclusions.iter();
+        let exclusions = pairs
+            .flat_map(|&(i, j)| [0, 1].map(|c| (place[i][c], place[j][c])))
+            .collect();
+        let mut new = Topology::new(
+            t.atom_types.clone(),
+            old.iter().map(|&i| t.atom_type_of[i]).collect(),
+            bonds,
+            angles,
+            t.settle_params.clone(),
+            settles,
+            exclusions,
+            params.cutoff,
+            t.kb,
+            t.pressure_scale,
+            t.model_name,
+        );
+        new.set_masses(old.iter().map(|&i| t.masses[i]).collect());
+        // The values of some pairs do not come from the two atom types.
+        new.c6_tab = t.c6_tab.clone();
+        new.c12_tab = t.c12_tab.clone();
+        new.e6_tab = t.e6_tab.clone();
+        new.e12_tab = t.e12_tab.clone();
+        new.vshift_tab = t.vshift_tab.clone();
+        (new.single_lj_type, new.main_lj_type) = (t.single_lj_type, t.main_lj_type);
+        if !vsites.is_empty() {
+            new.set_vsites(vsites);
+        }
+        new
+    });
+    let pme = system.pme_params().map(|p| {
+        let [x, y, z] = p.grid_n;
+        PmeParams::new(p.alpha, [2 * x, y, z], p.coulomb_const)
+    });
+    let charges = match system.pme_params() {
+        Some(_) => old.iter().map(|&i| system.charges()[i]).collect(),
+        None => Vec::new(),
+    };
+    let zero = vec![Vec3::new(0.0, 0.0, 0.0); r.len()];
+    (assemble((r, zero), params, topology, charges, pme), place)
+}
+
+/// The system with four times the masses. With two times the time step and half the velocities, its path is the same.
+fn heavy(system: &System, v: &[Vec3]) -> System {
+    let mut params = *system.params();
+    params.mass *= 4.0;
+    params.dt *= 2.0;
+    let topology = system.topology().map(|t| {
+        let mut new = t.clone();
+        for p in &mut new.settle_params {
+            *p = SettleParams::new(p.d_oh, p.d_hh, 4.0 * p.m_o, 4.0 * p.m_h);
+        }
+        new.set_masses(t.masses.iter().map(|m| 4.0 * m).collect());
+        new
+    });
+    let slow = v.iter().map(|a| *a * 0.5).collect();
+    let (r, q) = (system.positions().to_vec(), system.charges().to_vec());
+    assemble((r, slow), params, topology, q, system.pme_params().copied())
 }
 
 /// Examines all laws for one engine. `make` gives the engine for a system, with velocity Verlet and without a thermostat.
@@ -323,6 +463,80 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         error(&new, Some(&inverse)),
         limit(1e-11, 1e-5) + edge,
     );
+
+    // A mirror: the component of each force along `X` changes its sign.
+    let mirror = |a: Vec3| Vec3::new(-a.x, a.y, a.z);
+    let new = laws.at_rest(r.iter().map(|a| mirror(*a)).collect(), p, false)?;
+    add(
+        "mirror",
+        "a mirror image of the atoms has the mirror image of the forces",
+        error(&new, Some(&mirror)),
+        limit(grid(1e-11, 1e-10), 1e-5) + edge,
+    );
+
+    // The same system two times in a box with two times the length.
+    let (double, place) = twice(system, &laws.molecules);
+    let mut engine = make(&double)?;
+    let m = engine.metrics()?;
+    let f = engine.forces();
+    for copy in 0..2 {
+        let half = State {
+            energy: 0.5 * m.potential_energy,
+            virial: 0.5 * m.virial,
+            forces: place.iter().map(|k| f[k[copy]]).collect(),
+        };
+        add(
+            ["first copy", "second copy"][copy],
+            "two equal systems have two times the energy and the same forces",
+            error(&half, None),
+            limit(1e-10, 1e-4) + edge,
+        );
+    }
+
+    if let Some(e) = system.pme_params().copied() {
+        // The laws of Coulomb: the energy is proportional to the square of the charges, and their sign has no effect.
+        let charged = |factor: f64| {
+            let zero = vec![Vec3::new(0.0, 0.0, 0.0); n];
+            let q = system.charges().iter().map(|q| factor * q).collect();
+            let t = system.topology().cloned();
+            let mut engine = make(&assemble((r.clone(), zero), p, t, q, Some(e)))?;
+            let m = engine.metrics()?;
+            Ok::<State, String>(State {
+                energy: m.potential_energy,
+                virial: m.virial,
+                forces: engine.forces(),
+            })
+        };
+        add(
+            "sign of the charges",
+            "with opposite charges of all atoms, all forces are the same",
+            error(&charged(-1.0)?, None),
+            limit(1e-11, 1e-5),
+        );
+        let (none, large) = (charged(0.0)?, charged(2.0)?);
+        let (one, four) = (base.energy - none.energy, large.energy - none.energy);
+        let force =
+            |i: usize| (large.forces[i] - none.forces[i]) - (base.forces[i] - none.forces[i]) * 4.0;
+        let difference: Vec<Vec3> = (0..n).map(force).collect();
+        add(
+            "size of the charges",
+            "the electrostatic energy is proportional to the square of the charges",
+            ((four - 4.0 * one).abs() / (4.0 * one.abs() + parts))
+                .max(rms(&difference) / (4.0 * size)),
+            limit(1e-10, 2e-5),
+        );
+        // The theorem of Euler: the electrostatic energy is a function of degree -1 of all lengths. Thus its virial is equal to it. The
+        // forces of the constraints in a rigid molecule add to the virial.
+        if !system.topology().is_some_and(|t| t.has_settle()) {
+            let virial = base.virial - none.virial;
+            add(
+                "degree of the charges",
+                "the electrostatic virial is equal to the electrostatic energy (Euler, degree -1)",
+                (virial - one).abs() / (one.abs() + virial.abs() + 1e-3 * parts),
+                limit(3e-3, 3e-3),
+            );
+        }
+    }
 
     // Molecules of one kind are identical: each one gets the place of the next one.
     let mut from: Vec<usize> = (0..n).collect();
@@ -507,6 +721,42 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         far(&seen, &r1) / way,
         limit(grid(1e-10, 5e-3), 5e-3),
     );
+
+    // With four times the masses and two times the time, each force gives the same path.
+    let mut engine = make(&heavy(system, &v))?;
+    engine.metrics()?;
+    engine.advance(steps, true)?;
+    add(
+        "mass and time",
+        "with four times the masses and two times the time, the path is the same",
+        far(&engine.positions(), &r1) / way,
+        limit(1e-8, 1e-3),
+    );
+
+    // The distances in a rigid molecule are constant, and its atoms do not move along these distances.
+    if let Some(t) = system.topology().filter(|t| t.has_settle()) {
+        let mut worst = 0.0_f64;
+        for s in &t.settles {
+            let d = &t.settle_params[s.param_idx];
+            for (i, j, d) in [
+                (s.o, s.h1, d.d_oh),
+                (s.o, s.h2, d.d_oh),
+                (s.h1, s.h2, d.d_hh),
+            ] {
+                let way = (r1[i] - r1[j]).min_image(l);
+                let speed = (v1[i] - v1[j]).dot(way) / (way.norm_sq().sqrt() * rms(&v));
+                worst = worst
+                    .max((way.norm_sq().sqrt() / d - 1.0).abs())
+                    .max(speed.abs());
+            }
+        }
+        add(
+            "shape",
+            "a rigid molecule keeps its distances, and its atoms do not move along them",
+            worst,
+            limit(1e-8, 1e-4),
+        );
+    }
 
     // An engine has different code for steps with and without energies. Both must give the same path.
     let start = copy_of(system, r.clone(), v.clone(), p, false);

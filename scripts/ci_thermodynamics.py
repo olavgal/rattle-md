@@ -12,6 +12,8 @@
 - `virial gas`: the energy and the pressure of a gas with a low density agree with the integrals for two atoms.
 - `heat capacity`: the fluctuations of the energy agree with its change with the temperature.
 - `energy and pressure`: `dU/dV = T dP/dT - P` at a constant temperature.
+- `Gibbs-Duhem`: the theorem of Euler for a large system. The chemical potential from test insertions agrees with the pressure.
+- `stability`: the energy increases with the temperature, and the pressure decreases with the volume.
 - `solid`: at a low temperature, each movement of an atom in a lattice has the potential energy `T / 2`.
 
 Each test uses only energies, pressures and velocities. No different engine is necessary.
@@ -78,6 +80,8 @@ class Engine:
         }
         if "bath" in more:
             spec["integrator"]["thermostat"] = {"type": "csvr", "temperature": more["bath"], "tau": more.get("tau", 0.2), "every": 10}
+        if "widom" in more:
+            spec["analysis"] = {"widom": more["widom"], "sample_every": 100, "out": "analysis.json"}
         if "electrostatics" in more:
             spec["electrostatics"] = more["electrostatics"]
         (here / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
@@ -277,6 +281,25 @@ def virial_gas(e: Engine, seed: int) -> list[tuple]:
     ]
 
 
+def gibbs_duhem(e: Engine, seed: int) -> list[tuple]:
+    """`d mu = v dP`: the pressure at all densities below gives the chemical potential, and test insertions give it without the pressure."""
+    n, t, step = 1000, 2.0, 0.075
+    # `(P / (rho T) - 1) / rho`. At zero density, this is the integral for two atoms.
+    terms = [(-pair_integral(lambda _, w, b: w * b, t) / (6.0 * t), 0.0)]
+    for k in range(1, 5):
+        rho = k * step
+        more = {"widom": 2000} if k == 4 else {}
+        out, rows, here = e.run(f"density {k}", ARGON, [("A", n)], 60_000, 50, density=rho, equil=1000, bath=t, temperature=t, seed=seed, **more)
+        terms.append(mean([(x[6] / (rho * x[5]) - 1.0) / rho for x in rows[200:]]))
+    weights = (1.0, 4.0, 2.0, 4.0, 1.0)
+    integral = step / 3.0 * sum(w * x[0] for w, x in zip(weights, terms))
+    noise = step / 3.0 * math.sqrt(sum((w * x[1]) ** 2 for w, x in zip(weights, terms)))
+    want = terms[4][0] * 4 * step + integral
+    boltzmann, error = json.loads((here / "analysis.json").read_text(encoding="utf-8"))["widom"]["boltzmann"]
+    limit = SIGMAS * math.hypot(error / boltzmann, noise + 4 * step * terms[4][1]) + 5e-3
+    return [("Gibbs-Duhem", "excess chemical potential / T", -math.log(boltzmann), want, limit)]
+
+
 def response(e: Engine, seed: int) -> list[tuple]:
     """Five states near one state of the liquid."""
     n, t, dt, density, dv = 500, 1.4, 0.1, 0.7, 0.04
@@ -297,6 +320,7 @@ def response(e: Engine, seed: int) -> list[tuple]:
     error = math.sqrt((u["large"][1] ** 2 + u["small"][1] ** 2) / (2 * dv * volume) ** 2 + (t / (2 * dt)) ** 2 * (p["hot"][1] ** 2 + p["cold"][1] ** 2) + p["middle"][1] ** 2)
     return [
         ("heat capacity", "var(U) / T^2 and dU/dT", c, slope, SIGMAS * math.hypot(dc, dslope) + 0.03 * slope),
+        ("stability", "negative part of dU/dT and -dP/dV", min(0.0, slope, p["small"][0] - p["large"][0]), 0.0, 1e-9),
         ("energy and pressure", "dU/dV and T dP/dT - P", left, right, SIGMAS * error + 0.03 * abs(right)),
     ]
 
@@ -313,7 +337,7 @@ def solid(e: Engine, seed: int) -> list[tuple]:
     return [("solid", "potential energy / (3/2 (N - 1) T)", (u - rows[0][3]) / (1.5 * (n - 1) * t), 1.0, SIGMAS * du / (1.5 * n * t) + 0.03)]
 
 
-PARTS = (ideal_gas, lattice_energy, heat_flow, heating, cycle, droplet, virial_gas, response, solid)
+PARTS = (ideal_gas, lattice_energy, heat_flow, heating, cycle, droplet, virial_gas, gibbs_duhem, response, solid)
 
 
 def check_thermodynamics(binary: Path, engines: list[str], threads: int = 4) -> None:
