@@ -17,7 +17,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ci_random_systems import CPU, KNOWN, REFUSED, ROOT, make
+from ci_random_systems import CPU, KNOWN, REFUSED, ROOT, make, start_forces
 
 
 def verify(binary: Path, number: int, engines: list[str]) -> tuple[list[str], str, dict[tuple[str, str], float]]:
@@ -41,8 +41,9 @@ def verify(binary: Path, number: int, engines: list[str]) -> tuple[list[str], st
                 continue
             if "laws" not in out:
                 codes = {d["code"] for d in out["diagnostics"]}
-                impossible = codes == {"overlapping_atoms"} or "equilibration became unstable" in str(out)
-                if not impossible and (engine in CPU or not codes <= REFUSED):
+                if "equilibration became unstable" in str(out) and number not in KNOWN:
+                    errors += start_forces(binary, folder, spec, [engine])
+                elif (codes != {"overlapping_atoms"} or number in KNOWN) and (engine in CPU or not codes <= REFUSED):
                     errors.append(f"{engine}: {out['diagnostics'][0]}"[:400])
                 continue
             for law in out["laws"]:
@@ -55,11 +56,12 @@ def verify(binary: Path, number: int, engines: list[str]) -> tuple[list[str], st
 
 def check_laws(binary: Path, numbers: list[int], engines: list[str], threads: int = 4, show: bool = False) -> None:
     """Examine all systems, and stop with an error if an engine does not obey a law."""
-    failed, count, worst = 0, 0, {}
+    failed, count, empty, worst = 0, 0, 0, {}
     with ThreadPoolExecutor(threads) as pool:
         for number, (errors, words, values) in zip(numbers, pool.map(lambda k: verify(binary, k, engines), numbers)):
             failed += bool(errors)
             count += len(values)
+            empty += not values
             for key, value in values.items():
                 worst[key] = max(worst.get(key, 0.0), value)
             if errors:
@@ -71,7 +73,7 @@ def check_laws(binary: Path, numbers: list[int], engines: list[str], threads: in
             print(f"  {engine:<8} {law:<20} largest value: {100 * value:.2g} % of the limit")
     if failed or count == 0:
         raise AssertionError(f"{failed} of {len(numbers)} random systems do not obey the laws of mechanics")
-    print(f"[PASS] {len(numbers)} random systems obey the laws of mechanics: {count} values on {', '.join(engines)}")
+    print(f"[PASS] {len(numbers)} random systems ({empty} without values) obey the laws of mechanics: {count} values on {', '.join(engines)}")
 
 
 if __name__ == "__main__":

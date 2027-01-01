@@ -216,6 +216,18 @@ def difference(a: dict, b: dict, k: int, box: list[float], scale: float) -> floa
     return math.sqrt(total / len(a["state"])) / scale
 
 
+def start_forces(binary: Path, folder: Path, spec: dict, engines: list[str]) -> list[str]:
+    """The errors of the forces at the start. A system that is not stable can also have incorrect forces."""
+    spec = json.loads(json.dumps(spec))
+    spec["integrator"].update(equil_steps=0, steps=spec.get("electrostatics", {}).get("pme_every", 1))
+    spec["output"]["print_every"] = spec["integrator"]["steps"]
+    failures = []
+    for engine in dict.fromkeys(["nlist", *engines]):
+        out = run(binary, folder, spec, engine)
+        failures += [f"{engine}: {d['message'][:300]}" for d in out.get("diagnostics", []) if d["code"] == "engine_check_failed"]
+    return failures
+
+
 def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], str, int]:
     """The errors of one system, its type, and the number of engines."""
     failures, compared = [], 0
@@ -226,9 +238,12 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
         slow = spec.get("electrostatics", {}).get("pme_every", 1) > 1
         want = run(binary, folder, spec, "cpu-f64" if slow else "nlist")
         if not want.get("ok"):
-            # The random start structure is not always possible.
-            if {d["code"] for d in want["diagnostics"]} <= {"overlapping_atoms"} or "equilibration became unstable" in str(want):
-                return [], words, -1
+            # The random start structure is not always possible. But the systems in `KNOWN` are.
+            if number not in KNOWN:
+                if {d["code"] for d in want["diagnostics"]} <= {"overlapping_atoms"}:
+                    return [], words, -1
+                if "equilibration became unstable" in str(want):
+                    return start_forces(binary, folder, spec, engines), words, -1
             return [f"the reference gives {want['diagnostics']}"], words, 0
         dt = spec["integrator"]["dt"] * spec["integrator"]["steps"]
         speed = math.sqrt(sum(v * v for s in want["state"] for v in s[3:]) / len(want["state"]))
