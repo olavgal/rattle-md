@@ -4,6 +4,7 @@
 //! structured [`Diagnostic`] entries so both human users and local LLMs can repair invalid
 //! specifications reliably.
 
+use crate::barostat::Scaling;
 use crate::parse::{Value, write_json_string};
 
 #[derive(Clone, Debug)]
@@ -251,6 +252,15 @@ impl Default for ThermostatSpec {
     }
 }
 
+/// The Monte Carlo barostat (see `barostat.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct BarostatSpec {
+    /// In `bar`, or in LJ units.
+    pub pressure: f64,
+    pub every: usize,
+    pub scaling: Scaling,
+}
+
 #[derive(Clone, Debug)]
 pub struct IntegratorSpec {
     pub kind: IntegratorKind,
@@ -261,6 +271,7 @@ pub struct IntegratorSpec {
     pub comm_every: usize,
     pub lambda: Option<f64>,
     pub thermostat: ThermostatSpec,
+    pub barostat: Option<BarostatSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -438,6 +449,7 @@ impl SimulationSpec {
                     comm_every: 100,
                     lambda: None,
                     thermostat: ThermostatSpec::default(),
+                    barostat: None,
                 }
             }
         };
@@ -526,6 +538,35 @@ impl SimulationSpec {
                     "$.integrator.thermostat.temperature",
                     "CSVR thermostat requires a positive target temperature",
                     None,
+                ));
+            }
+        }
+        if let Some(b) = &integrator.barostat {
+            if !integrator.thermostat.csvr {
+                errs.push(Diagnostic::new(
+                    "barostat_without_thermostat",
+                    "$.integrator.barostat",
+                    "a constant pressure needs a constant temperature",
+                    Some("Add integrator.thermostat with type = \"csvr\".".to_string()),
+                ));
+            }
+            if !b.every.is_multiple_of(electrostatics.pme_every) {
+                errs.push(Diagnostic::new(
+                    "invalid_range",
+                    "$.integrator.barostat.every",
+                    "barostat every must be a multiple of electrostatics.pme_every",
+                    None,
+                ));
+            }
+            if analysis.sample_every > 0 {
+                errs.push(Diagnostic::new(
+                    "barostat_with_analysis",
+                    "$.analysis",
+                    "the analysis needs a constant box",
+                    Some(
+                        "Use the barostat first, and then start from its final state without it."
+                            .to_string(),
+                    ),
                 ));
             }
         }
@@ -1462,6 +1503,71 @@ fn parse_system(v: &Value, units: Units, errs: &mut Vec<Diagnostic>) -> SystemSp
     out
 }
 
+fn parse_barostat(v: &Value, errs: &mut Vec<Diagnostic>) -> Option<BarostatSpec> {
+    let path = "$.integrator.barostat";
+    let Some(entries) = v.as_table() else {
+        errs.push(Diagnostic::new(
+            "invalid_type",
+            path,
+            "'barostat' must be a table",
+            None,
+        ));
+        return None;
+    };
+    reject_unknown(
+        entries,
+        path,
+        &["type", "pressure", "every", "scaling"],
+        errs,
+    );
+    let mut choose = |name: &str, value: Option<&str>, allowed: &str| {
+        errs.push(Diagnostic::new(
+            "invalid_enum",
+            format!("{path}.{name}"),
+            format!("unknown {name} '{}' of the barostat", value.unwrap_or("")),
+            Some(format!("Use {allowed}.")),
+        ));
+    };
+    match v.get("type").and_then(Value::as_str) {
+        Some("none") => return None,
+        Some("monte-carlo") => {}
+        other => {
+            choose("type", other, "none or monte-carlo");
+            return None;
+        }
+    }
+    let scaling = match v.get("scaling").map(Value::as_str) {
+        None | Some(Some("isotropic")) => Scaling::Isotropic,
+        Some(Some("semi-isotropic")) => Scaling::SemiIsotropic,
+        Some(Some("anisotropic")) => Scaling::Anisotropic,
+        Some(Some("z")) => Scaling::Z,
+        Some(other) => {
+            choose(
+                "scaling",
+                other,
+                "isotropic, semi-isotropic, anisotropic or z",
+            );
+            return None;
+        }
+    };
+    let pressure = req_f64(v, "pressure", "$.integrator.barostat.pressure", errs);
+    let every = opt_usize(v, "every", "$.integrator.barostat.every", 25, errs);
+    if every == 0 {
+        errs.push(Diagnostic::new(
+            "invalid_range",
+            "$.integrator.barostat.every",
+            "barostat every must be >= 1",
+            None,
+        ));
+        return None;
+    }
+    Some(BarostatSpec {
+        pressure,
+        every,
+        scaling,
+    })
+}
+
 fn parse_integrator(v: &Value, errs: &mut Vec<Diagnostic>) -> IntegratorSpec {
     let mut out = IntegratorSpec {
         kind: IntegratorKind::VelocityVerlet,
@@ -1472,6 +1578,7 @@ fn parse_integrator(v: &Value, errs: &mut Vec<Diagnostic>) -> IntegratorSpec {
         comm_every: 100,
         lambda: None,
         thermostat: ThermostatSpec::default(),
+        barostat: None,
     };
     let Some(entries) = v.as_table() else {
         errs.push(Diagnostic::new(
@@ -1494,6 +1601,7 @@ fn parse_integrator(v: &Value, errs: &mut Vec<Diagnostic>) -> IntegratorSpec {
             "comm_every",
             "lambda",
             "thermostat",
+            "barostat",
         ],
         errs,
     );
@@ -1556,6 +1664,9 @@ fn parse_integrator(v: &Value, errs: &mut Vec<Diagnostic>) -> IntegratorSpec {
                 None,
             ));
         }
+    }
+    if let Some(b) = v.get("barostat") {
+        out.barostat = parse_barostat(b, errs);
     }
     if let Some(th) = v.get("thermostat") {
         if let Some(t) = th.as_table() {

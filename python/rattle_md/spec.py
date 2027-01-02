@@ -82,6 +82,18 @@ class CSVR:
 
 
 @dataclass
+class MonteCarloBarostat:
+    """Constant pressure with Monte Carlo moves of the volume. It needs a thermostat."""
+
+    pressure: float
+    every: int = 25
+    scaling: str = "isotropic"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": "monte-carlo", "pressure": float(self.pressure), "every": int(self.every), "scaling": self.scaling}
+
+
+@dataclass
 class Electrostatics:
     """Long-range electrostatics parameters."""
 
@@ -162,6 +174,7 @@ class Simulation:
     comm_every: int = 100
     lambda_param: float | None = None
     thermostat: CSVR | None = None
+    barostat: MonteCarloBarostat | None = None
     backend: str = "auto"
     precision: str | None = None
     threads: int = 0
@@ -250,6 +263,8 @@ class Simulation:
             integ["lambda"] = float(self.lambda_param)
         if self.thermostat is not None:
             integ["thermostat"] = self.thermostat.to_dict()
+        if self.barostat is not None:
+            integ["barostat"] = self.barostat.to_dict()
 
         output: dict[str, Any] = {
             "print_every": int(self.print_every),

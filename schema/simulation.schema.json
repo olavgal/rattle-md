@@ -305,6 +305,34 @@
           "exclusiveMaximum": 0.5,
           "description": "Two-stage integrator parameter (`two-stage` only)."
         },
+        "barostat": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "description": "Constant pressure with Monte Carlo moves of the volume. It needs the thermostat, and operates on the CPU engines.",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": ["none", "monte-carlo"]
+            },
+            "pressure": {
+              "type": "number",
+              "description": "Pressure in bar (real units) or in LJ units."
+            },
+            "every": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 25,
+              "description": "Steps between two moves of the volume. It must be a multiple of `pme_every`."
+            },
+            "scaling": {
+              "type": "string",
+              "enum": ["isotropic", "semi-isotropic", "anisotropic", "z"],
+              "default": "isotropic",
+              "description": "Sides of the box that change: all by the same factor, `X` and `Y` together and `Z`, each one independently, or only `Z`."
+            }
+          }
+        },
         "thermostat": {
           "type": "object",
           "additionalProperties": false,

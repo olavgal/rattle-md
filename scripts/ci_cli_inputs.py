@@ -295,6 +295,31 @@ def constraints(c: Cases) -> None:
     c.note("the start of a file with three decimals", code == 0 and worst < 1e-10, f"{worst:.1e}")
 
 
+def barostat(c: Cases) -> None:
+    """The Monte Carlo barostat. The physics is in `ci_thermodynamics.py`."""
+    bath = '[integrator.thermostat]\ntype = "csvr"\n'
+    wall = '[integrator.barostat]\ntype = "monte-carlo"\npressure = {}\nevery = {}\n{}'.format
+    usual = {"steps": 60, "every": 20, "backend": "nlist", "integrator": "equil_steps = 40\n" + bath + wall(500.0, 5, "")}
+    want = c.run(c.water(**usual))[1]
+    c.note("water with a barostat", want.get("volume_accepted", 0.0) > 0.0 and want["max_rel_energy_drift"] < 0.01, str(want.get("box", want)))
+    for backend, tol in (("cpu-f64", 1e-7), ("cpu-f32", 1e-3)):
+        out = c.energy(f"  the same path with {backend}", c.water(**{**usual, "backend": backend}), want["final_pe"], tol)
+        c.note("  and the same box", abs(out.get("box", [0.0])[0] / want["box"][0] - 1.0) < tol, str(out.get("box")))
+    out = c.run(c.water(**{**usual, "integrator": bath + wall(500.0, 5, 'scaling = "z"\n'), "output": 'write_final = "npt.state"'}))[1]
+    x, y, z = out.get("box", [0.0, 1.0, 1.0])
+    side = c.run(c.water())[1]["box"][0]
+    c.note('scaling = "z" changes only one side', x == y == side and abs(z - side) > 1e-5, str(out.get("box", out)))
+    # The PME grid can be different for the new box.
+    again = c.run(c.water(start='structure = "npt.state"'))[1]
+    c.note("  a start from the last state has the same box and energy", again.get("box") == out.get("box") and abs(again["final_pe"] - out["final_pe"]) < 3e-4 * abs(out["final_pe"]), str(again.get("box")))
+    c.error("a barostat without a thermostat", c.water(integrator=wall(1.0, 25, "")), "barostat_without_thermostat")
+    c.error("a barostat with a different type", c.water(integrator=bath + wall(1.0, 25, "").replace("monte-carlo", "berendsen")), "invalid_enum")
+    c.error("a barostat with a different scaling", c.water(integrator=bath + wall(1.0, 25, 'scaling = "x"\n')), "invalid_enum")
+    c.error("a barostat without a pressure", c.water(integrator=bath + wall(1.0, 25, "").replace("pressure = 1.0\n", "")), "missing_field")
+    c.error("a barostat that does not agree with pme_every", c.water(pme="pme_every = 2", integrator=bath + wall(1.0, 25, "")), "invalid_range")
+    c.error("a barostat with an analysis", c.water(integrator=bath + wall(1.0, 25, ""), output='[analysis]\nsample_every = 10\nout = "a.json"'), "barostat_with_analysis")
+
+
 def monte_carlo(c: Cases) -> None:
     """The Monte Carlo moves of `mc_sweeps` give good start positions, and keep the molecules and the kinetic energy."""
     pe = c.run(c.water())[1]["final_pe"]
@@ -543,7 +568,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, parameter_tables, constraints, structures, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
+    for part in (topologies, parameter_tables, constraints, structures, barostat, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

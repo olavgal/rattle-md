@@ -2257,6 +2257,26 @@ impl ClusterSystemF32 {
         self.pme_threads = n;
     }
 
+    /// The same engine for the box, the positions and the velocities of `sys`, which has the same atoms. All options, the time step and the
+    /// thermostat stay the same. The count of `pme_every` starts from zero.
+    pub fn with_box(&self, sys: &System) -> Result<ClusterSystemF32, String> {
+        let mut new = ClusterSystemF32::from_system(sys, self.skin_outer, self.skin_inner);
+        if self.mixed {
+            new = new.with_mixed_precision(sys);
+        }
+        new.params.dt = self.params.dt;
+        new.integrator = self.integrator;
+        new.deterministic = self.deterministic;
+        new.list_move = self.list_move;
+        new.pme_threads = self.pme_threads;
+        new.comm_every = self.comm_every;
+        new.comm_steps = self.comm_steps;
+        new.bath = self.bath;
+        new.energy_threads = self.energy_threads;
+        new.set_pme_every(self.pme_every)?;
+        Ok(new)
+    }
+
     /// Sets the symplectic r-RESPA PME reciprocal interval (`1` = each force stage).
     pub fn set_pme_every(&mut self, every: usize) -> Result<(), String>
         ensures keep_n { self.new.n ≡ self.old.n }
@@ -6361,6 +6381,23 @@ impl ClusterSystemF64 {
 
     pub fn integrator(&self) -> Integrator {
         self.integrator
+    }
+
+    /// The same engine for the box, the positions and the velocities of `sys`, which has the same atoms. All options, the time step and the
+    /// thermostat stay the same. The count of `pme_every` starts from zero.
+    pub fn with_box(&self, sys: &System) -> Result<ClusterSystemF64, String> {
+        let mut new = ClusterSystemF64::from_system(sys, self.skin_outer, self.skin_inner);
+        new.params.dt = self.params.dt;
+        new.integrator = self.integrator;
+        new.deterministic = self.deterministic;
+        new.list_move = self.list_move;
+        new.pme_threads = self.pme_threads;
+        new.comm_every = self.comm_every;
+        new.comm_steps = self.comm_steps;
+        new.bath = self.bath;
+        new.energy_threads = self.energy_threads;
+        new.set_pme_every(self.pme_every)?;
+        Ok(new)
     }
 
     /// Sets the symplectic r-RESPA PME reciprocal interval (`1` = each step).

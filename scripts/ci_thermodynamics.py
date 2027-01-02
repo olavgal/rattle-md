@@ -2,6 +2,7 @@
 """Examine the laws of thermodynamics for each engine, and some systems with a known result.
 
 - `ideal gas`: without forces, `P V` is 2/3 of the kinetic energy in each step.
+- `barostat`: the volume of a gas without forces has its known distribution, and the pressure from the forces is that of the barostat.
 - `rigid gas`: the same for the centers of molecules with a constant bond.
 - `lattice energy`: the energy of a NaCl lattice agrees with the Madelung number.
 - `zeroth law`: after some time, atoms with different masses have the same temperature.
@@ -86,6 +87,8 @@ class Engine:
         }
         if "bath" in more:
             spec["integrator"]["thermostat"] = {"type": "csvr", "temperature": more["bath"], "tau": more.get("tau", 0.2), "every": 10}
+        if "pressure" in more:
+            spec["integrator"]["barostat"] = {"type": "monte-carlo", "pressure": more["pressure"], "every": more["moves"]}
         if "widom" in more:
             spec["analysis"] = {"widom": more["widom"], "sample_every": 100, "out": "analysis.json"}
         if "electrostatics" in more:
@@ -418,6 +421,38 @@ def monte_carlo(e: Engine, seed: int) -> list[tuple]:
     return out
 
 
+DUMBBELL = """[ atomtypes ]
+A 1.0 0.0 A 1.0 {0}
+B 1.0 0.0 A 0.9 {1}
+[ moleculetype ]
+M 3
+[ atoms ]
+1 A 1 M A1 1 0.0 1.0
+2 B 1 M A2 2 0.0 3.0
+[ constraints ]
+1 2 1 0.6
+"""
+
+
+def barostat(e: Engine, seed: int) -> list[tuple]:
+    # Molecules without forces: `V` has a gamma distribution with the mean `(N + 1) T / P` and the variance `(N + 1) (T / P)^2`.
+    n, t, p = 60, 1.2, 0.1
+    gas = DUMBBELL.format(0.0, 0.0)
+    _, rows, _ = e.run("gas", gas, [("M", n)], 80_000, 20, density=2 * p / t, temperature=t, bath=t, tau=0.1, cutoff=1.0, equil=4000, pressure=p, moves=2, seed=seed)
+    volume = [x[7] for x in rows]
+    v, dv = mean(volume)
+    w, dw = mean([(x - v) ** 2 for x in volume])
+    want = (n + 1) * t / p
+    out = [("barostat", "mean volume of an ideal gas", v, want, SIGMAS * dv + 1e-3 * want)]
+    out.append(("barostat", "variance of the volume of an ideal gas", w, want**2 / (n + 1), SIGMAS * dw + 0.02 * w))
+    # A liquid of molecules: the barostat uses only the energy. Thus the pressure from the forces is a test of the two. The total momentum
+    # is zero, thus the pressure of the movement contains one molecule less.
+    n, t, p = 120, 1.8, 1.0
+    _, rows, _ = e.run("liquid", DUMBBELL.format(1.0, 0.5), [("M", n)], 60_000, 10, density=1.0, temperature=t, bath=t, equil=8000, pressure=p, moves=10, seed=seed, dt=0.003)
+    found, df = mean([x[6] + t / x[7] for x in rows])
+    return [*out, ("barostat", "pressure from the forces", found, p, SIGMAS * df + 0.01)]
+
+
 PARTS = (ideal_gas, lattice_energy, heat_flow, heating, cycle, droplet, virial_gas, gibbs_duhem, response, solid)
 
 
@@ -442,7 +477,7 @@ def check_thermodynamics(binary: Path, engines: list[str], threads: int = 4) -> 
         return lines
 
     with ThreadPoolExecutor(threads) as pool:
-        lines = [line for out in pool.map(one, [*((e, p) for e in engines for p in PARTS), (engines[0], monte_carlo), ("cpu-f64", rigid_gas)]) for line in out]
+        lines = [line for out in pool.map(one, [*((e, p) for e in engines for p in PARTS), (engines[0], monte_carlo), ("cpu-f64", rigid_gas), ("cpu-f64", barostat), ("cpu-f32", barostat)]) for line in out]
     print("\n".join(lines))
     if failed := sum("FAIL" in line for line in lines):
         raise AssertionError(f"{failed} results do not agree with the laws of thermodynamics")

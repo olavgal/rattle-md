@@ -8,6 +8,7 @@
 //! - `rattle schema` — print the JSON Schema (`schema/simulation.schema.json`).
 //! - `rattle features` — print the engines in this program.
 
+mod barostat;
 mod builder;
 mod engines;
 mod formats;
@@ -16,6 +17,7 @@ mod monte_carlo;
 mod parse;
 mod spec;
 
+use barostat::Barostat;
 use builder::{BuiltSimulation, build_simulation, snapshot_structure};
 use engines::{ClusterF32, ClusterF64, Difference, Engine, Scalar, compare};
 use formats::{CoordFormat, read_structure, write_structure};
@@ -74,6 +76,8 @@ struct RunSummary {
     /// The comparison with a different engine at the first and the last step. An error at the first step stops the simulation.
     start_check: Option<Difference>,
     end_check: Result<Option<Difference>, String>,
+    /// With a barostat: the mean volume, its standard deviation, and the accepted part of the moves.
+    volume: Option<[f64; 3]>,
 }
 
 fn usage() {
@@ -272,6 +276,7 @@ fn cmd_verify(args: &[String]) -> i32 {
     }
     // The laws are for the exact equations. Each of these options changes them, or is random.
     spec.integrator.comm_every = 0;
+    spec.integrator.barostat = None;
     spec.electrostatics.pme_every = 1;
     spec.engine.list_move = 1.0;
     let diags = spec.validate();
@@ -291,7 +296,7 @@ fn cmd_verify(args: &[String]) -> i32 {
     let skins = list_skins(&spec, &built, backend);
     let threads = spec.engine.threads.max(1);
     if spec.integrator.equil_steps > 0
-        && let Err(msg) = equilibrate(&mut built, &spec, threads, skins[1], skins[2])
+        && let Err(msg) = equilibrate(&mut built, &spec, threads, skins[1], skins[2], &mut None)
     {
         return fail(&error(msg));
     }
@@ -569,6 +574,9 @@ fn backend_name(b: Backend) -> &'static str {
 /// The GPU engines have one kernel for water (one LJ site, and the same charges and constants in all molecules, then single ions) and one
 /// for atoms without molecules. All other systems need a CPU engine.
 fn is_gpu_compatible(spec: &SimulationSpec, built: &BuiltSimulation) -> Result<(), String> {
+    if spec.integrator.barostat.is_some() {
+        return Err("the barostat runs on CPU".to_string());
+    }
     let p = built.system.params();
     // The pair list must have space for the movement of the atoms. In a small box, the GPU engines decrease it.
     let (skin, _) = gpu_skin(spec, &built.system);
@@ -984,8 +992,16 @@ fn cmd_run(args: &[String]) -> i32 {
             Some(skin)
         });
 
+    let mut barostat = make_barostat(&spec, &built);
     if spec.integrator.equil_steps > 0
-        && let Err(msg) = equilibrate(&mut built, &spec, threads, skin_outer, skin_inner)
+        && let Err(msg) = equilibrate(
+            &mut built,
+            &spec,
+            threads,
+            skin_outer,
+            skin_inner,
+            &mut barostat,
+        )
     {
         print_diagnostics(
             &[Diagnostic::new(
@@ -1069,14 +1085,19 @@ fn cmd_run(args: &[String]) -> i32 {
         if let Some(mc) = &built.mc {
             println!("# {}", mc.text());
         }
+        let volume = match (&barostat, real_units) {
+            (None, _) => String::new(),
+            (Some(_), true) => format!(" {:>13}", "V(nm^3)"),
+            (Some(_), false) => format!(" {:>13}", "V*"),
+        };
         if real_units {
             println!(
-                "{:>8} {:>9} {:>13} {:>13} {:>13} {:>9} {:>11}",
+                "{:>8} {:>9} {:>13} {:>13} {:>13} {:>9} {:>11}{volume}",
                 "step", "t(ps)", "KE(kJ/mol)", "PE(kJ/mol)", "Etot(kJ/mol)", "T(K)", "P(bar)"
             );
         } else {
             println!(
-                "{:>8} {:>9} {:>13} {:>13} {:>13} {:>9} {:>11}",
+                "{:>8} {:>9} {:>13} {:>13} {:>13} {:>9} {:>11}{volume}",
                 "step", "t*", "KE*", "PE*", "Etot*", "T*", "P*"
             );
         }
@@ -1095,6 +1116,7 @@ fn cmd_run(args: &[String]) -> i32 {
         kick,
         traj_path.as_deref(),
         as_json,
+        &mut barostat,
     ) {
         Ok(s) => s,
         Err(msg) => {
@@ -1178,6 +1200,12 @@ fn cmd_run(args: &[String]) -> i32 {
         if spec.integrator.thermostat.csvr {
             println!("# heat from the thermostat: {:.6}", summary.heat);
         }
+        if let Some([mean, width, part]) = summary.volume {
+            println!(
+                "# volume: {mean:.6} (standard deviation {width:.6}), accepted moves {:.1} %",
+                100.0 * part
+            );
+        }
         if let Some(nsd) = summary.ns_per_day {
             println!(
                 "# summary ({} steps, {}): <KE>={:.6} <PE>={:.6} <T>={:.5} <P>={:.5} max|dE/E0|={:.3e} |P_cm|={:.3e} wall_s={:.4} ({:.2} ns/day)",
@@ -1211,6 +1239,25 @@ fn cmd_run(args: &[String]) -> i32 {
     0
 }
 
+/// The barostat of the input. Its temperature is that of the thermostat.
+fn make_barostat(spec: &SimulationSpec, built: &BuiltSimulation) -> Option<Barostat> {
+    let b = spec.integrator.barostat.as_ref()?;
+    let t = spec.integrator.thermostat.temperature;
+    let scale = if spec.units == Units::Real {
+        md::topology::BAR_PER_KJ_MOL_NM3
+    } else {
+        1.0
+    };
+    Some(Barostat::new(
+        b.pressure / scale,
+        built.system.kb() * t.unwrap_or(spec.system.temperature),
+        b.every,
+        b.scaling,
+        built.molecules.clone(),
+        spec.system.seed,
+    ))
+}
+
 /// Brings the system to its temperature with the thermostat `csvr` and the engine `cpu-f64`. Each scaling comes after 5 steps, because a
 /// lattice of molecules gets hot very quickly.
 fn equilibrate(
@@ -1219,6 +1266,7 @@ fn equilibrate(
     threads: usize,
     skin_outer: f64,
     skin_inner: f64,
+    barostat: &mut Option<Barostat>,
 ) -> Result<(), String> {
     let real_units = spec.units == Units::Real;
     let tau = spec
@@ -1252,14 +1300,28 @@ fn equilibrate(
         .with_half_steps(0.5 * dt),
     );
     cl.metrics();
+    let mut engine: Box<dyn Engine> = Box::new(ClusterF64 {
+        system: cl,
+        threads,
+        name: "cpu-f64",
+    });
+    if let Some(b) = barostat {
+        b.adapt = true;
+    }
     let mut done = 0;
     let steps = parts * spec.integrator.equil_steps;
+    let most = barostat.as_ref().map_or(1000, |b| b.every);
     while done < steps {
-        let n = (steps - done).min(1000);
-        cl.advance(n, threads);
+        let n = (steps - done).min(most);
+        let m = engine.advance(n, barostat.is_some())?;
         done += n;
         let n_dof = built.system.n_dof() as f64;
-        let t = 2.0 * cl.kinetic_energy() / (n_dof * built.system.kb());
+        let v = engine.velocities();
+        let ke2 = v.iter().enumerate();
+        let ke2: f64 = ke2
+            .map(|(i, v)| built.system.mass_of(i) * v.norm_sq())
+            .sum();
+        let t = ke2 / (n_dof * built.system.kb());
         // The thermostat keeps the temperature near its value. A much higher temperature comes from atoms that are too near.
         if !t.is_finite() || t > 100.0 * spec.system.temperature {
             return Err(format!(
@@ -1267,11 +1329,18 @@ fn equilibrate(
                 done / parts
             ));
         }
+        if let (Some(b), Some(m)) = (barostat.as_mut(), m)
+            && n == most
+        {
+            b.attempt(&mut built.system, &mut engine, m.potential_energy)?;
+        }
     }
-    built.system.set_positions_and_velocities(
-        cl.positions_by_original_id(),
-        cl.velocities_by_original_id(),
-    );
+    if let Some(b) = barostat {
+        b.restart();
+    }
+    built
+        .system
+        .set_positions_and_velocities(engine.positions(), engine.velocities());
     built.system.zero_momentum();
     Ok(())
 }
@@ -1290,6 +1359,7 @@ fn run_engine(
     kick: f64,
     traj_path: Option<&Path>,
     as_json: bool,
+    barostat: &mut Option<Barostat>,
 ) -> Result<RunSummary, String> {
     let real_units = spec.units == Units::Real;
     let p = *built.system.params();
@@ -1305,6 +1375,7 @@ fn run_engine(
     let has_coulomb = built.has_coulomb;
 
     let append_traj = |step: usize,
+                       box_len: Vec3,
                        pos: &[Vec3],
                        vel: &[Vec3],
                        built_meta: &[builder::AtomMeta]|
@@ -1314,7 +1385,7 @@ fn run_engine(
         };
         let st = snapshot_structure(
             &format!("step={step}"),
-            p.box_len,
+            box_len,
             pos,
             vel,
             &charges_snapshot,
@@ -1377,7 +1448,8 @@ fn run_engine(
     };
     let half0 = half(m0, &mut *engine, &built.system)?;
     if !as_json {
-        print_step(0, 0.0, half0);
+        let volume = barostat.as_ref().map(|_| built.system.params().volume());
+        print_step(0, 0.0, half0, volume);
     }
     check_stable(0, half0)?;
     let self_check = spec.engine.self_check;
@@ -1396,25 +1468,61 @@ fn run_engine(
     let t0 = Instant::now();
     let mut last_check = Instant::now();
     let mut done = 0usize;
+    // The sums of the volume and of its square, and their number.
+    let mut volumes = [0.0_f64; 3];
     while done < last {
         let next = if engine.energy_each_step() {
             done + 1
         } else {
-            next_stop(done, last, &[print_every, sample_every, traj_every])
+            let every = barostat.as_ref().map_or(0, |b| b.every);
+            next_stop(done, last, &[print_every, sample_every, traj_every, every])
         };
         let row = next % print_every == 0 || next == last;
-        let metrics = engine.advance(next - done, row)?;
+        let volume_move = barostat.as_ref().is_some_and(|b| next % b.every == 0);
+        let metrics = engine.advance(next - done, row || volume_move)?;
         done = next;
         if sample_every > 0 && done % sample_every == 0 {
             rec.sample(done, &engine.positions(), &engine.velocities());
         }
         if traj_every > 0 && done % traj_every == 0 {
-            append_traj(done, &engine.positions(), &engine.velocities(), &built.meta)?;
+            let l = built.system.params().box_len;
+            append_traj(
+                done,
+                l,
+                &engine.positions(),
+                &engine.velocities(),
+                &built.meta,
+            )?;
         }
-        let Some(m_full) = metrics else { continue };
-        max_abs_de = max_abs_de.max((m_full.total_energy - engine.bath_energy() - e0).abs());
+        // The results of this step are for the box before the move of the barostat.
+        let volume = built.system.params().volume();
+        let given = engine.bath_energy() + barostat.as_ref().map_or(0.0, |b| b.work);
+        let m = match metrics {
+            Some(m) => Some((m, half(m, &mut *engine, &built.system)?)),
+            None => None,
+        };
+        // A long simulation must not continue for hours after an error.
+        let examine = self_check && spec.engine.list_move == 1.0;
+        if let Some((m_full, _)) = &m
+            && examine
+            && row
+            && done < last
+            && last_check.elapsed().as_secs() >= CHECK_SECONDS
+        {
+            compare(&built.system, &*engine, m_full, done)?;
+            last_check = Instant::now();
+        }
+        if let (true, Some(b), Some((m, _))) = (volume_move, barostat.as_mut(), &m) {
+            volumes[0] += volume;
+            volumes[1] += volume * volume;
+            volumes[2] += 1.0;
+            if done < last {
+                b.attempt(&mut built.system, &mut engine, m.potential_energy)?;
+            }
+        }
+        let Some((m_full, m)) = m else { continue };
+        max_abs_de = max_abs_de.max((m_full.total_energy - given - e0).abs());
         last_metrics = m_full;
-        let m = half(m_full, &mut *engine, &built.system)?;
         last_half = m;
         sums[0] += m.kinetic_energy;
         sums[1] += m.potential_energy;
@@ -1423,15 +1531,14 @@ fn run_engine(
         sums[4] += m_full.temperature;
         n_samples += 1;
         if row && !as_json {
-            print_step(done, (done as f64) * p.dt, m);
+            print_step(
+                done,
+                (done as f64) * p.dt,
+                m,
+                barostat.as_ref().map(|_| volume),
+            );
         }
         check_stable(done, m)?;
-        // A long simulation must not continue for hours after an error.
-        let examine = self_check && spec.engine.list_move == 1.0;
-        if examine && row && done < last && last_check.elapsed().as_secs() >= CHECK_SECONDS {
-            compare(&built.system, &*engine, &m_full, done)?;
-            last_check = Instant::now();
-        }
     }
     let wall_s = t0.elapsed().as_secs_f64();
     // With `list_move` above 1, the list possibly does not have all pairs. This is the decision of the user.
@@ -1465,6 +1572,11 @@ fn run_engine(
     summary.heat = engine.bath_energy();
     summary.start_check = start_check;
     summary.end_check = end_check;
+    if let Some(b) = barostat.as_ref().filter(|_| volumes[2] > 0.0) {
+        let mean = volumes[0] / volumes[2];
+        let width = (volumes[1] / volumes[2] - mean * mean).max(0.0).sqrt();
+        summary.volume = Some([mean, width, b.part()]);
+    }
     Ok(summary)
 }
 
@@ -1690,12 +1802,14 @@ fn make_summary(
         heat: 0.0,
         start_check: None,
         end_check: Ok(None),
+        volume: None,
     }
 }
 
-fn print_step(step: usize, time: f64, m: StepMetrics) {
+fn print_step(step: usize, time: f64, m: StepMetrics, volume: Option<f64>) {
+    let volume = volume.map_or(String::new(), |v| format!(" {v:>13.6}"));
     println!(
-        "{step:>8} {time:>9.3} {:>13.6} {:>13.6} {:>13.6} {:>9.4} {:>11.4}",
+        "{step:>8} {time:>9.3} {:>13.6} {:>13.6} {:>13.6} {:>9.4} {:>11.4}{volume}",
         m.kinetic_energy, m.potential_energy, m.total_energy, m.temperature, m.pressure
     );
 }
@@ -1750,6 +1864,11 @@ fn print_summary_json(s: &RunSummary, built: &BuiltSimulation) {
         } else {
             out.push_str(&format!(",\"{name}\":null"));
         }
+    }
+    if let Some([mean, width, part]) = s.volume {
+        out.push_str(&format!(
+            ",\"mean_volume\":{mean:.12e},\"volume_deviation\":{width:.12e},\"volume_accepted\":{part:.4}"
+        ));
     }
     for (name, check) in [
         ("start_check", s.start_check),

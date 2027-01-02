@@ -27,6 +27,11 @@ pub trait Engine {
     /// The energy that the thermostat gave to the system.
     fn bath_energy(&self) -> f64;
     fn momentum(&self) -> f64;
+    /// The same engine, with the box, the positions and the velocities of `system`. The thermostat and all options stay the same.
+    fn with_box(&self, system: &System) -> Result<Box<dyn Engine>, String> {
+        let _ = system;
+        Err(format!("{} cannot change the box", self.name()))
+    }
     /// `true`: the engine always calculates the energies, thus the means use each step.
     fn energy_each_step(&self) -> bool {
         false
@@ -76,6 +81,13 @@ macro_rules! cluster_engine {
             }
             fn momentum(&self) -> f64 {
                 self.system.total_momentum().norm()
+            }
+            fn with_box(&self, system: &System) -> Result<Box<dyn Engine>, String> {
+                Ok(Box::new($name {
+                    system: self.system.with_box(system)?,
+                    threads: self.threads,
+                    name: self.name,
+                }))
             }
         }
     };
@@ -145,6 +157,8 @@ pub struct Scalar {
     pub comm_every: usize,
     pub name: &'static str,
     integrator: Integrator,
+    skin: Option<f64>,
+    pme_every: usize,
     done: usize,
 }
 
@@ -173,6 +187,8 @@ impl Scalar {
             comm_every,
             name,
             integrator,
+            skin,
+            pme_every,
             done: 0,
         }
     }
@@ -198,6 +214,19 @@ impl Scalar {
 }
 
 impl Engine for Scalar {
+    fn with_box(&self, system: &System) -> Result<Box<dyn Engine>, String> {
+        let mut new = Scalar::new(
+            system,
+            self.skin,
+            self.bath,
+            self.comm_every,
+            self.name,
+            self.integrator,
+            self.pme_every,
+        );
+        new.done = self.done;
+        Ok(Box::new(new))
+    }
     fn name(&self) -> String {
         self.name.to_string()
     }

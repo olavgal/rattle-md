@@ -2,12 +2,13 @@
 
 from .io import Atom, Structure, read_gro, read_pdb, read_structure, read_xyz, write_gro, write_pdb, write_structure, write_xyz
 from .runner import CheckResult, Diagnostic, RunResult, build_rattle, convert_structure, find_rattle
-from .spec import Analysis, CSVR, Electrostatics, PairOverride, Simulation, Species, available_models, schema
+from .spec import Analysis, CSVR, Electrostatics, MonteCarloBarostat, PairOverride, Simulation, Species, available_models, schema
 
 __all__ = [
     "Analysis",
     "Atom",
     "CSVR",
+    "MonteCarloBarostat",
     "CheckResult",
     "Diagnostic",
     "Electrostatics",

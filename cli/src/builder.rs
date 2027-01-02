@@ -46,6 +46,8 @@ pub struct BuiltSimulation {
     pub has_coulomb: bool,
     pub has_topology: bool,
     pub model_summary: String,
+    /// The first atom and the number of atoms of each molecule.
+    pub molecules: Vec<(usize, usize)>,
     /// What the Monte Carlo moves did for the start positions.
     pub mc: Option<Report>,
     /// The files with the topology and the structure.
@@ -1069,6 +1071,7 @@ pub fn build_simulation(
         net_charge,
         has_coulomb,
         model_summary,
+        molecules: mol_spans,
         mc,
         inputs,
     })
