@@ -314,6 +314,21 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
         # This integrator calculates the forces two times in each step.
         integrator.update(type="two-stage", dt=2 * integrator["dt"], **{"lambda": last.choice([0.1931833275037836, 0.25, 0.21])})
         words.append("two-stage")
+    parts = spec["system"]["components"]
+    # In LJ units, only molecules without charges can have different numbers.
+    possible = spec["units"] == "real" or (not charged and any(p["molecule"] == "D" for p in parts))
+    if number not in KNOWN and possible and (number % 10 in (1, 7) or number % 20 == 4):
+        # A gas in a small box. The clusters are long there, and can be near periodic images of the same cluster.
+        side = round(2.0 * spec["forcefield"]["cutoff"] * last.uniform(1.3, 1.6), 3)
+        spec["system"].pop("density", None)
+        spec["system"]["box"] = [side, side, round(side * last.uniform(1.0, 1.3), 3)]
+        less = last.choice([6, 10, 15])
+        if spec["units"] == "lj":
+            less = max(1, sum(p["count"] for p in parts) // (0.1 * side**3))
+        for part in parts:
+            if spec["units"] == "lj" or part["molecule"] not in ("NA", "CL"):
+                part["count"] = max(2, int(part["count"] // less))
+        words.append("gas")
     if number not in KNOWN and last.random() < 0.2:
         spec["system"]["mc_sweeps"] = last.choice([1, 4])
         words.append("Monte Carlo moves")
@@ -421,6 +436,8 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
                 continue
             compared.append(engine)
             low, move = LIMITS.get(engine, LIMITS["other"])
+            # The energy of a gas is small, but the rounding errors are those of its molecules.
+            low *= 3 if ", gas" in words else 1
             values = {
                 "energy": (abs(out["final_pe"] - want["final_pe"]) / energy, low),
                 "virial": (abs(out["final_virial"] - want["final_virial"]) / virial, 10 * low),

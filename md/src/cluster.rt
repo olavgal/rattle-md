@@ -4833,6 +4833,8 @@ impl ClusterSystemF32 {
             let mut fxj = V8::from_array(out_fx[jc].0);
             let mut fyj = V8::from_array(out_fy[jc].0);
             let mut fzj = V8::from_array(out_fz[jc].0);
+            // A cluster can be near a periodic image of the same cluster. Thus the sums for its four atoms are added after those of cluster `jc`.
+            let mut own = [[0.0_f32; 4]; 3];
 
             for a in 0..4usize {
                 let row_bits = ((m32 >> (a * 8)) & 0xFF) as u8;
@@ -4876,9 +4878,9 @@ impl ClusterSystemF32 {
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                     inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                 };
-                out_fx[jc_i].0[off + a] += dx.mul(fs).reduce_sum();
-                out_fy[jc_i].0[off + a] += dy.mul(fs).reduce_sum();
-                out_fz[jc_i].0[off + a] += dz.mul(fs).reduce_sum();
+                own[0][a] = dx.mul(fs).reduce_sum();
+                own[1][a] = dy.mul(fs).reduce_sum();
+                own[2][a] = dz.mul(fs).reduce_sum();
                 fxj = dx.fnmadd(fs, fxj);
                 fyj = dy.fnmadd(fs, fyj);
                 fzj = dz.fnmadd(fs, fzj);
@@ -4886,6 +4888,11 @@ impl ClusterSystemF32 {
             out_fx[jc] = F32x8(fxj.to_array());
             out_fy[jc] = F32x8(fyj.to_array());
             out_fz[jc] = F32x8(fzj.to_array());
+            for a in 0..4usize {
+                out_fx[jc_i].0[off + a] += own[0][a];
+                out_fy[jc_i].0[off + a] += own[1][a];
+                out_fz[jc_i].0[off + a] += own[2][a];
+            }
         }
     }
 
@@ -7599,81 +7606,9 @@ impl ClusterSystemF64 {
         if self.excl_tiles.is_empty() {
             return;
         }
-        let rc2_v = V4::splat(self.rc2);
-        let one_v = V4::splat(1.0);
-        let zero_v = V4::zero();
-        let ewald = EwaldV4::new(self.ewald_c, self.ewald_scale, self.alpha2_div16);
-        let a3_v = V4::splat(self.alpha3);
-        let lj_tid = self.lj_type_id;
-        let water_lj = self.water_lj;
-        let has_coul = self.has_coulomb;
-
-        for idx in 0..self.excl_tiles.len() {
-            let (ci_u, sh_u, cj_u, m16) = self.excl_tiles[idx];
-            let ci = ci_u as usize;
-            let cj = cj_u as usize;
-            let sx = self.shift_x[sh_u as usize];
-            let sy = self.shift_y[sh_u as usize];
-            let sz = self.shift_z[sh_u as usize];
-
-            let xj = V4::from_array(self.x[cj].0);
-            let yj = V4::from_array(self.y[cj].0);
-            let zj = V4::from_array(self.z[cj].0);
-            let qj = if has_coul { V4::from_array(self.q[cj].0) } else { zero_v };
-            let c6j = V4::from_array(self.c6_j[cj].0);
-            let c12j = V4::from_array(self.c12_j[cj].0);
-            let mut fxj = V4::from_array(self.fx[cj].0);
-            let mut fyj = V4::from_array(self.fy[cj].0);
-            let mut fzj = V4::from_array(self.fz[cj].0);
-
-            for a in 0..4usize {
-                let row_bits = ((m16 >> (a * 4)) & 0xF) as u8;
-                if row_bits == 0 {
-                    continue;
-                }
-                let dx = V4::splat(self.x[ci].0[a] + sx).sub(xj);
-                let dy = V4::splat(self.y[ci].0[a] + sy).sub(yj);
-                let dz = V4::splat(self.z[ci].0[a] + sz).sub(zj);
-                let r2 = dz.fmadd(dz, dy.fmadd(dy, dx.mul(dx)));
-                let mask = r2.lt(rc2_v).and(M4::from_u8(row_bits));
-                if !mask.any() {
-                    continue;
-                }
-                let ti = self.atype[ci][a];
-                let row_i = self.other_lj(ti);
-                let has_lj_i = !water_lj || row_i || ti == lj_tid;
-                if !(has_lj_i || has_coul) {
-                    continue;
-                }
-                let (c6j, c12j) = if row_i { self.lj_row(cj, ti) } else { (c6j, c12j) };
-                let fs = if has_coul {
-                    let inv_r = r2.rsqrt();
-                    let inv_r2 = mask.mask_zero(inv_r.mul(inv_r));
-                    let fc = a3_v.fnmadd(ewald.f(r2), inv_r.mul(inv_r2));
-                    let qi = V4::splat(self.q[ci].0[a] * self.coul_ke);
-                    let fs_coul = mask.mask_zero(qi.mul(qj).mul(fc));
-                    if has_lj_i {
-                        let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                        inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2).add(fs_coul)
-                    } else {
-                        fs_coul
-                    }
-                } else {
-                    let inv_r2 = mask.mask_zero(one_v.div(r2));
-                    let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
-                    inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
-                };
-                self.fx[ci].0[a] += dx.mul(fs).reduce_sum();
-                self.fy[ci].0[a] += dy.mul(fs).reduce_sum();
-                self.fz[ci].0[a] += dz.mul(fs).reduce_sum();
-                fxj = dx.fnmadd(fs, fxj);
-                fyj = dy.fnmadd(fs, fyj);
-                fzj = dz.fnmadd(fs, fzj);
-            }
-            self.fx[cj] = F64x4(fxj.to_array());
-            self.fy[cj] = F64x4(fyj.to_array());
-            self.fz[cj] = F64x4(fzj.to_array());
-        }
+        let (mut fx, mut fy, mut fz) = (core::mem::take(&mut self.fx), core::mem::take(&mut self.fy), core::mem::take(&mut self.fz));
+        self.kernel_excl_tiles_range_into(0, self.excl_tiles.len(), &mut fx, &mut fy, &mut fz);
+        (self.fx, self.fy, self.fz) = (fx, fy, fz);
     }
 
     fn eval_bonded_and_exclusions(&mut self) -> (f64, f64)
@@ -8713,6 +8648,8 @@ impl ClusterSystemF64 {
             let mut fxj = V4::from_array(out_fx[cj].0);
             let mut fyj = V4::from_array(out_fy[cj].0);
             let mut fzj = V4::from_array(out_fz[cj].0);
+            // A cluster can be near a periodic image of the same cluster. Thus the sums for its four atoms are added after those of cluster `cj`.
+            let mut own = [[0.0_f64; 4]; 3];
 
             for a in 0..4usize {
                 let row_bits = ((m16 >> (a * 4)) & 0xF) as u8;
@@ -8751,16 +8688,20 @@ impl ClusterSystemF64 {
                     let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
                     inv_r6.mul(c12j.fmsub(inv_r6, c6j)).mul(inv_r2)
                 };
-                // `ci` can be equal to `cj`: write the `j` sums first, then add the `i` row.
-                out_fx[cj] = F64x4(dx.fnmadd(fs, fxj).to_array());
-                out_fy[cj] = F64x4(dy.fnmadd(fs, fyj).to_array());
-                out_fz[cj] = F64x4(dz.fnmadd(fs, fzj).to_array());
-                out_fx[ci].0[a] += dx.mul(fs).reduce_sum();
-                out_fy[ci].0[a] += dy.mul(fs).reduce_sum();
-                out_fz[ci].0[a] += dz.mul(fs).reduce_sum();
-                fxj = V4::from_array(out_fx[cj].0);
-                fyj = V4::from_array(out_fy[cj].0);
-                fzj = V4::from_array(out_fz[cj].0);
+                own[0][a] = dx.mul(fs).reduce_sum();
+                own[1][a] = dy.mul(fs).reduce_sum();
+                own[2][a] = dz.mul(fs).reduce_sum();
+                fxj = dx.fnmadd(fs, fxj);
+                fyj = dy.fnmadd(fs, fyj);
+                fzj = dz.fnmadd(fs, fzj);
+            }
+            out_fx[cj] = F64x4(fxj.to_array());
+            out_fy[cj] = F64x4(fyj.to_array());
+            out_fz[cj] = F64x4(fzj.to_array());
+            for a in 0..4usize {
+                out_fx[ci].0[a] += own[0][a];
+                out_fy[ci].0[a] += own[1][a];
+                out_fz[ci].0[a] += own[2][a];
             }
         }
     }

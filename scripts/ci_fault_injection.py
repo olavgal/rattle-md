@@ -75,6 +75,7 @@ FAULTS = [
     Fault("masses-of-the-types", "sensitivity", [("cli/src/builder.rs", "topo.set_masses(masses);", "let _ = masses;", 1)]),
     Fault("types-with-their-own-pairs", "inputs", [("cli/src/builder.rs", "let id = if special.contains(name.as_str()) {", "let id = if special.contains(name.as_str()) && false {", 1)]),
     Fault("combination-rule", "topologies", [("cli/src/formats.rs", '"3" => 3,', '"3" => 2,', 1)]),
+    Fault("cluster-near-its-own-image", "random", [(CLUSTER, "out_fx[jc_i].0[off + a] += own[0][a];", "if jc_i != jc { out_fx[jc_i].0[off + a] += own[0][a]; }", 1)], engines="cpu-f32"),
     # All engines use the same function. Only GROMACS has different code for it.
     Fault("sign-of-the-dihedral-angle", "topologies", [(TOPOLOGY, "let phi = (length * ij.dot(n)).atan2(m.dot(n));", "let phi = (-length * ij.dot(n)).atan2(m.dot(n));", 1)]),
     Fault("charges-of-the-pairs", "sensitivity", [("cli/src/builder.rs", "let charge_scale = defaults.map_or(1.0, |d| d.fudge_qq);", "let charge_scale = 1.0;", 1)]),
