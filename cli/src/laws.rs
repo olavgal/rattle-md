@@ -586,6 +586,7 @@ pub fn examine(
                 |q, a, place, _| q[a] = place,
             );
         }
+        laws.place_sites(&mut new, params.box_len);
         laws.at_rest(new, params, false)
     };
     let (large, small) = (scaled(1.0)?, scaled(-1.0)?);

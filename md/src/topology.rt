@@ -256,6 +256,15 @@ fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// The molecules of the virtual sites (see `Topology::set_vsites`).
+#[derive(Clone, Default)]
+pub struct SiteOwners {
+    /// For each rigid water molecule, the index of its virtual site, or `u32::MAX`.
+    pub of_water: Vec<u32>,
+    /// The virtual sites of all other molecules.
+    pub free: Vec<usize>,
+}
+
 /// Complete molecular topology with Lorentz-Berthelot Lennard-Jones tables, exclusions,
 /// harmonic bonds, harmonic angles, rigid SETTLE constraints, and unit parameters.
 #[derive(Clone)]
@@ -267,8 +276,10 @@ pub struct Topology {
     pub angles: Vec<Angle>,
     pub settle_params: Vec<SettleParams>,
     pub settles: Vec<SettleTriplet>,
-    /// Virtual sites of 4-site water. This list is empty for all other models.
+    /// The virtual sites. Each one has three atoms (see `set_vsites`).
     pub vsites: Vec<VirtualSite>,
+    /// The molecules of the virtual sites.
+    pub sites: SiteOwners,
     /// The dihedral angles, and the pairs of `[ pairs ]` (see `set_torsions`).
     pub dihedrals: Vec<Dihedral>,
     pub pairs14: Vec<Pair14>,
@@ -496,6 +507,7 @@ impl Topology {
             vsites: Vec::new(),
             dihedrals: Vec::new(),
             pairs14: Vec::new(),
+            sites: SiteOwners::default(),
             constraints: Constraints::default(),
             exclusions,
             excl_offsets,
@@ -801,9 +813,29 @@ impl Topology {
         !(self.settles.is_empty() && self.constraints.is_empty())
     }
 
-    /// Sets the virtual sites of 4-site water. The method examines each atom index.
+    /// `true` if an engine must correct the positions after each position change: for constraints, and for virtual sites.
+    pub fn corrects_positions(&self) -> bool {
+        self.has_constraints() || !self.sites.free.is_empty()
+    }
+
+    /// Sets the virtual sites. The method examines each atom index. The atoms can be those of rigid water, or of a different molecule.
     pub fn set_vsites(&mut self, vsites: Vec<VirtualSite>) {
         check_vsites(&vsites, self.atom_type_of.len());
+        let mut water = vec![u32::MAX; self.atom_type_of.len()];
+        for (m, t) in self.settles.iter().enumerate() {
+            water[t.o] = m as u32;
+        }
+        self.sites.of_water = vec![u32::MAX; self.settles.len()];
+        self.sites.free.clear();
+        for (k, v) in vsites.iter().enumerate() {
+            let m = water[v.o] as usize;
+            let same = self.settles.get(m).is_some_and(|t| (t.h1, t.h2) == (v.h1, v.h2));
+            if same && self.sites.of_water[m] == u32::MAX {
+                self.sites.of_water[m] = k as u32;
+            } else {
+                self.sites.free.push(k);
+            }
+        }
         self.vsites = vsites;
     }
 

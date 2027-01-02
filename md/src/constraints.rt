@@ -6,6 +6,7 @@
 
 #![dialect(Rust)]
 
+use crate::topology::{Topology, place_virtual_site};
 use crate::vec3::{Vec3, ZERO};
 
 /// The largest relative error of a squared bond length after the correction.
@@ -331,5 +332,21 @@ where
         for (i, &a) in c.atoms_of(g).iter().enumerate() {
             put(state, slot(a), work.a[i]);
         }
+    }
+}
+
+/// Puts the virtual sites `topo.sites.free` on their positions. Those of rigid water move in `settle_positions`. `slot(atom)` is the index of an
+/// atom in the arrays of the engine, `pos(state, slot)` gives a position, and `put(state, slot, r)` must write the position `r`.
+#[inline(always)]
+pub fn place_free_sites<S, A, O, P>(topo: &Topology, box_len: Vec3, slot: A, state: &mut S, pos: O, put: P)
+where
+    A: Fn(usize) -> usize,
+    O: Fn(&S, usize) -> Vec3,
+    P: Fn(&mut S, usize, Vec3),
+{
+    for &k in &topo.sites.free {
+        let v = topo.vsites[k];
+        let [site, o, h1, h2] = [v.m, v.o, v.h1, v.h2].map(|a| pos(state, slot(a)));
+        put(state, slot(v.m), place_virtual_site(v.a, site, o, h1, h2, box_len));
     }
 }

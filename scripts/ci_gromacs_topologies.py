@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from ci_gromacs_gate import find_gromacs  # noqa: E402
-from ci_random_systems import make  # noqa: E402
+from ci_random_systems import make, with_constraints  # noqa: E402
 
 # The largest difference, relative to the sum of all parts of the energy without their sign. GROMACS adds them in `f32`.
 LIMIT = 4e-5
@@ -182,7 +182,11 @@ def compare(binary: Path, gmx: str, number: int | str, data: Path = Path()) -> t
         rows = [" ".join(f"{float(x):.9f}" for x in atom) for atom in atoms]
         text = ["TITLE", "random system", "END", "POSITIONRED", *rows, "END", "BOX", " ".join(f"{x:.9f}" for x in box), "END"]
         (folder / "conf.g96").write_text("\n".join(text) + "\n", encoding="utf-8")
-        top = merge([(folder / name).read_text(encoding="utf-8") for name in spec["forcefield"]["include"]])
+        texts = [(folder / name).read_text(encoding="utf-8") for name in spec["forcefield"]["include"]]
+        if "two water models" in words:
+            # In GROMACS, only one molecule type can have [ settles ].
+            texts[-1] = with_constraints(texts[-1])
+        top = merge(texts)
         top += ["[ system ]", "random system", "[ molecules ]"]
         top += [f"{c['molecule']} {c['count']}" for c in spec["system"]["components"]]
         (folder / "topol.top").write_text("\n".join(top) + "\n", encoding="utf-8")

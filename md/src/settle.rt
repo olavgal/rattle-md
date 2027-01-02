@@ -17,7 +17,7 @@ pub struct RigidMol {
     pub atoms: [u32; 3],
     /// The slot of the virtual site, or `NO_SITE`.
     pub site: u32,
-    /// The index of the molecule in the topology, and that of its parameters.
+    /// The index of the virtual site in the topology, and that of the parameters of the molecule.
     pub id: u32,
     pub param: u32,
 }

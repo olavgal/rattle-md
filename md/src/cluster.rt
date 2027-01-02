@@ -14,7 +14,7 @@
 
 #![dialect(Rust)]
 
-use crate::constraints::{constrain_positions, constrain_velocities};
+use crate::constraints::{constrain_positions, constrain_velocities, place_free_sites};
 use crate::csvr::Csvr;
 use crate::params::SimParams;
 use crate::ewald::{DEGREE_F64, EwaldParts, EwaldV4, fit_f64};
@@ -510,8 +510,8 @@ fn rigid_molecule(topo: &Topology, atom_slot: &[usize], m: usize) -> RigidMol {
     let slot = |a: usize| atom_slot[a] as u32;
     RigidMol {
         atoms: [slot(t.o), slot(t.h1), slot(t.h2)],
-        site: topo.vsites.get(m).map_or(NO_SITE, |v| slot(v.m)),
-        id: m as u32,
+        site: topo.sites.of_water.get(m).and_then(|&k| topo.vsites.get(k as usize)).map_or(NO_SITE, |v| slot(v.m)),
+        id: topo.sites.of_water.get(m).copied().unwrap_or(u32::MAX),
         param: t.param_idx as u32,
     }
 }
@@ -609,6 +609,33 @@ impl PartF32 {
         constrain_velocities(&topo.constraints, sim.params.box_len, self.groups.len(), group, slot, &mut (), |s| lanes_8(r, s), |_, s| lane_8(vel_buf, s), |_, s, v| {
             set_lane_8(vel_buf, s, v);
         });
+    }
+
+    /// Puts the virtual sites that are not in rigid water on their new positions. Only thread 0 does this.
+    fn place_free_sites(&self, sim: &ClusterSystemF32, master: &Master, pos_next: &[SharedBuf<F32x8>; 3]) {
+        let Some(topo) = sim.topology.as_ref() else { return };
+        let (l, slot) = (sim.params.box_len, |a: usize| sim.atom_slot[a]);
+        if sim.mixed {
+            place_free_sites(topo, l, slot, &mut (), |_, s| lane_4(&master.now, s), |_, s, r| {
+                set_lane_4(&master.now, s, r);
+                set_lane_8(pos_next, s, r);
+            });
+        } else {
+            place_free_sites(topo, l, slot, &mut (), |_, s| lane_8(pos_next, s), |_, s, r| set_lane_8(pos_next, s, r));
+        }
+    }
+
+    /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Only thread 0 does this.
+    fn spread_free_sites(&self, topo: &Topology, atom_slot: &[usize], force_buf: &[SharedBuf<F32x8>; 3]) {
+        for &k in &topo.sites.free {
+            let v = topo.vsites[k];
+            let site = atom_slot[v.m];
+            let (f_o, f_h) = spread_virtual_site_force(v.a, lane_8(force_buf, site));
+            set_lane_8(force_buf, site, ZERO);
+            for (a, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+                add_lane_8(force_buf, atom_slot[a], f);
+            }
+        }
     }
 
     /// Moves the forces on the virtual sites of `mols` to the atoms.
@@ -1404,6 +1431,26 @@ impl PartF64 {
         constrain_velocities(&topo.constraints, sim.params.box_len, self.groups.len(), group, slot, &mut (), |s| lanes_4(r, s), |_, s| lane_4(vel_buf, s), |_, s, v| {
             set_lane_4(vel_buf, s, v);
         });
+    }
+
+    /// Puts the virtual sites that are not in rigid water on their new positions. Only thread 0 does this.
+    fn place_free_sites(&self, sim: &ClusterSystemF64, pos_next: &[SharedBuf<F64x4>; 3]) {
+        let Some(topo) = sim.topology.as_ref() else { return };
+        let slot = |a: usize| sim.atom_slot[a];
+        place_free_sites(topo, sim.params.box_len, slot, &mut (), |_, s| lane_4(pos_next, s), |_, s, r| set_lane_4(pos_next, s, r));
+    }
+
+    /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Only thread 0 does this.
+    fn spread_free_sites(&self, topo: &Topology, atom_slot: &[usize], force_buf: &[SharedBuf<F64x4>; 3]) {
+        for &k in &topo.sites.free {
+            let v = topo.vsites[k];
+            let site = atom_slot[v.m];
+            let (f_o, f_h) = spread_virtual_site_force(v.a, lane_4(force_buf, site));
+            set_lane_4(force_buf, site, ZERO);
+            for (a, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+                add_lane_4(force_buf, atom_slot[a], f);
+            }
+        }
     }
 
     /// Moves the forces on the virtual sites of `mols` to the atoms.
@@ -2448,6 +2495,12 @@ impl ClusterSystemF32 {
                 q.0[k][s] = r;
                 q.1[k][s >> 3].0[s & 7] = r as f32;
                 q.2[k][s >> 3].0[s & 7] += dv as f32;
+            }
+        });
+        place_free_sites(topo, self.params.box_len, slot, &mut state, |q, s| at([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
+            for (k, r) in [r.x, r.y, r.z].into_iter().enumerate() {
+                q.0[k][s] = r;
+                q.1[k][s >> 3].0[s & 7] = r as f32;
             }
         });
         ([self.mx, self.my, self.mz], [self.x, self.y, self.z], [self.vx, self.vy, self.vz]) = state;
@@ -4064,6 +4117,11 @@ impl ClusterSystemF32 {
                 q.1[k][s >> 3].0[s & 7] += dv as f32;
             }
         });
+        place_free_sites(topo, self.params.box_len, slot, &mut state, |q, s| lanes_8([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
+            for (k, r) in [r.x, r.y, r.z].into_iter().enumerate() {
+                q.0[k][s >> 3].0[s & 7] = r as f32;
+            }
+        });
         ([self.x, self.y, self.z], [self.vx, self.vy, self.vz]) = state;
     }
 
@@ -4346,7 +4404,7 @@ impl ClusterSystemF32 {
         ensures keep_placed { specs.Placed 8 self.old.n self.old.n_jclusters self.old.orig_id self.old.atom_slot → specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
     {
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_constraints(),
+            Some(t) => t.corrects_positions(),
             None => false,
         };
         let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
@@ -5337,10 +5395,11 @@ impl ClusterSystemF32 {
         self.prepare_respa_start();
         let pme_sub0 = self.pme_sub_counter;
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_constraints(),
+            Some(t) => t.corrects_positions(),
             None => false,
         };
         let n_vsites = self.topology.as_ref().map_or(0, |t| t.vsites.len());
+        let free_sites = self.topology.as_ref().is_some_and(|t| !t.sites.free.is_empty());
         let mol_of = constraints_of(self.topology.as_ref(), n_atoms);
         let mixed = self.mixed;
         let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
@@ -5529,6 +5588,12 @@ impl ClusterSystemF32 {
                     // SETTLE reads the new positions of all threads. The engine continues to have the positions before the change.
                     parts[tid].read().settle(&sim_lock.read(), drift_f64, &master, &pos_next, &vel_buf);
                     barrier.wait(tid);
+                    if free_sites {
+                        if tid == 0 {
+                            parts[tid].read().place_free_sites(&sim_lock.read(), &master, &pos_next);
+                        }
+                        barrier.wait(tid);
+                    }
                     local_move = parts[tid].read().largest_move(&pos_next);
                 }
                 largest_move.fetch_max(local_move.to_bits(), Ordering::Relaxed);
@@ -6044,6 +6109,15 @@ impl ClusterSystemF32 {
                         parts[tid].read().spread_sites(topo, &force_buf);
                     }
                     barrier.wait(tid);
+                    if free_sites {
+                        if tid == 0 {
+                            let sim = sim_lock.read();
+                            if let Some(topo) = sim.topology.as_ref() {
+                                parts[tid].read().spread_free_sites(topo, &sim.atom_slot, &force_buf);
+                            }
+                        }
+                        barrier.wait(tid);
+                    }
                 }
 
                 // Phase 3b: each thread keeps its part of the outer list with the clusters that are near. No thread uses these lists at this time.
@@ -8442,6 +8516,11 @@ impl ClusterSystemF64 {
                 q.1[k][s >> 2].0[s & 3] += dv;
             }
         });
+        place_free_sites(topo, self.params.box_len, slot, &mut state, |q, s| lanes_4([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
+            for (k, r) in [r.x, r.y, r.z].into_iter().enumerate() {
+                q.0[k][s >> 2].0[s & 3] = r;
+            }
+        });
         ([self.x, self.y, self.z], [self.vx, self.vy, self.vz]) = state;
     }
 
@@ -8527,7 +8606,7 @@ impl ClusterSystemF64 {
         ensures keep_placed { specs.Placed 4 self.old.n self.old.n_clusters self.old.orig_id self.old.atom_slot → specs.Placed 4 self.new.n self.new.n_clusters self.new.orig_id self.new.atom_slot }
     {
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_constraints(),
+            Some(t) => t.corrects_positions(),
             None => false,
         };
         let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
@@ -8952,7 +9031,7 @@ impl ClusterSystemF64 {
         self.prepare_respa_start();
         let pme_sub0 = self.pme_sub_counter;
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_constraints(),
+            Some(t) => t.corrects_positions(),
             None => false,
         };
         let init_nc = self.n_clusters;
@@ -8999,6 +9078,7 @@ impl ClusterSystemF64 {
 
         let mol_of = constraints_of(self.topology.as_ref(), n_atoms);
         let has_vsites = self.topology.as_ref().is_some_and(|t| !t.vsites.is_empty());
+        let free_sites = self.topology.as_ref().is_some_and(|t| !t.sites.free.is_empty());
         let inner_half = 0.5 * self.skin_inner * self.list_move;
         let zero_f64 = F64x4([0.0; 4]);
         let pos_next: [SharedBuf<F64x4>; 3] = [
@@ -9126,6 +9206,12 @@ impl ClusterSystemF64 {
                     barrier.wait(tid);
                     parts[tid].read().settle(&sim_lock.read(), plan.drift, &pos_next, &vel_buf);
                     barrier.wait(tid);
+                    if free_sites {
+                        if tid == 0 {
+                            parts[tid].read().place_free_sites(&sim_lock.read(), &pos_next);
+                        }
+                        barrier.wait(tid);
+                    }
                     local_move = parts[tid].read().largest_move(&pos_next);
                 }
                 largest_move.fetch_max(local_move.to_bits(), Ordering::Relaxed);
@@ -9827,6 +9913,15 @@ impl ClusterSystemF64 {
                         parts[tid].read().spread_sites(topo, &force_buf);
                     }
                     barrier.wait(tid);
+                    if free_sites {
+                        if tid == 0 {
+                            let sim = sim_lock.read();
+                            if let Some(topo) = sim.topology.as_ref() {
+                                parts[tid].read().spread_free_sites(topo, &sim.atom_slot, &force_buf);
+                            }
+                        }
+                        barrier.wait(tid);
+                    }
                 }
 
                 // Thread 0 puts together the outer list. Each thread keeps its part of the inner list.

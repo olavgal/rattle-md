@@ -283,6 +283,44 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     return spec, words
 
 
+SETTLES = r"(?s)\[ settles \].*?\n\s*1\s+1\s+(\S+)\s+(\S+).*?\n(?=\n|\[|$)"
+
+
+def with_constraints(text: str) -> str:
+    """The same water model with three lines of `[ constraints ]` and without `[ settles ]`."""
+    rigid = re.search(SETTLES, text)
+    return text.replace(rigid[0], f"[ constraints ]\n1 2 1 {rigid[1]}\n1 3 1 {rigid[1]}\n2 3 1 {rigid[2]}\n") if rigid else text
+
+
+def different_water(r: random.Random, folder: Path, spec: dict) -> str:
+    """Changes the water of a system: two models together, three constraints for SETTLE, or flexible molecules with a virtual site."""
+    path = folder / "water.itp"
+    text = path.read_text(encoding="utf-8")
+    rigid = re.search(SETTLES, text)
+    kind = r.choice(["two models", "constraints", "flexible"])
+    if kind == "two models" or rigid is None:
+        other = (ROOT / "models" / f"{r.choice(['spce', 'tip4p2005', 'tip3p'])}.itp").read_text(encoding="utf-8")
+        for name, new in (("SOL", "WAT"), ("OW", "OX"), ("HW", "HX"), ("MW", "MX"), ("HW1", "HX1"), ("HW2", "HX2")):
+            other = re.sub(rf"\b{name}\b", new, other)
+        (folder / "other.itp").write_text(other, encoding="utf-8")
+        spec["forcefield"]["include"].append("other.itp")
+        parts = spec["system"]["components"]
+        water = next(p for p in parts if p["molecule"] == "SOL")
+        count = water["count"] // 2
+        water["count"] -= count
+        parts.insert(r.randint(0, len(parts)), {"molecule": "WAT", "count": count})
+        return "two water models"
+    if kind == "constraints":
+        path.write_text(with_constraints(text), encoding="utf-8")
+        return "water with constraints"
+    d, side = float(rigid[1]), float(rigid[2])
+    angle = math.degrees(2.0 * math.asin(0.5 * side / d))
+    new = f"[ bonds ]\n1 2 1 {d} 400000.0\n1 3 1 {d} 400000.0\n[ angles ]\n2 1 3 1 {angle:.6f} 400.0\n"
+    path.write_text(text.replace(rigid[0], new), encoding="utf-8")
+    spec["integrator"]["dt"] = 0.0005
+    return "flexible water"
+
+
 def make(number: int, folder: Path) -> tuple[dict, str]:
     """The input of the system with this number. It is the same each time."""
     r = random.Random(number)
@@ -325,6 +363,9 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
         # This integrator calculates the forces two times in each step.
         integrator.update(type="two-stage", dt=2 * integrator["dt"], **{"lambda": last.choice([0.1931833275037836, 0.25, 0.21])})
         words.append("two-stage")
+    path = folder / "water.itp"
+    if path.exists() and number not in KNOWN and number % 10 != 4 and last.random() < 0.3:
+        words.append(different_water(last, folder, spec))
     parts = spec["system"]["components"]
     # In LJ units, only molecules without charges can have different numbers.
     possible = spec["units"] == "real" or (not charged and any(p["molecule"] == "D" for p in parts))

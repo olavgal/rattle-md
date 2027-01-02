@@ -86,6 +86,7 @@ FAULTS = [
     Fault("virial-of-the-constraints", "laws", [(CONSTRAINTS, "add_squares(&mut w, *bond, -q);", "add_squares(&mut w, *bond, -0.99 * q);", 1)], engines="cpu-f64"),
     Fault("half-steps-of-the-constraints", "thermodynamics", [(CONSTRAINTS, "add_squares(&mut out.virial, *bond, -q * scale);", "add_squares(&mut out.virial, *bond, *q);", 1)], engines="cpu-f32"),
     Fault("constraints-of-other-threads", "random", [(CLUSTER, "self.groups.push((m - n_water) as u32);", "if self.lo == 0 { self.groups.push((m - n_water) as u32); }", 2)], engines="cpu-f64"),
+    Fault("site-of-a-different-molecule", "random", [(CLUSTER, "topo.sites.of_water.get(m).and_then(|&k| topo.vsites.get(k as usize))", "topo.vsites.get(m)", 1)], engines="cpu-f64"),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", "e.list_move != 1.0 && scalar,", "false,", 1)]),
     Fault("two-stage-velocities", "random", [(CLUSTER, "mid: ((1.0 - 2.0 * lambda) * h) as $t,", "mid: (0.5 * h) as $t,", 1)]),
