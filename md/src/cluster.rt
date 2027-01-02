@@ -17,7 +17,7 @@
 use crate::csvr::Csvr;
 use crate::params::SimParams;
 use crate::ewald::{DEGREE_F64, EwaldParts, EwaldV4, fit_f64};
-use crate::lj_pairs::{LjPairsF32, LjPairsF64, MIXED_ROWS, OWN_PAIRS, TABLE_ROWS};
+use crate::lj_pairs::{LjPairsF32, LjPairsF64, MIXED_ROWS, NO_TYPE, OWN_PAIRS, TABLE_ROWS};
 use crate::potential::{SplineV4, SplineV8, spline_tail};
 use crate::pme::{
     ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
@@ -28,7 +28,7 @@ use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, rigid_water_constraint_virial, rigid_water_ma2,
-    spread_virtual_site_force, Topology,
+    spread_virtual_site_force, Topology, TypeId,
 };
 use crate::neighbor::images_near;
 use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
@@ -747,7 +747,7 @@ struct AtomsF32 {
     v: [Vec<f32>; 3],
     q: Vec<f32>,
     mass: Vec<f32>,
-    atype: Vec<u8>,
+    atype: Vec<TypeId>,
     id: Vec<usize>,
     /// Mixed precision: the `f64` positions.
     m: Vec<[f64; 3]>,
@@ -781,7 +781,7 @@ struct ClustersF32 {
     m: [Vec<f64>; 3],
     row_c6: Vec<F32x8>,
     row_c12: Vec<F32x8>,
-    atype: Vec<[u8; 8]>,
+    atype: Vec<[TypeId; 8]>,
     i_n_lj: Vec<u8>,
     jc_kind: Vec<u8>,
     self_mask: Vec<[u8; 4]>,
@@ -821,7 +821,7 @@ struct JoinedF32 {
     m: [SharedBuf<f64>; 3],
     row_c6: SharedBuf<F32x8>,
     row_c12: SharedBuf<F32x8>,
-    atype: SharedBuf<[u8; 8]>,
+    atype: SharedBuf<[TypeId; 8]>,
     i_n_lj: SharedBuf<u8>,
     jc_kind: SharedBuf<u8>,
     self_mask: SharedBuf<[u8; 4]>,
@@ -1086,7 +1086,7 @@ struct AtomsF64 {
     v: [Vec<f64>; 3],
     q: Vec<f64>,
     mass: Vec<f64>,
-    atype: Vec<u8>,
+    atype: Vec<TypeId>,
     id: Vec<usize>,
     cells: Vec<usize>,
     col: Vec<u32>,
@@ -1104,7 +1104,7 @@ struct ClustersF64 {
     bounds: [Vec<f64>; 6],
     row_c6: Vec<F64x4>,
     row_c12: Vec<F64x4>,
-    atype: Vec<[u8; 4]>,
+    atype: Vec<[TypeId; 4]>,
     c_kind: Vec<u8>,
     orig_id: Vec<usize>,
     order: Vec<(f64, u32, u32)>,
@@ -1128,7 +1128,7 @@ struct JoinedF64 {
     bounds: [SharedBuf<f64>; 6],
     row_c6: SharedBuf<F64x4>,
     row_c12: SharedBuf<F64x4>,
-    atype: SharedBuf<[u8; 4]>,
+    atype: SharedBuf<[TypeId; 4]>,
     c_kind: SharedBuf<u8>,
     orig_id: SharedBuf<usize>,
 }
@@ -1685,7 +1685,7 @@ pub struct ClusterSystemF32 {
     inv_m: Vec<F32x8>,
     c6_j: Vec<F32x8>,
     c12_j: Vec<F32x8>,
-    atype: Vec<[u8; 8]>,
+    atype: Vec<[TypeId; 8]>,
     orig_id: Vec<usize>,
     atom_slot: Vec<usize>,
     has_coulomb: bool,
@@ -1698,7 +1698,7 @@ pub struct ClusterSystemF32 {
     pme_grid: Option<PmeGridF32>,
     topology: Option<Topology>,
     water_lj: bool,
-    lj_type_id: u8,
+    lj_type_id: TypeId,
     // With more than one LJ type: the values of all pairs, and the rows of each cluster (see `lj_pairs.rt`).
     lj_table: bool,
     lj: LjPairsF32,
@@ -1920,8 +1920,8 @@ impl ClusterSystemF32 {
         let (water_lj, lj_type_id, c6_eff, c12_eff) = match topology.as_ref() {
             Some(t) => match t.main_lj_type {
                 Some(lt) => {
-                    let idx = (lt as usize) * t.n_types() + (lt as usize);
-                    (true, lt, t.c6_tab[idx] as f32, t.c12_tab[idx] as f32)
+                    let pair = t.lj(lt as usize, lt as usize);
+                    (true, lt, pair.c6 as f32, pair.c12 as f32)
                 }
                 // No atom type has LJ forces.
                 None => (false, 0, 0.0, 0.0),
@@ -2730,7 +2730,7 @@ impl ClusterSystemF32 {
                     let mut bim = [0.0f32; 8];
                     let mut bc6 = [0.0f32; 8];
                     let mut bc12 = [0.0f32; 8];
-                    let mut bat = [255u8; 8];
+                    let mut bat = [NO_TYPE; 8];
                     let mut bid = [usize::MAX; 8];
                     let mut jminx = 1e30f32; let mut jmaxx = -1e30f32;
                     let mut jminy = 1e30f32; let mut jmaxy = -1e30f32;
@@ -2841,7 +2841,7 @@ impl ClusterSystemF32 {
                     if let Some(topo) = excluded {
                         b.self_mask.push(self_mask_of(topo, &bid));
                     }
-                    let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != 255 });
+                    let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != NO_TYPE });
                     b.jc_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
                     b.atype.push(bat);
                     if self.lj_table {
@@ -2963,28 +2963,28 @@ impl ClusterSystemF32 {
         self.outer_tiles = self.outer_j.len() as u64;
     }
 
-    /// The LJ values of one pair of atom types. An empty lane (type 255) gives zero.
+    /// The LJ values of one pair of atom types. An empty lane (`NO_TYPE`) gives zero.
     #[inline]
-    fn lj_pair(&self, ti: u8, tj: u8) -> (f32, f32) {
+    fn lj_pair(&self, ti: TypeId, tj: TypeId) -> (f32, f32) {
         self.lj.pair(ti, tj)
     }
 
     /// The LJ values between an atom of type `ti` and all lanes of cluster `c`.
     #[inline]
-    fn lj_row(&self, c: usize, ti: u8) -> (V8, V8) {
+    fn lj_row(&self, c: usize, ti: TypeId) -> (V8, V8) {
         self.lj.lanes(ti, &self.atype[c])
     }
 
     /// The same for `TABLE_ROWS`, from the row of the cluster.
     #[inline]
-    fn lj_table_row(&self, c: usize, ti: u8) -> (V8, V8) {
+    fn lj_table_row(&self, c: usize, ti: TypeId) -> (V8, V8) {
         let k = self.lj.index(c, ti);
         (V8::from_array(self.row_c6[k].0), V8::from_array(self.row_c12[k].0))
     }
 
     /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion or mixture atom type).
     #[inline]
-    fn other_lj(&self, t: u8) -> bool {
+    fn other_lj(&self, t: TypeId) -> bool {
         self.lj.is_other(t)
     }
 
@@ -6011,7 +6011,7 @@ pub struct ClusterSystemF64 {
     inv_m: Vec<F64x4>,
     c6_j: Vec<F64x4>,
     c12_j: Vec<F64x4>,
-    atype: Vec<[u8; 4]>,
+    atype: Vec<[TypeId; 4]>,
     orig_id: Vec<usize>,
     atom_slot: Vec<usize>,
     has_coulomb: bool,
@@ -6028,7 +6028,7 @@ pub struct ClusterSystemF64 {
     /// See `ClusterSystemF32::split_kinds` and `ClusterSystemF32::jc_kind`.
     split_kinds: bool,
     c_kind: Vec<u8>,
-    lj_type_id: u8,
+    lj_type_id: TypeId,
     // With more than one LJ type: the values of all pairs, and the rows of each cluster (see `lj_pairs.rt`).
     lj_table: bool,
     lj: LjPairsF64,
@@ -6291,8 +6291,8 @@ impl ClusterSystemF64 {
         let (water_lj, lj_type_id, c6_eff, c12_eff) = match topology.as_ref() {
             Some(t) => match t.main_lj_type {
                 Some(lt) => {
-                    let tidx = (lt as usize) * t.n_types() + (lt as usize);
-                    (true, lt, t.c6_tab[tidx], t.c12_tab[tidx])
+                    let pair = t.lj(lt as usize, lt as usize);
+                    (true, lt, pair.c6, pair.c12)
                 }
                 // No atom type has LJ forces.
                 None => (false, 0, 0.0, 0.0),
@@ -6744,7 +6744,7 @@ impl ClusterSystemF64 {
                     let mut bx = [0.0f64; 4]; let mut by = [0.0f64; 4]; let mut bz = [0.0f64; 4];
                     let mut bvx = [0.0f64; 4]; let mut bvy = [0.0f64; 4]; let mut bvz = [0.0f64; 4];
                     let mut bq = [0.0f64; 4]; let mut bm = [0.0f64; 4]; let mut bim = [0.0f64; 4];
-                    let mut bc6 = [0.0f64; 4]; let mut bc12 = [0.0f64; 4]; let mut bat = [255u8; 4];
+                    let mut bc6 = [0.0f64; 4]; let mut bc12 = [0.0f64; 4]; let mut bat = [NO_TYPE; 4];
                     let mut bid = [usize::MAX; 4];
                     let mut mn_x = 1e30; let mut mx_x = -1e30;
                     let mut mn_y = 1e30; let mut mx_y = -1e30;
@@ -6786,7 +6786,7 @@ impl ClusterSystemF64 {
                         list.push(F64x4(v));
                     }
                     b.orig_id.extend_from_slice(&bid);
-                    let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != 255 });
+                    let any_lj = bat.iter().any(|&t| if water_lj { t == lj_tid || self.other_lj(t) } else { t != NO_TYPE });
                     b.c_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
                     b.atype.push(bat);
                     if self.lj_table {
@@ -7096,28 +7096,28 @@ impl ClusterSystemF64 {
         }
     }
 
-    /// The LJ values of one pair of atom types. An empty lane (type 255) gives zero.
+    /// The LJ values of one pair of atom types. An empty lane (`NO_TYPE`) gives zero.
     #[inline]
-    fn lj_pair(&self, ti: u8, tj: u8) -> (f64, f64) {
+    fn lj_pair(&self, ti: TypeId, tj: TypeId) -> (f64, f64) {
         self.lj.pair(ti, tj)
     }
 
     /// The LJ values between an atom of type `ti` and all lanes of cluster `c`.
     #[inline]
-    fn lj_row(&self, c: usize, ti: u8) -> (V4, V4) {
+    fn lj_row(&self, c: usize, ti: TypeId) -> (V4, V4) {
         self.lj.lanes(ti, &self.atype[c])
     }
 
     /// The same for `TABLE_ROWS`, from the row of the cluster.
     #[inline]
-    fn lj_table_row(&self, c: usize, ti: u8) -> (V4, V4) {
+    fn lj_table_row(&self, c: usize, ti: TypeId) -> (V4, V4) {
         let k = self.lj.index(c, ti);
         (V4::from_array(self.row_c6[k].0), V4::from_array(self.row_c12[k].0))
     }
 
     /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion or mixture atom type).
     #[inline]
-    fn other_lj(&self, t: u8) -> bool {
+    fn other_lj(&self, t: TypeId) -> bool {
         self.lj.is_other(t)
     }
 
@@ -10924,7 +10924,7 @@ mod tests {
             let (c6, c12) = (table(&topo.c6_tab, ENERGY * l6), table(&topo.c12_tab, ENERGY * l6 * l6));
             let (e6, e12) = (table(&topo.e6_tab, ENERGY * l6), table(&topo.e12_tab, ENERGY * l6 * l6));
             let shift = table(&topo.vshift_tab, ENERGY);
-            let nt2 = t.atom_types.len() * t.atom_types.len();
+            let nt2 = t.table_types * t.table_types;
             assert!(c6.len() == nt2 && c12.len() == nt2 && e6.len() == nt2 && e12.len() == nt2 && shift.len() == nt2);
             (t.c6_tab, t.c12_tab, t.e6_tab, t.e12_tab, t.vshift_tab) = (c6, c12, e6, e12, shift);
             let pme = PmeParams { alpha: pme.alpha / LENGTH, grid_n: pme.grid_n, coulomb_const: pme.coulomb_const * ENERGY * LENGTH };
@@ -11085,13 +11085,13 @@ mod tests {
             AtomType { sigma: 1.0, epsilon: 1.0, mass: 1.0, label: "A" },
             AtomType { sigma: 0.88, epsilon: 0.5, mass: 1.0, label: "B" },
         ];
-        let mut atom_type_of = vec![0u8; n];
+        let mut atom_type_of: Vec<TypeId> = vec![0; n];
         for i in 0..n_b {
             atom_type_of[(i * 5) % n] = 1;
         }
         let rc = sys.params().cutoff;
         let mut topo = Topology::new(types, atom_type_of, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), rc, 1.0, 1.0, "ka-80-20");
-        topo.set_lj_pair(0, 1, 0.80, 1.50, rc);
+        topo.set_lj_pair(0, 1, 0.80, 1.50);
         sys.set_topology(topo.clone());
         for _ in 0..20 {
             let _ = sys.step_velocity_verlet();
@@ -11131,7 +11131,7 @@ mod tests {
         let n = base.len();
         let of = |label: &'static str, epsilon: f64| AtomType { sigma: 1.0, epsilon, mass: 1.0, label };
         // Molecules of two atoms, and one atom without LJ after each of them.
-        let kinds: Vec<u8> = (0..n).map(|i| (i % 3 == 2) as u8).collect();
+        let kinds: Vec<TypeId> = (0..n).map(|i| (i % 3 == 2) as TypeId).collect();
         let pairs: Vec<(usize, usize)> = (0..n / 3).map(|m| (3 * m, 3 * m + 1)).collect();
         let topo = Topology::new(
             vec![of("A", 1.0), of("G", 0.0)], kinds.clone(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), pairs, 2.5, 1.0, 1.0, "test",

@@ -13,6 +13,7 @@ use crate::spec::{
     Units,
 };
 use md::rng::Rng;
+use md::topology::TypeId;
 use md::units::{Energy, Length, Mass, Time};
 use md::{
     Angle, AtomType, BAR_PER_KJ_MOL_NM3, Bond, KB_KJ_MOL_K, KE_KJ_NM_MOL_E2, PmeParams,
@@ -309,18 +310,6 @@ pub fn build_simulation(
     for id in type_to_id.values_mut() {
         *id = lj_id_of[*id];
     }
-    if lj_first.len() > MAX_LJ_TYPES {
-        return Err(vec![Diagnostic::new(
-            "too_many_atom_types",
-            "$.forcefield",
-            format!(
-                "the system has {} atom types with different LJ values (limit: {MAX_LJ_TYPES})",
-                lj_first.len()
-            ),
-            None,
-        )]);
-    }
-
     if let Some(st) = &structure
         && st.atoms.len() != total_atoms
     {
@@ -466,7 +455,7 @@ pub fn build_simulation(
             for a in &mol.atoms {
                 let tid = type_to_id[&a.atom_type];
                 let m = a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass);
-                atom_type_of.push(tid as u8);
+                atom_type_of.push(tid as TypeId);
                 charges.push(a.charge);
                 masses.push(m);
                 meta.push(AtomMeta {
@@ -717,22 +706,18 @@ pub fn build_simulation(
     })?;
 
     // Atoms of different molecules that are much too near each other give forces that no time step can follow.
-    let nt = atom_types.len();
-    let mut pair_sigma = vec![0.0; nt * nt];
-    for (i, a) in atom_types.iter().enumerate() {
-        for (j, b) in atom_types.iter().enumerate() {
-            if a.epsilon > 0.0 && b.epsilon > 0.0 {
-                pair_sigma[i * nt + j] = match combining {
-                    CombiningRule::Geometric => (a.sigma * b.sigma).sqrt(),
-                    CombiningRule::LorentzBerthelot => 0.5 * (a.sigma + b.sigma),
-                };
-            }
-        }
-    }
+    let mut pairs = PairSigma {
+        sigma: atom_types
+            .iter()
+            .map(|t| if t.epsilon > 0.0 { t.sigma } else { -1.0 })
+            .collect(),
+        geometric: combining == CombiningRule::Geometric,
+        own: HashMap::new(),
+    };
     for ov in &lib.pair_overrides {
         if let (Some(&i), Some(&j)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
             let s = if ov.epsilon > 0.0 { ov.sigma } else { 0.0 };
-            (pair_sigma[i * nt + j], pair_sigma[j * nt + i]) = (s, s);
+            pairs.own.insert((i.min(j), i.max(j)), s);
         }
     }
     check_no_severe_overlap(
@@ -741,7 +726,7 @@ pub fn build_simulation(
         box_len,
         &masses,
         &atom_type_of,
-        &pair_sigma,
+        &pairs,
         rep_sigma,
     )?;
 
@@ -788,12 +773,12 @@ pub fn build_simulation(
         topo.set_masses(masses);
         // Apply geometric combining rule if requested before pair overrides.
         if combining == CombiningRule::Geometric {
-            topo.set_geometric(rc);
+            topo.set_geometric();
         }
         // Apply explicit `[ nonbond_params ]` and inline `forcefield.pairs`.
         for ov in &lib.pair_overrides {
             if let (Some(&ti), Some(&tj)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
-                topo.set_lj_pair(ti, tj, ov.sigma, ov.epsilon, rc);
+                topo.set_lj_pair(ti, tj, ov.sigma, ov.epsilon);
             }
         }
         if !vsites.is_empty() {
@@ -914,9 +899,6 @@ fn combining_rule(
         (None, b) => Ok(b.unwrap_or(CombiningRule::LorentzBerthelot)),
     }
 }
-
-/// The largest number of atom types with different LJ values.
-const MAX_LJ_TYPES: usize = 255;
 
 /// Finds the atom types with the same LJ values, because the engines need only one type for all of them. Names, masses and charges have no
 /// effect on the LJ force. Gives the new number of each type, and the first type with each new number.
@@ -1486,6 +1468,38 @@ fn mat_vec(m: [[f64; 3]; 3], v: Vec3) -> Vec3 {
     )
 }
 
+/// The LJ distance `sigma` of each pair of atom types.
+struct PairSigma {
+    /// `sigma` of each type, or below zero for a type without LJ.
+    sigma: Vec<f64>,
+    geometric: bool,
+    /// The pairs of `[ nonbond_params ]`, for the types `i <= j`.
+    own: HashMap<(usize, usize), f64>,
+}
+
+impl PairSigma {
+    fn of(&self, i: usize, j: usize) -> f64 {
+        if !self.own.is_empty()
+            && let Some(&s) = self.own.get(&(i.min(j), i.max(j)))
+        {
+            return s;
+        }
+        let (a, b) = (self.sigma[i], self.sigma[j]);
+        if a < 0.0 || b < 0.0 {
+            0.0
+        } else if self.geometric {
+            (a * b).sqrt()
+        } else {
+            0.5 * (a + b)
+        }
+    }
+
+    fn largest(&self) -> f64 {
+        let all = self.sigma.iter().chain(self.own.values());
+        all.copied().fold(0.0, f64::max)
+    }
+}
+
 /// Gives an error if two atoms of different molecules are nearer than half the LJ diameter of the pair (an energy of approximately
 /// 16 000 epsilon), or than `0.05 sigma` for atoms without LJ. A grid of cells keeps the time proportional to the number of atoms.
 #[allow(clippy::too_many_arguments)]
@@ -1494,8 +1508,8 @@ fn check_no_severe_overlap(
     mol_spans: &[(usize, usize)],
     box_len: Vec3,
     masses: &[f64],
-    atom_type_of: &[u8],
-    pair_sigma: &[f64],
+    atom_type_of: &[TypeId],
+    pairs: &PairSigma,
     sigma: f64,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut mol_of = vec![0usize; positions.len()];
@@ -1504,12 +1518,11 @@ fn check_no_severe_overlap(
             mol_of[base + k] = mid;
         }
     }
-    let nt = (pair_sigma.len() as f64).sqrt().round() as usize;
     let limit = |a: usize, b: usize| {
-        let s = pair_sigma[atom_type_of[a] as usize * nt + atom_type_of[b] as usize];
+        let s = pairs.of(atom_type_of[a] as usize, atom_type_of[b] as usize);
         if s > 0.0 { 0.5 * s } else { 0.05 * sigma }
     };
-    let reach = (0.5 * pair_sigma.iter().copied().fold(0.0, f64::max)).max(0.05 * sigma);
+    let reach = (0.5 * pairs.largest()).max(0.05 * sigma);
     // Each cell is as long as `reach` or longer, thus only adjacent cells contain the pairs.
     let n_max = (positions.len() as f64).cbrt().ceil().max(1.0);
     let sides = [box_len.x, box_len.y, box_len.z];

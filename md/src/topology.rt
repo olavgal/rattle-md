@@ -26,6 +26,35 @@ const AVOGADRO: f64 = 6.02214076e23;
 const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390;
 const MIN_R2: f64 = 1.0e-12;
 
+/// The number of an atom type.
+pub type TypeId = u32;
+
+/// With more atom types than this, a topology has no tables of all pairs. Then `Topology::lj` calculates each pair from its two types.
+pub const MAX_TABLE_TYPES: usize = 256;
+
+/// The Lennard-Jones values of one pair of atom types. The force is `r^-8 (c12 r^-6 - c6)`, and the energy is `r^-6 (e12 r^-6 - e6) - shift`.
+#[derive(Clone, Copy, PartialEq)]
+pub struct LjPair {
+    pub c6: f64,
+    pub c12: f64,
+    pub e6: f64,
+    pub e12: f64,
+    pub shift: f64,
+}
+
+impl LjPair {
+    const ZERO: LjPair = LjPair { c6: 0.0, c12: 0.0, e6: 0.0, e12: 0.0, shift: 0.0 };
+
+    fn new(sigma: f64, epsilon: f64, inv_rc6: f64) -> LjPair {
+        // With `powi`, the last bit is not the same for all compilers.
+        let s2 = sigma * sigma;
+        let s6 = s2 * s2 * s2;
+        let s12 = s6 * s6;
+        let (e6, e12) = (4.0 * epsilon * s6, 4.0 * epsilon * s12);
+        LjPair { c6: 24.0 * epsilon * s6, c12: 48.0 * epsilon * s12, e6, e12, shift: inv_rc6 * (e12 * inv_rc6 - e6) }
+    }
+}
+
 /// Nonbonded Lennard-Jones parameters and mass for a single atom type.
 #[derive(Clone, Copy)]
 pub struct AtomType {
@@ -174,7 +203,7 @@ fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 #[derive(Clone)]
 pub struct Topology {
     pub atom_types: Vec<AtomType>,
-    pub atom_type_of: Vec<u8>,
+    pub atom_type_of: Vec<TypeId>,
     pub masses: Vec<f64>,
     pub bonds: Vec<Bond>,
     pub angles: Vec<Angle>,
@@ -189,7 +218,9 @@ pub struct Topology {
     pub excl_neighbors: Vec<usize>,
     /// Maximum `|i - j|` across all exclusion pairs for `O(1)` index checks without memory access.
     pub max_excl_span: usize,
-    /// Precomputed `nt * nt` Lorentz-Berthelot tables for Lennard-Jones force and cutoff energy offset.
+    /// The number of atom types in the tables: all types, or zero if there are more than `MAX_TABLE_TYPES`.
+    pub table_types: usize,
+    /// Precomputed tables with `table_types * table_types` values for Lennard-Jones force and cutoff energy offset.
     pub c6_tab: Vec<f64>,
     pub c12_tab: Vec<f64>,
     pub e6_tab: Vec<f64>,
@@ -199,12 +230,16 @@ pub struct Topology {
     pub lj_geometric: bool,
     /// For each atom type, `true` if `set_lj_pair` gave the values of one of its pairs.
     pub own_pairs: Vec<bool>,
+    /// The values from `set_lj_pair` for the types `i <= j`, in the sequence of `(i, j)`.
+    own_values: Vec<(TypeId, TypeId, LjPair)>,
+    /// `cutoff^-6`
+    inv_rc6: f64,
     /// Atom type index when only one atom type has `epsilon > 0` (for example, water oxygen).
     /// Cluster kernels do not calculate Lennard-Jones forces for atoms with zero `epsilon`.
-    pub single_lj_type: Option<u8>,
+    pub single_lj_type: Option<TypeId>,
     /// The Lennard-Jones atom type with the largest number of atoms (for example, water oxygen in salt water).
     /// The cluster kernels have a fast procedure for this type, and a pair table for the other types.
-    pub main_lj_type: Option<u8>,
+    pub main_lj_type: Option<TypeId>,
     /// Boltzmann constant (`1.0` for dimensionless Lennard-Jones units, `KB_KJ_MOL_K` for physical units).
     pub kb: f64,
     /// Pressure unit constant (`1.0` for dimensionless units, `BAR_PER_KJ_MOL_NM3` for `bar`).
@@ -220,11 +255,11 @@ pub struct Topology {
     ghost settles_in: { specs.SettlesIn settles (length atom_type_of) (length settle_params) },
     ghost vsites_in: { specs.VsitesIn vsites (length atom_type_of) },
     ghost rows_in: { specs.Rows excl_offsets excl_neighbors (length atom_type_of) },
-    ghost c6_len: { length c6_tab ≡ length atom_types * length atom_types },
-    ghost c12_len: { length c12_tab ≡ length atom_types * length atom_types },
-    ghost e6_len: { length e6_tab ≡ length atom_types * length atom_types },
-    ghost e12_len: { length e12_tab ≡ length atom_types * length atom_types },
-    ghost vshift_len: { length vshift_tab ≡ length atom_types * length atom_types },
+    ghost c6_len: { length c6_tab ≡ table_types * table_types },
+    ghost c12_len: { length c12_tab ≡ table_types * table_types },
+    ghost e6_len: { length e6_tab ≡ table_types * table_types },
+    ghost e12_len: { length e12_tab ≡ table_types * table_types },
+    ghost vshift_len: { length vshift_tab ≡ table_types * table_types },
 }
 
 /// `check_below` and the subsequent functions examine each index of a new topology one time. If an index is not correct, the
@@ -239,7 +274,7 @@ fn check_below(list: &[usize], limit: usize)
     }
 }
 
-fn check_types(list: &[u8], limit: usize)
+fn check_types(list: &[TypeId], limit: usize)
     ensures { specs.Below list.now limit }
 {
     let mut k = 0;
@@ -325,7 +360,7 @@ impl Topology {
     /// at `cutoff` and symmetric CSR lists of exclusions.
     pub fn new(
         atom_types: Vec<AtomType>,
-        atom_type_of: Vec<u8>,
+        atom_type_of: Vec<TypeId>,
         bonds: Vec<Bond>,
         angles: Vec<Angle>,
         settle_params: Vec<SettleParams>,
@@ -343,37 +378,10 @@ impl Topology {
         }
 
         let nt = atom_types.len();
-        let mut c6_tab = vec![0.0_f64; nt * nt];
-        let mut c12_tab = vec![0.0_f64; nt * nt];
-        let mut e6_tab = vec![0.0_f64; nt * nt];
-        let mut e12_tab = vec![0.0_f64; nt * nt];
-        let mut vshift_tab = vec![0.0_f64; nt * nt];
         let rc2 = cutoff * cutoff;
         let inv_rc6 = 1.0 / (rc2 * rc2 * rc2);
-
-        for ti in 0..nt {
-            for tj in 0..nt {
-                let eps = (atom_types[ti].epsilon * atom_types[tj].epsilon).sqrt();
-                if eps > 0.0 {
-                    let sig = 0.5 * (atom_types[ti].sigma + atom_types[tj].sigma);
-                    let s2 = sig * sig;
-                    let s6 = s2 * s2 * s2;
-                    let s12 = s6 * s6;
-                    let idx = ti * nt + tj;
-                    c6_tab[idx] = 24.0 * eps * s6;
-                    c12_tab[idx] = 48.0 * eps * s12;
-                    e6_tab[idx] = 4.0 * eps * s6;
-                    e12_tab[idx] = 4.0 * eps * s12;
-                    vshift_tab[idx] = inv_rc6 * (e12_tab[idx] * inv_rc6 - e6_tab[idx]);
-                }
-            }
-        }
-        let lj_types: Vec<u8> = (0..nt)
-            .filter(|&ti| (0..nt).any(|tj| c12_tab[pair_index(ti, tj, nt)] > 0.0 || c6_tab[pair_index(ti, tj, nt)] > 0.0))
-            .map(|t| t as u8)
-            .collect();
-        let single_lj_type = if lj_types.len() == 1 { Some(lj_types[0]) } else { None };
-        let main_lj_type = lj_types.iter().copied().max_by_key(|&t| atom_type_of.iter().filter(|&&a| a == t).count());
+        let table_types = if nt <= MAX_TABLE_TYPES { nt } else { 0 };
+        let table = table_types * table_types;
 
         // Sort canonical exclusions (`i < j`), keep one copy of each pair, and make the symmetric CSR list.
         let mut exclusions: Vec<(usize, usize)> = exclusions_in
@@ -409,15 +417,12 @@ impl Topology {
 
         let raw_dof = degrees_of_freedom(&masses, settles.len());
 
-        let table = nt * nt;
-        assert!(c6_tab.len() == table && c12_tab.len() == table && e6_tab.len() == table, "a pair table is not correct");
-        assert!(e12_tab.len() == table && vshift_tab.len() == table, "a pair table is not correct");
         check_types(&atom_type_of, nt);
         check_bonds(&bonds, n);
         check_angles(&angles, n);
         check_settles(&settles, n, settle_params.len());
         check_rows(&excl_offsets, &excl_neighbors, n);
-        Topology {
+        let mut topology = Topology {
             atom_types,
             atom_type_of,
             masses,
@@ -430,55 +435,164 @@ impl Topology {
             excl_offsets,
             excl_neighbors,
             max_excl_span,
-            c6_tab,
-            c12_tab,
-            e6_tab,
-            e12_tab,
-            vshift_tab,
+            table_types,
+            c6_tab: vec![0.0; table],
+            c12_tab: vec![0.0; table],
+            e6_tab: vec![0.0; table],
+            e12_tab: vec![0.0; table],
+            vshift_tab: vec![0.0; table],
             lj_geometric: false,
             own_pairs: vec![false; nt],
-            single_lj_type,
-            main_lj_type,
+            own_values: Vec::new(),
+            inv_rc6,
+            single_lj_type: None,
+            main_lj_type: None,
             kb,
             pressure_scale,
             n_dof: raw_dof,
             model_name,
+        };
+        topology.fill_tables();
+        topology.find_lj_types();
+        topology
+    }
+
+    /// The values of a pair from its two atom types.
+    fn mixed_pair(&self, ti: usize, tj: usize) -> LjPair {
+        let (a, b) = (self.atom_types[ti], self.atom_types[tj]);
+        let epsilon = (a.epsilon * b.epsilon).sqrt();
+        if !(epsilon > 0.0) {
+            return LjPair::ZERO;
+        }
+        let sigma = if self.lj_geometric { (a.sigma * b.sigma).sqrt() } else { 0.5 * (a.sigma + b.sigma) };
+        LjPair::new(sigma, epsilon, self.inv_rc6)
+    }
+
+    /// The values of the pair (`ti`, `tj`).
+    #[inline]
+    pub fn lj(&self, ti: usize, tj: usize) -> LjPair {
+        if self.table_types > 0 {
+            let k = pair_index(ti, tj, self.table_types);
+            return LjPair { c6: self.c6_tab[k], c12: self.c12_tab[k], e6: self.e6_tab[k], e12: self.e12_tab[k], shift: self.vshift_tab[k] };
+        }
+        if self.own_pairs[ti] && self.own_pairs[tj] {
+            let key = (ti.min(tj) as TypeId, ti.max(tj) as TypeId);
+            if let Ok(k) = self.own_values.binary_search_by_key(&key, |v| (v.0, v.1)) {
+                return self.own_values[k].2;
+            }
+        }
+        self.mixed_pair(ti, tj)
+    }
+
+    /// The values from `set_lj_pair`, for the types `i <= j`.
+    pub fn own_values(&self) -> &[(TypeId, TypeId, LjPair)] {
+        &self.own_values
+    }
+
+    fn fill_tables(&mut self) {
+        for ti in 0..self.table_types {
+            for tj in 0..self.table_types {
+                let pair = self.mixed_pair(ti, tj);
+                self.set_pair_entry(ti, tj, pair);
+            }
         }
     }
 
     /// Calculates all pairs with the `geometric` equations. Use this before `set_lj_pair`.
-    pub fn set_geometric(&mut self, cutoff: f64) {
-        let nt = self.atom_types.len();
-        for ti in 0..nt {
-            for tj in ti..nt {
-                let (a, b) = (self.atom_types[ti], self.atom_types[tj]);
-                self.set_pair_values(ti, tj, (a.sigma * b.sigma).sqrt(), (a.epsilon * b.epsilon).sqrt(), cutoff);
-            }
-        }
+    pub fn set_geometric(&mut self) {
         self.lj_geometric = true;
+        self.fill_tables();
         self.find_lj_types();
     }
 
     /// Sets `sigma` and `epsilon` of the Lennard-Jones pair (`ti`, `tj`). These values replace those from the two atom types.
-    pub fn set_lj_pair(&mut self, ti: usize, tj: usize, sigma: f64, epsilon: f64, cutoff: f64) {
-        self.set_pair_values(ti, tj, sigma, epsilon, cutoff);
+    pub fn set_lj_pair(&mut self, ti: usize, tj: usize, sigma: f64, epsilon: f64) {
+        let pair = LjPair::new(sigma, epsilon, self.inv_rc6);
+        let key = (ti.min(tj) as TypeId, ti.max(tj) as TypeId);
+        match self.own_values.binary_search_by_key(&key, |v| (v.0, v.1)) {
+            Ok(k) => self.own_values[k].2 = pair,
+            Err(k) => self.own_values.insert(k, (key.0, key.1, pair)),
+        }
         self.own_pairs[ti] = true;
         self.own_pairs[tj] = true;
+        if self.table_types > 0 {
+            self.set_pair_entry(ti, tj, pair);
+            self.set_pair_entry(tj, ti, pair);
+        }
         self.find_lj_types();
     }
 
-    fn set_pair_values(&mut self, ti: usize, tj: usize, sigma: f64, epsilon: f64, cutoff: f64) {
+    /// Uses the LJ values of a topology with the same atom types.
+    pub fn copy_lj(&mut self, t: &Topology) {
+        assert!(self.atom_types.len() == t.atom_types.len(), "the two topologies have different atom types");
+        self.atom_types = t.atom_types.clone();
+        self.c6_tab = t.c6_tab.clone();
+        self.c12_tab = t.c12_tab.clone();
+        self.e6_tab = t.e6_tab.clone();
+        self.e12_tab = t.e12_tab.clone();
+        self.vshift_tab = t.vshift_tab.clone();
+        self.table_types = t.table_types;
+        self.lj_geometric = t.lj_geometric;
+        self.own_pairs = t.own_pairs.clone();
+        self.own_values = t.own_values.clone();
+        self.inv_rc6 = t.inv_rc6;
+        self.find_lj_types();
+    }
+
+    /// Multiplies all lengths and energies of the LJ values, for a system in different units.
+    pub fn scale_lj(&mut self, length: f64, energy: f64) {
+        let l3 = length * length * length;
+        let l6 = l3 * l3;
+        let scale = |p: LjPair| LjPair {
+            c6: p.c6 * (energy * l6),
+            c12: p.c12 * (energy * l6 * l6),
+            e6: p.e6 * (energy * l6),
+            e12: p.e12 * (energy * l6 * l6),
+            shift: p.shift * energy,
+        };
+        for ti in 0..self.table_types {
+            for tj in 0..self.table_types {
+                let pair = scale(self.lj(ti, tj));
+                self.set_pair_entry(ti, tj, pair);
+            }
+        }
+        self.own_values.iter_mut().for_each(|v| v.2 = scale(v.2));
+        let scaled = |a: &AtomType| AtomType { sigma: a.sigma * length, epsilon: a.epsilon * energy, ..*a };
+        let types: Vec<AtomType> = self.atom_types.iter().map(scaled).collect();
+        assert!(types.len() == self.atom_types.len(), "the number of atom types is not correct");
+        self.atom_types = types;
+        self.inv_rc6 /= l6;
+    }
+
+    /// Pairs that include the one with the largest force at the cutoff. Without tables, one of them has the largest `sigma` and `epsilon`.
+    pub fn cutoff_pairs(&self) -> Vec<LjPair> {
+        let nt = self.table_types;
+        if nt > 0 {
+            return (0..nt * nt).map(|k| self.lj(k / nt, k % nt)).collect();
+        }
+        let (sigma, epsilon) = self.atom_types.iter().fold((0.0_f64, 0.0_f64), |(s, e), a| (s.max(a.sigma), e.max(a.epsilon)));
+        let mut pairs: Vec<LjPair> = self.own_values.iter().map(|v| v.2).collect();
+        pairs.push(LjPair::new(sigma, epsilon, self.inv_rc6));
+        pairs
+    }
+
+    /// For each atom type, `true` if it has LJ forces with one type or more.
+    pub fn lj_mask(&self) -> Vec<bool> {
         let nt = self.atom_types.len();
-        // With `powi`, the last bit is not the same for all compilers.
-        let (s2, c2) = (sigma * sigma, cutoff * cutoff);
-        let s6 = s2 * s2 * s2;
-        let s12 = s6 * s6;
-        let inv_rc6 = 1.0 / (c2 * c2 * c2);
-        let (e6, e12) = (4.0 * epsilon * s6, 4.0 * epsilon * s12);
-        let vshift = inv_rc6 * (e12 * inv_rc6 - e6);
-        let (a, b) = (pair_index(ti, tj, nt), pair_index(tj, ti, nt));
-        self.set_pair_entry(a, 24.0 * epsilon * s6, 48.0 * epsilon * s12, e6, e12, vshift);
-        self.set_pair_entry(b, 24.0 * epsilon * s6, 48.0 * epsilon * s12, e6, e12, vshift);
+        if self.table_types > 0 {
+            let has = |i: usize, j: usize| self.c12_tab[pair_index(i, j, nt)] > 0.0 || self.c6_tab[pair_index(i, j, nt)] > 0.0;
+            return (0..nt).map(|i| (0..nt).any(|j| has(i, j))).collect();
+        }
+        // An atom type without a radius has forces with the other types, but only with the Lorentz-Berthelot equations.
+        let any = self.atom_types.iter().any(|a| a.epsilon > 0.0 && a.sigma > 0.0);
+        let mut mask: Vec<bool> = self.atom_types.iter().map(|a| a.epsilon > 0.0 && (a.sigma > 0.0 || (any && !self.lj_geometric))).collect();
+        for &(i, j, pair) in &self.own_values {
+            if pair.c12 > 0.0 || pair.c6 > 0.0 {
+                mask[i as usize] = true;
+                mask[j as usize] = true;
+            }
+        }
+        mask
     }
 
     /// The GPU engines have one kernel for molecules, and it is only for water. This function gives an error for all other systems.
@@ -546,11 +660,8 @@ impl Topology {
         if self.exclusions.len() != pairs || self.exclusions.iter().any(|&(i, j)| i >= n_water || j >= n_water || i / sites != j / sites) {
             return no("the GPU engines support exclusions only in water molecules");
         }
-        let nt = self.atom_types.len();
-        let has_lj = |i: usize| {
-            let t = self.atom_type_of[i] as usize;
-            (0..nt).any(|other| self.c12_tab[pair_index(t, other, nt)] > 0.0 || self.c6_tab[pair_index(t, other, nt)] > 0.0)
-        };
+        let mask = self.lj_mask();
+        let has_lj = |i: usize| mask[self.atom_type_of[i] as usize];
         if (1..sites).any(has_lj) || self.atom_type_of[0] != 0 || self.main_lj_type != Some(0) {
             return no("the GPU engines support LJ only on the first site of water");
         }
@@ -561,15 +672,17 @@ impl Topology {
         Ok(())
     }
 
-    /// Finds the atom types with LJ forces again, because a pair can have values that do not come from its two types.
+    /// Finds the atom types with LJ forces, and that with the largest number of atoms.
     fn find_lj_types(&mut self) {
-        let nt = self.atom_types.len();
-        let lj_types: Vec<u8> = (0..nt)
-            .filter(|&ti| (0..nt).any(|tj| self.c12_tab[pair_index(ti, tj, nt)] > 0.0 || self.c6_tab[pair_index(ti, tj, nt)] > 0.0))
-            .map(|t| t as u8)
-            .collect();
-        self.single_lj_type = if lj_types.len() == 1 { Some(lj_types[0]) } else { None };
-        self.main_lj_type = lj_types.iter().copied().max_by_key(|&t| self.atom_type_of.iter().filter(|&&a| a == t).count());
+        let mut count = vec![0usize; self.atom_types.len()];
+        for &t in &self.atom_type_of {
+            count[t as usize] += 1;
+        }
+        let mask = self.lj_mask();
+        let mut types = (0..mask.len()).filter(|&t| mask[t]);
+        let first = types.next();
+        self.single_lj_type = if types.next().is_none() { first.map(|t| t as TypeId) } else { None };
+        self.main_lj_type = (0..mask.len()).filter(|&t| mask[t]).max_by_key(|&t| count[t]).map(|t| t as TypeId);
     }
 
     /// Sets the mass of each atom. `new` uses the masses of the atom types. This also changes `n_dof`, because it does not include an atom
@@ -580,16 +693,13 @@ impl Topology {
         self.masses = masses;
     }
 
-    #[total]
-    fn set_pair_entry(&mut self, idx: usize, c6: f64, c12: f64, e6: f64, e12: f64, vshift: f64)
-        requires { idx < length self.old.atom_types * length self.old.atom_types }
-        ensures { length self.new.atom_types ≡ length self.old.atom_types }
-    {
-        self.c6_tab[idx] = c6;
-        self.c12_tab[idx] = c12;
-        self.e6_tab[idx] = e6;
-        self.e12_tab[idx] = e12;
-        self.vshift_tab[idx] = vshift;
+    fn set_pair_entry(&mut self, ti: usize, tj: usize, pair: LjPair) {
+        let k = pair_index(ti, tj, self.table_types);
+        self.c6_tab[k] = pair.c6;
+        self.c12_tab[k] = pair.c12;
+        self.e6_tab[k] = pair.e6;
+        self.e12_tab[k] = pair.e12;
+        self.vshift_tab[k] = pair.shift;
     }
 
     /// Sets the virtual sites of 4-site water. The method examines each atom index.
@@ -646,9 +756,7 @@ impl Topology {
 /// Evaluates the Lennard-Jones `12-6` force and offset energy for atom types `ti` and `tj`.
 #[inline]
 pub fn lj_pair_typed(dr: Vec3, ti: usize, tj: usize, topo: &Topology, cutoff_sq: f64) -> PairEval {
-    let idx = pair_index(ti, tj, topo.atom_types.len());
-    let c6 = topo.c6_tab[idx];
-    let c12 = topo.c12_tab[idx];
+    let LjPair { c6, c12, e6, e12, shift } = topo.lj(ti, tj);
     if c6 == 0.0 && c12 == 0.0 {
         return ZERO_PAIR;
     }
@@ -659,7 +767,7 @@ pub fn lj_pair_typed(dr: Vec3, ti: usize, tj: usize, topo: &Topology, cutoff_sq:
     let r2 = if r2_raw < MIN_R2 { MIN_R2 } else { r2_raw };
     let inv_r2 = 1.0 / r2;
     let inv_r6 = inv_r2 * inv_r2 * inv_r2;
-    let energy = inv_r6 * (topo.e12_tab[idx] * inv_r6 - topo.e6_tab[idx]) - topo.vshift_tab[idx];
+    let energy = inv_r6 * (e12 * inv_r6 - e6) - shift;
     let virial = inv_r6 * (c12 * inv_r6 - c6);
     let force_scalar = virial * inv_r2;
     PairEval {
@@ -1313,7 +1421,7 @@ impl WaterModel {
         let (na, cl) = (atom_types.len(), atom_types.len() + 1);
         if n_pairs > 0 {
             for ion in [SODIUM, CHLORIDE] {
-                atom_type_of.extend(core::iter::repeat(atom_types.len() as u8).take(n_pairs));
+                atom_type_of.extend(core::iter::repeat(atom_types.len() as TypeId).take(n_pairs));
                 charges.extend(core::iter::repeat(if ion.label == "Na" { ION_CHARGE } else { -ION_CHARGE }).take(n_pairs));
                 atom_types.push(ion);
             }
@@ -1334,9 +1442,9 @@ impl WaterModel {
         );
         topo.set_vsites(vsites);
         if n_pairs > 0 {
-            topo.set_lj_pair(na, cl, 0.300512, 1.438894, cutoff);
-            topo.set_lj_pair(na, 0, 0.260838, 0.793388, cutoff);
-            topo.set_lj_pair(cl, 0, 0.423867, 0.061983, cutoff);
+            topo.set_lj_pair(na, cl, 0.300512, 1.438894);
+            topo.set_lj_pair(na, 0, 0.260838, 0.793388);
+            topo.set_lj_pair(cl, 0, 0.423867, 0.061983);
         }
         (topo, charges)
     }
@@ -1554,7 +1662,7 @@ mod tests {
             };
             assert!(changed(&|_, q| q[sites + 1] *= 1.01));
             assert!(changed(&|t, _| t.masses[2 * sites] += 1.0));
-            assert!(changed(&|t, _| t.set_lj_pair(1, 1, 0.04, 0.19, 0.9)));
+            assert!(changed(&|t, _| t.set_lj_pair(1, 1, 0.04, 0.19)));
             assert!(changed(&|t, _| t.exclusions.truncate(3)));
             assert!(changed(&|_, q| for m in 0..5 { q[m * sites + 2] *= 1.01; }));
             if sites == 4 {

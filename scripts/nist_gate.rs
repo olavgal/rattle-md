@@ -40,7 +40,7 @@ fn main() {
     let mut system = System::from_state_without_forces(pos.clone(), rest, params);
     if water {
         let (mut topo, q) = WaterModel::Spce.build_topology(count, cutoff);
-        topo.set_lj_pair(0, 0, SIGMA, EPSILON, cutoff);
+        topo.set_lj_pair(0, 0, SIGMA, EPSILON);
         let alpha = 5.6 / side.x.min(side.y).min(side.z);
         system.install_topology_and_pme(topo, q, PmeParams::new(alpha, [96; 3], COULOMB));
     }

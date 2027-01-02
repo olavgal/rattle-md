@@ -138,10 +138,52 @@ def atoms(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     return spec, words
 
 
+def many_types(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
+    """Atoms with 9 to 600 types. Above 8 types, the CPU engines use different kernels, and above 256 types there are no pair tables."""
+    n_types = r.choice([r.randint(9, 40), r.randint(41, 255), r.randint(257, 600)])
+    charged, bonds, rule = r.random() < 0.3, r.random() < 0.3, r.choice([2, 2, 3])
+    words = [f"{n_types} types"]
+    lines = ["[ defaults ]", f"1 {rule} no 1.0 1.0", "[ atomtypes ]"]
+    for k in range(n_types):
+        # Charges without LJ come too near to each other.
+        ghost = not charged and k > 1 and r.random() < 0.05
+        lines.append(f"T{k} 1.0 0.0 A {round(r.uniform(0.8, 1.1), 4)} {0.0 if ghost else round(r.uniform(0.4, 1.5), 4)}")
+    pairs = {tuple(sorted(r.sample(range(n_types), 2))) for _ in range(r.choice([0, 1, 4]))}
+    if pairs:
+        lines += ["[ nonbond_params ]", *(f"T{a} T{b} 1 {round(r.uniform(0.8, 1.1), 3)} {round(r.uniform(0.3, 1.5), 3)}" for a, b in sorted(pairs))]
+        words.append(f"{len(pairs)} pair values")
+    count = max(1, r.randint(900, 1800) // n_types)
+    parts = []
+    for k in range(n_types):
+        # The sum of all charges must be zero. Thus the last type possibly has no charge.
+        q = 0.3 * (-1) ** k if charged and (k < n_types - 1 or n_types % 2 == 0) else 0.0
+        lines += ["[ moleculetype ]", f"M{k} 3", "[ atoms ]", f"1 T{k} 1 M{k} A 1 {q} {round(r.uniform(0.5, 3.0), 2)}"]
+        parts.append((f"M{k}", count))
+    if bonds:
+        a, b = r.sample(range(n_types), 2)
+        lines += ["[ moleculetype ]", "D 3", "[ atoms ]", f"1 T{a} 1 D A 1 0.0 1.0", f"2 T{b} 1 D B 1 0.0 1.5", "[ bonds ]", "1 2 1 1.05 400.0", "[ exclusions ]", "1 2"]
+        parts.append(("D", r.randint(1, 60)))
+        words.append("bonds")
+    (folder / "atoms.itp").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    total = sum(c * (2 if a == "D" else 1) for a, c in parts)
+    side = (total / r.uniform(0.3, 0.5)) ** (1.0 / 3.0)
+    spec = {
+        "units": "lj",
+        "forcefield": {"potential": "lj-cut", "cutoff": 2.5, "include": ["atoms.itp"]},
+        "system": {"box": [round(max(7.4, side * x), 4) for x in (1.0, r.uniform(1.0, 1.2), 1.0)], "temperature": round(r.uniform(0.9, 1.5), 2)},
+        "integrator": {"dt": r.choice([0.002, 0.004])},
+    }
+    if charged:
+        spec["electrostatics"] = {"method": "pme", "coulomb_const": r.choice([1.0, 5.0])}
+        words.append("charges")
+    spec["system"]["components"] = [{"molecule": a, "count": b} for a, b in parts]
+    return spec, words
+
+
 def make(number: int, folder: Path) -> tuple[dict, str]:
     """The input of the system with this number. It is the same each time."""
     r = random.Random(number)
-    spec, words = (water if r.random() < 0.6 else atoms)(r, folder)
+    spec, words = many_types(r, folder) if number % 10 == 9 else (water if r.random() < 0.6 else atoms)(r, folder)
     integrator = spec["integrator"]
     charged = "electrostatics" in spec
     # Unusual values. They have different random numbers, thus the systems in `KNOWN` stay the same.

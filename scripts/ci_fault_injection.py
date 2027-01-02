@@ -60,7 +60,7 @@ FAULTS = [
     # The total force stays correct, but the movement around the center of the molecule is incorrect.
     Fault("torque-of-the-virtual-site", "laws", [(CLUSTER, "[(v.o, f_o), (v.h1, f_h), (v.h2, f_h)]", "[(v.o, f_o), (v.h1, f_h), (v.h1, f_h)]", 2)], engines="cpu-f64"),
     # All engines use the same table. Thus they agree with each other, and only the energy along a path shows this error.
-    Fault("energy-without-a-shift", "laws", [(TOPOLOGY, "vshift_tab[idx] = inv_rc6 * (e12_tab[idx] * inv_rc6 - e6_tab[idx]);", "vshift_tab[idx] = 0.0;", 1)], engines="cpu-f32"),
+    Fault("energy-without-a-shift", "laws", [(TOPOLOGY, "shift: inv_rc6 * (e12 * inv_rc6 - e6) }", "shift: 0.0 * inv_rc6 }", 1)], engines="cpu-f32"),
     Fault("geometry-of-one-model", "laws", [("gpu/src/vulkan_md.rs", "} else if flex && !t.angles.is_empty() {", "} else if false {", 1)], "vulkan", "vulkan"),
     Fault("heat-of-the-thermostat", "thermodynamics", [(CLUSTER, "bath.add_heat(ke, self.kinetic_energy());", "", 2)], engines="cpu-f32"),
     Fault("thermostat-without-noise", "thermodynamics", [("md/src/csvr.rt", "let r = self.rng.next_normal();", "let r = 0.0 * self.rng.next_normal();", 1)], engines="cpu-f32"),
@@ -80,7 +80,8 @@ FAULTS = [
     Fault("new-limit", "limits", [(CUDA, "use_water_mol || n_items <= 16_384;", "use_water_mol || n_items <= 50_000;", 1)]),
     Fault("cuda-ions-and-3-sites", "random", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
     Fault("ewald-above-4", "random", [("md/src/pme.rt", "    if v_in.gt(one).any() {\n        let a = v_in.to_array();\n        let r = res.to_array();\n        return V4::from_array([\n            ewald_fcorr_tail(", "    if false {\n        let a = v_in.to_array();\n        let r = res.to_array();\n        return V4::from_array([\n            ewald_fcorr_tail(", 1)]),
-    Fault("type-without-radius", "random", [(TOPOLOGY, "        let lj_types: Vec<u8> = (0..nt)\n            .filter(|&ti| (0..nt).any(|tj| c12_tab", "        let lj_types: Vec<u8> = (0..nt)\n            .filter(|&ti| atom_types[ti].sigma > 0.0 && (0..nt).any(|tj| c12_tab", 1)]),
+    Fault("type-without-radius", "random", [(TOPOLOGY, "return (0..nt).map(|i| (0..nt).any(|j| has(i, j))).collect();", "return (0..nt).map(|i| self.atom_types[i].sigma > 0.0 && (0..nt).any(|j| has(i, j))).collect();", 1)]),
+    Fault("pair-values-with-many-types", "random", [("md/src/lj_pairs.rt", "} else if self.any_own && ti.iter().any(|&t| self.has_own(t)) {", "} else if false {", 1)]),
     Fault("laws-cuda-ions-and-3-sites", "laws", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
     Fault("vulkan-ions-and-3-sites", "random", [("gpu/shaders/water_nb_u16.comp", "if (SITES == 3u || is_ion(", "if (is_ion(", 1)], "vulkan", "vulkan"),
     Fault("gpu-accepts-all-molecules", "random", [(TOPOLOGY, "        let rigid = !self.settles.is_empty();\n        let n_atoms", "        if !charges.is_empty() {\n            return Ok(());\n        }\n        let rigid = !self.settles.is_empty();\n        let n_atoms", 1)], "cuda", "cuda"),

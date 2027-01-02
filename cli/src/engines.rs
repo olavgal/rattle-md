@@ -300,10 +300,9 @@ pub fn force_at_cutoff(system: &System) -> f64 {
     let force = |c6: f64, c12: f64| (c12 / r13 - c6 / r7).abs();
     match system.topology() {
         Some(t) => t
-            .c6_tab
+            .cutoff_pairs()
             .iter()
-            .zip(&t.c12_tab)
-            .map(|(&a, &b)| force(a, b))
+            .map(|p| force(p.c6, p.c12))
             .fold(0.0, f64::max),
         None => {
             let s6 = p.sigma.powi(6);

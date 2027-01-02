@@ -264,13 +264,7 @@ fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<
         );
         new.set_masses(old.iter().map(|&i| t.masses[i]).collect());
         // The values of some pairs do not come from the two atom types.
-        new.c6_tab = t.c6_tab.clone();
-        new.c12_tab = t.c12_tab.clone();
-        new.e6_tab = t.e6_tab.clone();
-        new.e12_tab = t.e12_tab.clone();
-        new.vshift_tab = t.vshift_tab.clone();
-        (new.lj_geometric, new.own_pairs) = (t.lj_geometric, t.own_pairs.clone());
-        (new.single_lj_type, new.main_lj_type) = (t.single_lj_type, t.main_lj_type);
+        new.copy_lj(t);
         if !vsites.is_empty() {
             new.set_vsites(vsites);
         }
@@ -323,19 +317,9 @@ fn other_units(system: &System, v: &[Vec3]) -> System {
     }
     let topology = system.topology().map(|t| {
         let mut new = t.clone();
+        new.scale_lj(2.0, 2.0);
         for a in &mut new.atom_types {
-            a.sigma *= 2.0;
-            a.epsilon *= 2.0;
             a.mass *= 0.5;
-        }
-        for (table, factor) in [
-            (&mut new.c6_tab, 128.0),
-            (&mut new.e6_tab, 128.0),
-            (&mut new.c12_tab, 8192.0),
-            (&mut new.e12_tab, 8192.0),
-            (&mut new.vshift_tab, 2.0),
-        ] {
-            table.iter_mut().for_each(|x| *x *= factor);
         }
         for b in &mut new.bonds {
             b.r0 *= 2.0;
