@@ -411,12 +411,23 @@ pub fn compare(
     // In a lattice of molecules, large positive and negative energies cancel, but the virial shows their size.
     let energies =
         want.potential_energy.abs() + want.kinetic_energy + want.virial.abs() + f64::MIN_POSITIVE;
-    // The bonds have large parts of the virial with opposite signs. This is the usual size of their sum for harmonic bonds.
-    let bonds = system.topology().map_or(0.0, |t| {
-        let stiffness: f64 = t.bonds.iter().map(|b| b.kb * b.r0 * b.r0).sum();
-        (stiffness * t.kb * want.temperature).sqrt()
-    });
-    let size = force_size(system, &g, energies);
+    let limits = if exact { LIMITS_F64 } else { LIMITS_F32 };
+    // The rounding of an `f32` position, multiplied by the stiffness of a bond, gives an error of the force and of the virial. Three times
+    // the usual error of all bonds is permitted, in addition to the limits.
+    let l = system.params().box_len;
+    let rounding = if exact {
+        0.0
+    } else {
+        6.0e-8 * l.x.max(l.y).max(l.z)
+    };
+    let (mut stiff_force, mut stiff_virial) = (0.0_f64, 0.0_f64);
+    for b in system.topology().map_or(&[][..], |t| &t.bonds) {
+        stiff_force += 2.0 * b.kb * b.kb;
+        stiff_virial += 2.0 * (b.kb * b.r0).powi(2);
+    }
+    let stiff_force = 3.0 * rounding * (stiff_force / atoms.len().max(1) as f64).sqrt();
+    let stiff_virial = 3.0 * rounding * stiff_virial.sqrt();
+    let size = force_size(system, &g, energies) + stiff_force / limits.force;
     let relative = |i: usize| {
         let d = (f[i] - g[i]).norm_sq().sqrt();
         d / (size + g[i].norm_sq().sqrt())
@@ -431,12 +442,11 @@ pub fn compare(
         );
     let d = Difference {
         energy: (m.potential_energy - want.potential_energy).abs() / energies,
-        virial: (m.virial - want.virial).abs() / (energies + bonds),
+        virial: (m.virial - want.virial).abs() / (energies + stiff_virial / limits.virial),
         force: change / size,
         atom,
         atom_force,
     };
-    let limits = if exact { LIMITS_F64 } else { LIMITS_F32 };
     // `f32` can put a pair at the cutoff on the other side of it. Two atoms then have the force of one pair more or less. The
     // rounding of the positions gives the number of these pairs. More of them are an error of the pair list.
     let p = system.params();

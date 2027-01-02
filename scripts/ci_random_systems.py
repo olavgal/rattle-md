@@ -431,14 +431,29 @@ def difference(a: dict, b: dict, k: int, box: list[float], scale: float) -> floa
 
 
 def start_forces(binary: Path, folder: Path, spec: dict, engines: list[str]) -> list[str]:
-    """The errors of the forces at the start. A system that is not stable can also have incorrect forces."""
+    """The errors in the first steps, without an equilibration. If the equilibration is not stable, an incorrect force can be the cause."""
     spec = json.loads(json.dumps(spec))
-    spec["integrator"].update(equil_steps=0, steps=spec.get("electrostatics", {}).get("pme_every", 1))
-    spec["output"]["print_every"] = spec["integrator"]["steps"]
-    failures = []
-    for engine in dict.fromkeys(["nlist", *engines]):
+    every = spec.get("electrostatics", {}).get("pme_every", 1)
+    steps = every * math.ceil(3 / every)
+    spec["integrator"].update(equil_steps=0, steps=steps)
+    spec["output"]["print_every"] = steps
+    failures, want = [], None
+    for engine in dict.fromkeys(["cpu-f64" if every > 1 else "nlist", *engines]):
         out = run(binary, folder, spec, engine)
         failures += [f"{engine}: {d['message'][:300]}" for d in out.get("diagnostics", []) if d["code"] == "engine_check_failed"]
+        want = want or out
+        if not want.get("ok"):
+            # The atoms are too near each other at the start.
+            break
+        codes = {d["code"] for d in out.get("diagnostics", [])}
+        if not out.get("ok"):
+            if engine in CPU or not codes <= REFUSED:
+                failures.append(f"{engine}: {codes} in the first steps, but the reference has no error")
+            continue
+        speed = math.sqrt(sum(v * v for s in want["state"] for v in s[3:]) / len(want["state"]))
+        error = difference(out, want, 3, want["box"], speed)
+        if not error <= 10.0 * LIMITS.get(engine, LIMITS["other"])[1]:
+            failures.append(f"{engine}: the velocities after the first steps have an error of {error:.1e}")
     return failures
 
 
@@ -525,7 +540,7 @@ def check_systems(binary: Path, numbers: list[int], engines: list[str], threads:
                     print(f"    {text}", flush=True)
     if failed:
         raise AssertionError(f"{failed} of {total} random systems failed")
-    if skipped > 0.25 * total:
+    if skipped > max(2, 0.12 * total):
         raise AssertionError(f"{skipped} of {total} random systems have a start structure that is not possible")
     few = [e for e in engines if done[e] < 0.9 * len(numbers) and len(numbers) > 9]
     if few:

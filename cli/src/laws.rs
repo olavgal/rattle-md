@@ -598,6 +598,37 @@ pub fn examine(
         limit(3e-4, 3e-4),
     );
 
+    // The forces of the constraints alone. The same change of the volume without them gives a different work, and the difference is their
+    // virial. The errors of PME and of the cutoff are almost equal in the two works.
+    if let Some(t) = system.topology().filter(|t| t.has_constraints()) {
+        let mut loose = t.clone();
+        loose.settles.clear();
+        loose.set_constraints(&[]);
+        loose.set_vsites(t.vsites.clone());
+        let zero = vec![Vec3::new(0.0, 0.0, 0.0); n];
+        let (charges, pme) = (system.charges().to_vec(), system.pme_params().copied());
+        let free = assemble((r.clone(), zero), p, Some(loose), charges, pme);
+        // A GPU engine does not accept the atoms of water without constraints.
+        if let Ok(mut engine) = make(&free) {
+            let forces = base.virial - engine.metrics()?.virial;
+            let scaled = |sign: f64| {
+                let g = (sign * strain / 3.0_f64).exp();
+                let mut params = p;
+                params.box_len = l * g;
+                let mut new: Vec<Vec3> = r.iter().map(|a| *a * g).collect();
+                laws.place_sites(&mut new, params.box_len);
+                laws.at_rest(new, params, false)
+            };
+            let without = (scaled(1.0)?.energy - scaled(-1.0)?.energy) / (2.0 * strain);
+            add(
+                "constraint forces",
+                "the virial of the constraint forces is the difference of the work with and without them",
+                (slope - without + forces / 3.0).abs() / (forces.abs() + 1e-2 * parts),
+                limit(3e-3, 1.5e-2),
+            );
+        }
+    }
+
     // Space is the same at all places, in all periodic images and along all axes.
     let c = Vec3::new(0.61 * l.x, -1.37 * l.y, 0.283 * l.z);
     let mut other = r.clone();
@@ -776,6 +807,8 @@ pub fn examine(
     let dt = p.dt / 16.0;
     let step = laws.step(&r, &v, dt)?;
     let (mut energy, mut work, mut spin, mut torque) = (0.0, 0.0, 0.0, 0.0);
+    // The torques of the atoms without their signs. In a molecule with stiff bonds, the sum of the torques is much smaller.
+    let mut parts_of_torque = 0.0;
     for body in &laws.bodies {
         let kinetic = |v: &[Vec3]| -> f64 {
             body.clone()
@@ -799,6 +832,9 @@ pub fn examine(
         let turn = (around(&r, &|i| step.f0[i]) + around(&step.r1, &|i| step.f1[i])) * (0.5 * dt);
         spin += (l1 - l0 - turn).norm_sq();
         torque += turn.norm_sq();
+        let (c, _) = laws.center(body, &r, l);
+        let arm = |i: usize| (r[i] - c).min_image(l).norm() * step.f0[i].norm();
+        parts_of_torque += (body.clone().map(arm).sum::<f64>() * dt).powi(2);
     }
     add(
         "energy of a body",
@@ -810,7 +846,7 @@ pub fn examine(
         add(
             "angular momentum",
             "the change of the angular momentum of each molecule is the torque times the time",
-            (spin / torque).sqrt(),
+            (spin / (torque + 1e-2 * parts_of_torque)).sqrt(),
             limit(1e-6, 1e-2),
         );
     }
