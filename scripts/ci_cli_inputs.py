@@ -9,6 +9,7 @@ Usage: `ci_cli_inputs.py RATTLE [cuda,vulkan]`.
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import subprocess
@@ -83,7 +84,6 @@ def topologies(c: Cases) -> None:
     pe = c.run(c.water())[1]["final_pe"]
     line = next(x for x in c.spce.splitlines() if x.startswith("OW"))
     for name, text in {
-        "[ constraints ]": "1 2 1 0.5",
         "[ cmap ]": "1 2 3 1 1 1",
         "[ virtual_sites2 ]": "3 1 2 1 0.5",
     }.items():
@@ -250,6 +250,49 @@ def parameter_tables(c: Cases) -> None:
     c.error("an angle without an entry in [ angletypes ]", c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]"), "itp_parse_error")
     c.file("chain.itp", BUTANE.format(types="CA CC 1 0.153 200000.0\n", dihedrals=one, bond="\n1 4 1"))
     c.error("a ring without a structure file", c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]"), "no_start_shape")
+
+
+def constraints(c: Cases) -> None:
+    """Bonds with a constant length. All engines must give the same path as the simple one, and rigid water the same path as SETTLE."""
+    # The start has velocities that agree with the rigid molecules.
+    assert c.run(c.water(steps=50, every=50, output='write_final = "rigid.state"'))[1].get("ok")
+    start = 'structure = "rigid.state"'
+    wanted = c.run(c.water(start=start, steps=20, every=20))[1]
+    text = re.sub(r"(?s)\[ settles \].*?\n\n", "[ constraints ]\n1 2 1 0.1\n1 3 1 0.1\n2 3 1 0.1633\n\n", c.spce)
+    assert "settles" not in text
+    c.file("three.itp", text)
+    for backend, tol in (("nlist", 1e-7), ("cpu-f64", 1e-7), ("cpu-f32", 3e-5)):
+        out = c.energy(f"water with three constraints, {backend}", c.water(itp="three.itp", start=start, steps=20, every=20, backend=backend), wanted["final_pe"], tol)
+        for key in ("n_dof", "final_virial", "final_temperature"):
+            c.note(f"  the same {key} as with SETTLE", abs(out.get(key, 0.0) - wanted[key]) <= 10.0 * tol * abs(wanted[key]), str(out.get(key)))
+
+    def chain(types: str = "", bonds: str = "1 2 1\n2 3 1\n3 4 1", more: str = "", ff: str = "", **change: object) -> str:
+        text = BUTANE.format(types=types, dihedrals="1 2 3 4 1 0.0 5.0 3\n", bond="").replace("1 2 1\n2 3 1\n3 4 1", bonds)
+        c.file("chain.itp", text + more)
+        return c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]", integrator="equil_steps = 20", ff=ff, **{"dt": 0.002, "steps": 20, "every": 20, **change})
+
+    lines = "[ constraints ]\n1 2 1 0.153\n2 3 1 0.153\n3 4 1 0.152\n"
+    wanted = c.run(chain(bonds="", more=lines))[1]
+    c.note("[ constraints ] removes degrees of freedom", wanted.get("n_dof") == 3 * 864 - 3 - 3 * 216, str(wanted.get("n_dof", wanted)))
+    wanted = wanted.get("final_pe", 0.0)
+    c.energy('constraints = "all-bonds"', chain(ff='constraints = "all-bonds"'), wanted, 1e-12)
+    c.energy("lengths from [ constrainttypes ]", chain("[ constrainttypes ]\nCB CA 1 0.153\nCB CB 1 0.153\nCB CC 1 0.152\n", "", "[ constraints ]\n1 2 1\n2 3 1\n3 4 1\n"), wanted, 1e-12)
+    # Function type 2 makes no exclusions. Here the lines of `[ exclusions ]` contain all of them.
+    c.energy("function type 2 with [ exclusions ]", chain(bonds="", more=lines.replace(" 1 0.15", " 2 0.15") + "[ exclusions ]\n1 2 3 4\n2 3 4\n3 4\n"), wanted, 1e-12)
+    c.error("a different function type in [ constraints ]", chain(bonds="", more=lines.replace(" 1 0.152", " 3 0.152")), "itp_parse_error")
+    c.error("a constraint without a length", chain(bonds="", more="[ constraints ]\n1 2 1\n2 3 1\n3 4 1\n"), "itp_parse_error")
+    c.error("a different value of constraints", chain(ff='constraints = "h-angles"'), "invalid_enum")
+    c.file("more.itp", f"{c.spce}\n[ constraints ]\n1 2 1 0.1\n")
+    c.error("a constraint in rigid water", c.water(itp="more.itp"), "invalid_constraint")
+    # The positions in a `.gro` file are not fully accurate. `rattle` must correct the lengths before the start.
+    assert c.run(chain(bonds="", more=lines, output='write_final = "c.gro"'))[1].get("ok")
+    spec = chain(bonds="", more=lines, steps=0, every=1, output='write_final = "c.state"')
+    text = (c.folder / spec).read_text(encoding="utf-8").replace("box = [5.0, 5.0, 5.0]", 'structure = "c.gro"').replace("equil_steps = 20", "")
+    code, out = c.run(c.file("spec.toml", text))
+    r = [[float(x) for x in line.split()[:3]] for line in (c.folder / "c.state").read_text(encoding="utf-8").splitlines()[1:]]
+    way = lambda a, b: math.sqrt(sum((x - y - 5.0 * round((x - y) / 5.0)) ** 2 for x, y in zip(r[a], r[b])))  # noqa: E731
+    worst = max(abs(way(k, k + 1) - d) for m in range(0, 864, 4) for k, d in ((m, 0.153), (m + 1, 0.153), (m + 2, 0.152)))
+    c.note("the start of a file with three decimals", code == 0 and worst < 1e-10, f"{worst:.1e}")
 
 
 def monte_carlo(c: Cases) -> None:
@@ -500,7 +543,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, parameter_tables, structures, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
+    for part in (topologies, parameter_tables, constraints, structures, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

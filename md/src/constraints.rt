@@ -1,0 +1,335 @@
+//! Bonds with a constant length (`[ constraints ]` of GROMACS) for all CPU engines.
+//!
+//! Constraints that have an atom together are one group. For each group, `SHAKE` (`Ryckaert et al. 1977`, `J. Comput. Phys.` 23, 327) corrects the
+//! positions after each position change, and `RATTLE` (`Andersen 1983`, `J. Comput. Phys.` 52, 24) corrects the velocities. The corrections
+//! continue until all bonds are correct to `TOLERANCE`. All engines use `f64` here. Rigid water uses `settle.rt`.
+
+#![dialect(Rust)]
+
+use crate::vec3::{Vec3, ZERO};
+
+/// The largest relative error of a squared bond length after the correction.
+const TOLERANCE: f64 = 1.0e-13;
+/// If this number of corrections is not sufficient, the simulation is not stable. Then the positions of the group become `NaN`.
+const MAX_ROUNDS: usize = 2000;
+
+/// A bond with the constant length `d` between the atoms `i` and `j`.
+#[derive(Clone, Copy, Debug)]
+pub struct Constraint {
+    pub i: usize,
+    pub j: usize,
+    pub d: f64,
+}
+
+/// All constraints of a system, in groups that have atoms together.
+#[derive(Clone, Default)]
+pub struct Constraints {
+    /// The constraints, group after group.
+    pub list: Vec<Constraint>,
+    /// For each constraint, the numbers of its atoms in the list of atoms of the group.
+    ends: Vec<[usize; 2]>,
+    /// The first constraint and the first atom of each group, and the two total numbers at the end.
+    first: Vec<[usize; 2]>,
+    /// The atoms of the groups, and the inverse of their masses.
+    atoms: Vec<usize>,
+    inv_mass: Vec<f64>,
+}
+
+/// The values of one group for the subsequent equations.
+#[derive(Default)]
+struct Work {
+    /// The vector of each bond, from atom `j` to atom `i`.
+    bond: Vec<Vec3>,
+    /// One vector for each atom: its displacement, its velocity or its acceleration.
+    a: Vec<Vec3>,
+    /// The same values without the constraints.
+    free: Vec<Vec3>,
+    /// The sum of the corrections of each bond.
+    sum: Vec<f64>,
+}
+
+/// The effect of the half steps on the kinetic energy and on the constraint virial, for each axis (see `Constraints::half_step`).
+#[derive(Clone, Copy, Default)]
+pub struct HalfStep {
+    /// `sum m (A^2 - a^2)`. `A` is the acceleration with the constraint forces of the position change, and `a` is without them.
+    pub ma2: [f64; 3],
+    /// The virial of the constraint forces of the position change, minus that of the constraint forces at the full step.
+    pub virial: [f64; 3],
+}
+
+fn add_squares(sum: &mut [f64; 3], v: Vec3, factor: f64) {
+    sum[0] += factor * v.x * v.x;
+    sum[1] += factor * v.y * v.y;
+    sum[2] += factor * v.z * v.z;
+}
+
+impl Constraints {
+    /// Makes the groups. Each atom index must be correct, and each atom must have a mass.
+    pub fn new(list: &[Constraint], masses: &[f64]) -> Constraints {
+        let n = masses.len();
+        let good = |c: &Constraint| c.i < n && c.j < n && c.i != c.j && c.d > 0.0 && masses[c.i] > 0.0 && masses[c.j] > 0.0;
+        assert!(list.iter().all(good), "a constraint needs two atoms with a mass, and a length");
+        let mut out = Constraints::default();
+        if list.is_empty() {
+            return out;
+        }
+        // The smallest atom index of the group. Each pass joins adjacent atoms.
+        let mut root: Vec<usize> = (0..n).collect();
+        for c in list {
+            let (a, b) = (root_of(&mut root, c.i), root_of(&mut root, c.j));
+            root[a.max(b)] = a.min(b);
+        }
+        let mut order: Vec<(usize, usize)> = list.iter().enumerate().map(|(k, c)| (root_of(&mut root, c.i), k)).collect();
+        order.sort_unstable();
+        let mut group = usize::MAX;
+        for (r, k) in order {
+            if r != group {
+                group = r;
+                out.first.push([out.list.len(), out.atoms.len()]);
+            }
+            let from = out.first[out.first.len() - 1][1];
+            let c = list[k];
+            let ends = [c.i, c.j].map(|a| {
+                let at = out.atoms[from..].iter().position(|&x| x == a);
+                at.unwrap_or_else(|| {
+                    out.atoms.push(a);
+                    out.inv_mass.push(1.0 / masses[a]);
+                    out.atoms.len() - 1 - from
+                })
+            });
+            out.ends.push(ends);
+            out.list.push(c);
+        }
+        out.first.push([out.list.len(), out.atoms.len()]);
+        out
+    }
+
+    /// Uses new masses for the same constraints.
+    pub fn set_masses(&mut self, masses: &[f64]) {
+        for (w, &a) in self.inv_mass.iter_mut().zip(&self.atoms) {
+            *w = 1.0 / masses[a];
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The number of groups.
+    pub fn groups(&self) -> usize {
+        self.first.len().saturating_sub(1)
+    }
+
+    /// The atoms of group `g`.
+    pub fn atoms_of(&self, g: usize) -> &[usize] {
+        &self.atoms[self.first[g][1]..self.first[g + 1][1]]
+    }
+
+    /// The constraints of group `g`, the numbers of their atoms in the group, and the inverse masses of these atoms.
+    #[inline(always)]
+    fn parts(&self, g: usize) -> (&[Constraint], &[[usize; 2]], &[f64]) {
+        let ([c0, a0], [c1, a1]) = (self.first[g], self.first[g + 1]);
+        (&self.list[c0..c1], &self.ends[c0..c1], &self.inv_mass[a0..a1])
+    }
+
+    /// SHAKE: corrects the displacements `work.a` along the previous bonds `work.bond`, until all bonds have their lengths.
+    #[inline(always)]
+    fn shake(&self, g: usize, work: &mut Work) {
+        let (list, ends, w) = self.parts(g);
+        work.sum.clear();
+        work.sum.resize(list.len(), 0.0);
+        for _ in 0..MAX_ROUNDS {
+            let mut worst = 0.0_f64;
+            for (k, (c, e)) in list.iter().zip(ends).enumerate() {
+                let (bond, d2) = (work.bond[k], c.d * c.d);
+                let s = bond + work.a[e[0]] - work.a[e[1]];
+                let (error, along) = (s.norm_sq() - d2, s.dot(bond));
+                // A bond that turns by almost a right angle in one step has no solution.
+                if !(along > 0.01 * d2) {
+                    worst = f64::NAN;
+                    break;
+                }
+                worst = worst.max(error.abs() / d2);
+                let q = error / (2.0 * (w[e[0]] + w[e[1]]) * along);
+                work.a[e[0]] -= bond * (q * w[e[0]]);
+                work.a[e[1]] += bond * (q * w[e[1]]);
+                work.sum[k] += q;
+            }
+            if worst <= TOLERANCE {
+                return;
+            }
+            if worst.is_nan() {
+                break;
+            }
+        }
+        work.a.iter_mut().for_each(|a| *a = ZERO * f64::NAN);
+    }
+
+    /// Corrects the vectors `work.a` along the bonds. Then, for each bond `k`, the scalar product of the bond and the difference of its two
+    /// vectors is `goal(k)`. `size` is the usual length of the vectors.
+    #[inline(always)]
+    fn project(&self, g: usize, work: &mut Work, size: f64, goal: impl Fn(usize) -> f64) {
+        let (list, ends, w) = self.parts(g);
+        work.sum.clear();
+        work.sum.resize(list.len(), 0.0);
+        for _ in 0..MAX_ROUNDS {
+            let mut worst = 0.0_f64;
+            for (k, e) in ends.iter().enumerate() {
+                let bond = work.bond[k];
+                let error = bond.dot(work.a[e[0]] - work.a[e[1]]) - goal(k);
+                worst = worst.max(error.abs() / list[k].d);
+                let q = error / ((w[e[0]] + w[e[1]]) * bond.norm_sq());
+                work.a[e[0]] -= bond * (q * w[e[0]]);
+                work.a[e[1]] += bond * (q * w[e[1]]);
+                work.sum[k] += q;
+            }
+            // This is also correct for `NaN`.
+            if !(worst > TOLERANCE * size) {
+                return;
+            }
+        }
+    }
+
+    /// The bond vectors of group `g` from the positions `at(atom)`.
+    #[inline(always)]
+    fn bonds(&self, g: usize, box_len: Vec3, work: &mut Work, at: impl Fn(usize) -> Vec3) {
+        let (list, _, _) = self.parts(g);
+        work.bond.clear();
+        work.bond.extend(list.iter().map(|c| (at(c.i) - at(c.j)).min_image(box_len)));
+    }
+
+    /// The constraint forces at a full step: `work.sum[k] * bond` is the force on atom `j`, and the opposite force is on atom `i`. They keep
+    /// the acceleration of each squared bond length at zero. `at(atom)` gives the position, the velocity and the force of an atom.
+    #[inline(always)]
+    fn forces(&self, g: usize, box_len: Vec3, work: &mut Work, at: &impl Fn(usize) -> [Vec3; 3]) {
+        let (list, _, w) = self.parts(g);
+        self.bonds(g, box_len, work, |a| at(a)[0]);
+        work.a.clear();
+        let mut size = 0.0_f64;
+        for (&a, w) in self.atoms_of(g).iter().zip(w) {
+            let force = at(a)[2] * *w;
+            size = size.max(force.norm_sq());
+            work.a.push(force);
+        }
+        let speed2 = |k: usize| (at(list[k].i)[1] - at(list[k].j)[1]).norm_sq();
+        let turn = (0..list.len()).map(|k| speed2(k) / list[k].d).fold(0.0, f64::max);
+        self.project(g, work, size.sqrt() + turn, |k| -speed2(k));
+    }
+
+    /// The virial of the constraint forces at a full step, for each axis. `at(atom)` gives the position, the velocity and the force.
+    pub fn virial(&self, box_len: Vec3, at: impl Fn(usize) -> [Vec3; 3]) -> [f64; 3] {
+        let (mut work, mut w) = (Work::default(), [0.0_f64; 3]);
+        for g in 0..self.groups() {
+            self.forces(g, box_len, &mut work, &at);
+            for (bond, q) in work.bond.iter().zip(&work.sum) {
+                add_squares(&mut w, *bond, -q);
+            }
+        }
+        w
+    }
+
+    /// The effect of the constraints on the two half steps next to a full step. The velocity changes for the time `kick` on each side.
+    ///
+    /// The constraint forces of a position change are not fully those of the full step. With them, the mean of `m v^2` at the half steps and
+    /// the virial agree with the change of the positions. The half step before the full step has the same mean, because the integrator
+    /// is the same in the two directions of time.
+    pub fn half_step(&self, box_len: Vec3, kick: f64, at: impl Fn(usize) -> [Vec3; 3]) -> HalfStep {
+        let (mut work, mut out) = (Work::default(), HalfStep::default());
+        let (dt, scale) = (2.0 * kick, 1.0 / (2.0 * kick * kick));
+        for g in 0..self.groups() {
+            self.forces(g, box_len, &mut work, &at);
+            for (bond, q) in work.bond.iter().zip(&work.sum) {
+                add_squares(&mut out.virial, *bond, *q);
+            }
+            let (_, _, w) = self.parts(g);
+            work.a.clear();
+            work.free.clear();
+            for (&a, w) in self.atoms_of(g).iter().zip(w) {
+                let [_, v, f] = at(a);
+                work.a.push((v + f * (*w * kick)) * dt);
+                work.free.push(f * *w);
+            }
+            let before = work.a.clone();
+            self.shake(g, &mut work);
+            for (bond, q) in work.bond.iter().zip(&work.sum) {
+                add_squares(&mut out.virial, *bond, -q * scale);
+            }
+            for (k, w) in w.iter().enumerate() {
+                let total = work.free[k] + (work.a[k] - before[k]) * scale;
+                add_squares(&mut out.ma2, total, 1.0 / *w);
+                add_squares(&mut out.ma2, work.free[k], -1.0 / *w);
+            }
+        }
+        out
+    }
+}
+
+/// The smallest atom index that is joined with `a`.
+fn root_of(root: &mut [usize], a: usize) -> usize {
+    let mut a = a;
+    while root[a] != a {
+        root[a] = root[root[a]];
+        a = root[a];
+    }
+    a
+}
+
+/// SHAKE after a position change of the time `dt`, for the groups `group(0)` to `group(n - 1)`.
+///
+/// `slot(atom)` is the index of an atom in the arrays of the engine. `old(slot)` gives the position before the change, and `new(state, slot)`
+/// gives the new position. `put(state, slot, r, dv)` must write the position `r`, and add `dv` to the velocity.
+#[inline(always)]
+pub fn constrain_positions<S, G, A, O, N, P>(c: &Constraints, box_len: Vec3, dt: f64, n: usize, group: G, slot: A, state: &mut S, old: O, new: N, put: P)
+where
+    G: Fn(usize) -> usize,
+    A: Fn(usize) -> usize,
+    O: Fn(usize) -> Vec3,
+    N: Fn(&S, usize) -> Vec3,
+    P: Fn(&mut S, usize, Vec3, Vec3),
+{
+    let mut work = Work::default();
+    for g in (0..n).map(group) {
+        c.bonds(g, box_len, &mut work, |a| old(slot(a)));
+        work.a.clear();
+        for &a in c.atoms_of(g) {
+            let s = slot(a);
+            work.a.push((new(state, s) - old(s)).min_image(box_len));
+        }
+        work.free.clear();
+        work.free.extend_from_slice(&work.a);
+        c.shake(g, &mut work);
+        for (i, &a) in c.atoms_of(g).iter().enumerate() {
+            let (s, d) = (slot(a), work.a[i] - work.free[i]);
+            let r = new(state, s) + d;
+            put(state, s, r, d * (1.0 / dt));
+        }
+    }
+}
+
+/// RATTLE: removes the velocities along the bonds, for the groups `group(0)` to `group(n - 1)`. `pos(slot)` gives a position, `vel(state, slot)`
+/// a velocity, and `put(state, slot, v)` must write the velocity `v`.
+#[inline(always)]
+pub fn constrain_velocities<S, G, A, R, V, P>(c: &Constraints, box_len: Vec3, n: usize, group: G, slot: A, state: &mut S, pos: R, vel: V, put: P)
+where
+    G: Fn(usize) -> usize,
+    A: Fn(usize) -> usize,
+    R: Fn(usize) -> Vec3,
+    V: Fn(&S, usize) -> Vec3,
+    P: Fn(&mut S, usize, Vec3),
+{
+    let mut work = Work::default();
+    for g in (0..n).map(group) {
+        c.bonds(g, box_len, &mut work, |a| pos(slot(a)));
+        work.a.clear();
+        let mut size = 0.0_f64;
+        for &a in c.atoms_of(g) {
+            let v = vel(state, slot(a));
+            size = size.max(v.norm_sq());
+            work.a.push(v);
+        }
+        c.project(g, &mut work, size.sqrt(), |_| 0.0);
+        for (i, &a) in c.atoms_of(g).iter().enumerate() {
+            put(state, slot(a), work.a[i]);
+        }
+    }
+}

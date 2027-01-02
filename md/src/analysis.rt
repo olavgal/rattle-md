@@ -1224,6 +1224,11 @@ impl Molecules {
                 w[d] += c[d];
             }
         }
+        let at = |a: usize| [pos[a], vel[a], f[a]];
+        let c = self.topo.constraints.virial(l, at);
+        for d in 0..3 {
+            w[d] += c[d];
+        }
         let mut kin = [0.0_f64; 3];
         for (m, v) in self.topo.masses.iter().zip(vel) {
             add_virial(&mut kin, *v * *m, *v);
@@ -1241,6 +1246,12 @@ impl Molecules {
             for ((m, f), _) in self.topo.masses.iter().zip(&f).zip(&single).filter(|((m, _), s)| **s && **m > 0.0) {
                 let dv = *f * (kick / *m);
                 add_virial(&mut kin, dv * *m, dv);
+            }
+            // The other constraints have an effect on the kinetic energy, and also on the virial of the constraint forces.
+            let extra = self.topo.constraints.half_step(l, kick, at);
+            for d in 0..3 {
+                kin[d] += kick * kick * extra.ma2[d];
+                w[d] += extra.virial[d];
             }
         }
         (kin, w)

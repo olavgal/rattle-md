@@ -145,6 +145,7 @@ class Simulation:
     equil_tau: float | None = None
     potential: str = "lj-cut"
     combining: str | None = None
+    constraints: str | None = None
     include: list[str] = field(default_factory=list)
     species: list[Species] = field(default_factory=list)
     pairs: list[PairOverride] = field(default_factory=list)
@@ -210,6 +211,8 @@ class Simulation:
 
         if self.combining is not None:
             ff["combining"] = self.combining
+        if self.constraints is not None:
+            ff["constraints"] = self.constraints
 
         sys_dict: dict[str, Any] = {"seed": int(self.seed)}
         if self.structure is not None:

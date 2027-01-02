@@ -94,6 +94,11 @@
           "exclusiveMinimum": 0.0,
           "description": "Short-range interaction cutoff (nm in `real` units, sigma in `lj` units)."
         },
+        "constraints": {
+          "enum": ["none", "h-bonds", "all-bonds"],
+          "default": "none",
+          "description": "Bonds of `[ bonds ]` that get a constant length: none, those of each atom with a name that starts with `H`, or all. `[ constraints ]` always has an effect."
+        },
         "combining": {
           "type": "string",
           "enum": ["lorentz-berthelot", "geometric"],

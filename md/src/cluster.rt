@@ -14,6 +14,7 @@
 
 #![dialect(Rust)]
 
+use crate::constraints::{constrain_positions, constrain_velocities};
 use crate::csvr::Csvr;
 use crate::params::SimParams;
 use crate::ewald::{DEGREE_F64, EwaldParts, EwaldV4, fit_f64};
@@ -458,6 +459,19 @@ fn add_lane_4(r: &[SharedBuf<F64x4>; 3], s: usize, v: Vec3) {
     }
 }
 
+/// The value `[x, y, z]` in the slot `s` of three arrays.
+#[inline(always)]
+fn lanes_8(r: [&[F32x8]; 3], s: usize) -> Vec3 {
+    let at = |k: usize| r[k][s >> 3].0[s & 7] as f64;
+    Vec3::new(at(0), at(1), at(2))
+}
+
+#[inline(always)]
+fn lanes_4(r: [&[F64x4]; 3], s: usize) -> Vec3 {
+    let at = |k: usize| r[k][s >> 2].0[s & 3];
+    Vec3::new(at(0), at(1), at(2))
+}
+
 /// Mixed precision: the `f64` positions of all slots, and those before the position change. Without mixed precision, they are empty.
 struct Master {
     now: [SharedBuf<F64x4>; 3],
@@ -473,6 +487,20 @@ impl Master {
     fn resize(&self, slots: usize) {
         self.now.iter().chain(&self.old).for_each(|b| b.resize_buf(slots / 4, F64x4([0.0; 4])));
     }
+}
+
+/// For each atom: the rigid water molecule with this oxygen atom, or the group of constraints that starts with this atom. The groups come
+/// after the water molecules. All other atoms have the value `u32::MAX`.
+fn constraints_of(topo: Option<&Topology>, n_atoms: usize) -> Vec<u32> {
+    let Some(t) = topo.filter(|t| t.has_constraints()) else { return Vec::new() };
+    let mut of = vec![u32::MAX; n_atoms];
+    for (m, s) in t.settles.iter().enumerate() {
+        of[s.o] = m as u32;
+    }
+    for g in 0..t.constraints.groups() {
+        of[t.constraints.atoms_of(g)[0]] = (t.settles.len() + g) as u32;
+    }
+    of
 }
 
 /// The slots of the rigid molecule `m`.
@@ -496,6 +524,8 @@ struct PartF32 {
     near: [Vec<F32x8>; 3],
     /// The rigid molecules with the oxygen atom in these clusters. Some of their other atoms are in the parts of other threads.
     mols: Vec<RigidMol>,
+    /// The groups of constraints with the first atom in these clusters.
+    groups: Vec<u32>,
     /// The bonds, the angles and the exclusions that start in these clusters.
     bonded: [Vec<u32>; 5],
 }
@@ -503,7 +533,7 @@ struct PartF32 {
 impl PartF32 {
     fn new() -> PartF32 {
         let e = Vec::new;
-        PartF32 { lo: 0, hi: 0, near: [e(), e(), e()], mols: Vec::new(), bonded: Default::default() }
+        PartF32 { lo: 0, hi: 0, near: [e(), e(), e()], mols: Vec::new(), groups: Vec::new(), bonded: Default::default() }
     }
 
     /// Keeps `r` as the positions of the last inner list. `r` contains the values of all clusters.
@@ -519,13 +549,20 @@ impl PartF32 {
         (tid * nc) / nt
     }
 
-    /// Finds the molecules of this part. `mol_of[a]` is the molecule with the oxygen atom `a`, or `u32::MAX`.
+    /// Finds the molecules of this part. `mol_of` is the result of `constraints_of`.
     fn find_molecules(&mut self, sim: &ClusterSystemF32, mol_of: &[u32]) {
         self.mols.clear();
+        self.groups.clear();
         let Some(topo) = sim.topology.as_ref() else { return };
+        let n_water = topo.settles.len();
         for &a in &sim.orig_id[8 * self.lo..8 * self.hi] {
             if a < mol_of.len() && mol_of[a] != u32::MAX {
-                self.mols.push(rigid_molecule(topo, &sim.atom_slot, mol_of[a] as usize));
+                let m = mol_of[a] as usize;
+                if m < n_water {
+                    self.mols.push(rigid_molecule(topo, &sim.atom_slot, m));
+                } else {
+                    self.groups.push((m - n_water) as u32);
+                }
             }
         }
     }
@@ -534,6 +571,7 @@ impl PartF32 {
     fn settle(&self, sim: &ClusterSystemF32, dt: f64, master: &Master, pos_next: &[SharedBuf<F32x8>; 3], vel_buf: &[SharedBuf<F32x8>; 3]) {
         let Some(topo) = sim.topology.as_ref() else { return };
         let (l, n, mol) = (sim.params.box_len, self.mols.len(), |i: usize| self.mols[i]);
+        let (c, ng, group, slot) = (&topo.constraints, self.groups.len(), |i: usize| self.groups[i] as usize, |a: usize| sim.atom_slot[a]);
         let set = |k: usize, s: usize, r: f64, dv: f64| {
             pos_next[k].set_lane(s, r as f32);
             vel_buf[k].set_lane(s, vel_buf[k].lane(s) + dv as f32);
@@ -543,9 +581,20 @@ impl PartF32 {
                 master.now[k].set_lane(s, r);
                 set(k, s, r, dv);
             });
+            constrain_positions(c, l, sim.drift_f64(), ng, group, slot, &mut (), |s| lane_4(&master.old, s), |_, s| lane_4(&master.now, s), |_, s, r, dv| {
+                for (k, (r, dv)) in [(r.x, dv.x), (r.y, dv.y), (r.z, dv.z)].into_iter().enumerate() {
+                    master.now[k].set_lane(s, r);
+                    set(k, s, r, dv);
+                }
+            });
         } else {
             let old = [&sim.x[..], &sim.y[..], &sim.z[..]];
             settle_positions(topo, l, dt, n, mol, &mut (), |k, s| old[k][s >> 3].0[s & 7] as f64, |_, k, s| pos_next[k].lane(s) as f64, |_, k, s, r, dv| set(k, s, r, dv));
+            constrain_positions(c, l, dt, ng, group, slot, &mut (), |s| lanes_8(old, s), |_, s| lane_8(pos_next, s), |_, s, r, dv| {
+                for (k, (r, dv)) in [(r.x, dv.x), (r.y, dv.y), (r.z, dv.z)].into_iter().enumerate() {
+                    set(k, s, r, dv);
+                }
+            });
         }
     }
 
@@ -555,6 +604,10 @@ impl PartF32 {
         let r = [&sim.x[..], &sim.y[..], &sim.z[..]];
         settle_velocities(topo, sim.params.box_len, self.mols.len(), |i| self.mols[i], &mut (), |k, s| r[k][s >> 3].0[s & 7] as f64, |_, k, s| vel_buf[k].lane(s) as f64, |_, k, s, v| {
             vel_buf[k].set_lane(s, v as f32);
+        });
+        let (group, slot) = (|i: usize| self.groups[i] as usize, |a: usize| sim.atom_slot[a]);
+        constrain_velocities(&topo.constraints, sim.params.box_len, self.groups.len(), group, slot, &mut (), |s| lanes_8(r, s), |_, s| lane_8(vel_buf, s), |_, s, v| {
+            set_lane_8(vel_buf, s, v);
         });
     }
 
@@ -1290,6 +1343,8 @@ struct PartF64 {
     bonded: [Vec<u32>; 5],
     /// The rigid molecules with the oxygen atom in these clusters, as in `PartF32`.
     mols: Vec<RigidMol>,
+    /// The groups of constraints with the first atom in these clusters.
+    groups: Vec<u32>,
 }
 
 impl PartF64 {
@@ -1301,17 +1356,24 @@ impl PartF64 {
         }
     }
 
-    /// Sets the range `lo..hi` of thread `tid`, and finds its molecules. `mol_of[a]` is the molecule with the oxygen
-    /// atom `a`, or `u32::MAX`.
+    /// Sets the range `lo..hi` of thread `tid`, and finds its molecules. `mol_of` is the result of
+    /// `constraints_of`.
     fn load(&mut self, sim: &ClusterSystemF64, tid: usize, nt: usize, mol_of: &[u32], of: &BondedOf) {
         let nc = sim.n_clusters;
         (self.lo, self.hi) = (PartF32::first(tid, nc, nt), PartF32::first(tid + 1, nc, nt));
         of.find(&sim.orig_id[4 * self.lo..4 * self.hi], &mut self.bonded);
         self.mols.clear();
+        self.groups.clear();
         let Some(topo) = sim.topology.as_ref() else { return };
+        let n_water = topo.settles.len();
         for &a in &sim.orig_id[4 * self.lo..4 * self.hi] {
             if a < mol_of.len() && mol_of[a] != u32::MAX {
-                self.mols.push(rigid_molecule(topo, &sim.atom_slot, mol_of[a] as usize));
+                let m = mol_of[a] as usize;
+                if m < n_water {
+                    self.mols.push(rigid_molecule(topo, &sim.atom_slot, m));
+                } else {
+                    self.groups.push((m - n_water) as u32);
+                }
             }
         }
     }
@@ -1324,6 +1386,11 @@ impl PartF64 {
             pos_next[k].set_lane(s, r);
             vel_buf[k].set_lane(s, vel_buf[k].lane(s) + dv);
         });
+        let (group, slot) = (|i: usize| self.groups[i] as usize, |a: usize| sim.atom_slot[a]);
+        constrain_positions(&topo.constraints, sim.params.box_len, dt, self.groups.len(), group, slot, &mut (), |s| lanes_4(old, s), |_, s| lane_4(pos_next, s), |_, s, r, dv| {
+            set_lane_4(pos_next, s, r);
+            add_lane_4(vel_buf, s, dv);
+        });
     }
 
     /// SETTLE of the velocities, for the molecules `mols`.
@@ -1332,6 +1399,10 @@ impl PartF64 {
         let r = [&sim.x[..], &sim.y[..], &sim.z[..]];
         settle_velocities(topo, sim.params.box_len, self.mols.len(), |i| self.mols[i], &mut (), |k, s| r[k][s >> 2].0[s & 3], |_, k, s| vel_buf[k].lane(s), |_, k, s, v| {
             vel_buf[k].set_lane(s, v);
+        });
+        let (group, slot) = (|i: usize| self.groups[i] as usize, |a: usize| sim.atom_slot[a]);
+        constrain_velocities(&topo.constraints, sim.params.box_len, self.groups.len(), group, slot, &mut (), |s| lanes_4(r, s), |_, s| lane_4(vel_buf, s), |_, s, v| {
+            set_lane_4(vel_buf, s, v);
         });
     }
 
@@ -2370,6 +2441,15 @@ impl ClusterSystemF32 {
             q.1[k][s >> 3].0[s & 7] = r as f32;
             q.2[k][s >> 3].0[s & 7] += dv as f32;
         });
+        let (c, slot) = (&topo.constraints, |a: usize| self.atom_slot[a]);
+        let at = |r: [&[f64]; 3], s: usize| Vec3::new(r[0][s], r[1][s], r[2][s]);
+        constrain_positions(c, self.params.box_len, dt, c.groups(), |g| g, slot, &mut state, |s| at(old, s), |q, s| at([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r, dv| {
+            for (k, (r, dv)) in [(r.x, dv.x), (r.y, dv.y), (r.z, dv.z)].into_iter().enumerate() {
+                q.0[k][s] = r;
+                q.1[k][s >> 3].0[s & 7] = r as f32;
+                q.2[k][s >> 3].0[s & 7] += dv as f32;
+            }
+        });
         ([self.mx, self.my, self.mz], [self.x, self.y, self.z], [self.vx, self.vy, self.vz]) = state;
     }
 
@@ -2465,6 +2545,9 @@ impl ClusterSystemF32 {
                 let p = &topo.settle_params[t.param_idx];
                 sum += rigid_water_ma2(p, r, v, f, kick, self.params.box_len) - f[0].norm_sq() / p.m_o - (f[1].norm_sq() + f[2].norm_sq()) / p.m_h;
             }
+            let (r, v, f) = ([&self.x[..], &self.y[..], &self.z[..]], [&self.vx[..], &self.vy[..], &self.vz[..]], [&self.fx[..], &self.fy[..], &self.fz[..]]);
+            let at = |a: usize| [r, v, f].map(|q| lanes_8(q, self.atom_slot[a]));
+            sum += topo.constraints.half_step(self.params.box_len, kick, at).ma2.iter().sum::<f64>();
         }
         0.5 * kick * kick * sum
     }
@@ -3874,6 +3957,9 @@ impl ClusterSystemF32 {
             let f = sl.map(|s| at(&self.fx, &self.fy, &self.fz, s));
             w += rigid_water_constraint_virial(&topo.settle_params[t.param_idx], r, v, f, self.params.box_len);
         }
+        let (r, v, f) = ([&self.x[..], &self.y[..], &self.z[..]], [&self.vx[..], &self.vy[..], &self.vz[..]], [&self.fx[..], &self.fy[..], &self.fz[..]]);
+        let at = |a: usize| [r, v, f].map(|q| lanes_8(q, self.atom_slot[a]));
+        w += topo.constraints.virial(self.params.box_len, at).iter().sum::<f64>();
         w
     }
 
@@ -3971,6 +4057,13 @@ impl ClusterSystemF32 {
             q.0[k][s >> 3].0[s & 7] = r as f32;
             q.1[k][s >> 3].0[s & 7] += dv as f32;
         });
+        let (c, slot) = (&topo.constraints, |a: usize| self.atom_slot[a]);
+        constrain_positions(c, self.params.box_len, dt, c.groups(), |g| g, slot, &mut state, |s| lanes_8(old, s), |q, s| lanes_8([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r, dv| {
+            for (k, (r, dv)) in [(r.x, dv.x), (r.y, dv.y), (r.z, dv.z)].into_iter().enumerate() {
+                q.0[k][s >> 3].0[s & 7] = r as f32;
+                q.1[k][s >> 3].0[s & 7] += dv as f32;
+            }
+        });
         ([self.x, self.y, self.z], [self.vx, self.vy, self.vz]) = state;
     }
 
@@ -3987,6 +4080,12 @@ impl ClusterSystemF32 {
         let mol = |m: usize| rigid_molecule(topo, &self.atom_slot, m);
         settle_velocities(topo, self.params.box_len, topo.settles.len(), mol, &mut v, |k, s| r[k][s >> 3].0[s & 7] as f64, |v, k, s| v[k][s >> 3].0[s & 7] as f64, |v, k, s, new| {
             v[k][s >> 3].0[s & 7] = new as f32;
+        });
+        let (c, slot) = (&topo.constraints, |a: usize| self.atom_slot[a]);
+        constrain_velocities(c, self.params.box_len, c.groups(), |g| g, slot, &mut v, |s| lanes_8(r, s), |v, s| lanes_8([&v[0], &v[1], &v[2]], s), |v, s, new| {
+            for (k, new) in [new.x, new.y, new.z].into_iter().enumerate() {
+                v[k][s >> 3].0[s & 7] = new as f32;
+            }
         });
         [self.vx, self.vy, self.vz] = v;
     }
@@ -4247,7 +4346,7 @@ impl ClusterSystemF32 {
         ensures keep_placed { specs.Placed 8 self.old.n self.old.n_jclusters self.old.orig_id self.old.atom_slot → specs.Placed 8 self.new.n self.new.n_jclusters self.new.orig_id self.new.atom_slot }
     {
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_settle(),
+            Some(t) => t.has_constraints(),
             None => false,
         };
         let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
@@ -5237,19 +5336,12 @@ impl ClusterSystemF32 {
         let pme_scale = self.pme_scale();
         self.prepare_respa_start();
         let pme_sub0 = self.pme_sub_counter;
-        let n_settles = match self.topology.as_ref() {
-            Some(t) => t.settles.len(),
-            None => 0,
+        let has_settle = match self.topology.as_ref() {
+            Some(t) => t.has_constraints(),
+            None => false,
         };
-        let has_settle = n_settles > 0;
         let n_vsites = self.topology.as_ref().map_or(0, |t| t.vsites.len());
-        let mut mol_of: Vec<u32> = Vec::new();
-        if let Some(t) = self.topology.as_ref().filter(|t| t.has_settle()) {
-            mol_of.resize(n_atoms, u32::MAX);
-            for (m, s) in t.settles.iter().enumerate() {
-                mol_of[s.o] = m as u32;
-            }
-        }
+        let mol_of = constraints_of(self.topology.as_ref(), n_atoms);
         let mixed = self.mixed;
         let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
         let init_nc = self.n_jclusters;
@@ -6603,6 +6695,9 @@ impl ClusterSystemF64 {
                 let p = &topo.settle_params[t.param_idx];
                 sum += rigid_water_ma2(p, r, v, f, kick, self.params.box_len) - f[0].norm_sq() / p.m_o - (f[1].norm_sq() + f[2].norm_sq()) / p.m_h;
             }
+            let (r, v, f) = ([&self.x[..], &self.y[..], &self.z[..]], [&self.vx[..], &self.vy[..], &self.vz[..]], [&self.fx[..], &self.fy[..], &self.fz[..]]);
+            let at = |a: usize| [r, v, f].map(|q| lanes_4(q, self.atom_slot[a]));
+            sum += topo.constraints.half_step(self.params.box_len, kick, at).ma2.iter().sum::<f64>();
         }
         0.5 * kick * kick * sum
     }
@@ -8219,6 +8314,9 @@ impl ClusterSystemF64 {
             }
             w += rigid_water_constraint_virial(&topo.settle_params[t.param_idx], r, v, f, self.params.box_len);
         }
+        let (r, v, f) = ([&self.x[..], &self.y[..], &self.z[..]], [&self.vx[..], &self.vy[..], &self.vz[..]], [&self.fx[..], &self.fy[..], &self.fz[..]]);
+        let at = |a: usize| [r, v, f].map(|q| lanes_4(q, self.atom_slot[a]));
+        w += topo.constraints.virial(self.params.box_len, at).iter().sum::<f64>();
         w
     }
 
@@ -8337,6 +8435,13 @@ impl ClusterSystemF64 {
             q.0[k][s >> 2].0[s & 3] = r;
             q.1[k][s >> 2].0[s & 3] += dv;
         });
+        let (c, slot) = (&topo.constraints, |a: usize| self.atom_slot[a]);
+        constrain_positions(c, self.params.box_len, dt, c.groups(), |g| g, slot, &mut state, |s| lanes_4(old, s), |q, s| lanes_4([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r, dv| {
+            for (k, (r, dv)) in [(r.x, dv.x), (r.y, dv.y), (r.z, dv.z)].into_iter().enumerate() {
+                q.0[k][s >> 2].0[s & 3] = r;
+                q.1[k][s >> 2].0[s & 3] += dv;
+            }
+        });
         ([self.x, self.y, self.z], [self.vx, self.vy, self.vz]) = state;
     }
 
@@ -8353,6 +8458,12 @@ impl ClusterSystemF64 {
         let mol = |m: usize| rigid_molecule(topo, &self.atom_slot, m);
         settle_velocities(topo, self.params.box_len, topo.settles.len(), mol, &mut v, |k, s| r[k][s >> 2].0[s & 3], |v, k, s| v[k][s >> 2].0[s & 3], |v, k, s, new| {
             v[k][s >> 2].0[s & 3] = new;
+        });
+        let (c, slot) = (&topo.constraints, |a: usize| self.atom_slot[a]);
+        constrain_velocities(c, self.params.box_len, c.groups(), |g| g, slot, &mut v, |s| lanes_4(r, s), |v, s| lanes_4([&v[0], &v[1], &v[2]], s), |v, s, new| {
+            for (k, new) in [new.x, new.y, new.z].into_iter().enumerate() {
+                v[k][s >> 2].0[s & 3] = new;
+            }
         });
         [self.vx, self.vy, self.vz] = v;
     }
@@ -8416,7 +8527,7 @@ impl ClusterSystemF64 {
         ensures keep_placed { specs.Placed 4 self.old.n self.old.n_clusters self.old.orig_id self.old.atom_slot → specs.Placed 4 self.new.n self.new.n_clusters self.new.orig_id self.new.atom_slot }
     {
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_settle(),
+            Some(t) => t.has_constraints(),
             None => false,
         };
         let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
@@ -8841,7 +8952,7 @@ impl ClusterSystemF64 {
         self.prepare_respa_start();
         let pme_sub0 = self.pme_sub_counter;
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_settle(),
+            Some(t) => t.has_constraints(),
             None => false,
         };
         let init_nc = self.n_clusters;
@@ -8886,13 +8997,7 @@ impl ClusterSystemF64 {
             }
         }
 
-        let mut mol_of: Vec<u32> = Vec::new();
-        if let Some(t) = self.topology.as_ref().filter(|t| t.has_settle()) {
-            mol_of.resize(n_atoms, u32::MAX);
-            for (m, s) in t.settles.iter().enumerate() {
-                mol_of[s.o] = m as u32;
-            }
-        }
+        let mol_of = constraints_of(self.topology.as_ref(), n_atoms);
         let has_vsites = self.topology.as_ref().is_some_and(|t| !t.vsites.is_empty());
         let inner_half = 0.5 * self.skin_inner * self.list_move;
         let zero_f64 = F64x4([0.0; 4]);

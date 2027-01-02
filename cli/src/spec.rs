@@ -165,12 +165,23 @@ pub struct PairOverrideSpec {
     pub epsilon: f64,
 }
 
+/// The bonds of `[ bonds ]` that get a constant length, as with `constraints` in GROMACS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstantBonds {
+    None,
+    /// The bonds of each atom with a name that starts with `H`.
+    Hydrogen,
+    All,
+}
+
 #[derive(Clone, Debug)]
 pub struct ForceFieldSpec {
     pub potential: Potential,
     pub cutoff: f64,
     /// `None`: the rule of `[ defaults ]` in the topology, or Lorentz-Berthelot.
     pub combining: Option<CombiningRule>,
+    /// The bonds that get a constant length, in addition to `[ constraints ]`.
+    pub constraints: ConstantBonds,
     pub include: Vec<String>,
     pub species: Vec<SpeciesSpec>,
     pub pairs: Vec<PairOverrideSpec>,
@@ -373,6 +384,7 @@ impl SimulationSpec {
                     potential: Potential::LjCut,
                     cutoff: 1.0,
                     combining: None,
+                    constraints: ConstantBonds::None,
                     include: Vec::new(),
                     species: Vec::new(),
                     pairs: Vec::new(),
@@ -982,6 +994,7 @@ fn parse_forcefield(v: &Value, errs: &mut Vec<Diagnostic>) -> ForceFieldSpec {
         potential: Potential::LjCut,
         cutoff: 1.0,
         combining: None,
+        constraints: ConstantBonds::None,
         include: Vec::new(),
         species: Vec::new(),
         pairs: Vec::new(),
@@ -1002,6 +1015,7 @@ fn parse_forcefield(v: &Value, errs: &mut Vec<Diagnostic>) -> ForceFieldSpec {
             "potential",
             "cutoff",
             "combining",
+            "constraints",
             "include",
             "species",
             "pairs",
@@ -1044,6 +1058,22 @@ fn parse_forcefield(v: &Value, errs: &mut Vec<Diagnostic>) -> ForceFieldSpec {
                     Some("Use lorentz-berthelot or geometric.".to_string()),
                 ));
                 None
+            }
+        };
+    }
+    if let Some(s) = opt_str(v, "constraints", "$.forcefield.constraints", errs) {
+        out.constraints = match s {
+            "none" => ConstantBonds::None,
+            "h-bonds" => ConstantBonds::Hydrogen,
+            "all-bonds" => ConstantBonds::All,
+            other => {
+                errs.push(Diagnostic::new(
+                    "invalid_enum",
+                    "$.forcefield.constraints",
+                    format!("unknown value '{other}' for constraints"),
+                    Some("Use none, h-bonds or all-bonds.".to_string()),
+                ));
+                ConstantBonds::None
             }
         };
     }

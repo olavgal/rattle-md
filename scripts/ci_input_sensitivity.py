@@ -91,7 +91,8 @@ CHN 3
 1 2 1 0.153 200000.0
 2 3 1 0.153 220000.0
 3 4 1 0.154 210000.0
-4 5 1 0.143 250000.0
+[ constraints ]
+4 5 1 0.143
 [ angles ]
 1 2 3 1 112.0 500.0
 2 3 4 1 113.0 510.0
@@ -142,6 +143,7 @@ def cases() -> dict[str, tuple[dict, str]]:
     chain = copy.deepcopy(WATER)
     chain["system"] = {"box": [4.2, 4.3, 4.4], "temperature": 300.0, "seed": 7, "components": [{"molecule": "CHN", "count": 60}]}
     chain["system"]["mc_sweeps"] = 2
+    chain["forcefield"]["constraints"] = "none"
     chain["integrator"]["dt"] = 0.0005
     return {
         "chain molecules": (chain, CHAIN),

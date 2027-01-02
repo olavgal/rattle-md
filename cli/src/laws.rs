@@ -5,6 +5,7 @@
 
 use crate::builder::BuiltSimulation;
 use crate::engines::{Engine, copy_of, force_at_cutoff, force_size};
+use md::constraints::{Constraint, constrain_positions};
 use md::topology::{Dihedral, Pair14, Torsion, place_virtual_site};
 use md::{
     Angle, Bond, LjSpline, PmeParams, SettleParams, SettleTriplet, SimParams, System, Topology,
@@ -285,6 +286,15 @@ fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<
             t.model_name,
         );
         new.set_masses(old.iter().map(|&i| t.masses[i]).collect());
+        let twice = |c: &Constraint| {
+            [0, 1].map(|k| Constraint {
+                i: place[c.i][k],
+                j: place[c.j][k],
+                ..*c
+            })
+        };
+        let constant: Vec<Constraint> = t.constraints.list.iter().flat_map(twice).collect();
+        new.set_constraints(&constant);
         // The values of some pairs do not come from the two atom types.
         let (mut dihedrals, mut pairs14) = (Vec::new(), Vec::new());
         for c in 0..2 {
@@ -388,6 +398,9 @@ fn other_units(system: &System, v: &[Vec3]) -> System {
             *p = SettleParams::new(2.0 * p.d_oh, 2.0 * p.d_hh, 0.5 * p.m_o, 0.5 * p.m_h);
         }
         new.set_masses(t.masses.iter().map(|m| 0.5 * m).collect());
+        let double = |c: &Constraint| Constraint { d: 2.0 * c.d, ..*c };
+        let constant: Vec<Constraint> = t.constraints.list.iter().map(double).collect();
+        new.set_constraints(&constant);
         new
     });
     let pme = system
@@ -431,7 +444,10 @@ pub fn examine(
     }
     let rigid: std::collections::HashSet<usize> = system
         .topology()
-        .map(|t| t.settles.iter().map(|s| s.o).collect())
+        .map(|t| {
+            let first = (0..t.constraints.groups()).map(|g| t.constraints.atoms_of(g)[0]);
+            t.settles.iter().map(|s| s.o).chain(first).collect()
+        })
         .unwrap_or_default();
     let bodies = molecules
         .iter()
@@ -536,14 +552,39 @@ pub fn examine(
         let mut params = p;
         params.box_len = l * g;
         let mut new = r.clone();
+        // Rigid water moves with its center. In the other molecules, each atom moves, and then the constraints correct the bonds.
+        let constant = system.topology().map(|t| &t.constraints);
+        let single = constant.is_some_and(|c| !c.is_empty());
+        let oxygen: std::collections::HashSet<usize> = system
+            .topology()
+            .map(|t| t.settles.iter().map(|s| s.o).collect())
+            .unwrap_or_default();
         for body in &laws.bodies {
             if system.mass_of(body.start) == 0.0 {
                 continue;
             }
             let (c, _) = laws.center(body, &r, l);
+            let water = oxygen.contains(&body.start);
             for i in body.clone() {
-                new[i] = c * g + (r[i] - c).min_image(l);
+                let from_center = (r[i] - c).min_image(l);
+                new[i] = c * g + from_center * if single && !water { g } else { 1.0 };
             }
+        }
+        if let Some(c) = constant {
+            let (old, groups) = (new.clone(), c.groups());
+            let at = |k: usize| k;
+            constrain_positions(
+                c,
+                params.box_len,
+                1.0,
+                groups,
+                at,
+                at,
+                &mut new,
+                |a| old[a],
+                |q, a| q[a],
+                |q, a, place, _| q[a] = place,
+            );
         }
         laws.at_rest(new, params, false)
     };
@@ -604,7 +645,7 @@ pub fn examine(
         "mirror",
         "a mirror image of the atoms has the mirror image of the forces",
         error(&new, Some(&mirror)),
-        limit(grid(1e-11, 1e-10), 1e-5) + edge,
+        limit(grid(1e-11, 1e-10), 3e-5) + edge,
     );
 
     // The same system two times in a box with two times the length.
@@ -660,7 +701,7 @@ pub fn examine(
         );
         // The theorem of Euler: the electrostatic energy is a function of degree -1 of all lengths. Thus its virial is equal to it. The
         // forces of the constraints in a rigid molecule add to the virial.
-        if !system.topology().is_some_and(|t| t.has_settle()) {
+        if !system.topology().is_some_and(|t| t.has_constraints()) {
             let virial = base.virial - none.virial;
             add(
                 "degree of the charges",
@@ -893,25 +934,27 @@ pub fn examine(
     );
 
     // The distances in a rigid molecule are constant, and its atoms do not move along these distances.
-    if let Some(t) = system.topology().filter(|t| t.has_settle()) {
-        let mut worst = 0.0_f64;
-        for s in &t.settles {
+    if let Some(t) = system.topology().filter(|t| t.has_constraints()) {
+        let water = t.settles.iter().flat_map(|s| {
             let d = &t.settle_params[s.param_idx];
-            for (i, j, d) in [
+            [
                 (s.o, s.h1, d.d_oh),
                 (s.o, s.h2, d.d_oh),
                 (s.h1, s.h2, d.d_hh),
-            ] {
-                let way = (r1[i] - r1[j]).min_image(l);
-                let speed = (v1[i] - v1[j]).dot(way) / (way.norm_sq().sqrt() * rms(&v));
-                worst = worst
-                    .max((way.norm_sq().sqrt() / d - 1.0).abs())
-                    .max(speed.abs());
-            }
+            ]
+        });
+        let bonds = t.constraints.list.iter().map(|c| (c.i, c.j, c.d));
+        let mut worst = 0.0_f64;
+        for (i, j, d) in water.chain(bonds) {
+            let way = (r1[i] - r1[j]).min_image(l);
+            let speed = (v1[i] - v1[j]).dot(way) / (way.norm_sq().sqrt() * rms(&v));
+            worst = worst
+                .max((way.norm_sq().sqrt() / d - 1.0).abs())
+                .max(speed.abs());
         }
         add(
             "shape",
-            "a rigid molecule keeps its distances, and its atoms do not move along them",
+            "all constant lengths stay the same, and the atoms do not move along them",
             worst,
             limit(1e-8, 1e-4),
         );

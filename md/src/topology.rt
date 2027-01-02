@@ -5,6 +5,7 @@
 
 #![dialect(Rust)]
 
+use crate::constraints::{Constraint, Constraints};
 use crate::pme::{erfc_f64, PmeParams};
 use crate::potential::{PairEval, ZERO_PAIR};
 use crate::rng::Rng;
@@ -271,6 +272,8 @@ pub struct Topology {
     /// The dihedral angles, and the pairs of `[ pairs ]` (see `set_torsions`).
     pub dihedrals: Vec<Dihedral>,
     pub pairs14: Vec<Pair14>,
+    /// The bonds with a constant length (see `set_constraints`).
+    pub constraints: Constraints,
     /// Canonical `i < j` exclusion pairs to subtract the PME `erf(alpha * r) / r` energy.
     pub exclusions: Vec<(usize, usize)>,
     /// Symmetric CSR list of exclusions for `O(deg)` checks in `is_excluded(i, j)`.
@@ -304,7 +307,7 @@ pub struct Topology {
     pub kb: f64,
     /// Pressure unit constant (`1.0` for dimensionless units, `BAR_PER_KJ_MOL_NM3` for `bar`).
     pub pressure_scale: f64,
-    /// Count of active coordinates for temperature (`3 * N - 3 - 3 * settles.len()`).
+    /// Count of active coordinates for temperature: `3 * N - 3`, minus 3 for each rigid water molecule, and minus 1 for each constraint.
     /// `N` is the number of atoms with mass. Virtual sites have no mass.
     pub n_dof: usize,
     /// Name of the molecular model (for example, `"spce"`, `"tip3p"`, or `"spcfw"`).
@@ -409,10 +412,10 @@ fn pair_index(ti: usize, tj: usize, nt: usize) -> usize
     ti * nt + tj
 }
 
-/// `n_dof` for the temperature: 3 for each atom with a mass, minus 3 for the total momentum, and minus 3 for each rigid molecule.
-fn degrees_of_freedom(masses: &[f64], n_settles: usize) -> usize {
+/// `n_dof` for the temperature: 3 for each atom with a mass, minus 3 for the total momentum, and minus the number of constant lengths.
+fn degrees_of_freedom(masses: &[f64], lengths: usize) -> usize {
     let n_mass = masses.iter().filter(|&&m| m > 0.0).count();
-    if 3 * n_mass > 3 + 3 * n_settles { 3 * n_mass - 3 - 3 * n_settles } else { 1 }
+    if 3 * n_mass > 3 + lengths { 3 * n_mass - 3 - lengths } else { 1 }
 }
 
 impl Topology {
@@ -475,7 +478,7 @@ impl Topology {
             fill[j] += 1;
         }
 
-        let raw_dof = degrees_of_freedom(&masses, settles.len());
+        let raw_dof = degrees_of_freedom(&masses, 3 * settles.len());
 
         check_types(&atom_type_of, nt);
         check_bonds(&bonds, n);
@@ -493,6 +496,7 @@ impl Topology {
             vsites: Vec::new(),
             dihedrals: Vec::new(),
             pairs14: Vec::new(),
+            constraints: Constraints::default(),
             exclusions,
             excl_offsets,
             excl_neighbors,
@@ -674,6 +678,9 @@ impl Topology {
         if !(self.dihedrals.is_empty() && self.pairs14.is_empty()) {
             return no("the GPU engines do not support dihedral angles and [ pairs ]");
         }
+        if !self.constraints.is_empty() {
+            return no("the GPU engines support constraints only for rigid water");
+        }
         if rigid && !(self.bonds.is_empty() && self.angles.is_empty()) {
             return no("the GPU engines do not support rigid water together with flexible molecules");
         }
@@ -754,7 +761,8 @@ impl Topology {
     /// with a mass of zero.
     pub fn set_masses(&mut self, masses: Vec<f64>) {
         assert!(masses.len() == self.masses.len(), "the number of masses is not the number of atoms");
-        self.n_dof = degrees_of_freedom(&masses, self.settles.len());
+        self.n_dof = degrees_of_freedom(&masses, 3 * self.settles.len() + self.constraints.list.len());
+        self.constraints.set_masses(&masses);
         self.masses = masses;
     }
 
@@ -775,6 +783,22 @@ impl Topology {
         assert!(pairs14.iter().all(|p| different(&[p.i, p.j])), "an atom index of a pair is not correct");
         self.dihedrals = dihedrals;
         self.pairs14 = pairs14;
+    }
+
+    /// Sets the bonds with a constant length. An atom of rigid water cannot have one. This also changes `n_dof`.
+    pub fn set_constraints(&mut self, list: &[Constraint]) {
+        let mut water = vec![false; self.masses.len()];
+        for t in &self.settles {
+            (water[t.o], water[t.h1], water[t.h2]) = (true, true, true);
+        }
+        assert!(list.iter().all(|c| !water[c.i] && !water[c.j]), "rigid water cannot have a second constraint");
+        self.constraints = Constraints::new(list, &self.masses);
+        self.n_dof = degrees_of_freedom(&self.masses, 3 * self.settles.len() + list.len());
+    }
+
+    /// `true` if some distances are constant: in rigid water, or because of `set_constraints`.
+    pub fn has_constraints(&self) -> bool {
+        !(self.settles.is_empty() && self.constraints.is_empty())
     }
 
     /// Sets the virtual sites of 4-site water. The method examines each atom index.

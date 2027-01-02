@@ -411,6 +411,11 @@ pub fn compare(
     // In a lattice of molecules, large positive and negative energies cancel, but the virial shows their size.
     let energies =
         want.potential_energy.abs() + want.kinetic_energy + want.virial.abs() + f64::MIN_POSITIVE;
+    // The bonds have large parts of the virial with opposite signs. This is the usual size of their sum for harmonic bonds.
+    let bonds = system.topology().map_or(0.0, |t| {
+        let stiffness: f64 = t.bonds.iter().map(|b| b.kb * b.r0 * b.r0).sum();
+        (stiffness * t.kb * want.temperature).sqrt()
+    });
     let size = force_size(system, &g, energies);
     let relative = |i: usize| {
         let d = (f[i] - g[i]).norm_sq().sqrt();
@@ -426,7 +431,7 @@ pub fn compare(
         );
     let d = Difference {
         energy: (m.potential_energy - want.potential_energy).abs() / energies,
-        virial: (m.virial - want.virial).abs() / energies,
+        virial: (m.virial - want.virial).abs() / (energies + bonds),
         force: change / size,
         atom,
         atom_force,

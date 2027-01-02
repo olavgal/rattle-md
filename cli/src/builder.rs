@@ -5,14 +5,15 @@
 //! per-atom structural metadata.
 
 use crate::formats::{
-    AtomRecord, ForceFieldLib, ItpAngle, ItpAtom, ItpAtomType, ItpMolecule, ItpPair, MAX_ATOMS,
-    Structure, infer_element, pair_key, read_structure,
+    AtomRecord, BondKind, ForceFieldLib, ItpAngle, ItpAtom, ItpAtomType, ItpMolecule, ItpPair,
+    MAX_ATOMS, Structure, infer_element, pair_key, read_structure,
 };
 use crate::monte_carlo::{Mixture, PairLj, Report, Rule, Shape, improve};
 use crate::spec::{
-    CombiningRule, ComponentSpec, Diagnostic, ElectrostaticsMethod, Potential, SimulationSpec,
-    Units,
+    CombiningRule, ComponentSpec, ConstantBonds, Diagnostic, ElectrostaticsMethod, Potential,
+    SimulationSpec, Units,
 };
+use md::constraints::{Constraint, Constraints, constrain_positions, constrain_velocities};
 use md::rng::Rng;
 use md::topology::{Dihedral, Pair14, TypeId};
 use md::units::{Energy, Length, Mass, Time};
@@ -268,7 +269,7 @@ pub fn build_simulation(
                 "unsupported_interaction",
                 "$.forcefield",
                 format!("molecule '{mol_name}' has the section {section}, which rattle does not support"),
-                Some("Supported: [ bonds ], [ angles ], [ dihedrals ], [ pairs ], [ settles ], [ virtual_sites3 ] and [ exclusions ].".to_string()),
+                Some("Supported: [ bonds ], [ constraints ], [ angles ], [ dihedrals ], [ pairs ], [ settles ], [ virtual_sites3 ] and [ exclusions ].".to_string()),
             ));
             continue;
         }
@@ -383,6 +384,7 @@ pub fn build_simulation(
     let mut masses = Vec::with_capacity(total_atoms);
     let mut meta = Vec::with_capacity(total_atoms);
     let mut bonds = Vec::new();
+    let mut constraints: Vec<Constraint> = Vec::new();
     let mut angles = Vec::new();
     let mut dihedrals = Vec::new();
     let mut pairs14 = Vec::new();
@@ -474,12 +476,24 @@ pub fn build_simulation(
                 type_names.push(&a.atom_type);
             }
             for b in &mol.bonds {
-                bonds.push(Bond {
-                    i: base + b.i,
-                    j: base + b.j,
-                    r0: b.r0,
-                    kb: b.kb,
-                });
+                let (i, j) = (base + b.i, base + b.j);
+                let hydrogen = |k: usize| mol.atoms[k].atom_name.starts_with('H');
+                let constant = match spec.forcefield.constraints {
+                    _ if b.kind != BondKind::Harmonic => true,
+                    ConstantBonds::None => false,
+                    ConstantBonds::Hydrogen => hydrogen(b.i) || hydrogen(b.j),
+                    ConstantBonds::All => true,
+                };
+                if constant {
+                    constraints.push(Constraint { i, j, d: b.r0 });
+                } else {
+                    bonds.push(Bond {
+                        i,
+                        j,
+                        r0: b.r0,
+                        kb: b.kb,
+                    });
+                }
             }
             for a in &mol.angles {
                 angles.push(Angle {
@@ -757,6 +771,7 @@ pub fn build_simulation(
         && lj_type.is_some()
         && masses.iter().all(|&m| m == rep_mass)
         && bonds.is_empty()
+        && constraints.is_empty()
         && angles.is_empty()
         && dihedrals.is_empty()
         && pairs14.is_empty()
@@ -868,6 +883,64 @@ pub fn build_simulation(
         );
     }
 
+    // The positions of a file have rounding errors, and the velocities are random. Both must agree with the constraints.
+    if !constraints.is_empty() {
+        let mut in_water = vec![false; masses.len()];
+        for t in &settles {
+            (in_water[t.o], in_water[t.h1], in_water[t.h2]) = (true, true, true);
+        }
+        let wrong = |c: &&Constraint| {
+            !(masses[c.i] > 0.0 && masses[c.j] > 0.0) || in_water[c.i] || in_water[c.j]
+        };
+        if let Some(c) = constraints.iter().find(wrong) {
+            return Err(vec![Diagnostic::new(
+                "invalid_constraint",
+                "$.forcefield",
+                format!(
+                    "the constraint of the atoms {} and {} needs two atoms with a mass, and not in [ settles ]",
+                    c.i + 1,
+                    c.j + 1
+                ),
+                None,
+            )]);
+        }
+        let all = Constraints::new(&constraints, &masses);
+        let (old, groups) = (positions.clone(), all.groups());
+        let same = |k: usize| k;
+        constrain_positions(
+            &all,
+            box_len,
+            1.0,
+            groups,
+            same,
+            same,
+            &mut positions,
+            |a| old[a],
+            |r, a| r[a],
+            |r, a, new, _| r[a] = new.wrap_box(box_len),
+        );
+        constrain_velocities(
+            &all,
+            box_len,
+            groups,
+            same,
+            same,
+            &mut velocities,
+            |a| positions[a],
+            |v, a| v[a],
+            |v, a, new| v[a] = new,
+        );
+        if positions.iter().any(|r| !r.norm_sq().is_finite()) {
+            return Err(vec![Diagnostic::new(
+                "invalid_constraint",
+                "$.system",
+                "the start positions do not agree with the lengths of the constraints",
+                Some("Inspect the structure file and [ constraints ].".to_string()),
+            )]);
+        }
+    }
+    let generated = structure.is_none() && !constraints.is_empty();
+
     let mut system = System::from_state_without_forces(positions, velocities, params);
 
     // Build topology whenever needed (real units, multi-species, or bonded/constrained molecules).
@@ -908,6 +981,7 @@ pub fn build_simulation(
             topo.set_vsites(vsites);
         }
         topo.set_torsions(dihedrals, pairs14);
+        topo.set_constraints(&constraints);
         Some(topo)
     } else {
         None
@@ -983,7 +1057,7 @@ pub fn build_simulation(
         }
     }
 
-    if !had_velocities && spec.system.temperature > 0.0 {
+    if (!had_velocities || generated) && spec.system.temperature > 0.0 {
         system.zero_momentum();
         system.rescale_temperature(spec.system.temperature);
     }
@@ -1244,7 +1318,8 @@ fn compute_molecule_exclusions(mol: &ItpMolecule) -> Vec<(usize, usize)> {
     let mut pairs: Vec<(usize, usize)> = mol.exclusions.clone();
     let mut adj = vec![Vec::<usize>::new(); n];
     for b in &mol.bonds {
-        if b.i < n && b.j < n && b.i != b.j {
+        let excluded = b.kind != BondKind::ConstantWithoutExclusions;
+        if excluded && b.i < n && b.j < n && b.i != b.j {
             adj[b.i].push(b.j);
             adj[b.j].push(b.i);
         }

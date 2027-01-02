@@ -667,6 +667,18 @@ pub struct ItpBond {
     pub j: usize,
     pub r0: f64,
     pub kb: f64,
+    pub kind: BondKind,
+}
+
+/// The type of a bond in a molecule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BondKind {
+    /// A line of `[ bonds ]`.
+    Harmonic,
+    /// A line of `[ constraints ]` with function type 1: a constant length. It makes exclusions as a bond does.
+    Constant,
+    /// Function type 2: the same without exclusions.
+    ConstantWithoutExclusions,
 }
 
 #[derive(Clone, Debug)]
@@ -771,6 +783,8 @@ pub struct ForceFieldLib {
     defines: HashMap<String, String>,
     /// `[ bondtypes ]` and `[ angletypes ]`: all different values for the names of the atoms, and the function type.
     bonded_types: HashMap<Vec<String>, Vec<(String, [f64; 2])>>,
+    /// The lengths of `[ constrainttypes ]` for the names of the atoms and the function type.
+    constraint_types: HashMap<(Vec<String>, String), f64>,
     /// `[ dihedraltypes ]` in the sequence of the file. Lines with the same names that follow each other are one entry.
     dihedral_types: Vec<DihedralType>,
 }
@@ -860,16 +874,10 @@ fn bonded_key(names: &[&str]) -> Vec<String> {
 }
 
 /// Sections with definitions that have an effect only if another section uses them. `rattle` does not permit these uses.
-const DEFINITION_SECTIONS: &[&str] = &[
-    "system",
-    "constrainttypes",
-    "cmaptypes",
-    "implicit_genborn_params",
-];
+const DEFINITION_SECTIONS: &[&str] = &["system", "cmaptypes", "implicit_genborn_params"];
 /// Sections with forces or constraints that the engines do not have. A molecule with one of them gives an error.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "pairs_nb",
-    "constraints",
     "position_restraints",
     "flat_bottomed_position_restraints",
     "distance_restraints",
@@ -1217,6 +1225,25 @@ impl ForceFieldLib {
                     all.push(new);
                 }
             }
+            "constrainttypes" => {
+                if cols.len() != 4 {
+                    return Err(format!(
+                        "{at}: [ constrainttypes ] needs 2 names, the function type and the length"
+                    ));
+                }
+                let key = (bonded_key(&cols[..2]), cols[2].to_string());
+                let length = num(3)?;
+                if self
+                    .constraint_types
+                    .insert(key, length)
+                    .is_some_and(|old| old != length)
+                {
+                    return Err(format!(
+                        "{at}: '{} {}' has two different definitions in [ constrainttypes ]",
+                        cols[0], cols[1]
+                    ));
+                }
+            }
             "dihedraltypes" => {
                 // With two names, they are the atoms 1 and 4 of function type 2, or the atoms 2 and 3 of the other types.
                 let number = |k: usize| {
@@ -1330,7 +1357,52 @@ impl ForceFieldLib {
                                 "{at}: a bond needs two atoms, r0 >= 0 and kb >= 0"
                             ));
                         }
-                        mol.bonds.push(ItpBond { i, j, r0, kb });
+                        mol.bonds.push(ItpBond {
+                            i,
+                            j,
+                            r0,
+                            kb,
+                            kind: BondKind::Harmonic,
+                        });
+                    }
+                    "constraints" => {
+                        let (i, j) = (index(0)?, index(1)?);
+                        let kind = match cols.get(2) {
+                            Some(&"1") => BondKind::Constant,
+                            Some(&"2") => BondKind::ConstantWithoutExclusions,
+                            _ => {
+                                return Err(format!(
+                                    "{at}: [ constraints ] needs `ai aj type length` with the function type 1 or 2"
+                                ));
+                            }
+                        };
+                        let r0 = if cols.len() == 3 {
+                            let names = bonded_names(&self.atom_types, mol, &[i, j], at)?;
+                            let (key, kind) = (bonded_key(&names), cols[2]);
+                            let found = self.constraint_types.get(&(key, kind.to_string()));
+                            *found.ok_or_else(|| {
+                                format!(
+                                    "{at}: no length on the line, and '{}' with function type {kind} is not in [ constrainttypes ]",
+                                    names.join(" ")
+                                )
+                            })?
+                        } else if cols.len() == 4 {
+                            num(3)?
+                        } else {
+                            return Err(format!("{at}: [ constraints ] needs `ai aj type length`"));
+                        };
+                        if i == j || !(r0 > 0.0) {
+                            return Err(format!(
+                                "{at}: a constraint needs two atoms and a length > 0"
+                            ));
+                        }
+                        mol.bonds.push(ItpBond {
+                            i,
+                            j,
+                            r0,
+                            kb: 0.0,
+                            kind,
+                        });
                     }
                     "angles" => {
                         let (i, j, k) = (index(0)?, index(1)?, index(2)?);
@@ -1567,6 +1639,7 @@ pub fn pair_key(a: &str, b: &str) -> (String, String) {
 const MOLECULE_SECTIONS: &[&str] = &[
     "atoms",
     "bonds",
+    "constraints",
     "angles",
     "dihedrals",
     "pairs",

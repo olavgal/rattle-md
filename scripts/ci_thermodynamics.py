@@ -2,6 +2,7 @@
 """Examine the laws of thermodynamics for each engine, and some systems with a known result.
 
 - `ideal gas`: without forces, `P V` is 2/3 of the kinetic energy in each step.
+- `rigid gas`: the same for the centers of molecules with a constant bond.
 - `lattice energy`: the energy of a NaCl lattice agrees with the Madelung number.
 - `zeroth law`: after some time, atoms with different masses have the same temperature.
 - `first law`: the change of the energy is the heat from the thermostat.
@@ -81,7 +82,7 @@ class Engine:
             "forcefield": {"potential": "lj-cut", "cutoff": more.get("cutoff", CUTOFF), "include": ["top.itp"]},
             "system": system,
             "integrator": {"dt": dt, "steps": steps, "equil_steps": more.get("equil", 0), "comm_every": more.get("comm", 100)},
-            "output": {"print_every": every, **({"trajectory": "path.extxyz", "trajectory_every": more["frames"]} if "frames" in more else {})},
+            "output": {"print_every": every, **({"write_final": "final.state"} if more.get("final") else {}), **({"trajectory": "path.extxyz", "trajectory_every": more["frames"]} if "frames" in more else {})},
         }
         if "bath" in more:
             spec["integrator"]["thermostat"] = {"type": "csvr", "temperature": more["bath"], "tau": more.get("tau", 0.2), "every": 10}
@@ -141,6 +142,19 @@ def ideal_gas(e: Engine, seed: int) -> list[tuple]:
     # A system with a topology uses the kinetic energy for the pressure, as GROMACS. This is `N - 1` times the temperature, not `N` times.
     ratio = [x[6] * n / density / (2.0 / 3.0 * x[2]) for x in rows]
     return [("ideal gas", "P V / (2/3 kinetic energy)", max(ratio, key=lambda y: abs(y - 1.0)), 1.0, 1e-5)]
+
+
+def rigid_gas(e: Engine, seed: int) -> list[tuple]:
+    density = 0.3
+    # Molecules of two atoms with a constant distance and no forces. Each one keeps the velocity of its center. Thus `P V` is 2/3 of the
+    # kinetic energy of the centers in each step, also for a large time step. The constraint forces in the half steps must be correct for
+    # this result. The temperature is high because the log shows only four numbers after the point.
+    lines = ["[ atomtypes ]", "A 1.0 0.0 A 1.0 0.0", "[ moleculetype ]", "M 3", "[ atoms ]", "1 A 1 M A1 1 0.0 1.0", "2 A 1 M A2 2 0.0 3.0", "[ constraints ]", "1 2 1 0.9"]
+    _, rows, here = e.run("rigid gas", "\n".join(lines) + "\n", [("M", 200)], 300, 25, dt=2e-4, density=density, temperature=1e4, seed=seed, final=True)
+    v = [[float(x) for x in line.split()[3:6]] for line in (here / "final.state").read_text(encoding="utf-8").splitlines()[1:]]
+    centers = sum((v[k][d] + 3.0 * v[k + 1][d]) ** 2 / 8.0 for k in range(0, 400, 2) for d in range(3))
+    ratio = [x[6] * 400 / density / (2.0 / 3.0 * centers) for x in rows]
+    return [("ideal gas", "P V of rigid molecules / (2/3 kinetic energy)", max(ratio, key=lambda y: abs(y - 1.0)), 1.0, 1e-5)]
 
 
 def lattice_energy(e: Engine, seed: int) -> list[tuple]:
@@ -428,7 +442,7 @@ def check_thermodynamics(binary: Path, engines: list[str], threads: int = 4) -> 
         return lines
 
     with ThreadPoolExecutor(threads) as pool:
-        lines = [line for out in pool.map(one, [*((e, p) for e in engines for p in PARTS), (engines[0], monte_carlo)]) for line in out]
+        lines = [line for out in pool.map(one, [*((e, p) for e in engines for p in PARTS), (engines[0], monte_carlo), ("cpu-f64", rigid_gas)]) for line in out]
     print("\n".join(lines))
     if failed := sum("FAIL" in line for line in lines):
         raise AssertionError(f"{failed} results do not agree with the laws of thermodynamics")

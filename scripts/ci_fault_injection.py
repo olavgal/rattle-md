@@ -50,7 +50,7 @@ class Fault:
 
 
 CLUSTER, TOPOLOGY, KERNELS, CUDA = "md/src/cluster.rt", "md/src/topology.rt", "cuda/src/kernels.cu", "cuda/src/cuda_md.rs"
-MOVES, FORMATS = "cli/src/monte_carlo.rs", "cli/src/formats.rs"
+MOVES, FORMATS, CONSTRAINTS = "cli/src/monte_carlo.rs", "cli/src/formats.rs", "md/src/constraints.rt"
 OLD = "`cache_pme_forces` calculates them again when necessary.\n        self.pme_fx.clear();\n"
 WAIT = "        // `cuMemcpyDtoH` does not wait for the kernels in the stream.\n        self.sync_stream()?;\n"
 FAULTS = [
@@ -83,6 +83,9 @@ FAULTS = [
     Fault("monte-carlo-velocities", "inputs", [(MOVES, "*v = momentum + turn.apply(*v - momentum);", "", 1)]),
     Fault("first-entry-of-the-dihedral-types", "inputs", [(FORMATS, "&& best.is_none_or(|b| n > b.0)", "&& best.is_none()", 1)]),
     Fault("name-of-the-type-for-bonds", "topologies", [(FORMATS, "bonded: cols[usize::from(own_name)].to_string(),", "bonded: cols[0].to_string(),", 1)]),
+    Fault("virial-of-the-constraints", "laws", [(CONSTRAINTS, "add_squares(&mut w, *bond, -q);", "add_squares(&mut w, *bond, -0.99 * q);", 1)], engines="cpu-f64"),
+    Fault("half-steps-of-the-constraints", "thermodynamics", [(CONSTRAINTS, "add_squares(&mut out.virial, *bond, -q * scale);", "add_squares(&mut out.virial, *bond, *q);", 1)], engines="cpu-f32"),
+    Fault("constraints-of-other-threads", "random", [(CLUSTER, "self.groups.push((m - n_water) as u32);", "if self.lo == 0 { self.groups.push((m - n_water) as u32); }", 2)], engines="cpu-f64"),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", "e.list_move != 1.0 && scalar,", "false,", 1)]),
     Fault("two-stage-velocities", "random", [(CLUSTER, "mid: ((1.0 - 2.0 * lambda) * h) as $t,", "mid: (0.5 * h) as $t,", 1)]),

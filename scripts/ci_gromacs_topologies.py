@@ -51,6 +51,7 @@ vdw-modifier = Potential-shift
 rvdw = {rc}
 DispCorr = no
 continuation = yes
+constraints = {constraints}
 comm-mode = None
 """
 
@@ -186,7 +187,7 @@ def compare(binary: Path, gmx: str, number: int | str, data: Path = Path()) -> t
         top += [f"{c['molecule']} {c['count']}" for c in spec["system"]["components"]]
         (folder / "topol.top").write_text("\n".join(top) + "\n", encoding="utf-8")
         rtol = spec.get("electrostatics", {}).get("rtol", 1e-5)
-        (folder / "run.mdp").write_text(MDP.format(rc=rc, rtol=rtol, grid=grid, coulomb="PME" if charged else "Cut-off"), encoding="utf-8")
+        (folder / "run.mdp").write_text(MDP.format(constraints=spec["forcefield"].get("constraints", "none"), rc=rc, rtol=rtol, grid=grid, coulomb="PME" if charged else "Cut-off"), encoding="utf-8")
         command([gmx, "grompp", "-f", "run.mdp", "-c", "conf.g96", "-p", "topol.top", "-o", "run.tpr", "-maxwarn", "10"], folder)
         command([gmx, "mdrun", "-s", "run.tpr", "-deffnm", "run", "-ntmpi", "1", "-ntomp", "1", "-nb", "cpu", "-pme", "cpu", "-pin", "off", "-noconfout"], folder)
         log = (folder / "run.log").read_text(encoding="utf-8")

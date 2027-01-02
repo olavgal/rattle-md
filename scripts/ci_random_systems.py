@@ -190,7 +190,9 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     tables = r.random() < 0.5
     title = "op_" if tables and r.random() < 0.5 else ""
     lines += [f"{title}{k} {k + ' 6 ' if title else ''}{v}" for k, v in (("CA", "14.0 0.0 A 0.39 0.45"), ("CB", "15.0 0.0 A 0.375 0.8"), ("OC", "16.0 0.0 A 0.3 0.7"))]
-    entries: dict[str, dict[tuple, list[str]]] = {"bondtypes": {}, "angletypes": {}, "dihedraltypes": {}}
+    entries: dict[str, dict[tuple, list[str]]] = {"bondtypes": {}, "constrainttypes": {}, "angletypes": {}, "dihedraltypes": {}}
+    # Bonds with a constant length: an option for all of them or for those of hydrogen, or lines of `[ constraints ]`.
+    constant = r.choice(["", "", "h-bonds", "all-bonds", "lines"])
 
     def value(section: str, names: list[str], kind: int, values: list[str]) -> list[str]:
         """The parameters for each line of the molecule. With tables, the lines have no parameters."""
@@ -218,11 +220,18 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         near = [[j for j in range(n) if j != k and (above[k] == j and k > 0 or above[j] == k and j > 0)] for k in range(n)]
         lines += ["[ moleculetype ]", f"{name} {r.choice([2, 3, 3, 3])}", "[ atoms ]"]
         types = [r.choice(kinds) for _ in range(n)]
-        lines += [f"{k + 1} {title}{types[k]} 1 {name} C{k + 1} {k + 1} {charge[k]}" for k in range(n)]
+        # Some atoms with one bond are hydrogen, with a name such as `H3` and a small mass.
+        light = [len(near[k]) == 1 and r.random() < 0.5 for k in range(n)]
+        lines += [f"{k + 1} {title}{types[k]} 1 {name} {'H' if light[k] else 'C'}{k + 1} {k + 1} {charge[k]}{' 1.008' if light[k] else ''}" for k in range(n)]
         lines.append("[ bonds ]")
+        fixed = ["[ constraints ]"]
         for k in range(1, n):
-            text = f"{round(r.uniform(0.14, 0.155), 4)} {r.choice([150000.0, 250000.0])}"
-            lines.append(f"{above[k] + 1} {k + 1} 1 {value('bondtypes', [types[above[k]], types[k]], 1, [text])[0]}")
+            length, pair = round(r.uniform(0.14, 0.155), 4), [types[above[k]], types[k]]
+            if constant == "lines" and r.random() < 0.6:
+                fixed.append(f"{above[k] + 1} {k + 1} 1 {value('constrainttypes', pair, 1, [str(length)])[0]}")
+                continue
+            lines.append(f"{above[k] + 1} {k + 1} 1 {value('bondtypes', pair, 1, [f'{length} {r.choice([150000.0, 250000.0])}'])[0]}")
+        lines += fixed if len(fixed) > 1 else []
         lines.append("[ angles ]")
         for a, b, c in [(a, b, c) for b in range(n) for a in near[b] for c in near[b] if a < c]:
             text = f"{round(r.uniform(107.0, 115.0), 1)} {r.choice([400.0, 520.0])}"
@@ -250,7 +259,7 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         lines += ["[ pairs ]", *(f"{a + 1} {b + 1} 1{pair()}" for a, b in ends)]
         parts.append((name, r.randint(20, 40)))
         words.append(f"chain of {n}, dihedrals {'/'.join(map(str, sorted(used)))}")
-    words += [source, *(["tables"] if tables else [])]
+    words += [source, *(["tables"] if tables else []), *([f"constraints {constant}"] if constant else [])]
     include = ["chains.itp"]
     for section, found in entries.items():
         head += [f"[ {section} ]", *(line for values in found.values() for line in values)] if found else []
@@ -269,6 +278,8 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         "integrator": {"dt": r.choice([0.0005, 0.001])},
     }
     spec["system"]["components"] = [{"molecule": a, "count": b} for a, b in parts]
+    if constant in ("h-bonds", "all-bonds"):
+        spec["forcefield"]["constraints"] = constant
     return spec, words
 
 
@@ -424,7 +435,7 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
         sizes = [int(k) - 1 for k in re.findall(r"chain of (\d+)", words)]
         counts = [c["count"] for c in spec["system"]["components"] if c["molecule"] != "SOL"]
         bonds = sum(a * b for a, b in zip(sizes, counts)) if sizes else 0
-        virial = energy + 0.15 * math.sqrt(2e5 * 0.0083145 * spec["system"]["temperature"]) * bonds
+        virial = energy + 0.15 * math.sqrt(2e5 * 0.0083145 * spec["system"]["temperature"] * bonds)
         refused = False
         for engine in [e for e in engines if not (slow and e == "cpu-f64")]:
             out = run(binary, folder, spec, engine)

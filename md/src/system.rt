@@ -3,6 +3,7 @@
 
 #![dialect(Rust)]
 
+use crate::constraints::{constrain_positions, constrain_velocities};
 use crate::neighbor::{NeighborList, DEFAULT_SKIN};
 use crate::params::{ParamsError, SimParams};
 use crate::pme::{next_smooth_even, ewald_real_pair, PmeGridF64, PmeParams, DEFAULT_FOURIER_SPACING_NM, DEFAULT_PME_RTOL};
@@ -690,6 +691,12 @@ impl System {
                 sum += rigid_water_ma2(sp, [r[t.o], r[t.h1], r[t.h2]], [v[t.o], v[t.h1], v[t.h2]], force, kick, self.params.box_len) - free;
                 pressure += (force[0] + force[1] + force[2]).norm_sq() / (sp.m_o + 2.0 * sp.m_h) - free;
             }
+            if !topo.constraints.is_empty() {
+                let extra = topo.constraints.half_step(self.params.box_len, kick, |a| [r[a], v[a], f[a]]);
+                let (ma2, virial) = (extra.ma2.iter().sum::<f64>(), extra.virial.iter().sum::<f64>());
+                sum += ma2;
+                pressure += ma2 + virial / (kick * kick);
+            }
         }
         (0.5 * kick * kick * sum, kick * kick * pressure)
     }
@@ -1037,7 +1044,7 @@ impl System {
         let inv_drift = 1.0 / drift;
         let box_len = self.params.box_len;
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_settle(),
+            Some(t) => t.has_constraints(),
             None => false,
         };
 
@@ -1075,6 +1082,13 @@ impl System {
                     self.positions[t.h1] = rh1_n.wrap_box(box_len);
                     self.positions[t.h2] = rh2_n.wrap_box(box_len);
                 }
+                let (c, old) = (&topo.constraints, &self.old_positions);
+                let mut state = (&mut self.positions, &mut self.velocities);
+                constrain_positions(c, box_len, drift, c.groups(), |g| g, |a| a, &mut state, |a| old[a], |q, a| q.0[a], |q, a, r, dv| {
+                    q.0[a] = r.wrap_box(box_len);
+                    q.1[a] += dv;
+                });
+                assert!(self.positions.len() == n && self.velocities.len() == n, "the number of atoms cannot change");
             }
         } else {
             let mut i = 0;
@@ -1097,7 +1111,7 @@ impl System {
         let n = self.positions.len();
         let box_len = self.params.box_len;
         let has_settle = match self.topology.as_ref() {
-            Some(t) => t.has_settle(),
+            Some(t) => t.has_constraints(),
             None => false,
         };
         let mut j = 0;
@@ -1125,6 +1139,9 @@ impl System {
                     self.velocities[t.h1] = vh1;
                     self.velocities[t.h2] = vh2;
                 }
+                let (c, r) = (&topo.constraints, &self.positions);
+                constrain_velocities(c, box_len, c.groups(), |g| g, |a| a, &mut self.velocities, |a| r[a], |v, a| v[a], |v, a, new| v[a] = new);
+                assert!(self.velocities.len() == n, "the number of atoms cannot change");
             }
         }
         self.end_scale_pme();
@@ -1149,8 +1166,7 @@ impl System {
         }
     }
 
-    /// The accurate constraint virial of all rigid molecules from the positions, velocities and forces.
-    /// The value is `0.0` when there are no rigid molecules.
+    /// The accurate virial of all constraints from the positions, velocities and forces. The value is `0.0` without constraints.
     pub fn constraint_virial(&self) -> f64 {
         let mut w = 0.0_f64;
         if let Some(topo) = self.topology.as_ref() {
@@ -1163,6 +1179,7 @@ impl System {
                     self.params.box_len,
                 );
             }
+            w += topo.constraints.virial(self.params.box_len, |a| [self.positions[a], self.velocities[a], self.forces[a]]).iter().sum::<f64>();
         }
         w
     }

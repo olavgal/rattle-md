@@ -596,6 +596,11 @@ fn is_gpu_compatible(spec: &SimulationSpec, built: &BuiltSimulation) -> Result<(
     if !(t.dihedrals.is_empty() && t.pairs14.is_empty()) {
         return Err("dihedral angles and [ pairs ] run on CPU".to_string());
     }
+    if !t.constraints.is_empty() {
+        return Err(
+            "constraints run on CPU (the GPU engines support only rigid water)".to_string(),
+        );
+    }
     let molecules = t.has_settle() || !t.bonds.is_empty() || !t.angles.is_empty();
     if molecules && !built.has_coulomb {
         return Err("neutral bonded/rigid molecules currently run on CPU".to_string());
@@ -839,7 +844,7 @@ fn parse_backend(name: &str) -> Option<Backend> {
 /// The skins of the pair lists: that of `nlist`, and the outer and the inner one of the cluster engines.
 fn list_skins(spec: &SimulationSpec, built: &BuiltSimulation, backend: Backend) -> [f64; 3] {
     let real_units = spec.units == Units::Real;
-    let is_rigid = built.system.topology().is_some_and(|t| t.has_settle());
+    let is_rigid = built.system.topology().is_some_and(|t| t.has_constraints());
     let skin = spec
         .engine
         .skin
