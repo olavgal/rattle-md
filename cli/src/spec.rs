@@ -623,21 +623,6 @@ impl SimulationSpec {
             "Set engine.backend = \"cpu-f32\", or remove engine.precision.",
         );
         rule(
-            self.integrator.kind == IntegratorKind::TwoStage
-                && !(gpu || backend == Backend::CpuF32),
-            "invalid_integrator_backend",
-            "$.integrator.type",
-            "the 'two-stage' integrator is supported on 'cpu-f32', 'vulkan', 'cuda', and 'gpu' backends",
-            "Use one of these backends with the precision 'f32' or 'mixed', or integrator.type = \"velocity-verlet\".",
-        );
-        rule(
-            self.electrostatics.pme_every > 1 && scalar,
-            "invalid_pme_every_backend",
-            "$.electrostatics.pme_every",
-            "'pme_every > 1' is supported on 'cpu-f32', 'cpu-f64', 'vulkan', 'cuda', and 'gpu' backends",
-            "Use one of these backends, or electrostatics.pme_every = 1.",
-        );
-        rule(
             e.skin.is_some() && (cluster || backend == Backend::AllPairs),
             "invalid_skin_backend",
             "$.engine.skin",

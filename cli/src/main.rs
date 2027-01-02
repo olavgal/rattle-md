@@ -270,7 +270,6 @@ fn cmd_verify(args: &[String]) -> i32 {
         spec.engine.backend = backend;
     }
     // The laws are for the exact equations. Each of these options changes them, or is random.
-    spec.integrator.kind = IntegratorKind::VelocityVerlet;
     spec.integrator.comm_every = 0;
     spec.electrostatics.pme_every = 1;
     spec.engine.list_move = 1.0;
@@ -295,12 +294,17 @@ fn cmd_verify(args: &[String]) -> i32 {
     {
         return fail(&error(msg));
     }
-    let make = |system: &md::System| make_engine(backend, &spec, system, None, threads, skins);
+    // The balances in one step are for velocity Verlet. The laws for a path use the integrator of the user.
+    let mut verlet = spec.clone();
+    verlet.integrator.kind = IntegratorKind::VelocityVerlet;
+    verlet.integrator.lambda = None;
+    let make = |system: &md::System| make_engine(backend, &verlet, system, None, threads, skins);
+    let usual = |system: &md::System| make_engine(backend, &spec, system, None, threads, skins);
     let exact = matches!(
         backend,
         Backend::CpuF64 | Backend::Nlist | Backend::AllPairs
     );
-    let found = match laws::examine(&built, &make, exact) {
+    let found = match laws::examine(&built, &make, &usual, exact) {
         Ok(f) => f,
         Err(msg) => return fail(&error(msg)),
     };
@@ -1536,6 +1540,9 @@ fn make_engine(
         }
         Backend::CpuF64 => {
             let mut cl = ClusterSystemF64::from_system(system, skin_outer, skin_inner);
+            if let Some(i) = two_stage {
+                cl.set_integrator(i);
+            }
             cl.set_deterministic(spec.engine.deterministic);
             cl.set_comm_every(comm_every);
             cl.set_list_move(spec.engine.list_move);
@@ -1552,7 +1559,10 @@ fn make_engine(
         Backend::Nlist | Backend::AllPairs => {
             let list = (backend == Backend::Nlist).then_some(skin);
             let name = backend_name(backend);
-            Ok(Box::new(Scalar::new(system, list, bath, comm_every, name)))
+            let integrator = two_stage.unwrap_or(Integrator::VelocityVerlet);
+            Ok(Box::new(Scalar::new(
+                system, list, bath, comm_every, name, integrator, pme_every,
+            )))
         }
         #[cfg(gpu)]
         Backend::Vulkan | Backend::Gpu => {

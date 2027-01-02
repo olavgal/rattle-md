@@ -66,7 +66,10 @@ fn minus(a: &[Vec3], b: &[Vec3]) -> Vec<Vec3> {
 /// The system and the parts of it that move together.
 struct Laws<'a> {
     system: &'a System,
+    /// The engine with velocity Verlet.
     make: &'a Make<'a>,
+    /// The engine with the integrator of the user.
+    usual: &'a Make<'a>,
     /// The atoms of each molecule.
     molecules: Vec<std::ops::Range<usize>>,
     /// The rigid molecules, and each atom of the other molecules.
@@ -128,7 +131,7 @@ impl Laws<'_> {
     fn path(&self, r: &[Vec3], v: &[Vec3], steps: usize) -> Result<(Vec<Vec3>, Vec<Vec3>), String> {
         let p = *self.system.params();
         let system = copy_of(self.system, r.to_vec(), v.to_vec(), p, false);
-        let mut engine = (self.make)(&system)?;
+        let mut engine = (self.usual)(&system)?;
         engine.metrics()?;
         engine.advance(steps, true)?;
         Ok((engine.positions(), engine.velocities()))
@@ -349,7 +352,12 @@ fn other_units(system: &System, v: &[Vec3]) -> System {
 }
 
 /// Examines all laws for one engine. `make` gives the engine for a system, with velocity Verlet and without a thermostat.
-pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<Law>, String> {
+pub fn examine(
+    built: &BuiltSimulation,
+    make: &Make,
+    usual_make: &Make,
+    exact: bool,
+) -> Result<Vec<Law>, String> {
     // The grid of PME changes the forces by up to 1 %, if the atoms move with respect to the grid. This would hide a small error. Thus
     // the laws use a grid with two times more points along each side, and `place on the grid` shows the error of the usual grid.
     let usual = &built.system;
@@ -389,6 +397,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
     let laws = Laws {
         system,
         make,
+        usual: usual_make,
         molecules,
         bodies,
         kinds,
@@ -784,7 +793,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
     );
 
     // With four times the masses and two times the time, each force gives the same path.
-    let mut engine = make(&heavy(system, &v))?;
+    let mut engine = usual_make(&heavy(system, &v))?;
     engine.metrics()?;
     engine.advance(steps, true)?;
     add(
@@ -796,7 +805,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
 
     // The units have no effect. A constant in the code that is correct for only one size of the system does not obey this law.
     // The velocities change the virial of the constraints, thus the first comparison is at rest.
-    let mut engine = make(&other_units(system, &vec![Vec3::new(0.0, 0.0, 0.0); n]))?;
+    let mut engine = usual_make(&other_units(system, &vec![Vec3::new(0.0, 0.0, 0.0); n]))?;
     let m = engine.metrics()?;
     let new = State {
         energy: 0.5 * m.potential_energy,
@@ -809,7 +818,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         error(&new, None),
         limit(1e-11, 1e-5) + edge,
     );
-    let mut engine = make(&other_units(system, &v))?;
+    let mut engine = usual_make(&other_units(system, &v))?;
     engine.metrics()?;
     engine.advance(steps, true)?;
     let small: Vec<Vec3> = engine.positions().iter().map(|a| *a * 0.5).collect();
@@ -847,7 +856,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
 
     // An engine has different code for steps with and without energies. Both must give the same path.
     let start = copy_of(system, r.clone(), v.clone(), p, false);
-    let mut engine = make(&start)?;
+    let mut engine = usual_make(&start)?;
     engine.metrics()?;
     for _ in 0..steps {
         engine.advance(1, true)?;
@@ -863,7 +872,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
     let mut params = p;
     params.dt = 0.25 * p.dt;
     let start = copy_of(system, r.clone(), v.clone(), params, false);
-    let mut engine = make(&start)?;
+    let mut engine = usual_make(&start)?;
     let first = engine.metrics()?.total_energy;
     let last = engine.advance(4 * steps, true)?;
     let last = last.ok_or("the engine gave no energies")?.total_energy;
@@ -881,7 +890,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         let mut params = p;
         params.dt = p.dt / part as f64;
         let start = copy_of(&exact_charges, r.clone(), v.clone(), params, false);
-        let mut engine = make(&start)?;
+        let mut engine = usual_make(&start)?;
         let first = engine.metrics()?.total_energy;
         (0..5)
             .map(|_| {
@@ -911,6 +920,7 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         let whole = Laws {
             system: usual,
             make,
+            usual: usual_make,
             molecules: laws.molecules.clone(),
             bodies: Vec::new(),
             kinds: Vec::new(),

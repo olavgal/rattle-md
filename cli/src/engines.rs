@@ -4,7 +4,8 @@
 //! uses different code. An error in one engine then stops the simulation, and does not give incorrect results without a message.
 
 use md::{
-    ClusterSystemF32, ClusterSystemF64, Csvr, PmeParams, SimParams, StepMetrics, System, Vec3,
+    ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, PmeParams, SimParams, StepMetrics,
+    System, Vec3,
 };
 #[cfg(cuda)]
 use md_cuda::CudaMdSystem;
@@ -143,6 +144,7 @@ pub struct Scalar {
     pub bath: Option<Csvr>,
     pub comm_every: usize,
     pub name: &'static str,
+    integrator: Integrator,
     done: usize,
 }
 
@@ -153,6 +155,8 @@ impl Scalar {
         bath: Option<Csvr>,
         comm_every: usize,
         name: &'static str,
+        integrator: Integrator,
+        pme_every: usize,
     ) -> Self {
         let mut system = copy_of(
             system,
@@ -162,11 +166,13 @@ impl Scalar {
             false,
         );
         system.set_neighbor_list(skin);
+        system.set_pme_every(pme_every, integrator.pme_scale(pme_every));
         Self {
             system,
             bath,
             comm_every,
             name,
+            integrator,
             done: 0,
         }
     }
@@ -198,7 +204,10 @@ impl Engine for Scalar {
     fn advance(&mut self, steps: usize, _energy: bool) -> Result<Option<StepMetrics>, String> {
         let mut last = None;
         for _ in 0..steps {
-            let m = self.system.step_velocity_verlet();
+            let m = match self.integrator {
+                Integrator::VelocityVerlet => self.system.step_velocity_verlet(),
+                Integrator::TwoStage { lambda } => self.system.step_two_stage(lambda),
+            };
             self.done += 1;
             let mut changed = false;
             // The constraint forces depend on the velocities.
@@ -206,10 +215,11 @@ impl Engine for Scalar {
             if let Some(bath) = self.bath.as_mut()
                 && let Some(draw) = bath.tick()
             {
+                let forces = self.system.step_forces();
                 let s = &self.system;
                 let before = s.kinetic_energy();
                 let extra = s
-                    .half_step_terms(bath.kick(), s.positions(), s.velocities(), s.forces())
+                    .half_step_terms(bath.kick(), s.positions(), s.velocities(), &forces)
                     .0;
                 self.system
                     .scale_velocities(draw.half_step_factor(before, extra));
@@ -244,7 +254,7 @@ impl Engine for Scalar {
         self.system.forces().to_vec()
     }
     fn step_forces(&mut self) -> Result<Vec<Vec3>, String> {
-        Ok(self.forces())
+        Ok(self.system.step_forces())
     }
     fn bath_energy(&self) -> f64 {
         self.bath.map_or(0.0, |b| b.q_bath())
@@ -371,7 +381,15 @@ pub fn compare(
         false,
     );
     let mut other: Box<dyn Engine> = if same_code {
-        Box::new(Scalar::new(&state, None, None, 0, "nlist"))
+        Box::new(Scalar::new(
+            &state,
+            None,
+            None,
+            0,
+            "nlist",
+            Integrator::VelocityVerlet,
+            1,
+        ))
     } else {
         let rc = system.params().cutoff;
         Box::new(ClusterF64 {

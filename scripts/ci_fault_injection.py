@@ -52,7 +52,6 @@ class Fault:
 CLUSTER, TOPOLOGY, KERNELS, CUDA = "md/src/cluster.rt", "md/src/topology.rt", "cuda/src/kernels.cu", "cuda/src/cuda_md.rs"
 OLD = "`cache_pme_forces` calculates them again when necessary.\n        self.pme_fx.clear();\n"
 WAIT = "        // `cuMemcpyDtoH` does not wait for the kernels in the stream.\n        self.sync_stream()?;\n"
-TWO_STAGE = "self.integrator.kind == IntegratorKind::TwoStage\n                && !(gpu || backend == Backend::CpuF32)"
 FAULTS = [
     Fault("atoms-without-lj", "random", [(CLUSTER, "if !(has_lj_i || has_coul) {", "if false {", 3)]),
     # The laws must find these errors without a different engine.
@@ -76,7 +75,8 @@ FAULTS = [
     Fault("types-with-their-own-pairs", "inputs", [("cli/src/builder.rs", "let id = if special.contains(name.as_str()) {", "let id = if special.contains(name.as_str()) && false {", 1)]),
     Fault("combination-rule", "topologies", [("cli/src/formats.rs", '"3" => 3,', '"3" => 2,', 1)]),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
-    Fault("option-without-effect", "inputs", [("cli/src/spec.rs", TWO_STAGE, "false", 1)]),
+    Fault("option-without-effect", "inputs", [("cli/src/spec.rs", "e.list_move != 1.0 && scalar,", "false,", 1)]),
+    Fault("two-stage-velocities", "random", [(CLUSTER, "mid: ((1.0 - 2.0 * lambda) * h) as $t,", "mid: (0.5 * h) as $t,", 1)]),
     Fault("new-limit", "limits", [(CUDA, "use_water_mol || n_items <= 16_384;", "use_water_mol || n_items <= 50_000;", 1)]),
     Fault("cuda-ions-and-3-sites", "random", [(KERNELS, "if (ion_i || SITES == 3u) {", "if (ion_i) {", 1)], "cuda", "cuda"),
     Fault("ewald-above-4", "random", [("md/src/pme.rt", "    if v_in.gt(one).any() {\n        let a = v_in.to_array();\n        let r = res.to_array();\n        return V4::from_array([\n            ewald_fcorr_tail(", "    if false {\n        let a = v_in.to_array();\n        let r = res.to_array();\n        return V4::from_array([\n            ewald_fcorr_tail(", 1)]),

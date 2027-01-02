@@ -200,9 +200,9 @@ system-impl-System-compute_forces_all_pairs = record {
       × (length now.self.old.atom_virial ≡ now.n);
 }
 
-abbrev pub system-impl-System-step_velocity_verlet {𝓁} :
-    given.system-impl-System-step_velocity_verlet-given {𝓁, _}
-system-impl-System-step_velocity_verlet = record {
+abbrev pub system-impl-System-kick_and_drift {𝓁} :
+    given.system-impl-System-kick_and_drift-given {𝓁, _}
+system-impl-System-kick_and_drift = record {
   settle_kick_drift = λ now.
       (now.i ≤ now.n)
       × (now.n ≡ length now.args.self.old.positions)
@@ -231,8 +231,12 @@ system-impl-System-step_velocity_verlet = record {
       × (length now.self.old.charges ≡ now.n)
       × (length now.self.old.atom_energy ≡ now.n)
       × (length now.self.old.atom_virial ≡ now.n);
+}
 
-  second_kick = λ now.
+abbrev pub system-impl-System-end_step {𝓁} :
+    given.system-impl-System-end_step-given {𝓁, _}
+system-impl-System-end_step = record {
+  last_kick = λ now.
       (now.j ≤ now.n)
       × (now.n ≡ length now.args.self.old.positions)
       × (length now.self.old.positions ≡ now.n)
@@ -280,9 +284,9 @@ cluster-impl-ClusterSystemF32-run_substeps_serial = record {
       × (Placed 8 now.args.self.old.n now.args.self.old.n_jclusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 8 now.self.old.n now.self.old.n_jclusters now.self.old.orig_id now.self.old.atom_slot);
 }
 
-abbrev pub cluster-impl-ClusterSystemF64-run_nve {𝓁} :
-    given.cluster-impl-ClusterSystemF64-run_nve-given {𝓁, _}
-cluster-impl-ClusterSystemF64-run_nve = record {
+abbrev pub cluster-impl-ClusterSystemF64-run_substeps_serial {𝓁} :
+    given.cluster-impl-ClusterSystemF64-run_substeps_serial-given {𝓁, _}
+cluster-impl-ClusterSystemF64-run_substeps_serial = record {
   rigid_steps = λ now. (now.self.old.n ≡ now.args.self.old.n)
       × (Placed 4 now.args.self.old.n now.args.self.old.n_clusters now.args.self.old.orig_id now.args.self.old.atom_slot → Placed 4 now.self.old.n now.self.old.n_clusters now.self.old.orig_id now.self.old.atom_slot);
   steps = λ now. (now.self.old.n ≡ now.args.self.old.n)

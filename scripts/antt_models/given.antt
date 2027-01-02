@@ -356,41 +356,65 @@ pub record system-impl-System-compute_forces_all_pairs-given {𝓁 κ} : Type (�
   pub pair_outer : compute_forces_all_pairs-pair_outer → Type κ
   pub pair_inner : compute_forces_all_pairs-pair_inner → Type κ
 
--- `System::step_velocity_verlet(&mut self)`
-pub record step_velocity_verlet-while : Type 0 where
-  pub args : unique-args
+-- `System::kick_and_drift(&mut self, kick: f64, drift: f64)`
+pub record kick_and_drift-args : Type 0 where
   pub self : MutValue System
+  pub kick : Float
+  pub drift : Float
+
+pub record kick_and_drift-while : Type 0 where
+  pub args : kick_and_drift-args
+  pub self : MutValue System
+  pub kick : Float
+  pub drift : Float
   pub n : ℕ
-  pub dt : Float
-  pub inv_dt : Float
+  pub inv_drift : Float
   pub box_len : Vec3
   pub i : ℕ
 
-pub record step_velocity_verlet-for : Type 0 where
-  pub args : unique-args
+pub record kick_and_drift-for : Type 0 where
+  pub args : kick_and_drift-args
   pub self : MutValue System
+  pub kick : Float
+  pub drift : Float
   pub n : ℕ
-  pub dt : Float
-  pub inv_dt : Float
+  pub inv_drift : Float
   pub box_len : Vec3
 
-pub record step_velocity_verlet-second_kick : Type 0 where
-  pub args : unique-args
+pub record system-impl-System-kick_and_drift-given {𝓁 κ} : Type (κ + 1) where
+  pub settle_kick_drift : kick_and_drift-while → Type κ
+  pub settle_pos : kick_and_drift-for → Type κ
+  pub kick_drift : kick_and_drift-while → Type κ
+
+-- `System::end_step(&mut self, kick: f64, potential_energy: f64, virial_raw: f64)`
+pub record end_step-args : Type 0 where
   pub self : MutValue System
-  pub n : ℕ
-  pub dt : Float
-  pub inv_dt : Float
-  pub box_len : Vec3
+  pub kick : Float
   pub potential_energy : Float
   pub virial_raw : Float
+
+pub record end_step-while : Type 0 where
+  pub args : end_step-args
+  pub self : MutValue System
+  pub kick : Float
+  pub potential_energy : Float
+  pub virial_raw : Float
+  pub n : ℕ
+  pub box_len : Vec3
   pub j : ℕ
 
-pub record system-impl-System-step_velocity_verlet-given {𝓁 κ} : Type (κ + 1) where
-  pub settle_kick_drift : step_velocity_verlet-while → Type κ
-  pub settle_pos : step_velocity_verlet-for → Type κ
-  pub kick_drift : step_velocity_verlet-while → Type κ
-  pub second_kick : step_velocity_verlet-second_kick → Type κ
-  pub settle_vel : step_velocity_verlet-for → Type κ
+pub record end_step-for : Type 0 where
+  pub args : end_step-args
+  pub self : MutValue System
+  pub kick : Float
+  pub potential_energy : Float
+  pub virial_raw : Float
+  pub n : ℕ
+  pub box_len : Vec3
+
+pub record system-impl-System-end_step-given {𝓁 κ} : Type (κ + 1) where
+  pub last_kick : end_step-while → Type κ
+  pub settle_vel : end_step-for → Type κ
 
 -- `System::constraint_virial(&self) -> f64`
 pub record constraint_virial-rigid_virial : Type 0 where
@@ -455,7 +479,7 @@ pub record cluster-gather_8-given {𝓁 κ} : Type (κ + 1) where
 pub record cluster-gather_list-given {𝓁 κ} : Type (κ + 1) where
   pub atoms : cluster-gather-atoms Float → Type κ
 
--- The step loops of `run_substeps_serial(&mut self, ..)` and `run_nve(&mut self, ..)` have these values.
+-- The step loops of the two functions `run_substeps_serial(&mut self, ..)` have these values.
 pub record cluster-step-args : Type 0 where
   pub self : MutValue ClusterSystem
 
@@ -466,7 +490,7 @@ pub record cluster-step-loop : Type 0 where
 pub record cluster-impl-ClusterSystemF32-run_substeps_serial-given {𝓁 κ} : Type (κ + 1) where
   pub substeps : cluster-step-loop → Type κ
 
-pub record cluster-impl-ClusterSystemF64-run_nve-given {𝓁 κ} : Type (κ + 1) where
+pub record cluster-impl-ClusterSystemF64-run_substeps_serial-given {𝓁 κ} : Type (κ + 1) where
   pub rigid_steps : cluster-step-loop → Type κ
   pub steps : cluster-step-loop → Type κ
   pub rigid_kick_drift : cluster-step-loop → Type κ

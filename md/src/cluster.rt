@@ -1494,7 +1494,7 @@ pub struct ClusterStats {
 /// (McLachlan 1995; Omelyan, Mryglod and Folk 2002).
 pub const TWO_STAGE_MIN_ERROR_LAMBDA: f64 = 0.1931833275037836;
 
-/// The integrator of the NVE steps of the `f32` cluster engine.
+/// The integrator of the NVE steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Integrator {
     /// Velocity Verlet: the integrator calculates the forces one time in each step.
@@ -1515,6 +1515,15 @@ impl Integrator {
         }
     }
 
+    /// r-RESPA: the multiplier for the PME grid force, if it changes the velocities only in one of `every` stages.
+    pub fn pme_scale(&self, every: usize) -> f64 {
+        match self {
+            _ if every <= 1 => 1.0,
+            Integrator::VelocityVerlet => every as f64,
+            Integrator::TwoStage { lambda } => every as f64 / (4.0 * lambda),
+        }
+    }
+
     /// The name of the integrator for the output.
     pub fn describe(&self) -> String {
         match self {
@@ -1524,54 +1533,61 @@ impl Integrator {
     }
 }
 
-/// The time intervals of one step in `f32`, for the integrator.
-/// Stage `s` (count from 1) changes the velocities one time, changes the positions one time and
-/// calculates the forces one time.
-#[derive(Clone, Copy)]
-struct StepPlan {
-    /// The number of stages in each step.
-    stages: usize,
-    /// The time of the velocity change at the start and at the end of a step.
-    open: f32,
-    /// The time of the velocity change between the two stages (two-stage integrator only).
-    mid: f32,
-    /// The time of the position change in each stage.
-    drift: f32,
-}
+macro_rules! step_plan {
+    ($name:ident, $t:ty) => {
+        /// The time intervals of one step for the integrator.
+        /// Stage `s` (count from 1) changes the velocities one time, changes the positions one time and
+        /// calculates the forces one time.
+        #[derive(Clone, Copy)]
+        struct $name {
+            /// The number of stages in each step.
+            stages: usize,
+            /// The time of the velocity change at the start and at the end of a step.
+            open: $t,
+            /// The time of the velocity change between the two stages (two-stage integrator only).
+            mid: $t,
+            /// The time of the position change in each stage.
+            drift: $t,
+        }
 
-impl StepPlan {
-    fn new(integrator: Integrator, dt: f32) -> StepPlan {
-        match integrator {
-            Integrator::VelocityVerlet => StepPlan { stages: 1, open: 0.5 * dt, mid: 0.0, drift: dt },
-            Integrator::TwoStage { lambda } => {
-                let h = dt as f64;
-                StepPlan {
-                    stages: 2,
-                    open: (lambda * h) as f32,
-                    mid: ((1.0 - 2.0 * lambda) * h) as f32,
-                    drift: 0.5 * dt,
+        impl $name {
+            fn new(integrator: Integrator, dt: $t) -> $name {
+                match integrator {
+                    Integrator::VelocityVerlet => $name { stages: 1, open: 0.5 * dt, mid: 0.0, drift: dt },
+                    Integrator::TwoStage { lambda } => {
+                        let h = dt as f64;
+                        $name {
+                            stages: 2,
+                            open: (lambda * h) as $t,
+                            mid: ((1.0 - 2.0 * lambda) * h) as $t,
+                            drift: 0.5 * dt,
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    /// The time of the velocity change before the position change of stage `s`. When `merge` is `true`, this
-    /// value includes the velocity change at the end of the previous step.
-    fn pre_kick(&self, s: usize, merge: bool) -> f32 {
-        if (s - 1) % self.stages != 0 {
-            self.mid
-        } else if merge && s > 1 {
-            2.0 * self.open
-        } else {
-            self.open
-        }
-    }
+            /// The time of the velocity change before the position change of stage `s`. When `merge` is `true`, this
+            /// value includes the velocity change at the end of the previous step.
+            fn pre_kick(&self, s: usize, merge: bool) -> $t {
+                if (s - 1) % self.stages != 0 {
+                    self.mid
+                } else if merge && s > 1 {
+                    2.0 * self.open
+                } else {
+                    self.open
+                }
+            }
 
-    /// Gives `true` when stage `s` is the last stage of a step.
-    fn ends_step(&self, s: usize) -> bool {
-        s % self.stages == 0
-    }
+            /// Gives `true` when stage `s` is the last stage of a step.
+            fn ends_step(&self, s: usize) -> bool {
+                s % self.stages == 0
+            }
+        }
+    };
 }
+
+step_plan!(StepPlan, f32);
+step_plan!(StepPlanF64, f64);
 
 /// `column_count` gives the number of columns along one side of the box: from 3 to 32 columns with a width near `target_w`.
 fn column_count(length: f64, target_w: f64) -> usize {
@@ -2139,13 +2155,7 @@ impl ClusterSystemF32 {
     }
 
     fn pme_scale(&self) -> f32 {
-        if self.pme_every <= 1 {
-            return 1.0;
-        }
-        match self.integrator {
-            Integrator::VelocityVerlet => self.pme_every as f32,
-            Integrator::TwoStage { lambda } => (self.pme_every as f64 / (4.0 * lambda)) as f32,
-        }
+        self.integrator.pme_scale(self.pme_every) as f32
     }
 
     /// Evaluates reciprocal PME forces into `pme_fx/fy/fz` (with virtual sites spread) at these coordinates.
@@ -5983,6 +5993,7 @@ pub struct ClusterSystemF64 {
     /// The number of threads for the PME part of a step. 0: the engine selects it.
     pme_threads: usize,
     /// Interval of symplectic r-RESPA PME in force stages (1 = each stage).
+    integrator: Integrator,
     pme_every: usize,
     pme_sub_counter: usize,
     force_pme_scale: f64,
@@ -6103,6 +6114,20 @@ impl ClusterSystemF64 {
         self.pme_threads = n;
     }
 
+    /// This method sets the integrator of `run_nve` and `run_nve_parallel`. The default is velocity Verlet.
+    pub fn set_integrator(&mut self, integrator: Integrator)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.integrator = integrator;
+    }
+
+    pub fn integrator(&self) -> Integrator {
+        self.integrator
+    }
+
     /// Sets the symplectic r-RESPA PME reciprocal interval (`1` = each step).
     pub fn set_pme_every(&mut self, every: usize) -> Result<(), String>
         ensures keep_n { self.new.n ≡ self.old.n }
@@ -6112,6 +6137,9 @@ impl ClusterSystemF64 {
     {
         if every == 0 {
             return Err("pme_every must be at least 1".to_string());
+        }
+        if matches!(self.integrator, Integrator::TwoStage { .. }) && every > 1 && !every.is_multiple_of(2) {
+            return Err(format!("two-stage with pme_every > 1 requires an even pme_every, got {every}"));
         }
         self.pme_every = every;
         if self.has_coulomb && every > 1 && self.pme_fx.len() != self.n_clusters {
@@ -6125,7 +6153,7 @@ impl ClusterSystemF64 {
     }
 
     fn pme_scale(&self) -> f64 {
-        if self.pme_every <= 1 { 1.0 } else { self.pme_every as f64 }
+        self.integrator.pme_scale(self.pme_every)
     }
 
     /// Evaluates reciprocal PME forces into `pme_fx/fy/fz` (with virtual sites spread) at these coordinates.
@@ -6348,6 +6376,7 @@ impl ClusterSystemF64 {
             skin_inner,
             list_move: 1.0,
             pme_threads: 0,
+            integrator: Integrator::VelocityVerlet,
             pme_every: 1,
             pme_sub_counter: 0,
             force_pme_scale: if has_coulomb { 1.0 } else { 0.0 },
@@ -8360,23 +8389,30 @@ impl ClusterSystemF64 {
         if steps == 0 {
             return self.metrics();
         }
-        let dt = self.params.dt;
-        let hdt = 0.5 * dt;
+        let plan = StepPlanF64::new(self.integrator, self.params.dt);
+        self.prepare_respa_start();
+        self.run_substeps_serial(plan, 1, steps * plan.stages)
+    }
+
+    /// This method operates the stages `s_first..=n_sub` on one thread and gives `StepMetrics` after stage `n_sub`.
+    fn run_substeps_serial(&mut self, plan: StepPlanF64, s_first: usize, n_sub: usize) -> StepMetrics
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_placed { specs.Placed 4 self.old.n self.old.n_clusters self.old.orig_id self.old.atom_slot → specs.Placed 4 self.new.n self.new.n_clusters self.new.orig_id self.new.atom_slot }
+    {
         let has_settle = match self.topology.as_ref() {
             Some(t) => t.has_settle(),
             None => false,
         };
         let pme_every = if self.has_coulomb { self.pme_every } else { 1 };
         let pme_scale = self.pme_scale();
-        self.prepare_respa_start();
 
         if has_settle {
-            let hdt_v = V4::splat(hdt);
-            let dt_v = V4::splat(dt);
+            let open_v = V4::splat(plan.open);
+            let drift_v = V4::splat(plan.drift);
             // `true`: the velocities are those of the full step (see `end_inner_step` of `cluster-f32`).
             let mut full = true;
-            'rigid_steps: for step in 1..=steps {
-                let kick_v = if full { hdt_v } else { dt_v };
+            'rigid_steps: for s in s_first..=n_sub {
+                let kick_v = V4::splat(plan.pre_kick(s, !full));
                 self.old_x.clear(); self.old_x.extend_from_slice(&self.x);
                 self.old_y.clear(); self.old_y.extend_from_slice(&self.y);
                 self.old_z.clear(); self.old_z.extend_from_slice(&self.z);
@@ -8389,22 +8425,24 @@ impl ClusterSystemF64 {
                     self.vx[c] = F64x4(vx.to_array());
                     self.vy[c] = F64x4(vy.to_array());
                     self.vz[c] = F64x4(vz.to_array());
-                    self.x[c] = F64x4(vx.fmadd(dt_v, V4::from_array(self.x[c].0)).to_array());
-                    self.y[c] = F64x4(vy.fmadd(dt_v, V4::from_array(self.y[c].0)).to_array());
-                    self.z[c] = F64x4(vz.fmadd(dt_v, V4::from_array(self.z[c].0)).to_array());
+                    self.x[c] = F64x4(vx.fmadd(drift_v, V4::from_array(self.x[c].0)).to_array());
+                    self.y[c] = F64x4(vy.fmadd(drift_v, V4::from_array(self.y[c].0)).to_array());
+                    self.z[c] = F64x4(vz.fmadd(drift_v, V4::from_array(self.z[c].0)).to_array());
                 }
 
-                self.apply_settle_positions(dt);
+                self.apply_settle_positions(plan.drift);
                 let action = self.check_displacement();
                 self.pme_sub_counter += 1;
                 let end_is_pme = self.has_coulomb && self.pme_sub_counter.is_multiple_of(pme_every);
 
-                if step < steps {
+                if s < n_sub {
                     if action == 2 {
                         self.rebuild_outer();
                     }
                     self.eval_forces_serial_step(action, end_is_pme, pme_scale);
-                    full = self.end_inner_step(hdt);
+                    if plan.ends_step(s) {
+                        full = self.end_inner_step(plan.open);
+                    }
                 } else {
                     if action == 2 {
                         self.rebuild_outer();
@@ -8422,7 +8460,7 @@ impl ClusterSystemF64 {
                     }
                     let (pe, vir_raw) = self.compute_forces_last_step(end_is_pme, pme_scale);
                     'rigid_last_kick: for c in 0..self.n_clusters {
-                        let h = hdt_v.mul(V4::from_array(self.inv_m[c].0));
+                        let h = open_v.mul(V4::from_array(self.inv_m[c].0));
                         self.vx[c] = F64x4(V4::from_array(self.fx[c].0).fmadd(h, V4::from_array(self.vx[c].0)).to_array());
                         self.vy[c] = F64x4(V4::from_array(self.fy[c].0).fmadd(h, V4::from_array(self.vy[c].0)).to_array());
                         self.vz[c] = F64x4(V4::from_array(self.fz[c].0).fmadd(h, V4::from_array(self.vz[c].0)).to_array());
@@ -8437,18 +8475,19 @@ impl ClusterSystemF64 {
             return self.metrics();
         }
 
-        'steps: for step in 1..=steps {
-            let kick_dt = if step == 1 || self.full_step { hdt } else { dt };
-            let action = self.kick_drift(kick_dt, dt);
+        'steps: for s in s_first..=n_sub {
+            let action = self.kick_drift(plan.pre_kick(s, !self.full_step), plan.drift);
             self.pme_sub_counter += 1;
             let end_is_pme = self.has_coulomb && self.pme_sub_counter.is_multiple_of(pme_every);
 
-            if step < steps {
+            if s < n_sub {
                 if action == 2 {
                     self.rebuild_outer();
                 }
                 self.eval_forces_serial_step(action, end_is_pme, pme_scale);
-                self.thermostat_step(hdt);
+                if plan.ends_step(s) {
+                    self.thermostat_step(plan.open);
+                }
             } else {
                 if action == 2 {
                     self.rebuild_outer();
@@ -8468,7 +8507,7 @@ impl ClusterSystemF64 {
                 let mut ke2 = 0.0_f64;
                 'last_kick: for c in 0..self.n_clusters {
                     'last_kick_lane: for k in 0..4 {
-                        let h = hdt * self.inv_m[c].0[k];
+                        let h = plan.open * self.inv_m[c].0[k];
                         let vx = self.vx[c].0[k] + self.fx[c].0[k] * h;
                         let vy = self.vy[c].0[k] + self.fy[c].0[k] * h;
                         let vz = self.vz[c].0[k] + self.fz[c].0[k] * h;
@@ -8743,7 +8782,7 @@ impl ClusterSystemF64 {
         self.energy = true;
     }
 
-    /// The parallel double-precision engine operates `steps` NVE steps with the Velocity-Verlet integrator across `n_threads` CPU cores.
+    /// The parallel double-precision engine operates `steps` NVE steps across `n_threads` CPU cores.
     /// It uses dynamic work queues across cluster slabs with zero `unsafe` code.
     pub fn run_nve_parallel(&mut self, steps: usize, n_threads: usize) -> StepMetrics
         ensures keep_n { self.new.n ≡ self.old.n }
@@ -8754,8 +8793,8 @@ impl ClusterSystemF64 {
         }
         let n_atoms = self.n;
         let nt = n_threads.min(64);
-        let dt = self.params.dt;
-        let hdt = 0.5 * dt;
+        let plan = StepPlanF64::new(self.integrator, self.params.dt);
+        let n_sub = steps * plan.stages;
         let has_coul = self.has_coulomb;
         let water_lj = self.water_lj;
         let pme_every = if has_coul { self.pme_every } else { 1 };
@@ -8886,7 +8925,10 @@ impl ClusterSystemF64 {
         let next_excl = WorkQueue::new(nt);
 
         let run_worker = |tid: usize| {
-            let hdt_v = V4::splat(hdt);
+            let open_v = V4::splat(plan.open);
+            // Thread 0 does the last step without the other threads. `first_of_last` is the first stage of the last step.
+            // Without the energy, all threads do all steps.
+            let first_of_last = if quiet { n_sub + 1 } else { n_sub + 1 - plan.stages };
             {
                 let sim = sim_lock.read();
                 let mut part = parts[tid].write();
@@ -8899,15 +8941,27 @@ impl ClusterSystemF64 {
             // As in `cluster-f32`.
             let mut full = sim_lock.read().full_step;
             let mut count_step = false;
-            for step in 1..=steps {
-                // Thread 0 does the last step without the other threads. Without the energy, all threads do all steps.
-                let alone = step == steps && !quiet;
-                if alone {
+            for sub in 1..=n_sub {
+                if sub == first_of_last {
                     // Each thread must be at the end of the step before.
                     barrier.wait(tid);
                 }
-                if alone && tid != 0 {
+                if sub == first_of_last && tid != 0 {
                     // The energy starts other threads. Thus this thread must not wait at a barrier.
+                    break;
+                }
+                if sub == first_of_last {
+                    let mut sim_guard = sim_lock.write();
+                    let sim: &mut Self = &mut *sim_guard;
+                    if count_step {
+                        sim.thermostat_step(0.0);
+                    }
+                    sim.take_velocities(&vel_buf);
+                    sim.take_forces(&force_buf);
+                    sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
+                    sim.pme_sub_counter = pme_sub0 + sub - 1;
+                    let m = sim.run_substeps_serial(plan, sub, n_sub);
+                    *final_metrics.write() = Some(m);
                     break;
                 }
                 for q in [&next_self, &next_slab, &next_excl] {
@@ -8917,29 +8971,25 @@ impl ClusterSystemF64 {
                     next_spread.reset(tid);
                     next_gather.reset(tid);
                 }
-                let mut examine = false;
-                if !alone {
-                    // Each thread calculates the new velocities and positions of its atoms. The engine continues to have the
-                    // positions before the change.
-                    let mut local_move = {
-                        let sim = sim_lock.read();
-                        let full = if has_settle { full_rigid } else { full };
-                        let kick_dt = if step == 1 || full { hdt } else { dt };
-                        parts[tid].read().kick_drift(&sim, &force_buf, &vel_buf, &pos_next, kick_dt, dt, !has_settle)
-                    };
-                    if has_settle {
-                        barrier.wait(tid);
-                        parts[tid].read().settle(&sim_lock.read(), dt, &pos_next, &vel_buf);
-                        barrier.wait(tid);
-                        local_move = parts[tid].read().largest_move(&pos_next);
-                    }
-                    largest_move.fetch_max(local_move.to_bits(), Ordering::Relaxed);
+                // Each thread calculates the new velocities and positions of its atoms. The engine continues to have the
+                // positions before the change.
+                let mut local_move = {
+                    let sim = sim_lock.read();
+                    let merge = if has_settle { !full_rigid } else { !full };
+                    parts[tid].read().kick_drift(&sim, &force_buf, &vel_buf, &pos_next, plan.pre_kick(sub, merge), plan.drift, !has_settle)
+                };
+                if has_settle {
                     barrier.wait(tid);
-                    examine = f64::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
-                    if examine {
-                        *moves[tid].write() = parts[tid].read().two_largest(&sim_lock.read(), &pos_next);
-                        barrier.wait(tid);
-                    }
+                    parts[tid].read().settle(&sim_lock.read(), plan.drift, &pos_next, &vel_buf);
+                    barrier.wait(tid);
+                    local_move = parts[tid].read().largest_move(&pos_next);
+                }
+                largest_move.fetch_max(local_move.to_bits(), Ordering::Relaxed);
+                barrier.wait(tid);
+                let examine = f64::from_bits(largest_move.load(Ordering::Relaxed)) > inner_half * inner_half;
+                if examine {
+                    *moves[tid].write() = parts[tid].read().two_largest(&sim_lock.read(), &pos_next);
+                    barrier.wait(tid);
                 }
                 if tid == 0 {
                     let mut sim_guard = sim_lock.write();
@@ -8948,110 +8998,31 @@ impl ClusterSystemF64 {
                         sim.thermostat_step(0.0);
                         count_step = false;
                     }
-                    let action = if !alone {
-                        let mut top = [0.0_f64; 4];
-                        for m in &moves {
-                            let m = *m.read();
-                            for k in 0..4 {
-                                keep_two(&mut top, k / 2 * 2, m[k]);
-                            }
+                    let mut top = [0.0_f64; 4];
+                    for m in &moves {
+                        let m = *m.read();
+                        for k in 0..4 {
+                            keep_two(&mut top, k / 2 * 2, m[k]);
                         }
-                        largest_move.store(0, Ordering::Relaxed);
-                        let action = if examine { sim.action_for(top) } else { 0 };
-                        if action != 2 {
-                            pos_next[0].swap_vec(&mut sim.x);
-                            pos_next[1].swap_vec(&mut sim.y);
-                            pos_next[2].swap_vec(&mut sim.z);
-                        }
-                        action
-                    } else {
-                        sim.take_velocities(&vel_buf);
-                        sim.take_forces(&force_buf);
-                        sim.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
-                        if has_settle {
-                            sim.old_x.clear(); sim.old_x.extend_from_slice(&sim.x);
-                            sim.old_y.clear(); sim.old_y.extend_from_slice(&sim.y);
-                            sim.old_z.clear(); sim.old_z.extend_from_slice(&sim.z);
-                            let _ = sim.kick_drift(hdt, dt);
-                            sim.apply_settle_positions(dt);
-                            sim.check_displacement()
-                        } else {
-                            let kick_dt = if step == 1 || sim.full_step { hdt } else { dt };
-                            sim.kick_drift(kick_dt, dt)
-                        }
-                    };
-
-                    if alone {
-                        if action == 2 {
-                            sim.rebuild_outer();
-                            if sim.params.spline.is_some() {
-                                sim.kernel_fused_prune_and_force::<false, false, true>(true);
-                            } else {
-                                sim.kernel_fused_prune_and_force::<false, false, false>(true);
-                            }
-                        } else if action == 1 {
-                            if sim.params.spline.is_some() {
-                                sim.kernel_fused_prune_and_force::<false, false, true>(false);
-                            } else {
-                                sim.kernel_fused_prune_and_force::<false, false, false>(false);
-                            }
-                        }
-                        let end_is_pme = has_coul && (pme_sub0 + step).is_multiple_of(pme_every);
-                        sim.pme_sub_counter = pme_sub0 + step;
-                        let (pe, vir_raw) = if pme_every <= 1 {
-                            sim.compute_forces_with_energy()
-                        } else {
-                            sim.compute_forces_with_energy_respa(if end_is_pme { pme_scale } else { 0.0 })
-                        };
-                        if has_settle {
-                            for c in 0..sim.n_clusters {
-                                let h = hdt_v.mul(V4::from_array(sim.inv_m[c].0));
-                                sim.vx[c] = F64x4(V4::from_array(sim.fx[c].0).fmadd(h, V4::from_array(sim.vx[c].0)).to_array());
-                                sim.vy[c] = F64x4(V4::from_array(sim.fy[c].0).fmadd(h, V4::from_array(sim.vy[c].0)).to_array());
-                                sim.vz[c] = F64x4(V4::from_array(sim.fz[c].0).fmadd(h, V4::from_array(sim.vz[c].0)).to_array());
-                            }
-                            sim.apply_settle_velocities();
-                            sim.thermostat_step(0.0);
-                            if has_coul && pme_every > 1 {
-                                sim.adjust_pme_force_scale(1.0);
-                            }
-                            let ke = sim.kinetic_energy();
-                            *final_metrics.write() = Some(sim.build_metrics(ke, pe, vir_raw + sim.constraint_virial()));
-                        } else {
-                            let mut ke2 = 0.0_f64;
-                            for c in 0..sim.n_clusters {
-                                for k in 0..4 {
-                                    let h = hdt * sim.inv_m[c].0[k];
-                                    let vx = sim.vx[c].0[k] + sim.fx[c].0[k] * h;
-                                    let vy = sim.vy[c].0[k] + sim.fy[c].0[k] * h;
-                                    let vz = sim.vz[c].0[k] + sim.fz[c].0[k] * h;
-                                    sim.vx[c].0[k] = vx; sim.vy[c].0[k] = vy; sim.vz[c].0[k] = vz;
-                                    let m = sim.mass[c].0[k];
-                                    if m != 0.0 {
-                                        ke2 += m * (vx * vx + vy * vy + vz * vz);
-                                    }
-                                }
-                            }
-                            let ke = if sim.thermostat_step(0.0) { sim.kinetic_energy() } else { 0.5 * ke2 };
-                            if has_coul && pme_every > 1 {
-                                sim.adjust_pme_force_scale(1.0);
-                            }
-                            *final_metrics.write() = Some(sim.build_metrics(ke, pe, vir_raw));
-                        }
-                        break;
-                    } else {
-                        for n in [&next_p1, &next_p2, &next_p3] {
-                            n.store(0, Ordering::Relaxed);
-                        }
-                        step_action.store(action as usize, Ordering::Release);
                     }
+                    largest_move.store(0, Ordering::Relaxed);
+                    let action = if examine { sim.action_for(top) } else { 0 };
+                    if action != 2 {
+                        pos_next[0].swap_vec(&mut sim.x);
+                        pos_next[1].swap_vec(&mut sim.y);
+                        pos_next[2].swap_vec(&mut sim.z);
+                    }
+                    for n in [&next_p1, &next_p2, &next_p3] {
+                        n.store(0, Ordering::Relaxed);
+                    }
+                    step_action.store(action as usize, Ordering::Release);
                 }
 
                 barrier.wait(tid);
                 let act = step_action.load(Ordering::Acquire);
                 let change = sim_lock.read().velocities_change();
                 // See `end_inner_step` of `cluster-f32`.
-                let settle_vel = has_settle && (change || step == steps || (step + 1 == steps && !quiet));
+                let settle_vel = has_settle && plan.ends_step(sub) && (change || sub == n_sub || sub + 1 == first_of_last);
 
                 // Find the outer-list pairs on all threads (approximately 1 in 20 steps). Each thread examines adjacent
                 // columns in sequence. Thus the joined lists are the same as the lists of the serial method.
@@ -9187,7 +9158,7 @@ impl ClusterSystemF64 {
 
                 // PME: spread, three FFT passes, and gather into `workers[tid]`. The first `n_pme` threads do this part and then help the
                 // other threads with the pairs.
-                let end_is_pme = has_pme && (pme_sub0 + step).is_multiple_of(pme_every);
+                let end_is_pme = has_pme && (pme_sub0 + sub).is_multiple_of(pme_every);
                 if end_is_pme && tid < n_pme {
                     {
                         let sim = sim_lock.read();
@@ -9690,7 +9661,7 @@ impl ClusterSystemF64 {
                                                 vel_buf[1].with_slice_mut(lo, hi, |vy| {
                                                     vel_buf[2].with_slice_mut(lo, hi, |vz| {
                                                         for k in 0..hi - lo {
-                                                            let h = hdt_v.mul(V4::from_array(inv_m[lo + k].0));
+                                                            let h = open_v.mul(V4::from_array(inv_m[lo + k].0));
                                                             vx[k] = F64x4(V4::from_array(fx_out[k].0).fmadd(h, V4::from_array(vx[k].0)).to_array());
                                                             vy[k] = F64x4(V4::from_array(fy_out[k].0).fmadd(h, V4::from_array(vy[k].0)).to_array());
                                                             vz[k] = F64x4(V4::from_array(fz_out[k].0).fmadd(h, V4::from_array(vz[k].0)).to_array());
@@ -9734,18 +9705,22 @@ impl ClusterSystemF64 {
                     barrier.wait(tid);
                 }
 
+                if !plan.ends_step(sub) {
+                    continue;
+                }
+
                 // The end of the step. For rigid water, this is the last velocity change and SETTLE of the velocities, if it is necessary.
                 full_rigid = settle_vel;
                 if settle_vel {
                     if !fuse_kick {
-                        parts[tid].read().kick(&sim_lock.read(), &force_buf, &vel_buf, hdt);
+                        parts[tid].read().kick(&sim_lock.read(), &force_buf, &vel_buf, plan.open);
                     }
                     barrier.wait(tid);
                     parts[tid].read().settle_velocities(&sim_lock.read(), &vel_buf);
                 }
 
                 // The thermostat and the removal of the total momentum use one thread, but not in each step.
-                let last = step == steps;
+                let last = sub == n_sub;
                 if settle_vel || change || last {
                     barrier.wait(tid);
                 }
@@ -9759,10 +9734,10 @@ impl ClusterSystemF64 {
                     let sim: &mut Self = &mut *sim_guard;
                     sim.take_velocities(&vel_buf);
                     sim.take_forces(&force_buf);
-                    let open = if has_settle { 0.0 } else { hdt };
+                    let open = if has_settle { 0.0 } else { plan.open };
                     let full = sim.thermostat_step(open);
                     if last && !full && !has_settle {
-                        sim.kick(hdt);
+                        sim.kick(plan.open);
                     }
                     if !last {
                         vel_buf[0].with_vec_mut(|v| v.copy_from_slice(&sim.vx));
@@ -9787,7 +9762,7 @@ impl ClusterSystemF64 {
 
         if quiet {
             self.take_inner_list(&lists, &parts, prunes.load(Ordering::Relaxed));
-            self.pme_sub_counter = pme_sub0 + steps;
+            self.pme_sub_counter = pme_sub0 + n_sub;
             // The threads did not put the last PME forces into `pme_fx`.
             self.pme_fx.clear();
             self.force_pme_scale = if has_coul && self.pme_sub_counter.is_multiple_of(pme_every) {
@@ -10822,6 +10797,31 @@ mod tests {
                 m4.pressure,
                 m1.pressure
             );
+
+            // `cluster-f64` with 1 and 4 threads, and the simple engine, give the same positions.
+            let mut reference = System::from_state_without_forces(sys.positions().to_vec(), sys.velocities().to_vec(), *sys.params());
+            match (sys.topology(), sys.pme_params()) {
+                (Some(t), Some(pme)) => {
+                    let q = sys.charges().to_vec();
+                    assert!(q.len() == reference.len());
+                    reference.install_topology_and_pme(t.clone(), q, *pme);
+                }
+                _ => assert!(sys.topology().is_none() && sys.pme_params().is_none()),
+            }
+            let _ = reference.compute_forces();
+            for _ in 0..steps {
+                let _ = reference.step_two_stage(TWO_STAGE_MIN_ERROR_LAMBDA);
+            }
+            for threads in [1, 4] {
+                let mut c = ClusterSystemF64::from_system(sys, so, si);
+                c.set_integrator(Integrator::TwoStage { lambda: TWO_STAGE_MIN_ERROR_LAMBDA });
+                let _ = c.run_nve_parallel(steps, threads);
+                let l = sys.params().box_len;
+                for (a, b) in c.positions_by_original_id().iter().zip(reference.positions()) {
+                    let d = (*a - *b).min_image(l).norm();
+                    assert!(d < 1.0e-8, "{name} two-stage cluster-f64, {threads} threads: an atom is {d:e} from the simple engine");
+                }
+            }
         }
     }
 

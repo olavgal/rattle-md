@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # If an engine cannot calculate a system, the error must have one of these codes.
-REFUSED = {"unsupported_gpu_topology", "invalid_integrator_backend", "invalid_precision_backend", "invalid_pme_every_backend"}
+REFUSED = {"unsupported_gpu_topology", "invalid_precision_backend"}
 # These systems found errors: flexible water, an atom type without a radius, a pair at the cutoff, and atoms without LJ near
 # molecules. In the last one, some atoms are in a different periodic image.
 KNOWN = (65, 292, 1371, 1873, 10350)
@@ -216,6 +216,11 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
         integrator["thermostat"] = {"type": "csvr", "every": 4, "tau": r.choice([0.02, 0.2])}
         words.append("csvr")
     integrator["comm_every"] = r.choice([0, 10, 100])
+    last = random.Random(number + 2_000_000)
+    if number not in KNOWN and last.random() < 0.2:
+        # This integrator calculates the forces two times in each step.
+        integrator.update(type="two-stage", dt=2 * integrator["dt"], **{"lambda": last.choice([0.1931833275037836, 0.25, 0.21])})
+        words.append("two-stage")
     spec["system"]["seed"] = number
     # A short equilibration. In a lattice, many errors of the forces cancel.
     integrator["equil_steps"] = 200
@@ -234,8 +239,6 @@ def run(binary: Path, folder: Path, spec: dict, engine: str) -> dict:
     spec["engine"] = {"backend": "cpu-f32" if engine == "mixed" else engine, "threads": 1}
     if engine == "mixed":
         spec["engine"]["precision"] = "mixed"
-    if engine in ("nlist", "all-pairs") and "electrostatics" in spec:
-        spec["electrostatics"].pop("pme_every", None)
     (here / "spec.json").write_text(json.dumps(spec, indent=1), encoding="utf-8")
     proc = subprocess.run([str(binary), "run", "spec.json", "--json"], cwd=here, capture_output=True, text=True, timeout=300)
     try:

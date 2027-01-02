@@ -67,6 +67,13 @@ pub struct System {
     topology: Option<Topology>,
     /// `old_positions` is a scratch buffer that keeps positions before drift during SETTLE constraints.
     old_positions: Vec<Vec3>,
+    /// r-RESPA: the PME grid force changes the velocities only in one of `pme_every` stages, and is then `pme_scale` times larger.
+    pme_every: usize,
+    pme_scale: f64,
+    /// The number of stages before this time. In each stage, the engine calculates the forces one time.
+    pme_stage: usize,
+    /// The usual forces, while `forces` contains those that change the velocities.
+    usual_forces: Vec<Vec3>,
     ghost same_vel_len: { length velocities ≡ length positions },
     ghost same_force_len: { length forces ≡ length positions },
     ghost same_charge_len: { length charges ≡ length positions },
@@ -434,6 +441,10 @@ impl System {
             pme_grid: None,
             topology: None,
             old_positions: Vec::new(),
+            pme_every: 1,
+            pme_scale: 1.0,
+            pme_stage: 0,
+            usual_forces: Vec::new(),
         }
     }
 
@@ -497,6 +508,10 @@ impl System {
             pme_grid: Some(grid),
             topology: Some(topo),
             old_positions: Vec::new(),
+            pme_every: 1,
+            pme_scale: 1.0,
+            pme_stage: 0,
+            usual_forces: Vec::new(),
         };
         let _ = system.compute_forces();
         Ok(system)
@@ -936,9 +951,90 @@ impl System {
     pub fn step_velocity_verlet(&mut self) -> StepMetrics
         ensures same_len { length self.new.positions ≡ length self.old.positions }
     {
-        let n = self.positions.len();
         let dt = self.params.dt;
-        let inv_dt = 1.0 / dt;
+        self.scale_pme();
+        self.kick_and_drift(0.5 * dt, dt);
+        let (potential_energy, virial) = self.compute_forces();
+        self.pme_stage += 1;
+        self.scale_pme();
+        self.end_step(0.5 * dt, potential_energy, virial)
+    }
+
+    /// One step of the two-stage integrator: velocities for `lambda * dt`, positions for `dt / 2`, velocities for `(1 - 2 * lambda) * dt`,
+    /// positions for `dt / 2` and velocities for `lambda * dt`. See `Integrator::TwoStage`.
+    pub fn step_two_stage(&mut self, lambda: f64) -> StepMetrics
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        let dt = self.params.dt;
+        self.scale_pme();
+        self.kick_and_drift(lambda * dt, 0.5 * dt);
+        let _ = self.compute_forces();
+        self.pme_stage += 1;
+        self.scale_pme();
+        self.kick_and_drift((1.0 - 2.0 * lambda) * dt, 0.5 * dt);
+        let (potential_energy, virial) = self.compute_forces();
+        self.pme_stage += 1;
+        self.scale_pme();
+        self.end_step(lambda * dt, potential_energy, virial)
+    }
+
+    /// The PME grid force changes the velocities only in one of `every` stages, and is then `scale` times larger (r-RESPA). This engine
+    /// calculates it in all stages, thus it is not faster. Use it to examine the other engines.
+    pub fn set_pme_every(&mut self, every: usize, scale: f64)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        assert!(every > 0, "pme_every must be at least 1");
+        self.pme_every = every;
+        self.pme_scale = scale;
+    }
+
+    /// Changes the forces to those that change the velocities.
+    fn scale_pme(&mut self)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        if self.pme_every <= 1 || self.pme_grid.is_none() {
+            return;
+        }
+        let n = self.positions.len();
+        let scale = if self.pme_stage.is_multiple_of(self.pme_every) { self.pme_scale } else { 0.0 };
+        // Only the PME grid force, with the forces of the virtual sites on the atoms.
+        let usual = core::mem::replace(&mut self.forces, vec![ZERO; n]);
+        if let Some(grid) = self.pme_grid.as_mut() {
+            let _ = grid.compute_vec3(&self.positions, &self.charges, &mut self.forces);
+        }
+        self.spread_virtual_sites();
+        let forces: Vec<Vec3> = usual.iter().zip(&self.forces).map(|(f, slow)| *f + *slow * (scale - 1.0)).collect();
+        assert!(forces.len() == n, "the number of forces is not the number of atoms");
+        self.forces = forces;
+        self.usual_forces = usual;
+    }
+
+    /// Changes the forces back to the usual forces.
+    fn end_scale_pme(&mut self)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        let usual = core::mem::take(&mut self.usual_forces);
+        if usual.len() == self.positions.len() && !usual.is_empty() {
+            self.forces = usual;
+        }
+    }
+
+    /// The forces that change the velocities at this step (see `set_pme_every`).
+    pub fn step_forces(&mut self) -> Vec<Vec3>
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        self.scale_pme();
+        let forces = self.forces.clone();
+        self.end_scale_pme();
+        forces
+    }
+
+    /// Changes the velocities for the time `kick`, and then the positions for the time `drift`. SETTLE corrects the two.
+    fn kick_and_drift(&mut self, kick: f64, drift: f64)
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        let n = self.positions.len();
+        let inv_drift = 1.0 / drift;
         let box_len = self.params.box_len;
         let has_settle = match self.topology.as_ref() {
             Some(t) => t.has_settle(),
@@ -950,10 +1046,10 @@ impl System {
             self.old_positions.extend_from_slice(&self.positions);
             let mut i = 0;
             'settle_kick_drift: while i < n {
-                let half_dt_over_m = 0.5 * dt * self.inv_mass_of(i);
-                let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
+                let kick_over_m = kick * self.inv_mass_of(i);
+                let v_half = self.velocities[i] + self.forces[i] * kick_over_m;
                 self.velocities[i] = v_half;
-                self.positions[i] = self.positions[i] + v_half * dt;
+                self.positions[i] = self.positions[i] + v_half * drift;
                 i += 1;
             }
             if let Some(topo) = self.topology.as_ref() {
@@ -972,9 +1068,9 @@ impl System {
                         rh21,
                         box_len,
                     );
-                    self.velocities[t.o] += (ro_n - ro1) * inv_dt;
-                    self.velocities[t.h1] += (rh1_n - rh11) * inv_dt;
-                    self.velocities[t.h2] += (rh2_n - rh21) * inv_dt;
+                    self.velocities[t.o] += (ro_n - ro1) * inv_drift;
+                    self.velocities[t.h1] += (rh1_n - rh11) * inv_drift;
+                    self.velocities[t.h2] += (rh2_n - rh21) * inv_drift;
                     self.positions[t.o] = ro_n.wrap_box(box_len);
                     self.positions[t.h1] = rh1_n.wrap_box(box_len);
                     self.positions[t.h2] = rh2_n.wrap_box(box_len);
@@ -983,21 +1079,31 @@ impl System {
         } else {
             let mut i = 0;
             'kick_drift: while i < n {
-                let half_dt_over_m = 0.5 * dt * self.inv_mass_of(i);
-                let v_half = self.velocities[i] + self.forces[i] * half_dt_over_m;
+                let kick_over_m = kick * self.inv_mass_of(i);
+                let v_half = self.velocities[i] + self.forces[i] * kick_over_m;
                 self.velocities[i] = v_half;
-                self.positions[i] = (self.positions[i] + v_half * dt).wrap_box(box_len);
+                self.positions[i] = (self.positions[i] + v_half * drift).wrap_box(box_len);
                 i += 1;
             }
         }
 
         self.place_virtual_sites();
-        let (potential_energy, virial_raw) = self.compute_forces();
+    }
 
+    /// Changes the velocities for the time `kick` at the end of a step. The forces are those of the new positions.
+    fn end_step(&mut self, kick: f64, potential_energy: f64, virial_raw: f64) -> StepMetrics
+        ensures same_len { length self.new.positions ≡ length self.old.positions }
+    {
+        let n = self.positions.len();
+        let box_len = self.params.box_len;
+        let has_settle = match self.topology.as_ref() {
+            Some(t) => t.has_settle(),
+            None => false,
+        };
         let mut j = 0;
-        'second_kick: while j < n {
-            let half_dt_over_m = 0.5 * dt * self.inv_mass_of(j);
-            self.velocities[j] += self.forces[j] * half_dt_over_m;
+        'last_kick: while j < n {
+            let kick_over_m = kick * self.inv_mass_of(j);
+            self.velocities[j] += self.forces[j] * kick_over_m;
             j += 1;
         }
 
@@ -1021,6 +1127,7 @@ impl System {
                 }
             }
         }
+        self.end_scale_pme();
         let virial = virial_raw + self.constraint_virial();
 
         let kinetic_energy = self.kinetic_energy();

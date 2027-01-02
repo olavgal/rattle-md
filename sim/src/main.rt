@@ -1,7 +1,7 @@
 //! The `md_sim` binary is the CLI runner for the Rattle molecular dynamics simulator.
 //!
 //! The runner operates optional Berendsen NVT equilibration and NVE integration (velocity Verlet,
-//! or the two-stage integrator for `cluster-f32`). The runner writes system metrics, reads and
+//! or the two-stage integrator). The runner writes system metrics, reads and
 //! writes full-precision state files for validation across engines, and writes an optional `.xyz`
 //! trajectory file.
 
@@ -227,7 +227,7 @@ fn usage() {
     eprintln!("  --pme-rtol TOL    Ewald real-space tolerance for auto alpha (default: 1e-5)");
     eprintln!("  --threads N       Worker threads for cluster engines (default: 0 = all CPUs that no other program uses)");
     eprintln!("  --pin auto|on|off Keep each thread on one CPU (default: auto, only if the threads use all CPUs and there is no other program)");
-    eprintln!("  --integrator NAME NVE integrator: vv | two-stage (default: vv; two-stage only with cluster-f32)");
+    eprintln!("  --integrator NAME NVE integrator: vv | two-stage (default: vv)");
     eprintln!("                    two-stage: two force calculations in each step of length --dt");
     eprintln!("  --lambda L        Parameter of two-stage, 0 < L < 0.5 (default: 0.1931833275, minimum error;");
     eprintln!("                    0.25 gives two velocity Verlet steps of length --dt/2)");
@@ -438,9 +438,6 @@ fn parse_args() -> Result<Config, String> {
     if cfg.pme_every == 0 {
         return Err("--pme-every must be at least 1".to_string());
     }
-    if cfg.pme_every > 1 && !matches!(cfg.engine, EngineKind::ClusterF32 | EngineKind::ClusterF64) {
-        return Err("--pme-every > 1 needs --engine cluster-f32 or cluster-f64".to_string());
-    }
     if cfg.two_stage && cfg.pme_every > 1 && !cfg.pme_every.is_multiple_of(2) {
         return Err(format!("--integrator two-stage with --pme-every > 1 needs an even --pme-every: {}", cfg.pme_every));
     }
@@ -471,9 +468,6 @@ fn parse_args() -> Result<Config, String> {
         return Err("--lambda needs --integrator two-stage".to_string());
     }
     if cfg.two_stage {
-        if !matches!(cfg.engine, EngineKind::ClusterF32) {
-            return Err("--integrator two-stage needs --engine cluster-f32".to_string());
-        }
         if !(cfg.lambda > 0.0 && cfg.lambda < 0.5) {
             return Err(format!("--lambda must be between 0 and 0.5: {}", cfg.lambda));
         }
@@ -766,6 +760,9 @@ fn configure_cluster_f64(cl: &mut ClusterSystemF64, cfg: &Config, bath: Option<C
     cl.set_comm_every(cfg.comm_every);
     cl.set_list_move(cfg.list_move);
     cl.set_pme_threads(cfg.pme_threads);
+    if cfg.two_stage {
+        cl.set_integrator(Integrator::TwoStage { lambda: cfg.lambda });
+    }
     let _ = cl.set_pme_every(cfg.pme_every);
     if let Some(b) = bath {
         cl.set_thermostat(b);
@@ -1006,7 +1003,7 @@ fn main() {
     // Phase 1 operates optional Berendsen NVT equilibration (not active when `--equil` is `0`).
     let mut step = 1;
     'equil: while step <= cfg.equil_steps {
-        let full = system.step_velocity_verlet();
+        let full = if cfg.two_stage { system.step_two_stage(cfg.lambda) } else { system.step_velocity_verlet() };
         let m = system.half_step_metrics(full, kick, system.positions(), system.velocities(), system.forces());
         system.apply_berendsen_thermostat(cfg.temperature, cfg.tau);
         if step % cfg.print_every == 0 || step == cfg.equil_steps {
@@ -1037,7 +1034,7 @@ fn main() {
         None
     };
 
-    // Phase 2 operates symplectic NVE integration (velocity Verlet, or two-stage for `cluster-f32`).
+    // Phase 2 operates symplectic NVE integration (velocity Verlet, or two-stage).
     match cfg.engine {
         EngineKind::ClusterF32 => {
             let mut cl = ClusterSystemF32::from_system(&system, cfg.skin_outer, cfg.skin_inner);
@@ -1244,7 +1241,10 @@ fn main() {
         pressure: p0,
         virial: vir0,
     };
-    let m0_half = system.half_step_metrics(m0, kick, system.positions(), system.velocities(), system.forces());
+    let integrator = if cfg.two_stage { Integrator::TwoStage { lambda: cfg.lambda } } else { Integrator::VelocityVerlet };
+    system.set_pme_every(cfg.pme_every, integrator.pme_scale(cfg.pme_every));
+    let forces = system.step_forces();
+    let m0_half = system.half_step_metrics(m0, kick, system.positions(), system.velocities(), &forces);
     print_row("NVE", 0, 0.0, m0_half, system.total_momentum().norm(), t0, &extra_columns(m0.total_energy, bath.map(|b| b.q_bath()), rec.log_tensor(system.positions(), system.velocities())));
 
     let t_start = Instant::now();
@@ -1262,8 +1262,9 @@ fn main() {
         last = 0;
     }
     'prod: while prod <= last {
-        let full = system.step_velocity_verlet();
-        let m = system.half_step_metrics(full, kick, system.positions(), system.velocities(), system.forces());
+        let full = if cfg.two_stage { system.step_two_stage(cfg.lambda) } else { system.step_velocity_verlet() };
+        let forces = system.step_forces();
+        let m = system.half_step_metrics(full, kick, system.positions(), system.velocities(), &forces);
         if cfg.comm_every > 0 && prod % cfg.comm_every == 0 {
             system.zero_momentum();
         }
@@ -1298,7 +1299,7 @@ fn main() {
         if let Some(b) = bath.as_mut() {
             if let Some(draw) = b.tick() {
                 let ke = system.kinetic_energy();
-                let extra = system.half_step_terms(b.kick(), system.positions(), system.velocities(), system.forces()).0;
+                let extra = system.half_step_terms(b.kick(), system.positions(), system.velocities(), &forces).0;
                 system.scale_velocities(draw.half_step_factor(ke, extra));
                 b.add_heat(ke, system.kinetic_energy());
             }
