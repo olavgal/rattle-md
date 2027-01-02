@@ -265,6 +265,33 @@ def limits(c: Cases) -> None:
     c.note("a position that is too large for a .gro file", done.returncode != 0 and "too large" in done.stderr, done.stderr.strip()[:60])
 
 
+def atom_types(c: Cases) -> None:
+    """`rattle` uses one type for all atom types with the same LJ values. The energies must stay the same."""
+
+    def spec(sigma: list[float], epsilon: list[float], mass: list[float], pairs: list[dict], steps: int = 0) -> str:
+        n = len(sigma)
+        species = [{"name": f"T{i}", "mass": mass[i], "sigma": sigma[i], "epsilon": epsilon[i]} for i in range(n)]
+        system = {"density": 0.6, "temperature": 1.0, "seed": 42, "components": [{"molecule": f"T{i}", "count": 600 // n} for i in range(n)]}
+        field = {"potential": "lj-cut", "cutoff": 2.5, "species": species, "pairs": pairs}
+        engine = {"backend": "cpu-f64", "threads": 1}
+        return c.file("types.json", json.dumps({"units": "lj", "engine": engine, "forcefield": field, "system": system, "integrator": {"dt": 0.002, "steps": steps}}))
+
+    sigma, epsilon = [1.0, 1.0, 0.9, 0.9], [1.0, 1.0, 1.2, 1.2]
+    # With these very small differences, each type keeps its number. The energy is the same.
+    other = [s * (1.0 + k * 1e-13) for k, s in enumerate(sigma)]
+    pair = [{"a": "T0", "b": "T2", "sigma": 0.8, "epsilon": 1.5}]
+    for title, mass, pairs, steps in (
+        ("types with the same LJ values", [1.0] * 4, [], 0),
+        ("the same, and one pair with its values", [1.0] * 4, pair, 0),
+        ("the same, and different masses, 20 steps", [1.0, 3.0, 2.0, 0.5], pair, 20),
+    ):
+        wanted = c.run(spec(other, epsilon, mass, pairs, steps))[1].get("final_pe", 0.0)
+        c.energy(title, spec(sigma, epsilon, mass, pairs, steps), wanted, 1e-9)
+    one = c.run(spec([1.0], [1.0], [1.0], []))[1].get("final_pe", 0.0)
+    c.energy("300 types with the same LJ values", spec([1.0] * 300, [1.0] * 300, [1.0] * 300, []), one, 1e-12)
+    c.error("300 types with different LJ values", spec([1.0 + 1e-3 * k for k in range(300)], [1.0] * 300, [1.0] * 300, []), "too_many_atom_types")
+
+
 def damaged(c: Cases) -> None:
     """Random errors in a topology and in a specification. `rattle check` must always give JSON, and must not stop or operate for a long time."""
     r = random.Random(5)
@@ -331,6 +358,19 @@ def gpu_engines(c: Cases, backend: str) -> None:
     both = f"{cpu.get('final_pe')} {gpu.get('final_pe', gpu.get('diagnostics'))}"
     good = first["ok"] and cpu["ok"] and gpu["ok"] and abs(cpu["final_pe"] - gpu["final_pe"]) < 2e-3 * abs(cpu["final_pe"])
     c.note(f"water with 3 sites and ions on {backend}", good and gpu["max_rel_energy_drift"] < 1e-3, both)
+    # An ion with the LJ values of the oxygen atom. The GPU engines find the ions from their type.
+    oxygen = re.search(r"(?m)^OW\s.*\sA\s+(\S+)\s+(\S+)", c.spce)
+    types = "".join(f"{k} 30.0 0.0 A {oxygen[1]} {oxygen[2]}\n" for k in "PM")
+    ions = "".join(f"[ moleculetype ]\n{k} 1\n[ atoms ]\n1 {k} 1 {k} {k} 1 {q} 30.0\n" for k, q in (("P", 1.0), ("M", -1.0)))
+    c.file("same.itp", f"[ atomtypes ]\n{types}{ions}")
+    more = "count = 1000\n" + "".join(f'[[system.components]]\nmolecule = "{k}"\ncount = 4\n' for k in "PM")
+    energy = []
+    for engine in ("cpu-f64", backend):
+        text = (c.folder / c.water(backend=engine, itp='spce.itp", "same.itp')).read_text(encoding="utf-8").replace("count = 216\n", more)
+        out = c.run(c.file("same.toml", text))[1]
+        energy.append(out.get("final_pe", out.get("diagnostics")))
+    good = all(isinstance(e, float) for e in energy) and abs(energy[0] - energy[1]) < 1e-5 * abs(energy[0])
+    c.note(f"ions with the LJ values of oxygen on {backend}", good, " ".join(map(str, energy)))
     # With `pme_every`, the temperature contains the forces that change the velocities, with 4 times the PME force.
     temperature = []
     for engine in ("cpu-f64", backend):
@@ -358,7 +398,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, structures, engines, files, limits, damaged, outputs):
+    for part in (topologies, structures, engines, files, limits, atom_types, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

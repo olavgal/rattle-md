@@ -18,7 +18,7 @@ use md::{
     Angle, AtomType, BAR_PER_KJ_MOL_NM3, Bond, KB_KJ_MOL_K, KE_KJ_NM_MOL_E2, PmeParams,
     SettleParams, SettleTriplet, SimParams, System, Topology, Vec3, VirtualSite,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -230,6 +230,8 @@ pub fn build_simulation(
     // Verify all referenced molecules and atom types exist.
     let mut errs = Vec::new();
     let mut used_types: Vec<String> = Vec::new();
+    // `true` for the types of single atoms, for example ions. The GPU engines find the ions from their type.
+    let mut single_atom: Vec<bool> = Vec::new();
     let mut type_to_id: HashMap<String, usize> = HashMap::new();
     let mut total_atoms = 0usize;
     let mut total_mass = 0.0_f64;
@@ -295,6 +297,7 @@ pub fn build_simulation(
                 let id = used_types.len();
                 type_to_id.insert(a.atom_type.clone(), id);
                 used_types.push(a.atom_type.clone());
+                single_atom.push(mol.atoms.len() == 1);
             }
         }
     }
@@ -302,13 +305,17 @@ pub fn build_simulation(
         return Err(errs);
     }
 
-    if used_types.len() > 255 {
+    let (lj_id_of, lj_first) = same_lj(&used_types, &single_atom, &lib);
+    for id in type_to_id.values_mut() {
+        *id = lj_id_of[*id];
+    }
+    if lj_first.len() > MAX_LJ_TYPES {
         return Err(vec![Diagnostic::new(
             "too_many_atom_types",
             "$.forcefield",
             format!(
-                "the system has {} atom types (limit: 255)",
-                used_types.len()
+                "the system has {} atom types with different LJ values (limit: {MAX_LJ_TYPES})",
+                lj_first.len()
             ),
             None,
         )]);
@@ -365,8 +372,9 @@ pub fn build_simulation(
     }
 
     // Build global atom arrays and molecular topology entries.
-    let mut atom_types: Vec<AtomType> = Vec::with_capacity(used_types.len());
-    for name in &used_types {
+    let mut atom_types: Vec<AtomType> = Vec::with_capacity(lj_first.len());
+    for &first in &lj_first {
+        let name = &used_types[first];
         let at = &lib.atom_types[name];
         atom_types.push(AtomType {
             sigma: at.sigma,
@@ -377,6 +385,7 @@ pub fn build_simulation(
     }
 
     let mut atom_type_of = Vec::with_capacity(total_atoms);
+    let mut type_names: Vec<&str> = Vec::with_capacity(total_atoms);
     let mut charges = Vec::with_capacity(total_atoms);
     let mut masses = Vec::with_capacity(total_atoms);
     let mut meta = Vec::with_capacity(total_atoms);
@@ -466,6 +475,7 @@ pub fn build_simulation(
                     name: a.atom_name.clone(),
                     element: infer_element(&a.atom_name),
                 });
+                type_names.push(&a.atom_type);
             }
             for b in &mol.bonds {
                 bonds.push(Bond {
@@ -513,7 +523,7 @@ pub fn build_simulation(
     let pressure_scale = if real_units { BAR_PER_KJ_MOL_NM3 } else { 1.0 };
     let (mut positions, mut velocities, had_velocities) = match &structure {
         Some(st) => {
-            check_sequence(st, &meta, &atom_type_of, &used_types)?;
+            check_sequence(st, &meta, &type_names)?;
             let mut pos = Vec::with_capacity(total_atoms);
             let mut vel = Vec::with_capacity(total_atoms);
             // A `.state` file has zeros if the velocities are not known. For a start without movement, set the temperature to zero.
@@ -912,13 +922,49 @@ fn combining_rule(
     }
 }
 
+/// The largest number of atom types with different LJ values.
+const MAX_LJ_TYPES: usize = 255;
+
+/// Finds the atom types with the same LJ values, because the engines need only one type for all of them. Names, masses and charges have no
+/// effect on the LJ force. Gives the new number of each type, and the first type with each new number.
+///
+/// A type in `[ nonbond_params ]` keeps its own number, because its pairs have different values.
+fn same_lj(
+    names: &[String],
+    single_atom: &[bool],
+    lib: &ForceFieldLib,
+) -> (Vec<usize>, Vec<usize>) {
+    let special: HashSet<&str> = lib
+        .pair_overrides
+        .iter()
+        .flat_map(|p| [p.a.as_str(), p.b.as_str()])
+        .collect();
+    let mut known: HashMap<(u64, u64, bool), usize> = HashMap::new();
+    let (mut new_id, mut first) = (Vec::with_capacity(names.len()), Vec::new());
+    for (i, name) in names.iter().enumerate() {
+        let t = &lib.atom_types[name];
+        let next = first.len();
+        let id = if special.contains(name.as_str()) {
+            next
+        } else {
+            *known
+                .entry((t.sigma.to_bits(), t.epsilon.to_bits(), single_atom[i]))
+                .or_insert(next)
+        };
+        if id == next {
+            first.push(i);
+        }
+        new_id.push(id);
+    }
+    (new_id, first)
+}
+
 /// Makes sure that the atoms of the structure have the sequence of the topology. Names can be different (`OW` and `O`), but all atoms of one
 /// type must have the same element, and it must not be a different chemical element than that of the topology.
 fn check_sequence(
     st: &Structure,
     meta: &[AtomMeta],
-    atom_type_of: &[u8],
-    type_names: &[String],
+    type_names: &[&str],
 ) -> Result<(), Vec<Diagnostic>> {
     const ELEMENTS: &[&str] = &[
         "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S",
@@ -933,16 +979,17 @@ fn check_sequence(
             e[..1].to_ascii_uppercase()
         }
     };
-    let mut element_of: Vec<Option<(String, usize)>> = vec![None; type_names.len()];
+    let mut element_of: HashMap<&str, (String, usize)> = HashMap::new();
     for (i, (rec, top)) in st.atoms.iter().zip(meta).enumerate() {
         // A `.state` file has no names.
         if rec.element == "X" || rec.element.is_empty() {
             continue;
         }
-        let t = atom_type_of[i] as usize;
+        let t = type_names[i];
         let same_name = rec.name.eq_ignore_ascii_case(&top.name);
         let element = kind(&rec.element);
-        let (first, at) = element_of[t].get_or_insert((element.clone(), i)).clone();
+        let first_atom = element_of.entry(t).or_insert((element.clone(), i));
+        let (first, at) = first_atom.clone();
         let wanted = kind(&top.element);
         let other = element != wanted && is_element(&element) && is_element(&wanted) && !same_name;
         if other || (first != element && !same_name) {
@@ -954,7 +1001,7 @@ fn check_sequence(
                     i + 1,
                     rec.name,
                     top.name,
-                    type_names[t],
+                    t,
                     if first == element {
                         String::new()
                     } else {

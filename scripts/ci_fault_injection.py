@@ -73,6 +73,7 @@ FAULTS = [
     Fault("log-without-all-of-pme", "sequences", [(CLUSTER, "let more = self.pme_scale() - self.force_pme_scale;", "let more = 0.0;", 1)]),
     Fault("atoms-outside-the-box", "random", [("md/src/neighbor.rt", "cell_of(positions[i].wrap_box(box_len), ", "cell_of(positions[i], ", 1)]),
     Fault("masses-of-the-types", "sensitivity", [("cli/src/builder.rs", "topo.set_masses(masses);", "let _ = masses;", 1)]),
+    Fault("types-with-their-own-pairs", "inputs", [("cli/src/builder.rs", "let id = if special.contains(name.as_str()) {", "let id = if special.contains(name.as_str()) && false {", 1)]),
     Fault("combination-rule", "topologies", [("cli/src/formats.rs", '"3" => 3,', '"3" => 2,', 1)]),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", TWO_STAGE, "false", 1)]),
