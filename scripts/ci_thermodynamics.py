@@ -11,6 +11,8 @@
 - `velocities`: the velocities have the distribution of Maxwell and Boltzmann.
 - `virial gas`: the energy and the pressure of a gas with a low density agree with the integrals for two atoms.
 - `heat capacity`: the fluctuations of the energy agree with its change with the temperature.
+- `Boltzmann`: the distribution of the energy at one temperature, divided by that at a different temperature, is
+  `exp(-E (1 / T_1 - 1 / T_2))`. The potential energy has no effect on the kinetic energy.
 - `energy and pressure`: `dU/dV = T dP/dT - P` at a constant temperature.
 - `Gibbs-Duhem`: the theorem of Euler for a large system. The chemical potential from test insertions agrees with the pressure.
 - `stability`: the energy increases with the temperature, and the pressure decreases with the volume.
@@ -300,16 +302,40 @@ def gibbs_duhem(e: Engine, seed: int) -> list[tuple]:
     return [("Gibbs-Duhem", "excess chemical potential / T", -math.log(boltzmann), want, limit)]
 
 
+def log_ratio(hot: list[float], cold: list[float]) -> float:
+    """The slope of `ln(p_hot(u) / p_cold(u))`: the value that agrees best with these energies."""
+    middle, width = statistics.fmean([*hot, *cold]), statistics.pstdev([*hot, *cold])
+    points = [((u - middle) / width, 1.0) for u in hot] + [((u - middle) / width, 0.0) for u in cold]
+    a = b = 0.0
+    for _ in range(12):
+        g0 = g1 = h00 = h01 = h11 = 0.0
+        for x, y in points:
+            p = 1.0 / (1.0 + math.exp(-(a + b * x)))
+            q = p * (1.0 - p)
+            g0, g1, h00, h01, h11 = g0 + y - p, g1 + (y - p) * x, h00 + q, h01 + q * x, h11 + q * x * x
+        d = h00 * h11 - h01 * h01
+        a, b = a + (h11 * g0 - h01 * g1) / d, b + (h00 * g1 - h01 * g0) / d
+    return b / width
+
+
+def without_blocks(f, parts: list[list], blocks: int = 10) -> tuple[float, float]:
+    """`f` of all values, and its standard error from the results without one of the blocks."""
+    cut = lambda p, j: p[: j * len(p) // blocks] + p[(j + 1) * len(p) // blocks :]  # noqa: E731
+    values = [f(*(cut(p, j) for p in parts)) for j in range(blocks)]
+    return f(*parts), math.sqrt((blocks - 1) * statistics.pvariance(values))
+
+
 def response(e: Engine, seed: int) -> list[tuple]:
     """Five states near one state of the liquid."""
     n, t, dt, density, dv = 500, 1.4, 0.1, 0.7, 0.04
     states = {"middle": (t, density), "hot": (t + dt, density), "cold": (t - dt, density), "large": (t, density / (1 + dv)), "small": (t, density / (1 - dv))}
-    u, p, rows = {}, {}, []
+    u, p, rows, path = {}, {}, [], {}
     for name, (temperature, rho) in states.items():
         _, r, _ = e.run(f"state {name}", ARGON, [("A", n)], 120_000, 20, density=rho, equil=1000, bath=temperature, temperature=temperature, seed=seed)
         r = r[300:]
         rows = r if name == "middle" else rows
         u[name], p[name] = mean([x[3] for x in r]), mean([x[6] for x in r])
+        path[name] = [(x[2], x[3]) for x in r[::4]]
     middle = statistics.fmean(x[3] for x in rows)
     c, dc = mean([(x[3] - middle) ** 2 / (t * t * n) for x in rows])
     slope = (u["hot"][0] - u["cold"][0]) / (2 * dt * n)
@@ -318,8 +344,17 @@ def response(e: Engine, seed: int) -> list[tuple]:
     left = (u["large"][0] - u["small"][0]) / (2 * dv * volume)
     right = t * (p["hot"][0] - p["cold"][0]) / (2 * dt) - p["middle"][0]
     error = math.sqrt((u["large"][1] ** 2 + u["small"][1] ** 2) / (2 * dv * volume) ** 2 + (t / (2 * dt)) ** 2 * (p["hot"][1] ** 2 + p["cold"][1] ** 2) + p["middle"][1] ** 2)
+    # The slopes for the two pairs of temperatures, each divided by its correct value.
+    pairs = (("middle", "cold"), ("hot", "middle"))
+    slopes = [without_blocks(log_ratio, [[x[1] for x in path[k]] for k in pair]) for pair in pairs]
+    exact = [1.0 / states[b][0] - 1.0 / states[a][0] for a, b in pairs]
+    ratio = statistics.fmean(s[0] / w for s, w in zip(slopes, exact))
+    dratio = 0.5 * math.hypot(*(s[1] / w for s, w in zip(slopes, exact)))
+    together, dtogether = without_blocks(lambda x: statistics.correlation(*zip(*x)), [path["middle"]])
     return [
         ("heat capacity", "var(U) / T^2 and dU/dT", c, slope, SIGMAS * math.hypot(dc, dslope) + 0.03 * slope),
+        ("Boltzmann", "slope of ln(p_hot / p_cold) / (1/T_1 - 1/T_2)", ratio, 1.0, SIGMAS * dratio + 0.02),
+        ("Boltzmann", "correlation of kinetic and potential energy", together, 0.0, SIGMAS * dtogether + 0.02),
         ("stability", "negative part of dU/dT and -dP/dV", min(0.0, slope, p["small"][0] - p["large"][0]), 0.0, 1e-9),
         ("energy and pressure", "dU/dV and T dP/dT - P", left, right, SIGMAS * error + 0.03 * abs(right)),
     ]

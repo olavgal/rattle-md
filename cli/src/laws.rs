@@ -150,6 +150,24 @@ fn refined(system: &System) -> System {
     new
 }
 
+/// The system with an `alpha` of PME that makes the energy of two charges at the cutoff very small. Then the energy has no jump there.
+fn without_jumps(system: &System) -> System {
+    let (r, v) = (system.positions().to_vec(), system.velocities().to_vec());
+    let mut new = copy_of(system, r, v, *system.params(), false);
+    if let Some(p) = system.pme_params() {
+        let params = system.params();
+        let small = PmeParams::auto(params.box_len, params.cutoff, 1.0e-7, p.coulomb_const);
+        let grid = [0, 1, 2].map(|k| small.grid_n[k].max(p.grid_n[k]));
+        let pme = PmeParams::new(small.alpha, grid, p.coulomb_const);
+        let charges = system.charges().to_vec();
+        match system.topology() {
+            Some(t) => new.install_topology_and_pme(t.clone(), charges, pme),
+            None => new.install_charges_and_pme(charges, pme),
+        }
+    }
+    new
+}
+
 /// A system from all its parts.
 fn assemble(
     (r, v): (Vec<Vec3>, Vec<Vec3>),
@@ -869,6 +887,39 @@ pub fn examine(built: &BuiltSimulation, make: &Make, exact: bool) -> Result<Vec<
         "the total energy is constant",
         (last - first).abs() / (system.kinetic_energy() + parts),
         limit(4e-4, 4e-4),
+    );
+
+    // The error of the energy is proportional to the square of the time step. With half the time step, it is four times smaller. A force
+    // that does not agree with the energy, or an incorrect velocity, gives an error that does not become smaller in this way.
+    let exact_charges = without_jumps(system);
+    let errors = |part: usize| -> Result<Vec<f64>, String> {
+        let mut params = p;
+        params.dt = p.dt / part as f64;
+        let start = copy_of(&exact_charges, r.clone(), v.clone(), params, false);
+        let mut engine = make(&start)?;
+        let first = engine.metrics()?.total_energy;
+        (0..5)
+            .map(|_| {
+                let m = engine.advance(4 * part, true)?;
+                Ok(m.ok_or("the engine gave no energies")?.total_energy - first)
+            })
+            .collect()
+    };
+    let (one, two) = (errors(1)?, errors(2)?);
+    let norm = |a: Vec<f64>| a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let difference = norm(one.iter().zip(&two).map(|(a, b)| 4.0 * b - a).collect());
+    // The force of LJ has a small step at the cutoff. Each pair that crosses the cutoff gives an error that is proportional to this step
+    // and to its movement in one time step. The factor 1.6 is the standard deviation for random crossings. Four times this is permitted.
+    let movement = rms(&v) / 3.0_f64.sqrt() * p.dt;
+    let shell = 4.0 * std::f64::consts::PI * p.cutoff * p.cutoff * movement * 20.0;
+    let crossings = 0.5 * n as f64 * (n as f64 / p.volume()) * shell;
+    let jumps = 1.6 * force_at_cutoff(system) * movement * crossings.sqrt();
+    let rounding = limit(1.0e-7, 1.0e-5) * (system.kinetic_energy() + parts);
+    add(
+        "order",
+        "with half the time step, the error of the energy is four times smaller",
+        difference / (norm(one) + 8.0 * jumps + rounding),
+        limit(0.5, 0.5),
     );
 
     if pme {
