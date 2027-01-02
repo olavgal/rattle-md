@@ -14,7 +14,7 @@ use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::system::System;
 use crate::topology::{
-    eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_tensor, spread_virtual_site_force,
+    eval_angle, eval_bond, eval_dihedral, eval_pair14, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_tensor, spread_virtual_site_force,
     Topology,
 };
 use crate::units::{Area, Density, Energy, Length, Pressure, Tension, Volume};
@@ -1175,6 +1175,26 @@ impl Molecules {
             f[a.k] += fk;
             add_virial(&mut w, u, fi);
             add_virial(&mut w, v, fk);
+        }
+        for d in &self.topo.dihedrals {
+            let r = [pos[d.i], pos[d.j], pos[d.k], pos[d.l]];
+            let (force, _) = eval_dihedral(r, &d.torsion, l);
+            let (ij, kj) = ((r[0] - r[1]).min_image(l), (r[2] - r[1]).min_image(l));
+            let lj = (r[3] - r[2]).min_image(l) + kj;
+            for (a, g) in [d.i, d.j, d.k, d.l].into_iter().zip(force) {
+                f[a] += g;
+            }
+            add_virial(&mut w, ij, force[0]);
+            add_virial(&mut w, kj, force[2]);
+            add_virial(&mut w, lj, force[3]);
+        }
+        let coulomb = self.pme.as_ref().map_or(0.0, |p| p.coulomb_const);
+        for p in &self.topo.pairs14 {
+            let d = (pos[p.i] - pos[p.j]).min_image(l);
+            let force = eval_pair14(d, p, coulomb * self.charges[p.i] * self.charges[p.j]).force;
+            f[p.i] += force;
+            f[p.j] -= force;
+            add_virial(&mut w, d, force);
         }
         if let Some(pme) = &self.pme {
             for &(i, j) in &self.topo.exclusions {

@@ -83,8 +83,6 @@ def topologies(c: Cases) -> None:
     pe = c.run(c.water())[1]["final_pe"]
     line = next(x for x in c.spce.splitlines() if x.startswith("OW"))
     for name, text in {
-        "[ dihedrals ]": "1 2 3 1 1 0.0 500.0 1",
-        "[ pairs ]": "1 2 1",
         "[ constraints ]": "1 2 1 0.5",
         "[ cmap ]": "1 2 3 1 1 1",
         "[ virtual_sites2 ]": "3 1 2 1 0.5",

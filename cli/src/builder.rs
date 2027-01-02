@@ -5,15 +5,15 @@
 //! per-atom structural metadata.
 
 use crate::formats::{
-    AtomRecord, ForceFieldLib, ItpAtom, ItpAtomType, ItpMolecule, MAX_ATOMS, Structure,
-    infer_element, read_structure,
+    AtomRecord, ForceFieldLib, ItpAngle, ItpAtom, ItpAtomType, ItpMolecule, ItpPair, MAX_ATOMS,
+    Structure, infer_element, pair_key, read_structure,
 };
 use crate::spec::{
     CombiningRule, ComponentSpec, Diagnostic, ElectrostaticsMethod, Potential, SimulationSpec,
     Units,
 };
 use md::rng::Rng;
-use md::topology::TypeId;
+use md::topology::{Dihedral, Pair14, TypeId};
 use md::units::{Energy, Length, Mass, Time};
 use md::{
     Angle, AtomType, BAR_PER_KJ_MOL_NM3, Bond, KB_KJ_MOL_K, KE_KJ_NM_MOL_E2, PmeParams,
@@ -264,7 +264,7 @@ pub fn build_simulation(
                 "unsupported_interaction",
                 "$.forcefield",
                 format!("molecule '{mol_name}' has the section {section}, which rattle does not support"),
-                Some("Supported: [ bonds ], [ angles ], [ settles ], [ virtual_sites3 ] and [ exclusions ].".to_string()),
+                Some("Supported: [ bonds ], [ angles ], [ dihedrals ], [ pairs ], [ settles ], [ virtual_sites3 ] and [ exclusions ].".to_string()),
             ));
             continue;
         }
@@ -380,6 +380,8 @@ pub fn build_simulation(
     let mut meta = Vec::with_capacity(total_atoms);
     let mut bonds = Vec::new();
     let mut angles = Vec::new();
+    let mut dihedrals = Vec::new();
+    let mut pairs14 = Vec::new();
     let mut settle_params: Vec<SettleParams> = Vec::new();
     let mut settles = Vec::new();
     let mut vsites = Vec::new();
@@ -391,6 +393,7 @@ pub fn build_simulation(
     for (mol_name, count) in &components {
         let mol = &lib.molecules[mol_name];
         let local_excl = compute_molecule_exclusions(mol);
+        let local_pairs = pairs_of_molecule(mol, mol_name, &lib, combining)?;
 
         for v in &mol.vsites {
             let a = &mol.atoms[v.site];
@@ -483,6 +486,21 @@ pub fn build_simulation(
                     ktheta: a.ktheta,
                 });
             }
+            for d in &mol.dihedrals {
+                let [i, j, k, l] = d.atoms.map(|a| base + a);
+                dihedrals.push(Dihedral {
+                    i,
+                    j,
+                    k,
+                    l,
+                    torsion: d.torsion,
+                });
+            }
+            pairs14.extend(local_pairs.iter().map(|p| Pair14 {
+                i: base + p.i,
+                j: base + p.j,
+                ..*p
+            }));
             for (si, s) in mol.settles.iter().enumerate() {
                 settles.push(SettleTriplet {
                     o: base + s.o,
@@ -634,6 +652,8 @@ pub fn build_simulation(
         && masses.iter().all(|&m| m == rep_mass)
         && bonds.is_empty()
         && angles.is_empty()
+        && dihedrals.is_empty()
+        && pairs14.is_empty()
         && settles.is_empty()
         && vsites.is_empty()
         && exclusions.is_empty()
@@ -784,6 +804,7 @@ pub fn build_simulation(
         if !vsites.is_empty() {
             topo.set_vsites(vsites);
         }
+        topo.set_torsions(dihedrals, pairs14);
         Some(topo)
     } else {
         None
@@ -898,6 +919,47 @@ fn combining_rule(
         (Some(a), _) => Ok(a),
         (None, b) => Ok(b.unwrap_or(CombiningRule::LorentzBerthelot)),
     }
+}
+
+/// The pairs of `[ pairs ]` with all their parameters, for one molecule.
+fn pairs_of_molecule(
+    mol: &ItpMolecule,
+    name: &str,
+    lib: &ForceFieldLib,
+    combining: CombiningRule,
+) -> Result<Vec<Pair14>, Vec<Diagnostic>> {
+    let defaults = lib.defaults;
+    let charge_scale = defaults.map_or(1.0, |d| d.fudge_qq);
+    let one = |p: &ItpPair| {
+        let (a, b) = (&mol.atoms[p.i].atom_type, &mol.atoms[p.j].atom_type);
+        let (ta, tb) = (&lib.atom_types[a], &lib.atom_types[b]);
+        let (sigma, epsilon) = if let Some(lj) = p.lj {
+            lj
+        } else if let Some(&lj) = lib.pair_types.get(&pair_key(a, b)) {
+            lj
+        } else if let Some(d) = defaults.filter(|d| d.gen_pairs) {
+            let sigma = match combining {
+                CombiningRule::Geometric => (ta.sigma * tb.sigma).sqrt(),
+                CombiningRule::LorentzBerthelot => 0.5 * (ta.sigma + tb.sigma),
+            };
+            (sigma, d.fudge_lj * (ta.epsilon * tb.epsilon).sqrt())
+        } else {
+            return Err(vec![Diagnostic::new(
+                "pair_without_parameters",
+                "$.forcefield",
+                format!("the pair {} {} in [ pairs ] of '{name}' has no parameters", p.i + 1, p.j + 1),
+                Some("Add them to the line or to [ pairtypes ], or use gen-pairs = yes in [ defaults ].".to_string()),
+            )]);
+        };
+        Ok(Pair14 {
+            i: p.i,
+            j: p.j,
+            sigma,
+            epsilon,
+            charge_scale,
+        })
+    };
+    mol.pairs.iter().map(one).collect()
 }
 
 /// Finds the atom types with the same LJ values, because the engines need only one type for all of them. Names, masses and charges have no
@@ -1170,16 +1232,63 @@ fn molecule_template_coords(mol: &ItpMolecule) -> Vec<Vec3> {
         r[ang.k] = Vec3::new(r_jk * th.cos(), r_jk * th.sin(), 0.0);
         return r;
     }
-    // Fallback open chain for larger custom molecules without a structure file.
-    for i in 1..n {
-        let d = mol
-            .bonds
-            .iter()
-            .find(|b| (b.i == i - 1 && b.j == i) || (b.i == i && b.j == i - 1))
-            .map_or(0.15, |b| b.r0);
-        r[i] = r[i - 1] + Vec3::new(d, 0.0, 0.0);
+    chain_geometry(mol)
+}
+
+/// The positions of the atoms from the bonds and angles. Each atom gets its place from the atoms near it, as in a chain in which all
+/// angles of the bonds are as wide as possible. Rings are not closed, thus a molecule with a ring needs a structure file.
+fn chain_geometry(mol: &ItpMolecule) -> Vec<Vec3> {
+    let n = mol.atoms.len();
+    let mut near: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for b in &mol.bonds {
+        near[b.i].push((b.j, b.r0));
+        near[b.j].push((b.i, b.r0));
     }
-    r
+    let angle = |a: usize, b: usize, c: usize| {
+        let same = |t: &&ItpAngle| t.j == b && ((t.i, t.k) == (a, c) || (t.i, t.k) == (c, a));
+        mol.angles.iter().find(same).map_or(109.5, |t| t.theta_deg)
+    };
+    let mut r: Vec<Option<Vec3>> = vec![None; n];
+    let mut end = Vec3::new(0.0, 0.0, 0.0);
+    for first in 0..n {
+        if r[first].is_some() {
+            continue;
+        }
+        // An atom without a bond to the atoms before it starts a new part, next to them.
+        r[first] = Some(end);
+        let mut queue = VecDeque::from([first]);
+        while let Some(a) = queue.pop_front() {
+            let center = r[a].unwrap_or(end);
+            for &(b, length) in &near[a] {
+                if r[b].is_some() {
+                    continue;
+                }
+                let placed = || near[a].iter().filter_map(|&(c, _)| r[c].map(|p| (c, p)));
+                let unit = |v: Vec3| v * (1.0 / v.norm().max(1e-12));
+                let way = if let Some((c, at)) = placed().next() {
+                    let axis = unit(at - center);
+                    // The direction to the atom behind `c` gives the plane. The new bond is on the other side of it.
+                    let behind = near[c].iter().find(|&&(d, _)| d != a && r[d].is_some());
+                    let plane = behind
+                        .and_then(|&(d, _)| r[d])
+                        .map_or(Vec3::new(0.3, 1.0, 0.2), |p| at - p);
+                    let side = unit(plane - axis * plane.dot(axis));
+                    let third = axis.cross(side);
+                    let turn = (placed().count() - 1) as f64 * 2.0 * PI / 3.0;
+                    let theta = angle(c, a, b).to_radians();
+                    let flat = side * turn.cos() + third * turn.sin();
+                    axis * theta.cos() + flat * theta.sin()
+                } else {
+                    Vec3::new(1.0, 0.0, 0.0)
+                };
+                r[b] = Some(center + way * length);
+                end = center + way * length + Vec3::new(0.0, 0.0, 0.15);
+                queue.push_back(b);
+            }
+        }
+        end = end + Vec3::new(0.0, 0.0, 0.15);
+    }
+    r.into_iter().map(|p| p.unwrap_or(end)).collect()
 }
 
 /// A larger PME grid uses more than 8 GB.

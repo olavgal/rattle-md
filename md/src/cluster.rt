@@ -28,6 +28,7 @@ use crate::simd_ops::{M4, M8, V4, V8};
 use crate::system::{StepMetrics, System};
 use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, rigid_water_constraint_virial, rigid_water_ma2,
+    eval_torsions_and_pairs14,
     spread_virtual_site_force, Topology, TypeId,
 };
 use crate::neighbor::images_near;
@@ -294,9 +295,9 @@ impl Touched {
     }
 }
 
-/// The bonds, the angles and the exclusions that start with each atom.
+/// The bonds, angles, exclusions, dihedral angles and `[ pairs ]` that start with each atom.
 struct BondedOf {
-    lists: [(Vec<u32>, Vec<u32>); 3],
+    lists: [(Vec<u32>, Vec<u32>); 5],
 }
 
 impl BondedOf {
@@ -320,13 +321,21 @@ impl BondedOf {
             (start, idx)
         };
         match topo {
-            Some(t) => BondedOf { lists: [index(&mut t.bonds.iter().map(|b| b.i)), index(&mut t.angles.iter().map(|a| a.i)), index(&mut t.exclusions.iter().map(|e| e.0))] },
-            None => BondedOf { lists: [index(&mut std::iter::empty()), index(&mut std::iter::empty()), index(&mut std::iter::empty())] },
+            Some(t) => BondedOf {
+                lists: [
+                    index(&mut t.bonds.iter().map(|b| b.i)),
+                    index(&mut t.angles.iter().map(|a| a.i)),
+                    index(&mut t.exclusions.iter().map(|e| e.0)),
+                    index(&mut t.dihedrals.iter().map(|d| d.i)),
+                    index(&mut t.pairs14.iter().map(|p| p.i)),
+                ],
+            },
+            None => BondedOf { lists: core::array::from_fn(|_| index(&mut std::iter::empty())) },
         }
     }
 
     /// The items that start with an atom in the slots `ids`.
-    fn find(&self, ids: &[usize], to: &mut [Vec<u32>; 3]) {
+    fn find(&self, ids: &[usize], to: &mut [Vec<u32>; 5]) {
         for (to, (start, idx)) in to.iter_mut().zip(&self.lists) {
             to.clear();
             if !idx.is_empty() {
@@ -488,7 +497,7 @@ struct PartF32 {
     /// The rigid molecules with the oxygen atom in these clusters. Some of their other atoms are in the parts of other threads.
     mols: Vec<RigidMol>,
     /// The bonds, the angles and the exclusions that start in these clusters.
-    bonded: [Vec<u32>; 3],
+    bonded: [Vec<u32>; 5],
 }
 
 impl PartF32 {
@@ -1278,7 +1287,7 @@ struct PartF64 {
     /// The positions at the time of the last inner list (see `PartF32`).
     near: [Vec<F64x4>; 3],
     /// The bonds, the angles and the exclusions that start in these clusters.
-    bonded: [Vec<u32>; 3],
+    bonded: [Vec<u32>; 5],
     /// The rigid molecules with the oxygen atom in these clusters, as in `PartF32`.
     mols: Vec<RigidMol>,
 }
@@ -3156,6 +3165,25 @@ impl ClusterSystemF32 {
                 self.fx[ck].0[lk] += fk.x as f32; self.fy[ck].0[lk] += fk.y as f32; self.fz[ck].0[lk] += fk.z as f32;
                 pe += e;
             }
+            if !(topo.dihedrals.is_empty() && topo.pairs14.is_empty()) {
+                let (dihedrals, pairs) = (0..topo.dihedrals.len(), 0..topo.pairs14.len());
+                let (fx, fy, fz) = (&mut self.fx, &mut self.fy, &mut self.fz);
+                let (x, y, z, q, slot) = (&self.x, &self.y, &self.z, &self.q, &self.atom_slot);
+                let atom = |i: usize| {
+                    let (c, l) = (slot[i] >> 3, slot[i] & 7);
+                    (Vec3::new(x[c].0[l] as f64, y[c].0[l] as f64, z[c].0[l] as f64), q[c].0[l] as f64)
+                };
+                let add = |i: usize, f: Vec3| {
+                    let (c, l) = (slot[i] >> 3, slot[i] & 7);
+                    fx[c].0[l] += f.x as f32;
+                    fy[c].0[l] += f.y as f32;
+                    fz[c].0[l] += f.z as f32;
+                };
+                let coulomb = self.pme_params.map_or(0.0, |p| p.coulomb_const);
+                let (e, w) = eval_torsions_and_pairs14(topo, dihedrals, pairs, box_len, coulomb, atom, add);
+                pe += e;
+                vir += w;
+            }
             if let Some(pme) = pme_opt.as_ref() {
                 for &(i, j) in &topo.exclusions {
                     let si = self.atom_slot[i];
@@ -3245,6 +3273,23 @@ impl ClusterSystemF32 {
                 self.fx[ci].0[li] += fi.x as f32; self.fy[ci].0[li] += fi.y as f32; self.fz[ci].0[li] += fi.z as f32;
                 self.fx[cj].0[lj] += fj.x as f32; self.fy[cj].0[lj] += fj.y as f32; self.fz[cj].0[lj] += fj.z as f32;
                 self.fx[ck].0[lk] += fk.x as f32; self.fy[ck].0[lk] += fk.y as f32; self.fz[ck].0[lk] += fk.z as f32;
+            }
+            if !(topo.dihedrals.is_empty() && topo.pairs14.is_empty()) {
+                let (dihedrals, pairs) = (0..topo.dihedrals.len(), 0..topo.pairs14.len());
+                let (fx, fy, fz) = (&mut self.fx, &mut self.fy, &mut self.fz);
+                let (x, y, z, q, slot) = (&self.x, &self.y, &self.z, &self.q, &self.atom_slot);
+                let atom = |i: usize| {
+                    let (c, l) = (slot[i] >> 3, slot[i] & 7);
+                    (Vec3::new(x[c].0[l] as f64, y[c].0[l] as f64, z[c].0[l] as f64), q[c].0[l] as f64)
+                };
+                let add = |i: usize, f: Vec3| {
+                    let (c, l) = (slot[i] >> 3, slot[i] & 7);
+                    fx[c].0[l] += f.x as f32;
+                    fy[c].0[l] += f.y as f32;
+                    fz[c].0[l] += f.z as f32;
+                };
+                let coulomb = self.pme_params.map_or(0.0, |p| p.coulomb_const);
+                let _ = eval_torsions_and_pairs14(topo, dihedrals, pairs, box_len, coulomb, atom, add);
             }
             if has_coul && !topo.exclusions.is_empty() {
                 let nex = topo.exclusions.len();
@@ -4847,7 +4892,7 @@ impl ClusterSystemF32 {
     /// The forces of the bonds, the angles and the exclusions in the lists `items`. `touched` records the clusters.
     fn eval_bonded_exclusions_into(
         &self,
-        items: &[Vec<u32>; 3],
+        items: &[Vec<u32>; 5],
         touched: &mut Touched,
         out_fx: &mut [F32x8],
         out_fy: &mut [F32x8],
@@ -4906,6 +4951,23 @@ impl ClusterSystemF32 {
                 out_fx[ci].0[li] += fi.x as f32; out_fy[ci].0[li] += fi.y as f32; out_fz[ci].0[li] += fi.z as f32;
                 out_fx[cj].0[lj] += fj.x as f32; out_fy[cj].0[lj] += fj.y as f32; out_fz[cj].0[lj] += fj.z as f32;
                 out_fx[ck].0[lk] += fk.x as f32; out_fy[ck].0[lk] += fk.y as f32; out_fz[ck].0[lk] += fk.z as f32;
+            }
+            if !(topo.dihedrals.is_empty() && topo.pairs14.is_empty()) {
+                let (dihedrals, pairs) = (items[3].iter().map(|&k| k as usize), items[4].iter().map(|&k| k as usize));
+                let (x, y, z, q, slot) = (&self.x, &self.y, &self.z, &self.q, &self.atom_slot);
+                let atom = |i: usize| {
+                    let (c, l) = (slot[i] >> 3, slot[i] & 7);
+                    (Vec3::new(x[c].0[l] as f64, y[c].0[l] as f64, z[c].0[l] as f64), q[c].0[l] as f64)
+                };
+                let add = |i: usize, f: Vec3| {
+                    let (c, l) = (slot[i] >> 3, slot[i] & 7);
+                    touched.one(c, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+                    out_fx[c].0[l] += f.x as f32;
+                    out_fy[c].0[l] += f.y as f32;
+                    out_fz[c].0[l] += f.z as f32;
+                };
+                let coulomb = self.pme_params.map_or(0.0, |p| p.coulomb_const);
+                let _ = eval_torsions_and_pairs14(topo, dihedrals, pairs, box_len, coulomb, atom, add);
             }
             if self.has_coulomb && !topo.exclusions.is_empty() {
                 let ex_e = items[2].len();
@@ -7671,6 +7733,25 @@ impl ClusterSystemF64 {
                 self.fx[ck].0[lk] += fk.x; self.fy[ck].0[lk] += fk.y; self.fz[ck].0[lk] += fk.z;
                 pe += e;
             }
+            if !(topo.dihedrals.is_empty() && topo.pairs14.is_empty()) {
+                let (dihedrals, pairs) = (0..topo.dihedrals.len(), 0..topo.pairs14.len());
+                let (fx, fy, fz) = (&mut self.fx, &mut self.fy, &mut self.fz);
+                let (x, y, z, q, slot) = (&self.x, &self.y, &self.z, &self.q, &self.atom_slot);
+                let atom = |i: usize| {
+                    let (c, l) = (slot[i] >> 2, slot[i] & 3);
+                    (Vec3::new(x[c].0[l], y[c].0[l], z[c].0[l]), q[c].0[l])
+                };
+                let add = |i: usize, f: Vec3| {
+                    let (c, l) = (slot[i] >> 2, slot[i] & 3);
+                    fx[c].0[l] += f.x;
+                    fy[c].0[l] += f.y;
+                    fz[c].0[l] += f.z;
+                };
+                let coulomb = self.pme_params.map_or(0.0, |p| p.coulomb_const);
+                let (e, w) = eval_torsions_and_pairs14(topo, dihedrals, pairs, box_len, coulomb, atom, add);
+                pe += e;
+                vir += w;
+            }
             if let Some(pme) = pme_opt.as_ref() {
                 for &(i, j) in &topo.exclusions {
                     let si = self.atom_slot[i];
@@ -8688,7 +8769,7 @@ impl ClusterSystemF64 {
     /// `eval_bonded_and_exclusions`, no energy) into `fx`, `fy`, `fz`.
     fn eval_bonded_exclusions_slice_into(
         &self,
-        bonded: &[Vec<u32>; 3],
+        bonded: &[Vec<u32>; 5],
         touched: &mut Touched,
         out_fx: &mut [F64x4],
         out_fy: &mut [F64x4],
@@ -8742,6 +8823,23 @@ impl ClusterSystemF64 {
             out_fx[ci].0[li] += fi.x; out_fy[ci].0[li] += fi.y; out_fz[ci].0[li] += fi.z;
             out_fx[cj].0[lj] += fj.x; out_fy[cj].0[lj] += fj.y; out_fz[cj].0[lj] += fj.z;
             out_fx[ck].0[lk] += fk.x; out_fy[ck].0[lk] += fk.y; out_fz[ck].0[lk] += fk.z;
+        }
+        if !(topo.dihedrals.is_empty() && topo.pairs14.is_empty()) {
+            let (dihedrals, pairs) = (bonded[3].iter().map(|&k| k as usize), bonded[4].iter().map(|&k| k as usize));
+            let (x, y, z, q, slot) = (&self.x, &self.y, &self.z, &self.q, &self.atom_slot);
+            let atom = |i: usize| {
+                let (c, l) = (slot[i] >> 2, slot[i] & 3);
+                (Vec3::new(x[c].0[l], y[c].0[l], z[c].0[l]), q[c].0[l])
+            };
+            let add = |i: usize, f: Vec3| {
+                let (c, l) = (slot[i] >> 2, slot[i] & 3);
+                touched.one(c, [&mut *out_fx, &mut *out_fy, &mut *out_fz]);
+                out_fx[c].0[l] += f.x;
+                out_fy[c].0[l] += f.y;
+                out_fz[c].0[l] += f.z;
+            };
+            let coulomb = self.pme_params.map_or(0.0, |p| p.coulomb_const);
+            let _ = eval_torsions_and_pairs14(topo, dihedrals, pairs, box_len, coulomb, atom, add);
         }
         if let Some(pme) = pme_opt.as_ref() {
             for &m in &bonded[2] {

@@ -586,6 +586,9 @@ fn is_gpu_compatible(spec: &SimulationSpec, built: &BuiltSimulation) -> Result<(
     let Some(t) = built.system.topology() else {
         return Ok(());
     };
+    if !(t.dihedrals.is_empty() && t.pairs14.is_empty()) {
+        return Err("dihedral angles and [ pairs ] run on CPU".to_string());
+    }
     let molecules = t.has_settle() || !t.bonds.is_empty() || !t.angles.is_empty();
     if molecules && !built.has_coulomb {
         return Err("neutral bonded/rigid molecules currently run on CPU".to_string());

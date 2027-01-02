@@ -12,6 +12,7 @@
 //!   `[ exclusions ]`, and `[ molecules ]`).
 
 use md::Vec3;
+use md::topology::Torsion;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -676,6 +677,20 @@ pub struct ItpAngle {
 }
 
 #[derive(Clone, Debug)]
+pub struct ItpDihedral {
+    pub atoms: [usize; 4],
+    pub torsion: Torsion,
+}
+
+/// A line of `[ pairs ]`. Without `sigma` and `epsilon`, they come from `[ pairtypes ]` or from `gen-pairs`.
+#[derive(Clone, Debug)]
+pub struct ItpPair {
+    pub i: usize,
+    pub j: usize,
+    pub lj: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ItpSettle {
     pub o: usize,
     pub d_oh: f64,
@@ -699,6 +714,8 @@ pub struct ItpMolecule {
     pub atoms: Vec<ItpAtom>,
     pub bonds: Vec<ItpBond>,
     pub angles: Vec<ItpAngle>,
+    pub dihedrals: Vec<ItpDihedral>,
+    pub pairs: Vec<ItpPair>,
     pub settles: Vec<ItpSettle>,
     pub vsites: Vec<ItpVirtualSite3>,
     pub exclusions: Vec<(usize, usize)>,
@@ -714,6 +731,8 @@ impl ItpMolecule {
             atoms: Vec::new(),
             bonds: Vec::new(),
             angles: Vec::new(),
+            dihedrals: Vec::new(),
+            pairs: Vec::new(),
             settles: Vec::new(),
             vsites: Vec::new(),
             exclusions: Vec::new(),
@@ -727,6 +746,11 @@ impl ItpMolecule {
 pub struct ItpDefaults {
     /// 1: the parameters are C6 and C12. 2: Lorentz-Berthelot. 3: the geometric mean of sigma and epsilon.
     pub comb_rule: u32,
+    /// `yes`: a pair of `[ pairs ]` without parameters gets them from its two atom types.
+    pub gen_pairs: bool,
+    /// The multipliers for the Lennard-Jones energy of these pairs, and for the Coulomb energy of all `[ pairs ]`.
+    pub fudge_lj: f64,
+    pub fudge_qq: f64,
 }
 
 /// Collection of atom types, pair overrides, and molecule templates parsed from `.itp` files.
@@ -735,6 +759,8 @@ pub struct ForceFieldLib {
     pub defaults: Option<ItpDefaults>,
     pub atom_types: HashMap<String, ItpAtomType>,
     pub pair_overrides: Vec<ItpPairOverride>,
+    /// `[ pairtypes ]`: `sigma` and `epsilon` of `[ pairs ]`, for the two names in their alphabetic sequence.
+    pub pair_types: HashMap<(String, String), (f64, f64)>,
     pub molecules: HashMap<String, ItpMolecule>,
     pub molecule_counts: Vec<(String, usize)>,
     /// All files of the topology. An output must not replace one of them.
@@ -750,15 +776,12 @@ const DEFINITION_SECTIONS: &[&str] = &[
     "angletypes",
     "dihedraltypes",
     "constrainttypes",
-    "pairtypes",
     "cmaptypes",
     "implicit_genborn_params",
 ];
 /// Sections with forces or constraints that the engines do not have. A molecule with one of them gives an error.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
-    "pairs",
     "pairs_nb",
-    "dihedrals",
     "constraints",
     "position_restraints",
     "flat_bottomed_position_restraints",
@@ -905,6 +928,8 @@ impl ForceFieldLib {
         }
         let used = (mol.bonds.iter().flat_map(|b| [b.i, b.j]))
             .chain(mol.angles.iter().flat_map(|a| [a.i, a.j, a.k]))
+            .chain(mol.dihedrals.iter().flat_map(|d| d.atoms))
+            .chain(mol.pairs.iter().flat_map(|p| [p.i, p.j]))
             .chain(mol.settles.iter().map(|s| s.o + 2))
             .chain(mol.vsites.iter().flat_map(|v| [v.site, v.i, v.j, v.k]))
             .chain(mol.exclusions.iter().flat_map(|&(i, j)| [i, j]))
@@ -1010,22 +1035,25 @@ impl ForceFieldLib {
                         cols[0]
                     ));
                 }
-                // `gen-pairs`, `fudgeLJ` and `fudgeQQ` are for [ pairs ], and a molecule with pairs gives an error.
                 if cols.get(2).is_some_and(|c| !matches!(*c, "yes" | "no")) || cols.len() > 5 {
                     return Err(format!(
                         "{at}: expected `nbfunc comb-rule gen-pairs fudgeLJ fudgeQQ`, with gen-pairs yes or no"
                     ));
                 }
-                for k in 3..cols.len() {
-                    num(k)?;
-                }
+                let fudge = |k: usize| if cols.len() > k { num(k) } else { Ok(1.0) };
+                let (fudge_lj, fudge_qq) = (fudge(3)?, fudge(4)?);
                 let comb_rule = match cols[1] {
                     "1" => 1,
                     "2" => 2,
                     "3" => 3,
                     other => return Err(format!("{at}: unknown comb-rule '{other}'")),
                 };
-                self.defaults = Some(ItpDefaults { comb_rule });
+                self.defaults = Some(ItpDefaults {
+                    comb_rule,
+                    gen_pairs: cols.get(2) == Some(&"yes"),
+                    fudge_lj,
+                    fudge_qq,
+                });
             }
             "atomtypes" => {
                 // GROMACS supports `name [bondtype] [atnum] mass charge ptype sigma epsilon`.
@@ -1067,6 +1095,21 @@ impl ForceFieldLib {
                     sigma,
                     epsilon,
                 });
+            }
+            "pairtypes" => {
+                simple(2, 5, "i j 1 sigma epsilon")?;
+                let values = self.sigma_epsilon(num(3)?, num(4)?, at)?;
+                let key = pair_key(cols[0], cols[1]);
+                if self
+                    .pair_types
+                    .insert(key, values)
+                    .is_some_and(|old| old != values)
+                {
+                    return Err(format!(
+                        "{at}: the pair {} {} has two definitions in [ pairtypes ]",
+                        cols[0], cols[1]
+                    ));
+                }
             }
             "moleculetype" => {
                 if cols.len() != 2 {
@@ -1165,6 +1208,102 @@ impl ForceFieldLib {
                         }
                         mol.angles.push(angle);
                     }
+                    "dihedrals" => {
+                        if cols.len() < 5 {
+                            return Err(format!(
+                                "{at}: [ dihedrals ] needs `ai aj ak al type` and the parameters"
+                            ));
+                        }
+                        let atoms = [index(0)?, index(1)?, index(2)?, index(3)?];
+                        if (1..4).any(|k| atoms[..k].contains(&atoms[k])) {
+                            return Err(format!(
+                                "{at}: a dihedral angle needs four different atoms"
+                            ));
+                        }
+                        let form = match cols[4] {
+                            "1" | "4" | "9" => "phi0 k n",
+                            "2" => "xi0 k",
+                            "3" => "C0 C1 C2 C3 C4 C5",
+                            "5" => "F1 F2 F3 F4",
+                            other => {
+                                return Err(format!(
+                                    "{at}: function type {other} in [ dihedrals ] is not supported (only 1, 2, 3, 4, 5 and 9)"
+                                ));
+                            }
+                        };
+                        let wanted = form.split(' ').count();
+                        if cols.len() != 5 + wanted {
+                            return Err(format!(
+                                "{at}: function type {} in [ dihedrals ] needs the parameters `{form}` on the line (it has {})",
+                                cols[4],
+                                cols.len() - 5
+                            ));
+                        }
+                        let values = (5..cols.len())
+                            .map(num)
+                            .collect::<Result<Vec<f64>, String>>()?;
+                        let torsion = match (cols[4], values.as_slice()) {
+                            ("2", &[xi0, k]) => Torsion::Harmonic {
+                                k,
+                                phi0: xi0.to_radians(),
+                            },
+                            ("3", c) => Torsion::Powers {
+                                c: std::array::from_fn(|n| c[n]),
+                            },
+                            // The sum of Fourier is the same function with other numbers.
+                            ("5", &[f1, f2, f3, f4]) => Torsion::Powers {
+                                c: [
+                                    f2 + 0.5 * (f1 + f3),
+                                    0.5 * (3.0 * f3 - f1),
+                                    4.0 * f4 - f2,
+                                    -2.0 * f3,
+                                    -4.0 * f4,
+                                    0.0,
+                                ],
+                            },
+                            (_, &[phi0, k, n]) => {
+                                if n.fract() != 0.0 || n < 0.0 {
+                                    return Err(format!(
+                                        "{at}: the multiplicity {n} of a dihedral angle is not correct (0, 1, 2, ...)"
+                                    ));
+                                }
+                                Torsion::Periodic {
+                                    k,
+                                    phi0: phi0.to_radians(),
+                                    n,
+                                }
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{at}: [ dihedrals ] has an incorrect number of parameters"
+                                ));
+                            }
+                        };
+                        mol.dihedrals.push(ItpDihedral { atoms, torsion });
+                    }
+                    "pairs" => {
+                        if !matches!(cols.len(), 3 | 5) {
+                            return Err(format!(
+                                "{at}: [ pairs ] needs `ai aj 1` or `ai aj 1 sigma epsilon`"
+                            ));
+                        }
+                        if cols[2] != "1" {
+                            return Err(format!(
+                                "{at}: function type {} in [ pairs ] is not supported (only type 1)",
+                                cols[2]
+                            ));
+                        }
+                        let (i, j) = (index(0)?, index(1)?);
+                        if i == j {
+                            return Err(format!("{at}: a pair needs two atoms"));
+                        }
+                        let lj = if cols.len() == 5 {
+                            Some(self.sigma_epsilon(num(3)?, num(4)?, at)?)
+                        } else {
+                            None
+                        };
+                        mol.pairs.push(ItpPair { i, j, lj });
+                    }
                     "settles" => {
                         simple(1, 4, "ow 1 doh dhh")?;
                         let (d_oh, d_hh) = (num(2)?, num(3)?);
@@ -1219,11 +1358,18 @@ impl ForceFieldLib {
     }
 }
 
+/// The key of two atom types in `ForceFieldLib::pair_types`.
+pub fn pair_key(a: &str, b: &str) -> (String, String) {
+    (a.min(b).to_string(), a.max(b).to_string())
+}
+
 /// The sections of a molecule with an effect in `rattle`.
 const MOLECULE_SECTIONS: &[&str] = &[
     "atoms",
     "bonds",
     "angles",
+    "dihedrals",
+    "pairs",
     "settles",
     "virtual_sites3",
     "exclusions",

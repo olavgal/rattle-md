@@ -5,7 +5,7 @@
 
 use crate::builder::BuiltSimulation;
 use crate::engines::{Engine, copy_of, force_at_cutoff, force_size};
-use md::topology::place_virtual_site;
+use md::topology::{Dihedral, Pair14, Torsion, place_virtual_site};
 use md::{
     Angle, Bond, LjSpline, PmeParams, SettleParams, SettleTriplet, SimParams, System, Topology,
     Vec3, VirtualSite,
@@ -189,6 +189,25 @@ fn assemble(
     new
 }
 
+/// The mirror image of a system, with the positions `r` and no velocities.
+fn mirror_image(system: &System, r: Vec<Vec3>) -> System {
+    let topology = system.topology().map(|t| {
+        let mut new = t.clone();
+        for d in &mut new.dihedrals {
+            d.torsion = match d.torsion {
+                Torsion::Periodic { k, phi0, n } => Torsion::Periodic { k, phi0: -phi0, n },
+                Torsion::Harmonic { k, phi0 } => Torsion::Harmonic { k, phi0: -phi0 },
+                // This energy is the same for an angle and its opposite.
+                Torsion::Powers { c } => Torsion::Powers { c },
+            };
+        }
+        new
+    });
+    let zero = vec![Vec3::new(0.0, 0.0, 0.0); r.len()];
+    let (charges, pme) = (system.charges().to_vec(), system.pme_params().copied());
+    assemble((r, zero), *system.params(), topology, charges, pme)
+}
+
 /// Two copies of the system along `X`, in a box with two times the length. The two copies of each molecule come one after the other, and
 /// the result also has the two new numbers of each atom.
 fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<[usize; 2]>) {
@@ -267,6 +286,23 @@ fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<
         );
         new.set_masses(old.iter().map(|&i| t.masses[i]).collect());
         // The values of some pairs do not come from the two atom types.
+        let (mut dihedrals, mut pairs14) = (Vec::new(), Vec::new());
+        for c in 0..2 {
+            let at = |i: usize| place[i][c];
+            dihedrals.extend(t.dihedrals.iter().map(|d| Dihedral {
+                i: at(d.i),
+                j: at(d.j),
+                k: at(d.k),
+                l: at(d.l),
+                ..*d
+            }));
+            pairs14.extend(t.pairs14.iter().map(|p| Pair14 {
+                i: at(p.i),
+                j: at(p.j),
+                ..*p
+            }));
+        }
+        new.set_torsions(dihedrals, pairs14);
         new.copy_lj(t);
         if !vsites.is_empty() {
             new.set_vsites(vsites);
@@ -321,6 +357,23 @@ fn other_units(system: &System, v: &[Vec3]) -> System {
     let topology = system.topology().map(|t| {
         let mut new = t.clone();
         new.scale_lj(2.0, 2.0);
+        for d in &mut new.dihedrals {
+            d.torsion = match d.torsion {
+                Torsion::Periodic { k, phi0, n } => Torsion::Periodic {
+                    k: 2.0 * k,
+                    phi0,
+                    n,
+                },
+                Torsion::Powers { c } => Torsion::Powers {
+                    c: c.map(|x| 2.0 * x),
+                },
+                Torsion::Harmonic { k, phi0 } => Torsion::Harmonic { k: 2.0 * k, phi0 },
+            };
+        }
+        for p in &mut new.pairs14 {
+            p.sigma *= 2.0;
+            p.epsilon *= 2.0;
+        }
         for a in &mut new.atom_types {
             a.mass *= 0.5;
         }
@@ -534,9 +587,19 @@ pub fn examine(
         limit(1e-11, 1e-5) + edge,
     );
 
-    // A mirror: the component of each force along `X` changes its sign.
+    // A mirror: the component of each force along `X` changes its sign. A dihedral angle also changes its sign, thus the force field of
+    // the mirror image has the opposite phase.
     let mirror = |a: Vec3| Vec3::new(-a.x, a.y, a.z);
-    let new = laws.at_rest(r.iter().map(|a| mirror(*a)).collect(), p, false)?;
+    let mut engine = make(&mirror_image(
+        system,
+        r.iter().map(|a| mirror(*a)).collect(),
+    ))?;
+    let m = engine.metrics()?;
+    let new = State {
+        energy: m.potential_energy,
+        virial: m.virial,
+        forces: engine.forces(),
+    };
     add(
         "mirror",
         "a mirror image of the atoms has the mirror image of the forces",

@@ -27,8 +27,6 @@ NO_EFFECT = {
     ("atoms", 5): "number of the charge group: GROMACS also does not use it",
     ("atomtypes", 1): "mass: the value in [ atoms ] replaces it",
     ("atomtypes", 2): "charge: the value in [ atoms ] replaces it",
-    ("defaults", 3): "only for [ pairs ], which gives an error",
-    ("defaults", 4): "only for [ pairs ], which gives an error",
 }
 # A small change of these values gives the same grid.
 LARGE = {"electrostatics.fourier_spacing": 0.2}
@@ -46,7 +44,7 @@ SAME = {
 # The sum of the PME forces is not fully zero. Thus the removal of the total momentum has a small effect.
 SMALL = {"integrator.comm_every": 6}
 LJ = """[ defaults ]
-1 3 no 1.0 1.0
+1 3
 [ atomtypes ]
 A 1.0 0.0 A 1.0 1.0
 B 2.0 0.0 A 0.9 0.7
@@ -71,6 +69,44 @@ ABB 3
 C 1
 [ atoms ]
 1 C 1 C C 1 0.0 1.0
+"""
+# A chain of 5 atoms with each type of a dihedral angle. The pair 1 4 comes from `gen-pairs`, the pair 2 5 from `[ pairtypes ]`, and the pair 1 5 has its values.
+CHAIN = """[ defaults ]
+1 2 yes 0.5 0.8333
+[ atomtypes ]
+CA 15.0 0.0 A 0.375 0.8
+CB 14.0 0.0 A 0.39 0.4
+OC 16.0 0.0 A 0.30 0.7
+[ pairtypes ]
+CB OC 1 0.31 0.25
+[ moleculetype ]
+CHN 3
+[ atoms ]
+1 CA 1 CHN C1 1 0.15 15.0
+2 CB 1 CHN C2 1 -0.05 14.0
+3 CB 1 CHN C3 1 0.10 14.0
+4 CB 1 CHN C4 1 0.20 14.0
+5 OC 1 CHN O5 1 -0.40 16.0
+[ bonds ]
+1 2 1 0.153 200000.0
+2 3 1 0.153 220000.0
+3 4 1 0.154 210000.0
+4 5 1 0.143 250000.0
+[ angles ]
+1 2 3 1 112.0 500.0
+2 3 4 1 113.0 510.0
+3 4 5 1 109.0 420.0
+[ dihedrals ]
+1 2 3 4 9 10.0 3.5 3
+1 2 3 4 9 180.0 -1.2 2
+1 2 3 4 3 1.0 2.0 -1.5 -2.0 0.7 0.4
+2 3 4 5 5 2.0 -1.0 1.5 0.5
+2 3 4 5 2 170.0 9.0
+2 3 4 5 1 0.0 1.5 1
+[ pairs ]
+1 4 1
+2 5 1
+1 5 1 0.33 0.3
 """
 WATER = {
     "units": "real",
@@ -103,7 +139,11 @@ def cases() -> dict[str, tuple[dict, str]]:
         "integrator": {"dt": 0.002, "steps": 12, "comm_every": 4},
         "output": {"print_every": 12},
     }
+    chain = copy.deepcopy(WATER)
+    chain["system"] = {"box": [4.2, 4.3, 4.4], "temperature": 300.0, "seed": 7, "components": [{"molecule": "CHN", "count": 60}]}
+    chain["integrator"]["dt"] = 0.0005
     return {
+        "chain molecules": (chain, CHAIN),
         "salt water": (salt, model("tip4p2005") + model("madrid2019_nacl")),
         "flexible water": (flexible, model("spcfw")),
         "two-stage water": (two, model("spce")),

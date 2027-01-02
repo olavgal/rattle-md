@@ -64,6 +64,63 @@ pub struct AtomType {
     pub label: &'static str,
 }
 
+/// The energy of a dihedral angle `phi`. As in GROMACS, `phi = 0` is the angle with the atoms `i` and `l` on the same side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Torsion {
+    /// `k (1 + cos(n phi - phi0))`
+    Periodic { k: f64, phi0: f64, n: f64 },
+    /// The sum of `c[n] cos(phi - pi)^n` (Ryckaert and Bellemans).
+    Powers { c: [f64; 6] },
+    /// `k (phi - phi0)^2 / 2`, for the smallest difference of the two angles.
+    Harmonic { k: f64, phi0: f64 },
+}
+
+impl Torsion {
+    /// The energy and its derivative with `phi`.
+    fn eval(&self, phi: f64) -> (f64, f64) {
+        match *self {
+            Torsion::Periodic { k, phi0, n } => {
+                let x = n * phi - phi0;
+                (k * (1.0 + x.cos()), -k * n * x.sin())
+            }
+            Torsion::Powers { c } => {
+                // `cos(phi - pi) = -cos(phi)`, and its derivative is `sin(phi)`.
+                let x = -phi.cos();
+                let value = c[0] + x * (c[1] + x * (c[2] + x * (c[3] + x * (c[4] + x * c[5]))));
+                let slope = c[1] + x * (2.0 * c[2] + x * (3.0 * c[3] + x * (4.0 * c[4] + x * 5.0 * c[5])));
+                (value, slope * phi.sin())
+            }
+            Torsion::Harmonic { k, phi0 } => {
+                let turn = 2.0 * std::f64::consts::PI;
+                let d = phi - phi0;
+                let d = d - turn * (d / turn).round();
+                (0.5 * k * d * d, k * d)
+            }
+        }
+    }
+}
+
+/// A dihedral angle between the plane of the atoms `i`, `j`, `k` and the plane of `j`, `k`, `l`.
+#[derive(Clone, Copy, Debug)]
+pub struct Dihedral {
+    pub i: usize,
+    pub j: usize,
+    pub k: usize,
+    pub l: usize,
+    pub torsion: Torsion,
+}
+
+/// A pair of atoms of one molecule with special forces (`[ pairs ]` in GROMACS). There is no cutoff. The usual pair forces do not include it.
+#[derive(Clone, Copy, Debug)]
+pub struct Pair14 {
+    pub i: usize,
+    pub j: usize,
+    pub sigma: f64,
+    pub epsilon: f64,
+    /// The multiplier for the product of the two charges (`fudgeQQ`).
+    pub charge_scale: f64,
+}
+
 /// Harmonic bond `V(r) = 0.5 * kb * (r - r0)^2` between atom `i` and atom `j`.
 #[derive(Clone, Copy)]
 pub struct Bond {
@@ -211,6 +268,9 @@ pub struct Topology {
     pub settles: Vec<SettleTriplet>,
     /// Virtual sites of 4-site water. This list is empty for all other models.
     pub vsites: Vec<VirtualSite>,
+    /// The dihedral angles, and the pairs of `[ pairs ]` (see `set_torsions`).
+    pub dihedrals: Vec<Dihedral>,
+    pub pairs14: Vec<Pair14>,
     /// Canonical `i < j` exclusion pairs to subtract the PME `erf(alpha * r) / r` energy.
     pub exclusions: Vec<(usize, usize)>,
     /// Symmetric CSR list of exclusions for `O(deg)` checks in `is_excluded(i, j)`.
@@ -431,6 +491,8 @@ impl Topology {
             settle_params,
             settles,
             vsites: Vec::new(),
+            dihedrals: Vec::new(),
+            pairs14: Vec::new(),
             exclusions,
             excl_offsets,
             excl_neighbors,
@@ -609,6 +671,9 @@ impl Topology {
         if n_mol == 0 || n_water > n_atoms || charges.len() != n_atoms {
             return no("the GPU engines support only water molecules and single ions");
         }
+        if !(self.dihedrals.is_empty() && self.pairs14.is_empty()) {
+            return no("the GPU engines do not support dihedral angles and [ pairs ]");
+        }
         if rigid && !(self.bonds.is_empty() && self.angles.is_empty()) {
             return no("the GPU engines do not support rigid water together with flexible molecules");
         }
@@ -700,6 +765,16 @@ impl Topology {
         self.e6_tab[k] = pair.e6;
         self.e12_tab[k] = pair.e12;
         self.vshift_tab[k] = pair.shift;
+    }
+
+    /// Sets the dihedral angles and the pairs with special forces. The method examines each atom index.
+    pub fn set_torsions(&mut self, dihedrals: Vec<Dihedral>, pairs14: Vec<Pair14>) {
+        let n = self.atom_type_of.len();
+        let different = |a: &[usize]| a.iter().enumerate().all(|(k, x)| *x < n && !a[..k].contains(x));
+        assert!(dihedrals.iter().all(|d| different(&[d.i, d.j, d.k, d.l])), "an atom index of a dihedral angle is not correct");
+        assert!(pairs14.iter().all(|p| different(&[p.i, p.j])), "an atom index of a pair is not correct");
+        self.dihedrals = dihedrals;
+        self.pairs14 = pairs14;
     }
 
     /// Sets the virtual sites of 4-site water. The method examines each atom index.
@@ -824,6 +899,73 @@ pub fn eval_angle(u: Vec3, v: Vec3, theta0: f64, ktheta: f64) -> (Vec3, Vec3, Ve
     (fi, fj, fk, energy)
 }
 
+/// The forces on the atoms `i`, `j`, `k` and `l` of a dihedral angle, and its energy. The positions are those of the nearest images.
+/// The virial is zero, because the angle stays the same if all distances are multiplied by one number.
+pub fn eval_dihedral(r: [Vec3; 4], torsion: &Torsion, box_len: Vec3) -> ([Vec3; 4], f64) {
+    let ij = (r[0] - r[1]).min_image(box_len);
+    let kj = (r[2] - r[1]).min_image(box_len);
+    let kl = (r[2] - r[3]).min_image(box_len);
+    let (m, n) = (ij.cross(kj), kj.cross(kl));
+    let (m2, n2, kj2) = (m.norm_sq(), n.norm_sq(), kj.norm_sq());
+    let length = kj2.sqrt();
+    let phi = (length * ij.dot(n)).atan2(m.dot(n));
+    let (energy, slope) = torsion.eval(phi);
+    // If three atoms are on one line, the angle has no value.
+    let small = 1.0e-20 * kj2 * kj2;
+    if !(m2 > small && n2 > small) {
+        return ([ZERO; 4], energy);
+    }
+    let fi = m * (-slope * length / m2);
+    let fl = n * (slope * length / n2);
+    let s = fi * (ij.dot(kj) / kj2) - fl * (kl.dot(kj) / kj2);
+    ([fi, s - fi, -(fl + s), fl], energy)
+}
+
+/// The Lennard-Jones and Coulomb energy and force of a pair from `[ pairs ]`. `q` is the product of the two charges and the Coulomb constant.
+pub fn eval_pair14(dr: Vec3, pair: &Pair14, q: f64) -> PairEval {
+    let r2 = dr.norm_sq().max(MIN_R2);
+    let inv_r2 = 1.0 / r2;
+    let s2 = pair.sigma * pair.sigma * inv_r2;
+    let s6 = s2 * s2 * s2;
+    let coulomb = pair.charge_scale * q * inv_r2.sqrt();
+    let energy = 4.0 * pair.epsilon * s6 * (s6 - 1.0) + coulomb;
+    let virial = 24.0 * pair.epsilon * s6 * (2.0 * s6 - 1.0) + coulomb;
+    PairEval { force: dr * (virial * inv_r2), energy, virial }
+}
+
+/// The dihedral angles `dihedrals` and the pairs `pairs` of a topology (their numbers). `atom` gives the position and the charge of an
+/// atom, and `add` gets the force on an atom. The result is the energy and the virial.
+pub fn eval_torsions_and_pairs14(
+    topo: &Topology,
+    dihedrals: impl Iterator<Item = usize>,
+    pairs: impl Iterator<Item = usize>,
+    box_len: Vec3,
+    coulomb_const: f64,
+    atom: impl Fn(usize) -> (Vec3, f64),
+    mut add: impl FnMut(usize, Vec3),
+) -> (f64, f64) {
+    let (mut energy, mut virial) = (0.0_f64, 0.0_f64);
+    for d in dihedrals {
+        let d = &topo.dihedrals[d];
+        let ids = [d.i, d.j, d.k, d.l];
+        let (f, e) = eval_dihedral(ids.map(|a| atom(a).0), &d.torsion, box_len);
+        for (a, f) in ids.into_iter().zip(f) {
+            add(a, f);
+        }
+        energy += e;
+    }
+    for p in pairs {
+        let p = &topo.pairs14[p];
+        let ((ri, qi), (rj, qj)) = (atom(p.i), atom(p.j));
+        let ev = eval_pair14((ri - rj).min_image(box_len), p, coulomb_const * qi * qj);
+        add(p.i, ev.force);
+        add(p.j, -ev.force);
+        energy += ev.energy;
+        virial += ev.virial;
+    }
+    (energy, virial)
+}
+
 /// Evaluates the k-space exclusion correction in PME for charged pair `(i, j)`:
 /// `V_excl(r) = -k_e * q_i * q_j * erf(alpha * r) / r`.
 #[inline]
@@ -901,7 +1043,11 @@ pub fn eval_bonded_and_exclusions_vec3(
         }
     }
 
-    (energy, virial)
+    let coulomb = pme.map_or(0.0, |p| p.coulomb_const);
+    let atom = |i: usize| (positions[i], charges[i]);
+    let add = |i: usize, f: Vec3| forces[i] += f;
+    let (e, w) = eval_torsions_and_pairs14(topo, 0..topo.dihedrals.len(), 0..topo.pairs14.len(), box_len, coulomb, atom, add);
+    (energy + e, virial + w)
 }
 
 /// Applies the analytical Miyamoto-Kollman SETTLE position constraint to one rigid water molecule.
@@ -1892,5 +2038,48 @@ mod tests {
         // `u nm^2 / ps^2` is `kJ / mol`. Thus the kinetic energy has no multiplier.
         let (u, ps) = (1.0e-3 / n_a, 1.0e-12);
         assert!(near(u / (nm * nm) / (ps * ps) * n_a * kj, 1.0));
+    }
+
+    /// The forces of dihedral angles and pairs are the derivative of the energy. They cancel, and do not turn the molecule.
+    #[test]
+    #[partial]
+    fn forces_of_dihedrals_and_pairs_are_the_derivative_of_the_energy() {
+        let l = Vec3::new(5.0, 6.0, 7.0);
+        let torsions = [
+            Torsion::Periodic { k: 3.0, phi0: 0.4, n: 3.0 },
+            Torsion::Powers { c: [9.28, 12.16, -13.12, -3.06, 26.24, -31.5] },
+            Torsion::Harmonic { k: 40.0, phi0: 3.0 },
+        ];
+        let mut rng = crate::rng::Rng::new(5);
+        let mut any = |x: f64| x * (rng.next_unit_open_zero() - 0.5);
+        for case in 0..60 {
+            let r: [Vec3; 4] = core::array::from_fn(|k| Vec3::new(k as f64 * 0.8 + any(0.6), 2.9 + any(1.2), any(1.2)));
+            let torsion = torsions[case % 3];
+            let (f, _) = eval_dihedral(r, &torsion, l);
+            let pair = Pair14 { i: 0, j: 3, sigma: 1.1, epsilon: 0.7, charge_scale: 0.5 };
+            let g = eval_pair14((r[0] - r[3]).min_image(l), &pair, 2.0).force;
+            let sum = f[0] + f[1] + f[2] + f[3];
+            let turn = r[0].cross(f[0]) + r[1].cross(f[1]) + r[2].cross(f[2]) + r[3].cross(f[3]);
+            let size = f.iter().map(|a| a.norm()).sum::<f64>() + 1.0e-9;
+            assert!(sum.norm() < 1.0e-12 * size && turn.norm() < 1.0e-11 * size, "case {case}: {} {}", sum.norm(), turn.norm());
+            for a in 0..4 {
+                for axis in 0..3 {
+                    let h = 1.0e-6;
+                    let energy = |sign: f64| {
+                        let mut q = r;
+                        let d = [sign * h * (axis == 0) as u8 as f64, sign * h * (axis == 1) as u8 as f64, sign * h * (axis == 2) as u8 as f64];
+                        q[a] += Vec3::new(d[0], d[1], d[2]);
+                        (eval_dihedral(q, &torsion, l).1, eval_pair14((q[0] - q[3]).min_image(l), &pair, 2.0).energy)
+                    };
+                    let (p, m) = (energy(1.0), energy(-1.0));
+                    let of = |v: Vec3| [v.x, v.y, v.z][axis];
+                    let want = -(p.0 - m.0) / (2.0 * h);
+                    assert!((of(f[a]) - want).abs() < 1.0e-5 * (size + 1.0), "case {case}, atom {a}: {} and {want}", of(f[a]));
+                    let pair_force = if a == 0 { of(g) } else if a == 3 { -of(g) } else { 0.0 };
+                    let want = -(p.1 - m.1) / (2.0 * h);
+                    assert!((pair_force - want).abs() < 1.0e-5 * (g.norm() + 1.0), "pair {case}, atom {a}: {pair_force} and {want}");
+                }
+            }
+        }
     }
 }

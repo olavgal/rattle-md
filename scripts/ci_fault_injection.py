@@ -74,6 +74,9 @@ FAULTS = [
     Fault("masses-of-the-types", "sensitivity", [("cli/src/builder.rs", "topo.set_masses(masses);", "let _ = masses;", 1)]),
     Fault("types-with-their-own-pairs", "inputs", [("cli/src/builder.rs", "let id = if special.contains(name.as_str()) {", "let id = if special.contains(name.as_str()) && false {", 1)]),
     Fault("combination-rule", "topologies", [("cli/src/formats.rs", '"3" => 3,', '"3" => 2,', 1)]),
+    # All engines use the same function. Only GROMACS has different code for it.
+    Fault("sign-of-the-dihedral-angle", "topologies", [(TOPOLOGY, "let phi = (length * ij.dot(n)).atan2(m.dot(n));", "let phi = (-length * ij.dot(n)).atan2(m.dot(n));", 1)]),
+    Fault("charges-of-the-pairs", "sensitivity", [("cli/src/builder.rs", "let charge_scale = defaults.map_or(1.0, |d| d.fudge_qq);", "let charge_scale = 1.0;", 1)]),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", "e.list_move != 1.0 && scalar,", "false,", 1)]),
     Fault("two-stage-velocities", "random", [(CLUSTER, "mid: ((1.0 - 2.0 * lambda) * h) as $t,", "mid: (0.5 * h) as $t,", 1)]),

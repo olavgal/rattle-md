@@ -180,10 +180,75 @@ def many_types(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     return spec, words
 
 
+def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
+    """Chain molecules with dihedral angles of all types and `[ pairs ]`, possibly in water."""
+    rule, kinds = r.choice([2, 3]), ("CA", "CB", "OC")
+    fudge = r.choice([(0.5, 0.5), (0.5, 0.8333), (1.0, 1.0)])
+    source = r.choice(["gen-pairs", "pairtypes", "explicit"])
+    lines = ["[ defaults ]", f"1 {rule} {'yes' if source == 'gen-pairs' else 'no'} {fudge[0]} {fudge[1]}", "[ atomtypes ]"]
+    lines += ["CA 14.0 0.0 A 0.39 0.45", "CB 15.0 0.0 A 0.375 0.8", "OC 16.0 0.0 A 0.3 0.7"]
+    if source == "pairtypes":
+        lines += ["[ pairtypes ]", *(f"{a} {b} 1 {round(r.uniform(0.28, 0.33), 4)} {round(r.uniform(0.1, 0.5), 4)}" for k, a in enumerate(kinds) for b in kinds[k:])]
+    parts, words = [], []
+    for name in ("CHN", "TWO")[: r.choice([1, 2])]:
+        n = r.randint(4, 8)
+        charge = [round(r.uniform(-0.4, 0.4), 3) for _ in range(n - 1)]
+        charge.append(round(-sum(charge), 3))
+        # Each atom after the first has a bond to an atom before it. Some atoms thus have three bonds.
+        above = [0, *(k - 1 if k < 4 or r.random() < 0.75 else r.randint(1, k - 2) for k in range(1, n))]
+        near = [[j for j in range(n) if j != k and (above[k] == j and k > 0 or above[j] == k and j > 0)] for k in range(n)]
+        lines += ["[ moleculetype ]", f"{name} {r.choice([2, 3, 3, 3])}", "[ atoms ]"]
+        lines += [f"{k + 1} {r.choice(kinds)} 1 {name} C{k + 1} {k + 1} {charge[k]}" for k in range(n)]
+        lines += ["[ bonds ]", *(f"{above[k] + 1} {k + 1} 1 {round(r.uniform(0.14, 0.155), 4)} {r.choice([150000.0, 250000.0])}" for k in range(1, n))]
+        angles = [(a, b, c) for b in range(n) for a in near[b] for c in near[b] if a < c]
+        lines += ["[ angles ]", *(f"{a + 1} {b + 1} {c + 1} 1 {round(r.uniform(107.0, 115.0), 1)} {r.choice([400.0, 520.0])}" for a, b, c in angles)]
+        turns = [(a, b, c, d) for b in range(n) for c in near[b] if b < c for a in near[b] if a != c for d in near[c] if d != b]
+        lines.append("[ dihedrals ]")
+        used = set()
+        for turn in turns:
+            kind = r.choice([1, 2, 3, 4, 5, 9])
+            used.add(kind)
+            first = " ".join(str(x + 1) for x in turn)
+            if kind == 2:
+                # The phase is near 180, as in the start structure.
+                lines.append(f"{first} 2 {round(r.uniform(150.0, 210.0), 1)} {round(r.uniform(5.0, 20.0), 2)}")
+            elif kind == 3:
+                lines.append(f"{first} 3 " + " ".join(str(round(r.uniform(-8.0, 8.0), 3)) for _ in range(6)))
+            elif kind == 5:
+                lines.append(f"{first} 5 " + " ".join(str(round(r.uniform(-4.0, 6.0), 3)) for _ in range(4)))
+            else:
+                for m in r.sample([1, 2, 3, 4, 6], 2 if kind == 9 else 1):
+                    lines.append(f"{first} {kind} {r.choice([0.0, 180.0, 35.0])} {round(r.uniform(-2.0, 6.0), 3)} {m}")
+        ends = sorted({(min(t[0], t[3]), max(t[0], t[3])) for t in turns})
+        value = lambda: f" {round(r.uniform(0.28, 0.33), 4)} {round(r.uniform(0.1, 0.5), 4)}" if source == "explicit" else ""  # noqa: E731
+        lines += ["[ pairs ]", *(f"{a + 1} {b + 1} 1{value()}" for a, b in ends)]
+        parts.append((name, r.randint(20, 40)))
+        words.append(f"chain of {n}, dihedrals {'/'.join(map(str, sorted(used)))}")
+    words.append(source)
+    include = ["chains.itp"]
+    (folder / "chains.itp").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if r.random() < 0.5:
+        include.append("water.itp")
+        (folder / "water.itp").write_text((ROOT / "models" / f"{r.choice(['spce', 'tip4p2005'])}.itp").read_text(encoding="utf-8"), encoding="utf-8")
+        parts.insert(0, ("SOL", r.randint(80, 120)))
+        words.append("water")
+    # At the start, the molecules are on a lattice. Long molecules must have sufficient space there.
+    spec = {
+        "units": "real",
+        "forcefield": {"potential": "lj-cut", "cutoff": round(r.uniform(0.8, 1.0), 3), "include": include},
+        "electrostatics": {"method": "pme", "rtol": r.choice([1e-4, 1e-5]), "fourier_spacing": r.choice([0.1, 0.12])},
+        "system": {"box": [round(r.uniform(4.9, 5.4), 3) for _ in range(3)], "temperature": r.choice([250.0, 300.0])},
+        "integrator": {"dt": r.choice([0.0005, 0.001])},
+    }
+    spec["system"]["components"] = [{"molecule": a, "count": b} for a, b in parts]
+    return spec, words
+
+
 def make(number: int, folder: Path) -> tuple[dict, str]:
     """The input of the system with this number. It is the same each time."""
     r = random.Random(number)
-    spec, words = many_types(r, folder) if number % 10 == 9 else (water if r.random() < 0.6 else atoms)(r, folder)
+    kind = {9: many_types, 4: chains}.get(number % 10) or (water if r.random() < 0.6 else atoms)
+    spec, words = kind(r, folder)
     integrator = spec["integrator"]
     charged = "electrostatics" in spec
     # Unusual values. They have different random numbers, thus the systems in `KNOWN` stay the same.
@@ -198,7 +263,7 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
         path.write_text(re.sub(r"(?m)^(T\d 1\.0 0\.0 A) \S+ 0\.0$", r"\1 0.0 0.5", text), encoding="utf-8")
         words.append("radius 0")
     path = folder / "water.itp"
-    if path.exists() and more.random() < 0.15:
+    if path.exists() and number % 10 != 4 and more.random() < 0.15:
         # A different geometry of the molecule.
         text = path.read_text(encoding="utf-8")
         d = round(more.uniform(0.085, 0.13), 4)
@@ -236,7 +301,11 @@ def run(binary: Path, folder: Path, spec: dict, engine: str) -> dict:
     for file in folder.glob("*.itp"):
         (here / file.name).write_text(file.read_text(encoding="utf-8"), encoding="utf-8")
     spec = json.loads(json.dumps(spec))
-    spec["engine"] = {"backend": "cpu-f32" if engine == "mixed" else engine, "threads": 1}
+    # Two threads use different code for the steps. One of three systems examines it. All engines then have the same equilibration.
+    threads = 2 if spec["system"]["seed"] % 3 == 0 else 1
+    spec["engine"] = {"backend": "cpu-f32" if engine == "mixed" else engine, "threads": threads}
+    # With two threads, the sequence of a sum is not always the same. The limits for `cpu-f64` are smaller than this effect.
+    spec["engine"]["deterministic"] = threads > 1 and engine in (*CPU, "nlist")
     if engine == "mixed":
         spec["engine"]["precision"] = "mixed"
     (here / "spec.json").write_text(json.dumps(spec, indent=1), encoding="utf-8")
