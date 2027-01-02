@@ -679,6 +679,15 @@ pub enum BondKind {
     Constant,
     /// Function type 2: the same without exclusions.
     ConstantWithoutExclusions,
+    /// The force between the atoms 1 and 3 of an angle with function type 5 (Urey-Bradley). It is not a bond of the molecule.
+    EndsOfAngle,
+}
+
+impl ItpBond {
+    /// `true` if the line connects two atoms of the molecule.
+    pub fn connects(&self) -> bool {
+        self.kind != BondKind::EndsOfAngle
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -738,6 +747,11 @@ pub struct ItpMolecule {
 }
 
 impl ItpMolecule {
+    /// The bonds and constraints that connect the atoms of the molecule.
+    pub fn connections(&self) -> impl Iterator<Item = &ItpBond> {
+        self.bonds.iter().filter(|b| b.connects())
+    }
+
     pub fn new(name: &str, nrexcl: usize) -> ItpMolecule {
         ItpMolecule {
             name: name.to_string(),
@@ -782,7 +796,7 @@ pub struct ForceFieldLib {
     /// The names from `#define`, with the text that replaces them.
     defines: HashMap<String, String>,
     /// `[ bondtypes ]` and `[ angletypes ]`: all different values for the names of the atoms, and the function type.
-    bonded_types: HashMap<Vec<String>, Vec<(String, [f64; 2])>>,
+    bonded_types: HashMap<Vec<String>, Vec<(String, [f64; 4])>>,
     /// The lengths of `[ constrainttypes ]` for the names of the atoms and the function type.
     constraint_types: HashMap<(Vec<String>, String), f64>,
     /// `[ dihedraltypes ]` in the sequence of the file. Lines with the same names that follow each other are one entry.
@@ -1219,7 +1233,15 @@ impl ForceFieldLib {
                         state.section
                     ));
                 }
-                let new = (cols[n].to_string(), [num(n + 1)?, num(n + 2)?]);
+                let four = n == 3 && cols[n] == "5";
+                if four && cols.len() != n + 5 {
+                    return Err(format!(
+                        "{at}: [ angletypes ] with function type 5 (Urey-Bradley) needs 4 parameters"
+                    ));
+                }
+                let more = |k: usize| if four { num(k) } else { Ok(0.0) };
+                let values = [num(n + 1)?, num(n + 2)?, more(n + 3)?, more(n + 4)?];
+                let new = (cols[n].to_string(), values);
                 let all = self.bonded_types.entry(bonded_key(&cols[..n])).or_default();
                 if !all.contains(&new) {
                     all.push(new);
@@ -1345,12 +1367,12 @@ impl ForceFieldLib {
                     }
                     "bonds" => {
                         let (i, j) = (index(0)?, index(1)?);
-                        let [r0, kb] = if cols.len() == 3 {
+                        let [r0, kb, ..] = if cols.len() == 3 {
                             let names = bonded_names(&self.atom_types, mol, &[i, j], at)?;
                             bonded_values(&self.bonded_types, &names, cols[2], at, "bondtypes")?
                         } else {
                             simple(2, 5, "ai aj 1 r0 kb")?;
-                            [num(3)?, num(4)?]
+                            [num(3)?, num(4)?, 0.0, 0.0]
                         };
                         if i == j || r0 < 0.0 || kb < 0.0 {
                             return Err(format!(
@@ -1406,18 +1428,37 @@ impl ForceFieldLib {
                     }
                     "angles" => {
                         let (i, j, k) = (index(0)?, index(1)?, index(2)?);
-                        let [theta_deg, ktheta] = if cols.len() == 4 {
+                        let [theta_deg, ktheta, r13, k13] = if cols.len() == 4 {
                             let names = bonded_names(&self.atom_types, mol, &[i, j, k], at)?;
                             bonded_values(&self.bonded_types, &names, cols[3], at, "angletypes")?
+                        } else if cols.get(3) == Some(&"5") {
+                            if cols.len() != 8 {
+                                return Err(format!(
+                                    "{at}: [ angles ] with function type 5 needs `ai aj ak 5 th0 ktheta r13 kub`"
+                                ));
+                            }
+                            [num(4)?, num(5)?, num(6)?, num(7)?]
                         } else {
                             simple(3, 6, "ai aj ak 1 th0 ktheta")?;
-                            [num(4)?, num(5)?]
+                            [num(4)?, num(5)?, 0.0, 0.0]
                         };
                         let in_range = (0.0..=180.0).contains(&theta_deg);
                         if i == j || j == k || i == k || !in_range || ktheta < 0.0 {
                             return Err(format!(
                                 "{at}: an angle needs three atoms, 0 to 180 degrees and ktheta >= 0"
                             ));
+                        }
+                        if r13 < 0.0 || k13 < 0.0 {
+                            return Err(format!("{at}: r13 and kub must be >= 0"));
+                        }
+                        if k13 > 0.0 {
+                            mol.bonds.push(ItpBond {
+                                i,
+                                j: k,
+                                r0: r13,
+                                kb: k13,
+                                kind: BondKind::EndsOfAngle,
+                            });
                         }
                         mol.angles.push(ItpAngle {
                             i,
@@ -1549,18 +1590,18 @@ fn bonded_names<'a>(
     atoms.iter().map(name).collect()
 }
 
-/// The two parameters of a bond or an angle from `[ bondtypes ]` or `[ angletypes ]`.
+/// The parameters of a bond or an angle from `[ bondtypes ]` or `[ angletypes ]`.
 fn bonded_values(
-    types: &HashMap<Vec<String>, Vec<(String, [f64; 2])>>,
+    types: &HashMap<Vec<String>, Vec<(String, [f64; 4])>>,
     names: &[&str],
     kind: &str,
     at: &str,
     section: &str,
-) -> Result<[f64; 2], String> {
+) -> Result<[f64; 4], String> {
     let text = names.join(" ");
-    if kind != "1" {
+    if !(kind == "1" || (kind == "5" && names.len() == 3)) {
         return Err(format!(
-            "{at}: function type {kind} is not supported (only type 1)"
+            "{at}: function type {kind} is not supported (only type 1, and 5 for angles)"
         ));
     }
     let all = types.get(&bonded_key(names)).map_or(&[][..], Vec::as_slice);

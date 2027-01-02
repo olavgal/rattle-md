@@ -92,6 +92,7 @@ FAULTS = [
     Fault("dependent-constraints", "inputs", [("cli/src/builder.rs", ".find(|&g| !all.independent(g, box_len, |a| positions[a]));", ".find(|_| false);", 1)]),
     Fault("barostat-with-the-number-of-atoms", "thermodynamics", [("cli/src/barostat.rs", "let molecules = self.molecules.len() as f64;", "let molecules = system.len() as f64;", 1)], engines="cpu-f32"),
     Fault("barostat-moves-atoms-and-not-molecules", "thermodynamics", [("cli/src/barostat.rs", "*a = (*a + (to - center)).wrap_box(new);", "let _ = to; *a = Vec3::new(a.x * new.x / old.x, a.y * new.y / old.y, a.z * new.z / old.z).wrap_box(new);", 1)], engines="cpu-f32"),
+    Fault("urey-bradley-force-as-a-bond", "topologies", [("cli/src/builder.rs", "let excluded = b.connects() && b.kind", "let excluded = b.kind", 1)]),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", "e.list_move != 1.0 && scalar,", "false,", 1)]),
     Fault("two-stage-velocities", "random", [(CLUSTER, "mid: ((1.0 - 2.0 * lambda) * h) as $t,", "mid: (0.5 * h) as $t,", 1)]),

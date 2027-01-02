@@ -246,6 +246,16 @@ def parameter_tables(c: Cases) -> None:
     c.energy("a bond with its parameters on the line", chain(one, bond=" 0.153 200000.0"), wanted, 1e-12)
     c.energy("[ bondtypes ] with the same entry two times", chain(one, types="CA CB 1 0.153 200000.0\n"), wanted, 1e-12)
     c.error("[ bondtypes ] with two different entries", chain(one, types="CA CB 1 0.154 200000.0\n"), "itp_parse_error")
+    # An angle with function type 5 is an angle with function type 1 and one more force, which makes no exclusions.
+    ends = lambda text: text.replace("CB CB CA 1 112.0 500.0", "CB CB CA 5 112.0 500.0 0.25 9000.0").replace("1 2 3 1\n", "1 2 3 5\n")  # noqa: E731
+    five = c.run(c.water(itp=c.file("five.itp", ends(BUTANE.format(types="", dihedrals=one, bond=""))), start="box = [5.0, 5.0, 5.0]", integrator="equil_steps = 20", dt=0.0005))[1].get("final_pe", 0.0)
+    c.note("an angle with function type 5 changes the energy", abs(five - wanted) > 1.0, f"{five} {wanted}")
+    text = BUTANE.format(types="", dihedrals=one, bond="").replace("1 2 3 1\n", "1 2 3 5 112.0 500.0 0.25 9000.0\n")
+    c.energy("  the same with the parameters on the line", c.water(itp=c.file("line.itp", text), start="box = [5.0, 5.0, 5.0]", integrator="equil_steps = 20", dt=0.0005), five, 1e-12)
+    c.file("line.itp", text.replace(" 0.25 9000.0", " 0.25"))
+    c.error("an angle with function type 5 and three parameters", c.water(itp="line.itp", start="box = [5.0, 5.0, 5.0]"), "itp_parse_error")
+    c.file("line.itp", ends(BUTANE.format(types="", dihedrals=one, bond="")).replace(" 0.25 9000.0", " 0.25"))
+    c.error("  the same in [ angletypes ]", c.water(itp="line.itp", start="box = [5.0, 5.0, 5.0]"), "itp_parse_error")
     c.file("chain.itp", BUTANE.format(types="", dihedrals=one, bond="").replace("CB CB CC 1 113.0 480.0\n", ""))
     c.error("an angle without an entry in [ angletypes ]", c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]"), "itp_parse_error")
     c.file("chain.itp", BUTANE.format(types="CA CC 1 0.153 200000.0\n", dihedrals=one, bond="\n1 4 1"))

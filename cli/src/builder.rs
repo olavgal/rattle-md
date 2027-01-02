@@ -631,7 +631,7 @@ pub fn build_simulation(
                     let near = pairs14.iter().filter(|p| inside(p.i));
                     terms.extend(near.map(|p| (p.i - base, p.j - base, p.sigma, p.epsilon)));
                     let shape = Shape {
-                        bonds: mol.bonds.iter().map(|b| (b.i, b.j)).collect(),
+                        bonds: mol.connections().map(|b| (b.i, b.j)).collect(),
                         pairs: terms,
                         dihedrals: mol.dihedrals.iter().map(|d| (d.atoms, d.torsion)).collect(),
                         sigma: rep_sigma,
@@ -639,8 +639,7 @@ pub fn build_simulation(
                     shape.improve(kb * spec.system.temperature, spec.system.seed, &mut r);
                 }
                 let wrong = mol
-                    .bonds
-                    .iter()
+                    .connections()
                     .find(|b| ((r[b.i] - r[b.j]).norm() - b.r0).abs() > 0.2 * b.r0);
                 if let Some(b) = wrong {
                     return Err(vec![Diagnostic::new(
@@ -1154,7 +1153,7 @@ fn combining_rule(
 fn order_of_atoms(mol: &ItpMolecule) -> Vec<(usize, usize)> {
     let n = mol.atoms.len();
     let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let bonds = mol.bonds.iter().map(|b| (b.i, b.j));
+    let bonds = mol.connections().map(|b| (b.i, b.j));
     let water = mol
         .settles
         .iter()
@@ -1218,6 +1217,7 @@ fn bonds_of_molecule(
     let mut lengths: HashMap<(usize, usize), f64> = HashMap::new();
     for b in &mol.bonds {
         let is_constant = match constant {
+            _ if !b.connects() => false,
             _ if b.kind != BondKind::Harmonic => true,
             ConstantBonds::None => false,
             ConstantBonds::Hydrogen => hydrogen(b.i) || hydrogen(b.j),
@@ -1480,7 +1480,7 @@ fn compute_molecule_exclusions(mol: &ItpMolecule) -> Vec<(usize, usize)> {
     let mut pairs: Vec<(usize, usize)> = mol.exclusions.clone();
     let mut adj = vec![Vec::<usize>::new(); n];
     for b in &mol.bonds {
-        let excluded = b.kind != BondKind::ConstantWithoutExclusions;
+        let excluded = b.connects() && b.kind != BondKind::ConstantWithoutExclusions;
         if excluded && b.i < n && b.j < n && b.i != b.j {
             adj[b.i].push(b.j);
             adj[b.j].push(b.i);
@@ -1548,7 +1548,7 @@ fn molecule_template_coords(mol: &ItpMolecule) -> Vec<Vec3> {
         return r;
     }
     if n == 2 {
-        let d = mol.bonds.first().map_or(0.1, |b| b.r0);
+        let d = mol.connections().next().map_or(0.1, |b| b.r0);
         r[1] = Vec3::new(d, 0.0, 0.0);
         return r;
     }
@@ -1577,7 +1577,7 @@ fn molecule_template_coords(mol: &ItpMolecule) -> Vec<Vec3> {
 fn chain_geometry(mol: &ItpMolecule) -> Vec<Vec3> {
     let n = mol.atoms.len();
     let mut near: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for b in &mol.bonds {
+    for b in mol.connections() {
         near[b.i].push((b.j, b.r0));
         near[b.j].push((b.i, b.r0));
     }

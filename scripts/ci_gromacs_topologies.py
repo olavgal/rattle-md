@@ -104,13 +104,13 @@ def rattle(binary: Path, folder: Path, spec: dict) -> dict:
     return json.loads(done.stdout)
 
 
-def molecule(name: str, atoms: list[tuple[str, float]], bonds: list[tuple[int, int]], kind: int, more: tuple[str, ...] = ()) -> str:
+def molecule(name: str, atoms: list[tuple[str, float]], bonds: list[tuple[int, int]], kind: int, more: tuple[str, ...] = (), angle: int = 1) -> str:
     """A molecule without parameters. All angles, dihedral angles and pairs come from its bonds."""
     near = {k: [b if a == k else a for a, b in bonds if k in (a, b)] for k in range(1, len(atoms) + 1)}
     turns = [(a, b, c, d) for b in near for c in near[b] if b < c for a in near[b] if a != c for d in near[c] if d not in (a, b)]
     lines = ["[ moleculetype ]", f"{name} 3", "[ atoms ]", *(f"{k} {t} 1 {name} A{k} {k} {q}" for k, (t, q) in enumerate(atoms, 1))]
     lines += ["[ bonds ]", *(f"{a} {b} 1" for a, b in bonds)]
-    lines += ["[ angles ]", *(f"{a} {b} {c} 1" for b in near for a in near[b] for c in near[b] if a < c)]
+    lines += ["[ angles ]", *(f"{a} {b} {c} {angle}" for b in near for a in near[b] for c in near[b] if a < c)]
     lines += ["[ dihedrals ]", *(" ".join(map(str, turn)) + f" {kind}" for turn in turns), *more]
     lines += ["[ pairs ]", *(f"{a} {b} 1" for a, b in sorted({(min(t[0], t[3]), max(t[0], t[3])) for t in turns}))]
     return "\n".join(lines) + "\n"
@@ -128,8 +128,15 @@ ETHANOL = molecule(
     [(1, 2), (2, 3), (3, 4), (1, 5), (1, 6), (1, 7), (2, 8), (2, 9)],
     3,
 )
+BUTANE = molecule(
+    "BUT",
+    [("CT3", -0.27), ("CT2", -0.18), ("CT2", -0.18), ("CT3", -0.27), *[("HA", 0.09)] * 10],
+    [(1, 2), (2, 3), (3, 4), (1, 5), (1, 6), (1, 7), (2, 8), (2, 9), (3, 10), (3, 11), (4, 12), (4, 13), (4, 14)],
+    9,
+    angle=5,
+)
 # The force fields that come with GROMACS, and a molecule for each of them.
-FORCE_FIELDS = {"oplsaa": ("ETH", ETHANOL, 40), "amber03": ("ALA", ALANINE, 20), "amber99sb-ildn": ("ALA", ALANINE, 20)}
+FORCE_FIELDS = {"charmm27": ("BUT", BUTANE, 30), "oplsaa": ("ETH", ETHANOL, 40), "amber03": ("ALA", ALANINE, 20), "amber99sb-ildn": ("ALA", ALANINE, 20)}
 
 
 def force_field(name: str, folder: Path, data: Path) -> tuple[dict, str]:

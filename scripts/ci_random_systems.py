@@ -193,6 +193,7 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     entries: dict[str, dict[tuple, list[str]]] = {"bondtypes": {}, "constrainttypes": {}, "angletypes": {}, "dihedraltypes": {}}
     # Bonds with a constant length: an option for all of them or for those of hydrogen, or lines of `[ constraints ]`.
     constant = r.choice(["", "", "h-bonds", "all-bonds", "lines"])
+    ends_of_angles = r.random() < 0.3
 
     def value(section: str, names: list[str], kind: int, values: list[str]) -> list[str]:
         """The parameters for each line of the molecule. With tables, the lines have no parameters."""
@@ -234,8 +235,11 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         lines += fixed if len(fixed) > 1 else []
         lines.append("[ angles ]")
         for a, b, c in [(a, b, c) for b in range(n) for a in near[b] for c in near[b] if a < c]:
-            text = f"{round(r.uniform(107.0, 115.0), 1)} {r.choice([400.0, 520.0])}"
-            lines.append(f"{a + 1} {b + 1} {c + 1} 1 {value('angletypes', [types[a], types[b], types[c]], 1, [text])[0]}")
+            kind, text = 1, f"{round(r.uniform(107.0, 115.0), 1)} {r.choice([400.0, 520.0])}"
+            if ends_of_angles:
+                # Function type 5 (Urey-Bradley) also has a force between the two ends.
+                kind, text = 5, f"{text} {round(r.uniform(0.235, 0.26), 4)} {r.choice([5000.0, 15000.0])}"
+            lines.append(f"{a + 1} {b + 1} {c + 1} {kind} {value('angletypes', [types[a], types[b], types[c]], kind, [text])[0]}")
         turns = [(a, b, c, d) for b in range(n) for c in near[b] if b < c for a in near[b] if a != c for d in near[c] if d != b]
         lines.append("[ dihedrals ]")
         used = set()
@@ -259,7 +263,7 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         lines += ["[ pairs ]", *(f"{a + 1} {b + 1} 1{pair()}" for a, b in ends)]
         parts.append((name, r.randint(20, 40)))
         words.append(f"chain of {n}, dihedrals {'/'.join(map(str, sorted(used)))}")
-    words += [source, *(["tables"] if tables else []), *([f"constraints {constant}"] if constant else [])]
+    words += [source, *(["tables"] if tables else []), *([f"constraints {constant}"] if constant else []), *(["angles of type 5"] if ends_of_angles else [])]
     include = ["chains.itp"]
     for section, found in entries.items():
         head += [f"[ {section} ]", *(line for values in found.values() for line in values)] if found else []
