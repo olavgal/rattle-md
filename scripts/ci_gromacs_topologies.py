@@ -118,7 +118,7 @@ def compare(binary: Path, gmx: str, number: int) -> tuple[str, str]:
         if charged:
             spec["electrostatics"].update(grid=grid)
             spec["electrostatics"].pop("fourier_spacing", None)
-        for key in ("density", "box"):
+        for key in ("density", "box", "mc_sweeps"):
             spec["system"].pop(key, None)
         spec["system"]["structure"] = "start.state"
         spec["integrator"]["equil_steps"] = 0

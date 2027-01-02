@@ -50,6 +50,7 @@ class Fault:
 
 
 CLUSTER, TOPOLOGY, KERNELS, CUDA = "md/src/cluster.rt", "md/src/topology.rt", "cuda/src/kernels.cu", "cuda/src/cuda_md.rs"
+MOVES = "cli/src/monte_carlo.rs"
 OLD = "`cache_pme_forces` calculates them again when necessary.\n        self.pme_fx.clear();\n"
 WAIT = "        // `cuMemcpyDtoH` does not wait for the kernels in the stream.\n        self.sync_stream()?;\n"
 FAULTS = [
@@ -77,6 +78,8 @@ FAULTS = [
     # All engines use the same function. Only GROMACS has different code for it.
     Fault("sign-of-the-dihedral-angle", "topologies", [(TOPOLOGY, "let phi = (length * ij.dot(n)).atan2(m.dot(n));", "let phi = (-length * ij.dot(n)).atan2(m.dot(n));", 1)]),
     Fault("charges-of-the-pairs", "sensitivity", [("cli/src/builder.rs", "let charge_scale = defaults.map_or(1.0, |d| d.fudge_qq);", "let charge_scale = 1.0;", 1)]),
+    Fault("monte-carlo-at-a-different-temperature", "thermodynamics", [(MOVES, "<= (-change / self.rule.kt).exp()", "<= (-0.9 * change / self.rule.kt).exp()", 1)], engines="cpu-f32"),
+    Fault("monte-carlo-velocities", "inputs", [(MOVES, "*v = momentum + rotate(*v - momentum);", "", 1)]),
     Fault("unknown-sections", "sensitivity", [("cli/src/formats.rs", 'return Err(format!("{at}: unknown section [ {section} ]"))', "return Ok(())", 2)]),
     Fault("option-without-effect", "inputs", [("cli/src/spec.rs", "e.list_move != 1.0 && scalar,", "false,", 1)]),
     Fault("two-stage-velocities", "random", [(CLUSTER, "mid: ((1.0 - 2.0 * lambda) * h) as $t,", "mid: (0.5 * h) as $t,", 1)]),

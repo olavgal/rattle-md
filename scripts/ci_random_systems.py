@@ -232,12 +232,11 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         (folder / "water.itp").write_text((ROOT / "models" / f"{r.choice(['spce', 'tip4p2005'])}.itp").read_text(encoding="utf-8"), encoding="utf-8")
         parts.insert(0, ("SOL", r.randint(80, 120)))
         words.append("water")
-    # At the start, the molecules are on a lattice. Long molecules must have sufficient space there.
     spec = {
         "units": "real",
         "forcefield": {"potential": "lj-cut", "cutoff": round(r.uniform(0.8, 1.0), 3), "include": include},
         "electrostatics": {"method": "pme", "rtol": r.choice([1e-4, 1e-5]), "fourier_spacing": r.choice([0.1, 0.12])},
-        "system": {"box": [round(r.uniform(4.9, 5.4), 3) for _ in range(3)], "temperature": r.choice([250.0, 300.0])},
+        "system": {"box": [round(r.uniform(3.9, 5.4), 3) for _ in range(3)], "temperature": r.choice([250.0, 300.0])},
         "integrator": {"dt": r.choice([0.0005, 0.001])},
     }
     spec["system"]["components"] = [{"molecule": a, "count": b} for a, b in parts]
@@ -286,6 +285,9 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
         # This integrator calculates the forces two times in each step.
         integrator.update(type="two-stage", dt=2 * integrator["dt"], **{"lambda": last.choice([0.1931833275037836, 0.25, 0.21])})
         words.append("two-stage")
+    if number not in KNOWN and last.random() < 0.2:
+        spec["system"]["mc_sweeps"] = last.choice([1, 4])
+        words.append("Monte Carlo moves")
     spec["system"]["seed"] = number
     # A short equilibration. In a lattice, many errors of the forces cancel.
     integrator["equil_steps"] = 200

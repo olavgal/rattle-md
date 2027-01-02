@@ -12,6 +12,7 @@ mod builder;
 mod engines;
 mod formats;
 mod laws;
+mod monte_carlo;
 mod parse;
 mod spec;
 
@@ -520,6 +521,9 @@ fn cmd_check(args: &[String]) -> i32 {
         }
         out.push_str(",\"model\":");
         write_json_string(&built.model_summary, &mut out);
+        if let Some(mc) = &built.mc {
+            out.push_str(&format!(",\"mc_start\":{}", mc.json()));
+        }
         out.push('}');
         println!("{out}");
     } else {
@@ -541,6 +545,9 @@ fn cmd_check(args: &[String]) -> i32 {
                 pm.coulomb_const,
                 built.net_charge
             );
+        }
+        if let Some(mc) = &built.mc {
+            println!("   | {}", mc.text());
         }
     }
     0
@@ -1054,6 +1061,9 @@ fn cmd_run(args: &[String]) -> i32 {
             p.dt,
             backend_name(backend)
         );
+        if let Some(mc) = &built.mc {
+            println!("# {}", mc.text());
+        }
         if real_units {
             println!(
                 "{:>8} {:>9} {:>13} {:>13} {:>13} {:>9} {:>11}",
@@ -1709,6 +1719,9 @@ fn print_summary_json(s: &RunSummary, built: &BuiltSimulation) {
         ",\"n_atoms\":{},\"n_dof\":{},\"box\":[{},{},{}],\"steps\":{},\"dt\":{}",
         s.n_atoms, s.n_dof, b.x, b.y, b.z, s.steps, s.dt
     ));
+    if let Some(mc) = &built.mc {
+        out.push_str(&format!(",\"mc_start\":{}", mc.json()));
+    }
     for (name, value) in [
         ("e0", s.e0),
         ("mean_ke", s.mean_ke),

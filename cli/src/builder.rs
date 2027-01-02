@@ -8,6 +8,7 @@ use crate::formats::{
     AtomRecord, ForceFieldLib, ItpAngle, ItpAtom, ItpAtomType, ItpMolecule, ItpPair, MAX_ATOMS,
     Structure, infer_element, pair_key, read_structure,
 };
+use crate::monte_carlo::{Mixture, PairLj, Report, Rule, improve};
 use crate::spec::{
     CombiningRule, ComponentSpec, Diagnostic, ElectrostaticsMethod, Potential, SimulationSpec,
     Units,
@@ -44,6 +45,8 @@ pub struct BuiltSimulation {
     pub has_coulomb: bool,
     pub has_topology: bool,
     pub model_summary: String,
+    /// What the Monte Carlo moves did for the start positions.
+    pub mc: Option<Report>,
     /// The files with the topology and the structure.
     pub inputs: Vec<PathBuf>,
 }
@@ -528,6 +531,7 @@ pub fn build_simulation(
     // Build initial positions and velocities (from structure or generated lattice).
     let kb = if real_units { KB_KJ_MOL_K } else { 1.0 };
     let pressure_scale = if real_units { BAR_PER_KJ_MOL_NM3 } else { 1.0 };
+    let unit_coulomb = if real_units { KE_KJ_NM_MOL_E2 } else { 1.0 };
     let (mut positions, mut velocities, had_velocities) = match &structure {
         Some(st) => {
             check_sequence(st, &meta, &type_names)?;
@@ -578,6 +582,57 @@ pub fn build_simulation(
         velocities[v.m] = Vec3::new(0.0, 0.0, 0.0);
     }
 
+    // The engines use these values for a system without a topology. With a topology, they use its tables.
+    let lj_type = atom_types.iter().find(|t| t.sigma > 0.0 && t.epsilon > 0.0);
+    let (rep_sigma, rep_eps) = lj_type.map_or((1.0, 1.0), |t| (t.sigma, t.epsilon));
+
+    // Monte Carlo moves give better positions. Without the option, they only remove the overlaps of a lattice that `rattle` made.
+    let mut pairs = PairLj {
+        types: atom_types
+            .iter()
+            .map(|t| (t.sigma, t.epsilon.max(0.0).sqrt()))
+            .collect(),
+        geometric: combining == CombiningRule::Geometric,
+        own: HashMap::new(),
+    };
+    for ov in &lib.pair_overrides {
+        if let (Some(&i), Some(&j)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
+            pairs
+                .own
+                .insert((i.min(j), i.max(j)), (ov.sigma, ov.epsilon));
+        }
+    }
+    let mixture = Mixture {
+        box_len,
+        spans: &mol_spans,
+        types: &atom_type_of,
+        masses: &masses,
+        charges: &charges,
+        pairs: &pairs,
+        sigma: rep_sigma,
+    };
+    let sweeps = spec.system.mc_sweeps;
+    let mc = if sweeps.unwrap_or(1) > 0 && (sweeps.is_some() || structure.is_none()) {
+        let spline = (spec.forcefield.potential == Potential::LjSpline)
+            .then(|| md::LjSpline::new(rep_sigma, rep_eps));
+        let coulomb = if spec.electrostatics.method == ElectrostaticsMethod::None {
+            0.0
+        } else {
+            spec.electrostatics.coulomb_const.unwrap_or(unit_coulomb)
+        };
+        let cutoff = spline.map_or(spec.forcefield.cutoff, |s| s.r_c);
+        let rule = Rule {
+            kt: kb * spec.system.temperature,
+            cutoff: cutoff.min(0.5 * box_len.smallest()),
+            spline,
+            coulomb,
+        };
+        let (r, v) = (&mut positions, &mut velocities);
+        let report = improve(&mixture, rule, sweeps.unwrap_or(0), spec.system.seed, r, v);
+        (report.tried > 0).then_some(report)
+    } else {
+        None
+    };
     // Apply optional box enlargement (e.g. liquid slab), preserving whole molecules.
     if let Some(enlarge) = spec.system.enlarge_box {
         let new_box = Vec3::new(
@@ -619,9 +674,6 @@ pub fn build_simulation(
 
     // Pre-flight physics checks on box, cutoff, and charges.
     let mut rc = spec.forcefield.cutoff;
-    // The engines use these values for a system without a topology. With a topology, they use its tables.
-    let lj_type = atom_types.iter().find(|t| t.sigma > 0.0 && t.epsilon > 0.0);
-    let (rep_sigma, rep_eps) = lj_type.map_or((1.0, 1.0), |t| (t.sigma, t.epsilon));
     let rep_mass = masses.iter().copied().find(|&m| m > 0.0).unwrap_or(1.0);
 
     let any_charge = charges.iter().any(|&q| q.abs() > 0.0);
@@ -726,29 +778,26 @@ pub fn build_simulation(
     })?;
 
     // Atoms of different molecules that are much too near each other give forces that no time step can follow.
-    let mut pairs = PairSigma {
-        sigma: atom_types
-            .iter()
-            .map(|t| if t.epsilon > 0.0 { t.sigma } else { -1.0 })
-            .collect(),
-        geometric: combining == CombiningRule::Geometric,
-        own: HashMap::new(),
-    };
-    for ov in &lib.pair_overrides {
-        if let (Some(&i), Some(&j)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
-            let s = if ov.epsilon > 0.0 { ov.sigma } else { 0.0 };
-            pairs.own.insert((i.min(j), i.max(j)), s);
-        }
+    let mixture = Mixture { box_len, ..mixture };
+    if let Some((i, j, r, limit)) = mixture.first_overlap(&positions) {
+        return Err(vec![Diagnostic::new(
+            "overlapping_atoms",
+            "$.system",
+            format!(
+                "atoms {} and {} of different molecules overlap (distance {r:.3e}, limit {limit:.3e})",
+                i + 1,
+                j + 1
+            ),
+            Some(
+                if mc.is_none() {
+                    "Set system.mc_sweeps, increase box size, decrease density, or inspect the input structure."
+                } else {
+                    "Increase box size or decrease density. The Monte Carlo moves did not find positions without an overlap."
+                }
+                .to_string(),
+            ),
+        )]);
     }
-    check_no_severe_overlap(
-        &positions,
-        &mol_spans,
-        box_len,
-        &masses,
-        &atom_type_of,
-        &pairs,
-        rep_sigma,
-    )?;
 
     // Generate velocities if the input structure had none.
     if !had_velocities {
@@ -811,11 +860,7 @@ pub fn build_simulation(
     };
 
     let pme_opt = if has_coulomb {
-        let ke = spec.electrostatics.coulomb_const.unwrap_or(if real_units {
-            KE_KJ_NM_MOL_E2
-        } else {
-            1.0
-        });
+        let ke = spec.electrostatics.coulomb_const.unwrap_or(unit_coulomb);
         let mut pme = if real_units {
             PmeParams::auto_spacing(
                 box_len,
@@ -896,6 +941,7 @@ pub fn build_simulation(
         net_charge,
         has_coulomb,
         model_summary,
+        mc,
         inputs,
     })
 }
@@ -1575,125 +1621,6 @@ fn mat_vec(m: [[f64; 3]; 3], v: Vec3) -> Vec3 {
         m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
         m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z,
     )
-}
-
-/// The LJ distance `sigma` of each pair of atom types.
-struct PairSigma {
-    /// `sigma` of each type, or below zero for a type without LJ.
-    sigma: Vec<f64>,
-    geometric: bool,
-    /// The pairs of `[ nonbond_params ]`, for the types `i <= j`.
-    own: HashMap<(usize, usize), f64>,
-}
-
-impl PairSigma {
-    fn of(&self, i: usize, j: usize) -> f64 {
-        if !self.own.is_empty()
-            && let Some(&s) = self.own.get(&(i.min(j), i.max(j)))
-        {
-            return s;
-        }
-        let (a, b) = (self.sigma[i], self.sigma[j]);
-        if a < 0.0 || b < 0.0 {
-            0.0
-        } else if self.geometric {
-            (a * b).sqrt()
-        } else {
-            0.5 * (a + b)
-        }
-    }
-
-    fn largest(&self) -> f64 {
-        let all = self.sigma.iter().chain(self.own.values());
-        all.copied().fold(0.0, f64::max)
-    }
-}
-
-/// Gives an error if two atoms of different molecules are nearer than half the LJ diameter of the pair (an energy of approximately
-/// 16 000 epsilon), or than `0.05 sigma` for atoms without LJ. A grid of cells keeps the time proportional to the number of atoms.
-#[allow(clippy::too_many_arguments)]
-fn check_no_severe_overlap(
-    positions: &[Vec3],
-    mol_spans: &[(usize, usize)],
-    box_len: Vec3,
-    masses: &[f64],
-    atom_type_of: &[TypeId],
-    pairs: &PairSigma,
-    sigma: f64,
-) -> Result<(), Vec<Diagnostic>> {
-    let mut mol_of = vec![0usize; positions.len()];
-    for (mid, &(base, len)) in mol_spans.iter().enumerate() {
-        for k in 0..len {
-            mol_of[base + k] = mid;
-        }
-    }
-    let limit = |a: usize, b: usize| {
-        let s = pairs.of(atom_type_of[a] as usize, atom_type_of[b] as usize);
-        if s > 0.0 { 0.5 * s } else { 0.05 * sigma }
-    };
-    let reach = (0.5 * pairs.largest()).max(0.05 * sigma);
-    // Each cell is as long as `reach` or longer, thus only adjacent cells contain the pairs.
-    let n_max = (positions.len() as f64).cbrt().ceil().max(1.0);
-    let sides = [box_len.x, box_len.y, box_len.z];
-    let cells = sides.map(|l| (l / reach).floor().clamp(1.0, n_max) as usize);
-    let cell_of = |r: Vec3| {
-        let w = r.wrap_box(box_len);
-        let x = [w.x, w.y, w.z];
-        std::array::from_fn::<usize, 3, _>(|k| {
-            (((x[k] / sides[k]) * (cells[k] as f64)) as usize).min(cells[k] - 1)
-        })
-    };
-    let index = |c: [usize; 3]| (c[0] * cells[1] + c[1]) * cells[2] + c[2];
-    let mut members: Vec<Vec<u32>> = vec![Vec::new(); cells[0] * cells[1] * cells[2]];
-    for i in 0..positions.len() {
-        if masses[i] <= 0.0 {
-            continue;
-        }
-        let c = cell_of(positions[i]);
-        // The adjacent cells along one side. With one or two cells, each of them comes only one time.
-        let near = |k: usize| {
-            let mut a = [
-                (c[k] + cells[k] - 1) % cells[k],
-                c[k],
-                (c[k] + 1) % cells[k],
-            ]
-            .to_vec();
-            a.sort_unstable();
-            a.dedup();
-            a
-        };
-        for x in near(0) {
-            for y in near(1) {
-                for z in near(2) {
-                    for &j in &members[index([x, y, z])] {
-                        let j = j as usize;
-                        let r = (positions[i] - positions[j])
-                            .min_image(box_len)
-                            .norm_sq()
-                            .sqrt();
-                        if mol_of[i] != mol_of[j] && r < limit(i, j) {
-                            return Err(vec![Diagnostic::new(
-                                "overlapping_atoms",
-                                "$.system",
-                                format!(
-                                    "atoms {} and {} of different molecules overlap (distance {r:.3e}, limit {:.3e})",
-                                    j + 1,
-                                    i + 1,
-                                    limit(i, j)
-                                ),
-                                Some(
-                                    "Increase box size, decrease density, or inspect the input structure."
-                                        .to_string(),
-                                ),
-                            )]);
-                        }
-                    }
-                }
-            }
-        }
-        members[index(c)].push(i as u32);
-    }
-    Ok(())
 }
 
 fn sorted_keys<V>(map: &HashMap<String, V>) -> Vec<String> {

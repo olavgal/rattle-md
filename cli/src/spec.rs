@@ -216,6 +216,8 @@ pub struct SystemSpec {
     pub temperature: f64,
     pub temperature_set: bool,
     pub seed: u64,
+    /// The number of Monte Carlo moves of each molecule before the start. Without a value, they only remove the overlaps of a lattice.
+    pub mc_sweeps: Option<usize>,
     pub components: Vec<ComponentSpec>,
 }
 
@@ -400,6 +402,7 @@ impl SimulationSpec {
                     temperature: 300.0,
                     temperature_set: false,
                     seed: 42,
+                    mc_sweeps: None,
                     components: Vec::new(),
                 }
             }
@@ -1325,6 +1328,7 @@ fn parse_system(v: &Value, units: Units, errs: &mut Vec<Diagnostic>) -> SystemSp
         temperature: default_temp,
         temperature_set: false,
         seed: 42,
+        mc_sweeps: None,
         components: Vec::new(),
     };
     let Some(entries) = v.as_table() else {
@@ -1346,6 +1350,7 @@ fn parse_system(v: &Value, units: Units, errs: &mut Vec<Diagnostic>) -> SystemSp
             "enlarge_box",
             "temperature",
             "seed",
+            "mc_sweeps",
             "components",
         ],
         errs,
@@ -1379,6 +1384,9 @@ fn parse_system(v: &Value, units: Units, errs: &mut Vec<Diagnostic>) -> SystemSp
         }
     }
     out.seed = opt_usize(v, "seed", "$.system.seed", 42, errs) as u64;
+    if v.get("mc_sweeps").is_some() {
+        out.mc_sweeps = Some(opt_usize(v, "mc_sweeps", "$.system.mc_sweeps", 0, errs));
+    }
     if let Some(comps) = v.get("components") {
         if let Some(arr) = comps.as_array() {
             for (idx, item) in arr.iter().enumerate() {

@@ -16,6 +16,7 @@
 - `energy and pressure`: `dU/dV = T dP/dT - P` at a constant temperature.
 - `Gibbs-Duhem`: the theorem of Euler for a large system. The chemical potential from test insertions agrees with the pressure.
 - `stability`: the energy increases with the temperature, and the pressure decreases with the volume.
+- `Monte Carlo`: the start positions of `mc_sweeps` have the same mean energy as molecular dynamics, for atoms and for rigid molecules.
 - `solid`: at a low temperature, each movement of an atom in a lattice has the potential energy `T / 2`.
 
 Each test uses only energies, pressures and velocities. No different engine is necessary.
@@ -72,6 +73,8 @@ class Engine:
             system["structure"] = "start.extxyz"
         else:
             system["density"] = more["density"]
+        if "sweeps" in more:
+            system["mc_sweeps"] = more["sweeps"]
         spec = {
             "units": "lj",
             "engine": {"backend": self.name, "threads": 1},
@@ -372,6 +375,35 @@ def solid(e: Engine, seed: int) -> list[tuple]:
     return [("solid", "potential energy / (3/2 (N - 1) T)", (u - rows[0][3]) / (1.5 * (n - 1) * t), 1.0, SIGMAS * du / (1.5 * n * t) + 0.03)]
 
 
+RIGID = """[ atomtypes ]
+O 2.0 0.0 A 1.0 1.0
+H 1.0 0.0 A 0.8 0.6
+[ moleculetype ]
+A 2
+[ atoms ]
+1 O 1 A O 1 0.0 2.0
+2 H 1 A H1 1 0.0 1.0
+3 H 1 A H2 1 0.0 1.0
+[ settles ]
+1 1 0.5 0.8
+[ exclusions ]
+1 2 3
+2 1 3
+3 1 2
+"""
+
+
+def monte_carlo(e: Engine, seed: int) -> list[tuple]:
+    out = []
+    for name, top, n, density, t, dt in (("atoms", ARGON, 100, 0.5, 1.3, 0.004), ("molecules", RIGID, 40, 0.25, 5.0, 0.002)):
+        starts = [e.run(f"start of {name}", top, [("A", n)], 0, 1, density=density, temperature=t, sweeps=100, seed=1000 * seed + k)[1][0][3] / n for k in range(200)]
+        _, rows, _ = e.run(f"path of {name}", top, [("A", n)], 60_000, 20, dt=dt, density=density, temperature=t, bath=t, equil=2000, seed=seed)
+        u, du = mean([x[3] / n for x in rows])
+        error = math.hypot(du, statistics.stdev(starts) / math.sqrt(len(starts)))
+        out.append(("Monte Carlo", f"mean potential energy of {name}", statistics.fmean(starts), u, SIGMAS * error + 0.005 * abs(u)))
+    return out
+
+
 PARTS = (ideal_gas, lattice_energy, heat_flow, heating, cycle, droplet, virial_gas, gibbs_duhem, response, solid)
 
 
@@ -396,7 +428,7 @@ def check_thermodynamics(binary: Path, engines: list[str], threads: int = 4) -> 
         return lines
 
     with ThreadPoolExecutor(threads) as pool:
-        lines = [line for out in pool.map(one, [(e, p) for e in engines for p in PARTS]) for line in out]
+        lines = [line for out in pool.map(one, [*((e, p) for e in engines for p in PARTS), (engines[0], monte_carlo)]) for line in out]
     print("\n".join(lines))
     if failed := sum("FAIL" in line for line in lines):
         raise AssertionError(f"{failed} results do not agree with the laws of thermodynamics")

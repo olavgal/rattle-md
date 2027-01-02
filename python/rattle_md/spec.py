@@ -155,6 +155,7 @@ class Simulation:
     enlarge_box: list[float] | tuple[float, float, float] | None = None
     temperature: float | None = None
     seed: int = 42
+    mc_sweeps: int | None = None
     components: dict[str, int] | list[tuple[str, int]] = field(default_factory=dict)
     integrator: str = "velocity-verlet"
     comm_every: int = 100
@@ -221,6 +222,8 @@ class Simulation:
             sys_dict["enlarge_box"] = [float(x) for x in self.enlarge_box]
         if self.temperature is not None:
             sys_dict["temperature"] = float(self.temperature)
+        if self.mc_sweeps is not None:
+            sys_dict["mc_sweeps"] = int(self.mc_sweeps)
         comp_items = (
             list(self.components.items())
             if isinstance(self.components, dict)

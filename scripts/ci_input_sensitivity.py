@@ -141,6 +141,7 @@ def cases() -> dict[str, tuple[dict, str]]:
     }
     chain = copy.deepcopy(WATER)
     chain["system"] = {"box": [4.2, 4.3, 4.4], "temperature": 300.0, "seed": 7, "components": [{"molecule": "CHN", "count": 60}]}
+    chain["system"]["mc_sweeps"] = 2
     chain["integrator"]["dt"] = 0.0005
     return {
         "chain molecules": (chain, CHAIN),

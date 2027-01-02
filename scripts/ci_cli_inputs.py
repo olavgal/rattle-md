@@ -182,6 +182,36 @@ def structures(c: Cases) -> None:
     c.note("atoms in a long box", isinstance(slab.get("final_pe"), float) and slab["final_pe"] < 0.0, str(slab.get("final_pe")))
 
 
+def monte_carlo(c: Cases) -> None:
+    """The Monte Carlo moves of `mc_sweeps` give good start positions, and keep the molecules and the kinetic energy."""
+    pe = c.run(c.water())[1]["final_pe"]
+    c.energy("water without Monte Carlo moves", c.water(system="mc_sweeps = 0"), pe)
+    better = c.run(c.water(system="mc_sweeps = 30"))[1]
+    c.note("  30 moves of each molecule decrease the energy", better.get("final_pe", pe) < pe - 15.0 * 216, f"{pe} {better.get('final_pe')}")
+    c.energy("  the same seed gives the same positions", c.water(system="mc_sweeps = 30"), better.get("final_pe", 0.0), 1e-15)
+    c.error("a negative number of moves", c.water(system="mc_sweeps = -1"), "invalid_type")
+    # Without the option, the positions of a structure file stay the same.
+    near = 'structure = "near.gro"'
+    out = c.run(c.water(start=near, system="mc_sweeps = 1"))[1]
+    moves = out.get("mc_start", {})
+    c.note("two molecules at almost the same place, with the option", moves.get("overlaps") == 1 and moves.get("overlaps_after") == 0, str(moves or out))
+    # Each rod is longer than the distance between two positions on the lattice.
+    rod = ["[ atomtypes ]", "B 1.0 0.0 A 1.0 1.0", "[ moleculetype ]", "A 7", "[ atoms ]", *(f"{k} B 1 A B{k} {k} 0.0 1.0" for k in range(1, 8))]
+    rod += ["[ bonds ]", *(f"{k} {k + 1} 1 0.9 2000.0" for k in range(1, 7)), "[ angles ]", *(f"{k} {k + 1} {k + 2} 1 180.0 100.0" for k in range(1, 6))]
+    c.file("rod.itp", "\n".join(rod) + "\n")
+    c.error("long molecules that overlap", c.atoms(itp="rod.itp", count=100, start="density = 0.5\nmc_sweeps = 0"), "overlapping_atoms")
+    out = c.run(c.atoms(itp="rod.itp", count=100, start="density = 0.5", steps=200))[1]
+    c.note("  the program removes the overlaps", bool(out.get("ok")) and out["mc_start"]["overlaps"] > 5 and out["mean_temperature"] < 2.0, f"temperature {out.get('mean_temperature')}")
+    # Water with velocities. Each molecule gets a new direction, and its velocities must agree with it.
+    assert c.run(c.water(steps=100, every=100, output='write_final = "moving.state"'))[1].get("ok")
+    moving = 'structure = "moving.state"'
+    old, new = (c.run(c.water(start=moving, system=f"mc_sweeps = {k}"))[1] for k in (0, 5))
+    kinetic = [x["e0"] - x["final_pe"] for x in (old, new)]
+    c.note("the moves keep the kinetic energy", abs(kinetic[0] - kinetic[1]) < 1e-9 * kinetic[0] and new["final_pe"] != old["final_pe"], str(kinetic))
+    old, new = (c.run(c.water(start=moving, system=f"mc_sweeps = {k}", dt=0.0005, steps=40))[1]["max_rel_energy_drift"] for k in (0, 5))
+    c.note("  the constraints agree with the new velocities", new < 5.0 * old + 1e-5, f"{old} {new}")
+
+
 def engines(c: Cases) -> None:
     c.file("zero.itp", ARGON.replace("A 1.0 0.0 A 1.0 1.0", "A 1.0 0.0 A 1.0 0.0"))
     for backend in ("cpu-f32", "cpu-f64", "nlist"):
@@ -400,7 +430,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, structures, engines, files, limits, atom_types, damaged, outputs):
+    for part in (topologies, structures, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

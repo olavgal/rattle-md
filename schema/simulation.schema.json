@@ -235,6 +235,11 @@
           "default": 42,
           "description": "Deterministic PRNG seed for initial placement, velocities, and CSVR thermostat."
         },
+        "mc_sweeps": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of Monte Carlo moves of each molecule before the start, at `temperature`. They move and rotate whole molecules. Without this option, they only remove overlaps, and only if there is no `structure`. The value 0 stops all moves."
+        },
         "components": {
           "type": "array",
           "default": [],
