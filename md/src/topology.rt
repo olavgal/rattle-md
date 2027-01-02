@@ -195,6 +195,10 @@ pub struct Topology {
     pub e6_tab: Vec<f64>,
     pub e12_tab: Vec<f64>,
     pub vshift_tab: Vec<f64>,
+    /// `true` if the tables use the `geometric` equations (`set_geometric`). If not, they use those of Lorentz-Berthelot.
+    pub lj_geometric: bool,
+    /// For each atom type, `true` if `set_lj_pair` gave the values of one of its pairs.
+    pub own_pairs: Vec<bool>,
     /// Atom type index when only one atom type has `epsilon > 0` (for example, water oxygen).
     /// Cluster kernels do not calculate Lennard-Jones forces for atoms with zero `epsilon`.
     pub single_lj_type: Option<u8>,
@@ -431,6 +435,8 @@ impl Topology {
             e6_tab,
             e12_tab,
             vshift_tab,
+            lj_geometric: false,
+            own_pairs: vec![false; nt],
             single_lj_type,
             main_lj_type,
             kb,
@@ -440,8 +446,28 @@ impl Topology {
         }
     }
 
-    /// Sets `sigma` and `epsilon` of the Lennard-Jones pair (`ti`, `tj`). These values replace the Lorentz-Berthelot values.
+    /// Calculates all pairs with the `geometric` equations. Use this before `set_lj_pair`.
+    pub fn set_geometric(&mut self, cutoff: f64) {
+        let nt = self.atom_types.len();
+        for ti in 0..nt {
+            for tj in ti..nt {
+                let (a, b) = (self.atom_types[ti], self.atom_types[tj]);
+                self.set_pair_values(ti, tj, (a.sigma * b.sigma).sqrt(), (a.epsilon * b.epsilon).sqrt(), cutoff);
+            }
+        }
+        self.lj_geometric = true;
+        self.find_lj_types();
+    }
+
+    /// Sets `sigma` and `epsilon` of the Lennard-Jones pair (`ti`, `tj`). These values replace those from the two atom types.
     pub fn set_lj_pair(&mut self, ti: usize, tj: usize, sigma: f64, epsilon: f64, cutoff: f64) {
+        self.set_pair_values(ti, tj, sigma, epsilon, cutoff);
+        self.own_pairs[ti] = true;
+        self.own_pairs[tj] = true;
+        self.find_lj_types();
+    }
+
+    fn set_pair_values(&mut self, ti: usize, tj: usize, sigma: f64, epsilon: f64, cutoff: f64) {
         let nt = self.atom_types.len();
         // With `powi`, the last bit is not the same for all compilers.
         let (s2, c2) = (sigma * sigma, cutoff * cutoff);
@@ -453,7 +479,6 @@ impl Topology {
         let (a, b) = (pair_index(ti, tj, nt), pair_index(tj, ti, nt));
         self.set_pair_entry(a, 24.0 * epsilon * s6, 48.0 * epsilon * s12, e6, e12, vshift);
         self.set_pair_entry(b, 24.0 * epsilon * s6, 48.0 * epsilon * s12, e6, e12, vshift);
-        self.find_lj_types();
     }
 
     /// The GPU engines have one kernel for molecules, and it is only for water. This function gives an error for all other systems.

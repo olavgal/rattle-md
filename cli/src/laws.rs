@@ -269,6 +269,7 @@ fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<
         new.e6_tab = t.e6_tab.clone();
         new.e12_tab = t.e12_tab.clone();
         new.vshift_tab = t.vshift_tab.clone();
+        (new.lj_geometric, new.own_pairs) = (t.lj_geometric, t.own_pairs.clone());
         (new.single_lj_type, new.main_lj_type) = (t.single_lj_type, t.main_lj_type);
         if !vsites.is_empty() {
             new.set_vsites(vsites);

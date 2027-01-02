@@ -1,0 +1,286 @@
+//! The Lennard-Jones values `c6` and `c12` of all pairs of atom types, for the cluster engines.
+//!
+//! - **8 atom types or less**: each cluster keeps one row of the pair table for each atom type. The kernels only read a row.
+//! - **More atom types**: such rows use much memory, and the kernels read them slowly. Thus a cluster keeps only two numbers for each
+//!   atom. The kernels calculate the values of a pair from the numbers of its two atoms.
+//!
+//! All kernels use the same value for a pair. If not, the energy is not constant when a pair goes to a different kernel.
+
+#![dialect(Rust)]
+
+use crate::simd_ops::{V4, V8};
+use crate::topology::Topology;
+
+/// With more atom types, the clusters do not keep the rows of the pair table.
+const MAX_ROW_TYPES: usize = 8;
+
+/// How a kernel finds the values between the atoms of one cluster and the lanes of a different cluster.
+pub const TABLE_ROWS: u8 = 1;
+pub const MIXED_ROWS: u8 = 2;
+pub const OWN_PAIRS: u8 = 3;
+
+macro_rules! lj_pairs {
+    ($name:ident, $mix:ident, $t:ty, $v:ty, $lanes:literal) => {
+        /// The two numbers of four atoms, for `MIXED_ROWS`. The kernels calculate this one time for each cluster, before the loop.
+        #[derive(Clone, Copy)]
+        pub struct $mix {
+            m: [[$v; 2]; 4],
+            geometric: bool,
+        }
+
+        impl $mix {
+            /// The values between atom `k` and all lanes of a cluster with the row `a` and `b`. The operations and their sequence are the
+            /// same as in `pair`, thus the bits are the same.
+            #[inline(always)]
+            pub fn values(&self, k: usize, a: $v, b: $v) -> ($v, $v) {
+                let m = self.m[k];
+                if self.geometric {
+                    return (m[0].mul(a), m[1].mul(b));
+                }
+                let s = m[0].add(a);
+                let s2 = s.mul(s);
+                let s6 = s2.mul(s2).mul(s2);
+                let c6 = m[1].mul(b).mul(s6);
+                (c6, c6.add(c6).mul(s6))
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct $name {
+            nt: usize,
+            c6: Vec<$t>,
+            c12: Vec<$t>,
+            /// `true` for a type with LJ forces that is not `main_lj_type`.
+            other: Vec<bool>,
+            /// The two numbers of each type. Empty if the clusters keep rows of the table.
+            /// - With `lorentz-berthelot`: `sigma / 2` and `sqrt(24 epsilon)`
+            /// - With `geometric`: `sqrt(24 epsilon) sigma^3` and `sqrt(48 epsilon) sigma^6`, with `sqrt(epsilon)` from each of the two atoms
+            mix: Vec<[$t; 2]>,
+            geometric: bool,
+            /// `true` for a type with pairs that get their values from `set_lj_pair`.
+            own: Vec<bool>,
+            any_own: bool,
+        }
+
+        impl $name {
+            pub fn new(t: &Topology) -> $name {
+                let nt = t.n_types();
+                let table = t.main_lj_type.is_some() && t.single_lj_type.is_none();
+                let has_lj = |i: usize| (0..nt).any(|j| t.c12_tab[i * nt + j] > 0.0 || t.c6_tab[i * nt + j] != 0.0);
+                let other = (0..nt).map(|i| table && t.main_lj_type != Some(i as u8) && has_lj(i)).collect();
+                let mix = if table && nt > MAX_ROW_TYPES {
+                    t.atom_types
+                        .iter()
+                        .map(|a| {
+                            let (e, s3) = (a.epsilon.sqrt(), a.sigma * a.sigma * a.sigma);
+                            if t.lj_geometric {
+                                [(24.0_f64.sqrt() * e * s3) as $t, (48.0_f64.sqrt() * e * s3 * s3) as $t]
+                            } else {
+                                [(0.5 * a.sigma) as $t, (24.0_f64.sqrt() * e) as $t]
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                $name {
+                    nt,
+                    c6: t.c6_tab.iter().map(|&c| c as $t).collect(),
+                    c12: t.c12_tab.iter().map(|&c| c as $t).collect(),
+                    other,
+                    mix,
+                    geometric: t.lj_geometric,
+                    own: t.own_pairs.clone(),
+                    any_own: t.own_pairs.iter().any(|&o| o),
+                }
+            }
+
+            /// The number of rows that each cluster keeps.
+            #[inline]
+            pub fn rows(&self) -> usize {
+                if !self.mix.is_empty() {
+                    1
+                } else if self.other.iter().any(|&o| o) {
+                    self.nt + 1
+                } else {
+                    0
+                }
+            }
+
+            /// `true` if the kernels calculate the values from the numbers of the two atoms.
+            #[inline]
+            pub fn is_mixed(&self) -> bool {
+                !self.mix.is_empty()
+            }
+
+            /// `true` for a type with LJ forces that is not `main_lj_type`, for example an ion.
+            #[inline]
+            pub fn is_other(&self, t: u8) -> bool {
+                self.other.get(t as usize).copied().unwrap_or(false)
+            }
+
+            #[inline]
+            fn has_own(&self, t: u8) -> bool {
+                self.own.get(t as usize).copied().unwrap_or(false)
+            }
+
+            /// The values of one pair from the table. An empty lane (type 255) gives zero.
+            #[inline]
+            fn table(&self, ti: u8, tj: u8) -> ($t, $t) {
+                let (i, j) = (ti as usize, tj as usize);
+                if i < self.nt && j < self.nt { (self.c6[i * self.nt + j], self.c12[i * self.nt + j]) } else { (0.0, 0.0) }
+            }
+
+            /// The values of one pair of atom types. An empty lane (type 255) gives zero.
+            #[inline]
+            pub fn pair(&self, ti: u8, tj: u8) -> ($t, $t) {
+                let (i, j) = (ti as usize, tj as usize);
+                if self.mix.is_empty() || (self.any_own && self.has_own(ti) && self.has_own(tj)) {
+                    return self.table(ti, tj);
+                }
+                if i >= self.nt || j >= self.nt {
+                    return (0.0, 0.0);
+                }
+                let (a, b) = (self.mix[i], self.mix[j]);
+                if self.geometric {
+                    return (a[0] * b[0], a[1] * b[1]);
+                }
+                let s = a[0] + b[0];
+                let s2 = s * s;
+                let s6 = s2 * s2 * s2;
+                let c6 = a[1] * b[1] * s6;
+                (c6, (c6 + c6) * s6)
+            }
+
+            /// The values between lane `l` and the lane `l + k` (or `l + k` minus the number of lanes) of one cluster with the atom types `types`.
+            #[inline]
+            pub fn rotated(&self, types: &[u8; $lanes], k: usize) -> ($v, $v) {
+                let row: [($t, $t); $lanes] = if self.mix.is_empty() {
+                    core::array::from_fn(|l| self.table(types[l], types[(l + k) % $lanes]))
+                } else {
+                    core::array::from_fn(|l| self.pair(types[l], types[(l + k) % $lanes]))
+                };
+                (<$v>::from_array(row.map(|r| r.0)), <$v>::from_array(row.map(|r| r.1)))
+            }
+
+            /// Row `k` of a cluster with the atom types `types`.
+            #[inline]
+            pub fn make_row(&self, k: usize, types: &[u8; $lanes]) -> [[$t; $lanes]; 2] {
+                if self.mix.is_empty() {
+                    // The last row is zero, for the empty lanes.
+                    let row: [($t, $t); $lanes] = core::array::from_fn(|l| self.pair(k.min(255) as u8, types[l]));
+                    return [row.map(|r| r.0), row.map(|r| r.1)];
+                }
+                let row: [[$t; 2]; $lanes] = core::array::from_fn(|l| self.mix.get(types[l] as usize).copied().unwrap_or([0.0; 2]));
+                [row.map(|r| r[0]), row.map(|r| r[1])]
+            }
+
+            /// How the kernels find the values for a cluster with the atom types `ti`.
+            #[inline]
+            pub fn mode(&self, ti: [u8; 4]) -> u8 {
+                if self.mix.is_empty() {
+                    TABLE_ROWS
+                } else if self.any_own && ti.iter().any(|&t| self.has_own(t)) {
+                    OWN_PAIRS
+                } else {
+                    MIXED_ROWS
+                }
+            }
+
+            /// The numbers of four atoms for `MIXED_ROWS`.
+            #[inline]
+            pub fn four(&self, ti: [u8; 4]) -> $mix {
+                let m = ti.map(|t| self.mix.get(t as usize).copied().unwrap_or([0.0; 2]).map(<$v>::splat));
+                $mix { m, geometric: self.geometric }
+            }
+
+            /// For `TABLE_ROWS`: the index of the row for an atom of type `ti` and cluster `c`.
+            #[inline]
+            pub fn index(&self, c: usize, ti: u8) -> usize {
+                c * (self.nt + 1) + (ti as usize).min(self.nt)
+            }
+
+            /// The values between an atom of type `ti` and all lanes of a cluster with the atom types `types`, for all types.
+            #[inline]
+            pub fn lanes(&self, ti: u8, types: &[u8; $lanes]) -> ($v, $v) {
+                let row: [($t, $t); $lanes] = core::array::from_fn(|l| self.pair(ti, types[l]));
+                (<$v>::from_array(row.map(|r| r.0)), <$v>::from_array(row.map(|r| r.1)))
+            }
+        }
+    };
+}
+
+lj_pairs!(LjPairsF32, LjMixF32, f32, V8, 8);
+lj_pairs!(LjPairsF64, LjMixF64, f64, V4, 4);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::AtomType;
+
+    fn topology(nt: usize, geometric: bool, own: bool) -> Topology {
+        let atom_types = (0..nt)
+            .map(|i| AtomType {
+                sigma: 0.25 + 0.01 * ((7 * i) % 13) as f64,
+                epsilon: if i == 3 { 0.0 } else { 0.1 + 0.05 * ((5 * i) % 11) as f64 },
+                mass: 1.0,
+                label: "T",
+            })
+            .collect();
+        let none = || Vec::new();
+        let types = (0..nt).map(|i| i as u8).collect();
+        let mut t = Topology::new(atom_types, types, none(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0.9, 1.0, 1.0, "many");
+        if geometric {
+            t.set_geometric(0.9);
+        }
+        if own {
+            t.set_lj_pair(1, 4, 0.31, 1.7, 0.9);
+        }
+        t
+    }
+
+    /// The values from the numbers of two atoms, from the table, and in all lanes of a kernel must be the same.
+    #[test]
+    fn many_types_have_the_values_of_the_table() {
+        for (nt, geometric, own) in [(5, false, true), (8, true, true), (9, false, false), (40, false, true), (40, true, true), (200, true, false)] {
+            let t = topology(nt, geometric, own);
+            let (small, large) = (LjPairsF32::new(&t), LjPairsF64::new(&t));
+            assert_eq!(small.rows(), if nt > MAX_ROW_TYPES { 1 } else { nt + 1 });
+            for i in 0..nt {
+                let types: [u8; 8] = core::array::from_fn(|l| if l == 5 { 255 } else { ((i * 3 + l * 7) % nt) as u8 });
+                let half: [u8; 4] = [types[0], types[5], types[2], types[3]];
+                for ti in [i as u8, 1, 4, 255] {
+                    let four = [ti, types[0], types[2], ti];
+                    assert_eq!(small.mode(four), large.mode(four));
+                    let (c6, c12, d6, d12);
+                    if small.mode(four) == MIXED_ROWS {
+                        let ([a, b], [c, d]) = (small.make_row(0, &types), large.make_row(0, &half));
+                        (c6, c12) = small.four(four).values(3, V8::from_array(a), V8::from_array(b));
+                        (d6, d12) = large.four(four).values(3, V4::from_array(c), V4::from_array(d));
+                    } else if small.mode(four) == TABLE_ROWS {
+                        let ([a, b], [c, d]) = (small.make_row(small.index(0, ti), &types), large.make_row(large.index(0, ti), &half));
+                        (c6, c12) = (V8::from_array(a), V8::from_array(b));
+                        (d6, d12) = (V4::from_array(c), V4::from_array(d));
+                    } else {
+                        (c6, c12) = small.lanes(ti, &types);
+                        (d6, d12) = large.lanes(ti, &half);
+                    }
+                    for l in 0..8 {
+                        assert_eq!((c6.to_array()[l], c12.to_array()[l]), small.pair(ti, types[l]));
+                        assert_eq!(small.pair(ti, types[l]), small.pair(types[l], ti));
+                        let (x, y) = (ti as usize, types[l] as usize);
+                        let (want6, want12) = if x < nt && y < nt { (t.c6_tab[x * nt + y], t.c12_tab[x * nt + y]) } else { (0.0, 0.0) };
+                        let (g6, g12) = small.pair(ti, types[l]);
+                        // The rounding of `sigma` to `f32` is 6e-8. Its effect is 6 times larger in `c6`, and 12 times in `c12`.
+                        assert!((g6 as f64 - want6).abs() <= 1e-6 * want6 && (g12 as f64 - want12).abs() <= 2e-6 * want12);
+                        let (h6, h12) = large.pair(ti, types[l]);
+                        assert!((h6 - want6).abs() <= 1e-14 * want6 && (h12 - want12).abs() <= 1e-14 * want12);
+                    }
+                    for l in 0..4 {
+                        assert_eq!((d6.to_array()[l], d12.to_array()[l]), large.pair(ti, half[l]));
+                    }
+                }
+            }
+        }
+    }
+}

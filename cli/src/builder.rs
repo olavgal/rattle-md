@@ -788,14 +788,7 @@ pub fn build_simulation(
         topo.set_masses(masses);
         // Apply geometric combining rule if requested before pair overrides.
         if combining == CombiningRule::Geometric {
-            let nt = topo.n_types();
-            for ti in 0..nt {
-                for tj in (ti + 1)..nt {
-                    let sig = (topo.atom_types[ti].sigma * topo.atom_types[tj].sigma).sqrt();
-                    let eps = (topo.atom_types[ti].epsilon * topo.atom_types[tj].epsilon).sqrt();
-                    topo.set_lj_pair(ti, tj, sig, eps, rc);
-                }
-            }
+            topo.set_geometric(rc);
         }
         // Apply explicit `[ nonbond_params ]` and inline `forcefield.pairs`.
         for ov in &lib.pair_overrides {

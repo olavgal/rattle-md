@@ -17,6 +17,7 @@
 use crate::csvr::Csvr;
 use crate::params::SimParams;
 use crate::ewald::{DEGREE_F64, EwaldParts, EwaldV4, fit_f64};
+use crate::lj_pairs::{LjPairsF32, LjPairsF64, MIXED_ROWS, OWN_PAIRS, TABLE_ROWS};
 use crate::potential::{SplineV4, SplineV8, spline_tail};
 use crate::pme::{
     ewald_fcorr_v8, ewald_real_pair, F32x8, F64x4, PmeGridF32, PmeGridF64,
@@ -1698,11 +1699,9 @@ pub struct ClusterSystemF32 {
     topology: Option<Topology>,
     water_lj: bool,
     lj_type_id: u8,
-    // With more than one LJ type: the pair table (`nt * nt`), and a row of the table for each cluster and atom type.
+    // With more than one LJ type: the values of all pairs, and the rows of each cluster (see `lj_pairs.rt`).
     lj_table: bool,
-    lj_nt: usize,
-    lj_c6: Vec<f32>,
-    lj_c12: Vec<f32>,
+    lj: LjPairsF32,
     row_c6: Vec<F32x8>,
     row_c12: Vec<F32x8>,
     self_mask: Vec<[u8; 4]>,
@@ -1916,15 +1915,8 @@ impl ClusterSystemF32 {
         let chg = sys.charges();
         let pme_params = sys.pme_params().copied();
         let topology = sys.topology().cloned();
-        let (lj_table, lj_nt, lj_c6, lj_c12) = match topology.as_ref() {
-            Some(t) => (
-                t.main_lj_type.is_some() && t.single_lj_type.is_none(),
-                t.n_types(),
-                t.c6_tab.iter().map(|&c| c as f32).collect(),
-                t.c12_tab.iter().map(|&c| c as f32).collect(),
-            ),
-            None => (false, 0, Vec::new(), Vec::new()),
-        };
+        let lj = topology.as_ref().map_or(LjPairsF32::default(), LjPairsF32::new);
+        let lj_table = lj.rows() > 0;
         let (water_lj, lj_type_id, c6_eff, c12_eff) = match topology.as_ref() {
             Some(t) => match t.main_lj_type {
                 Some(lt) => {
@@ -2024,7 +2016,7 @@ impl ClusterSystemF32 {
             pme_grid,
             topology,
             water_lj,
-            lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(),
+            lj_type_id, lj_table, lj, row_c6: Vec::new(), row_c12: Vec::new(),
             self_mask: Vec::new(),
             excl_tiles: Vec::new(),
             excl_reach_sq: 0.0,
@@ -2853,11 +2845,10 @@ impl ClusterSystemF32 {
                     b.jc_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
                     b.atype.push(bat);
                     if self.lj_table {
-                        // The last row is zero, for the empty lanes.
-                        for ti in 0..=self.lj_nt {
-                            let row: [(f32, f32); 8] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
-                            b.row_c6.push(F32x8(row.map(|r| r.0)));
-                            b.row_c12.push(F32x8(row.map(|r| r.1)));
+                        for k in 0..self.lj.rows() {
+                            let [c6, c12] = self.lj.make_row(k, &bat);
+                            b.row_c6.push(F32x8(c6));
+                            b.row_c12.push(F32x8(c12));
                         }
                     }
                     for (list, v) in b.full_box.iter_mut().zip([jminx, jmaxx, jminy, jmaxy, jminz, jmaxz]) {
@@ -2975,39 +2966,32 @@ impl ClusterSystemF32 {
     /// The LJ values of one pair of atom types. An empty lane (type 255) gives zero.
     #[inline]
     fn lj_pair(&self, ti: u8, tj: u8) -> (f32, f32) {
-        let (i, j) = (ti as usize, tj as usize);
-        if i < self.lj_nt && j < self.lj_nt {
-            (self.lj_c6[i * self.lj_nt + j], self.lj_c12[i * self.lj_nt + j])
-        } else {
-            (0.0, 0.0)
-        }
+        self.lj.pair(ti, tj)
     }
 
     /// The LJ values between an atom of type `ti` and all lanes of cluster `c`.
     #[inline]
     fn lj_row(&self, c: usize, ti: u8) -> (V8, V8) {
-        let k = c * (self.lj_nt + 1) + (ti as usize).min(self.lj_nt);
+        self.lj.lanes(ti, &self.atype[c])
+    }
+
+    /// The same for `TABLE_ROWS`, from the row of the cluster.
+    #[inline]
+    fn lj_table_row(&self, c: usize, ti: u8) -> (V8, V8) {
+        let k = self.lj.index(c, ti);
         (V8::from_array(self.row_c6[k].0), V8::from_array(self.row_c12[k].0))
     }
 
     /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion or mixture atom type).
     #[inline]
     fn other_lj(&self, t: u8) -> bool {
-        if !self.lj_table || t == self.lj_type_id || (t as usize) >= self.lj_nt {
-            return false;
-        }
-        (0..self.lj_nt).any(|j| {
-            let (c6, c12) = self.lj_pair(t, j as u8);
-            c12 > 0.0 || c6 != 0.0
-        })
+        self.lj.is_other(t)
     }
 
     /// The LJ values between each lane of cluster `jc` and the lane at the offset `k`.
     #[inline]
     fn lj_rot(&self, jc: usize, k: usize) -> (V8, V8) {
-        let at = &self.atype[jc];
-        let row: [(f32, f32); 8] = core::array::from_fn(|l| self.lj_pair(at[l], at[(l + k) & 7]));
-        (V8::from_array(row.map(|r| r.0)), V8::from_array(row.map(|r| r.1)))
+        self.lj.rotated(&self.atype[jc], k)
     }
 
     /// Sets the forces to those between the atoms of each cluster, with one thread.
@@ -4437,15 +4421,20 @@ impl ClusterSystemF32 {
         out_fy: &mut [F32x8],
         out_fz: &mut [F32x8],
     ) {
+        // The loops for many atom types are in a different copy of the function. If not, the compiler makes all other loops slower.
+        let mixed = WATER_LJ && self.lj.is_mixed();
         match self.ewald.as_ref().map(|e| e.coefficients) {
-            Some(6) if COUL => self.inter_forces::<COUL, WATER_LJ, SPLINE, 6>(slabs, inner_j, out_fx, out_fy, out_fz),
-            Some(_) if COUL => self.inter_forces::<COUL, WATER_LJ, SPLINE, 7>(slabs, inner_j, out_fx, out_fy, out_fz),
-            _ => self.inter_forces::<COUL, WATER_LJ, SPLINE, 0>(slabs, inner_j, out_fx, out_fy, out_fz),
+            Some(6) if COUL && mixed => self.inter_forces::<COUL, WATER_LJ, SPLINE, 6, true>(slabs, inner_j, out_fx, out_fy, out_fz),
+            Some(_) if COUL && mixed => self.inter_forces::<COUL, WATER_LJ, SPLINE, 7, true>(slabs, inner_j, out_fx, out_fy, out_fz),
+            _ if mixed => self.inter_forces::<COUL, WATER_LJ, SPLINE, 0, true>(slabs, inner_j, out_fx, out_fy, out_fz),
+            Some(6) if COUL => self.inter_forces::<COUL, WATER_LJ, SPLINE, 6, false>(slabs, inner_j, out_fx, out_fy, out_fz),
+            Some(_) if COUL => self.inter_forces::<COUL, WATER_LJ, SPLINE, 7, false>(slabs, inner_j, out_fx, out_fy, out_fz),
+            _ => self.inter_forces::<COUL, WATER_LJ, SPLINE, 0, false>(slabs, inner_j, out_fx, out_fy, out_fz),
         }
     }
 
     /// `EWALD` is the number of coefficients of the polynomials `ewald` for the Ewald force. If it is 0, the function is `P5 / Q5`.
-    fn inter_forces<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool, const EWALD: usize>(
+    fn inter_forces<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool, const EWALD: usize, const MIXED: bool>(
         &self,
         slabs: &[(u32, u8, u32, u32)],
         inner_j: &[u32],
@@ -4494,12 +4483,13 @@ impl ClusterSystemF32 {
             let mut fxi3 = zero_v; let mut fyi3 = zero_v; let mut fzi3 = zero_v;
 
             let ti = [self.atype[jc_i][off], self.atype[jc_i][off + 1], self.atype[jc_i][off + 2], self.atype[jc_i][off + 3]];
+            let mix = self.lj.four(ti);
             macro_rules! fin_c {
                 ($rows:expr, $q:expr, $jc:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $do_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                    let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let (c6j, c12j) = match $rows { TABLE_ROWS => self.lj_table_row($jc, ti[$k]), MIXED_ROWS => mix.values($k, $c6j_in, $c12j_in), 0 => ($c6j_in, $c12j_in), _ => self.lj_row($jc, ti[$k]) };
                     let mask = $r2.lt(rc2_v);
                     let fs = if EWALD > 0 && $q {
-                        let lj = if !WATER_LJ || $do_lj { Some(if $rows { pair.scaled((c6j, c12j)) } else { (c6j, c12j) }) } else { None };
+                        let lj = if !WATER_LJ || $do_lj { Some(if $rows > 0 { pair.scaled((c6j, c12j)) } else { (c6j, c12j) }) } else { None };
                         mask.mask_zero(pair.fs::<EWALD>($r2, $qi.mul($qj), lj))
                     } else if !$q {
                         let inv_r2 = mask.mask_zero($r2.rcp());
@@ -4551,7 +4541,7 @@ impl ClusterSystemF32 {
             macro_rules! fin_lj_typed {
                 ($rows:expr, $do_lj:expr, $jc:ident, $xj:ident, $yj:ident, $zj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
                     if $do_lj {
-                        let (c6j, c12j) = if $rows { self.lj_row($jc, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                        let (c6j, c12j) = match $rows { TABLE_ROWS => self.lj_table_row($jc, ti[$k]), MIXED_ROWS => mix.values($k, $c6j_in, $c12j_in), 0 => ($c6j_in, $c12j_in), _ => self.lj_row($jc, ti[$k]) };
                         let dx = V8::splat($xi).sub($xj);
                         let dy = V8::splat($yi).sub($yj);
                         let dz = V8::splat($zi).sub($zj);
@@ -4596,9 +4586,9 @@ impl ClusterSystemF32 {
                             let r2_3 = dz3.fmadd(dz3, dy3.fmadd(dy3, dx3.mul(dx3)));
                             // Most clusters of the inner list have pairs in the cutoff. A test for the other clusters makes the loop slower.
                             let qj = V8::from_array(self.q[jc].0);
-                            let c6j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
-                            let c12j = if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
-                            let (c6j, c12j) = if EWALD > 0 && $q && !$rows { pair.scaled((c6j, c12j)) } else { (c6j, c12j) };
+                            let c6j = if $rows == MIXED_ROWS { V8::from_array(self.row_c6[jc].0) } else if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c6_j[jc].0) } else { c6_v };
+                            let c12j = if $rows == MIXED_ROWS { V8::from_array(self.row_c12[jc].0) } else if WATER_LJ && ($n_lj > 0) { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+                            let (c6j, c12j) = if EWALD > 0 && $q && $rows == 0 { pair.scaled((c6j, c12j)) } else { (c6j, c12j) };
                             let mut fxj = V8::from_array(out_fx[jc].0);
                             let mut fyj = V8::from_array(out_fy[jc].0);
                             let mut fzj = V8::from_array(out_fz[jc].0);
@@ -4611,8 +4601,8 @@ impl ClusterSystemF32 {
                             out_fy[jc] = F32x8(fyj.to_array());
                             out_fz[jc] = F32x8(fzj.to_array());
                         } else if WATER_LJ {
-                            let c6j = if $n_lj > 0 { V8::from_array(self.c6_j[jc].0) } else { c6_v };
-                            let c12j = if $n_lj > 0 { V8::from_array(self.c12_j[jc].0) } else { c12_v };
+                            let c6j = if $rows == MIXED_ROWS { V8::from_array(self.row_c6[jc].0) } else if $n_lj > 0 { V8::from_array(self.c6_j[jc].0) } else { c6_v };
+                            let c12j = if $rows == MIXED_ROWS { V8::from_array(self.row_c12[jc].0) } else if $n_lj > 0 { V8::from_array(self.c12_j[jc].0) } else { c12_v };
                             let mut fxj = V8::from_array(out_fx[jc].0);
                             let mut fyj = V8::from_array(out_fy[jc].0);
                             let mut fzj = V8::from_array(out_fz[jc].0);
@@ -4641,16 +4631,18 @@ impl ClusterSystemF32 {
 
             if WATER_LJ {
                 match self.i_n_lj[ci] {
-                    0 => { run_mt_slab!(0, false, true); }
-                    1 => { run_mt_slab!(1, false, true); }
-                    2 => { run_mt_slab!(2, false, true); }
-                    3 => { run_mt_slab!(3, false, true); }
-                    5 => { run_mt_slab!(4, true, true); }
-                    6 => { run_mt_slab!(4, false, false); }
-                    _ => { run_mt_slab!(4, false, true); }
+                    0 => { run_mt_slab!(0, 0, true); }
+                    1 => { run_mt_slab!(1, 0, true); }
+                    2 => { run_mt_slab!(2, 0, true); }
+                    3 => { run_mt_slab!(3, 0, true); }
+                    5 if !MIXED => { run_mt_slab!(4, TABLE_ROWS, true); }
+                    5 if self.lj.mode(ti) == MIXED_ROWS => { run_mt_slab!(4, MIXED_ROWS, true); }
+                    5 => { run_mt_slab!(4, OWN_PAIRS, true); }
+                    6 => { run_mt_slab!(4, 0, false); }
+                    _ => { run_mt_slab!(4, 0, true); }
                 }
             } else {
-                run_mt_slab!(4, false, true);
+                run_mt_slab!(4, 0, true);
             }
 
             let sx4 = V8::reduce4(fxi0, fxi1, fxi2, fxi3);
@@ -5463,7 +5455,7 @@ impl ClusterSystemF32 {
                         let new_nc = plan.jc[plan.ncx * plan.ncy];
                         let sim = sim_lock.read();
                         let masks = sim.topology.as_ref().is_some_and(|t| t.has_exclusions());
-                        joined.resize(new_nc, if sim.lj_table { sim.lj_nt + 1 } else { 0 }, mixed, masks);
+                        joined.resize(new_nc, sim.lj.rows(), mixed, masks);
                         for d in 0..3 {
                             pos_next[d].resize_buf(new_nc, zero_f32);
                             force_buf[d].resize_buf(new_nc, zero_f32);
@@ -6037,11 +6029,9 @@ pub struct ClusterSystemF64 {
     split_kinds: bool,
     c_kind: Vec<u8>,
     lj_type_id: u8,
-    // With more than one LJ type: the pair table (`nt * nt`), and a row of the table for each cluster and atom type.
+    // With more than one LJ type: the values of all pairs, and the rows of each cluster (see `lj_pairs.rt`).
     lj_table: bool,
-    lj_nt: usize,
-    lj_c6: Vec<f64>,
-    lj_c12: Vec<f64>,
+    lj: LjPairsF64,
     row_c6: Vec<F64x4>,
     row_c12: Vec<F64x4>,
     /// 4x4 tiles between clusters that contain one or more exclusion pairs: `(ci, shift, cj, mask16)`.
@@ -6296,15 +6286,8 @@ impl ClusterSystemF64 {
         let chg = sys.charges();
         let pme_params = sys.pme_params().copied();
         let topology = sys.topology().cloned();
-        let (lj_table, lj_nt, lj_c6, lj_c12) = match topology.as_ref() {
-            Some(t) => (
-                t.main_lj_type.is_some() && t.single_lj_type.is_none(),
-                t.n_types(),
-                t.c6_tab.iter().map(|&c| c as f64).collect(),
-                t.c12_tab.iter().map(|&c| c as f64).collect(),
-            ),
-            None => (false, 0, Vec::new(), Vec::new()),
-        };
+        let lj = topology.as_ref().map_or(LjPairsF64::default(), LjPairsF64::new);
+        let lj_table = lj.rows() > 0;
         let (water_lj, lj_type_id, c6_eff, c12_eff) = match topology.as_ref() {
             Some(t) => match t.main_lj_type {
                 Some(lt) => {
@@ -6381,7 +6364,7 @@ impl ClusterSystemF64 {
             c6_j: Vec::new(), c12_j: Vec::new(), atype: Vec::new(),
             orig_id: Vec::new(), atom_slot: vec![0; n],
             has_coulomb, coul_ke, alpha2_div16, ewald_c, ewald_scale, alpha3, pme_params, pme_grid,
-            topology, water_lj, split_kinds, c_kind: Vec::new(), lj_type_id, lj_table, lj_nt, lj_c6, lj_c12, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(), excl_reach_sq: 0.0,
+            topology, water_lj, split_kinds, c_kind: Vec::new(), lj_type_id, lj_table, lj, row_c6: Vec::new(), row_c12: Vec::new(), excl_tiles: Vec::new(), excl_reach_sq: 0.0,
             old_x: Vec::new(), old_y: Vec::new(), old_z: Vec::new(),
             min_x: Vec::new(), max_x: Vec::new(),
             min_y: Vec::new(), max_y: Vec::new(),
@@ -6807,11 +6790,10 @@ impl ClusterSystemF64 {
                     b.c_kind.push(any_lj as u8 | (bq.iter().any(|&q| q != 0.0) as u8) << 1);
                     b.atype.push(bat);
                     if self.lj_table {
-                        // The last row is zero, for the empty lanes.
-                        for ti in 0..=self.lj_nt {
-                            let row: [(f64, f64); 4] = core::array::from_fn(|l| self.lj_pair(ti as u8, bat[l]));
-                            b.row_c6.push(F64x4(row.map(|r| r.0)));
-                            b.row_c12.push(F64x4(row.map(|r| r.1)));
+                        for k in 0..self.lj.rows() {
+                            let [c6, c12] = self.lj.make_row(k, &bat);
+                            b.row_c6.push(F64x4(c6));
+                            b.row_c12.push(F64x4(c12));
                         }
                     }
                     for (list, v) in b.bounds.iter_mut().zip([mn_x, mx_x, mn_y, mx_y, mn_z, mx_z]) {
@@ -7117,31 +7099,26 @@ impl ClusterSystemF64 {
     /// The LJ values of one pair of atom types. An empty lane (type 255) gives zero.
     #[inline]
     fn lj_pair(&self, ti: u8, tj: u8) -> (f64, f64) {
-        let (i, j) = (ti as usize, tj as usize);
-        if i < self.lj_nt && j < self.lj_nt {
-            (self.lj_c6[i * self.lj_nt + j], self.lj_c12[i * self.lj_nt + j])
-        } else {
-            (0.0, 0.0)
-        }
+        self.lj.pair(ti, tj)
     }
 
     /// The LJ values between an atom of type `ti` and all lanes of cluster `c`.
     #[inline]
     fn lj_row(&self, c: usize, ti: u8) -> (V4, V4) {
-        let k = c * (self.lj_nt + 1) + (ti as usize).min(self.lj_nt);
+        self.lj.lanes(ti, &self.atype[c])
+    }
+
+    /// The same for `TABLE_ROWS`, from the row of the cluster.
+    #[inline]
+    fn lj_table_row(&self, c: usize, ti: u8) -> (V4, V4) {
+        let k = self.lj.index(c, ti);
         (V4::from_array(self.row_c6[k].0), V4::from_array(self.row_c12[k].0))
     }
 
     /// Gives `true` for an atom type with LJ forces that is not the type `lj_type_id` (for example, an ion or mixture atom type).
     #[inline]
     fn other_lj(&self, t: u8) -> bool {
-        if !self.lj_table || t == self.lj_type_id || (t as usize) >= self.lj_nt {
-            return false;
-        }
-        (0..self.lj_nt).any(|j| {
-            let (c6, c12) = self.lj_pair(t, j as u8);
-            c12 > 0.0 || c6 != 0.0
-        })
+        self.lj.is_other(t)
     }
 
     fn kernel_self_no_energy<const COUL: bool, const WATER_LJ: bool, const SPLINE: bool>(&mut self)
@@ -7252,6 +7229,7 @@ impl ClusterSystemF64 {
             let qi2 = if COUL { V4::splat(self.q[ci].0[2] * self.coul_ke) } else { zero_v };
             let qi3 = if COUL { V4::splat(self.q[ci].0[3] * self.coul_ke) } else { zero_v };
             let ti = self.atype[ci];
+            let mix = self.lj.four(ti);
             let rows = WATER_LJ && self.lj_table && ti.iter().any(|&t| self.other_lj(t));
             let lj0 = !WATER_LJ || rows || ti[0] == lj_tid;
             let lj1 = !WATER_LJ || rows || ti[1] == lj_tid;
@@ -7268,7 +7246,7 @@ impl ClusterSystemF64 {
 
             macro_rules! finish_lj4 {
                 ($rows:expr, $q:expr, $cj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                    let (c6j, c12j) = if $rows { self.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let (c6j, c12j) = match $rows { TABLE_ROWS => self.lj_table_row($cj, ti[$k]), MIXED_ROWS => mix.values($k, $c6j_in, $c12j_in), 0 => ($c6j_in, $c12j_in), _ => self.lj_row($cj, ti[$k]) };
                     let mask = $r2.lt(rc2_v);
                     let fs = if COUL && $q {
                         let inv_r = $r2.rsqrt();
@@ -7328,8 +7306,8 @@ impl ClusterSystemF64 {
                             self.inner_j.push(cj_u);
                             if min_r2.lt(rc2_v).any() {
                                 let qj = if COUL { V4::from_array(self.q[cj].0) } else { zero_v };
-                                let c6j = if WATER_LJ { V4::from_array(self.c6_j[cj].0) } else { c6_v };
-                                let c12j = if WATER_LJ { V4::from_array(self.c12_j[cj].0) } else { c12_v };
+                                let c6j = if $rows == MIXED_ROWS { V4::from_array(self.row_c6[cj].0) } else if WATER_LJ { V4::from_array(self.c6_j[cj].0) } else { c6_v };
+                                let c12j = if $rows == MIXED_ROWS { V4::from_array(self.row_c12[cj].0) } else if WATER_LJ { V4::from_array(self.c12_j[cj].0) } else { c12_v };
                                 let mut fxj = V4::from_array(self.fx[cj].0);
                                 let mut fyj = V4::from_array(self.fy[cj].0);
                                 let mut fzj = V4::from_array(self.fz[cj].0);
@@ -7348,12 +7326,16 @@ impl ClusterSystemF64 {
                 };
             }
             if rows {
-                run_slab!(true, true);
+                match self.lj.mode(ti) {
+                    TABLE_ROWS => run_slab!(TABLE_ROWS, true),
+                    MIXED_ROWS => run_slab!(MIXED_ROWS, true),
+                    _ => run_slab!(OWN_PAIRS, true),
+                }
             } else if self.split_kinds && lj0 {
                 // Atoms with LJ and no charge.
-                run_slab!(false, false);
+                run_slab!(0, false);
             } else {
-                run_slab!(false, true);
+                run_slab!(0, true);
             }
 
             let in_end = self.inner_j.len() as u32;
@@ -7419,6 +7401,7 @@ impl ClusterSystemF64 {
             let qi2 = if COUL { V4::splat(self.q[ci].0[2] * self.coul_ke) } else { zero_v };
             let qi3 = if COUL { V4::splat(self.q[ci].0[3] * self.coul_ke) } else { zero_v };
             let ti = self.atype[ci];
+            let mix = self.lj.four(ti);
             let rows = WATER_LJ && self.lj_table && ti.iter().any(|&t| self.other_lj(t));
             let lj0 = !WATER_LJ || rows || ti[0] == lj_tid;
             let lj1 = !WATER_LJ || rows || ti[1] == lj_tid;
@@ -7433,7 +7416,7 @@ impl ClusterSystemF64 {
 
             macro_rules! step_d {
                 ($rows:expr, $q:expr, $cj:ident, $xj:ident, $yj:ident, $zj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $has_lj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                    let (c6j, c12j) = if $rows { self.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                    let (c6j, c12j) = match $rows { TABLE_ROWS => self.lj_table_row($cj, ti[$k]), MIXED_ROWS => mix.values($k, $c6j_in, $c12j_in), 0 => ($c6j_in, $c12j_in), _ => self.lj_row($cj, ti[$k]) };
                     let dx = V4::splat($xi).sub($xj);
                     let dy = V4::splat($yi).sub($yj);
                     let dz = V4::splat($zi).sub($zj);
@@ -7475,8 +7458,8 @@ impl ClusterSystemF64 {
                         let yj = V4::from_array(self.y[cj].0);
                         let zj = V4::from_array(self.z[cj].0);
                         let qj = if COUL { V4::from_array(self.q[cj].0) } else { zero_v };
-                        let c6j = if WATER_LJ && any_lj_i { V4::from_array(self.c6_j[cj].0) } else { c6_v };
-                        let c12j = if WATER_LJ && any_lj_i { V4::from_array(self.c12_j[cj].0) } else { c12_v };
+                        let c6j = if $rows == MIXED_ROWS { V4::from_array(self.row_c6[cj].0) } else if WATER_LJ && any_lj_i { V4::from_array(self.c6_j[cj].0) } else { c6_v };
+                        let c12j = if $rows == MIXED_ROWS { V4::from_array(self.row_c12[cj].0) } else if WATER_LJ && any_lj_i { V4::from_array(self.c12_j[cj].0) } else { c12_v };
                         let mut fxj = V4::from_array(self.fx[cj].0);
                         let mut fyj = V4::from_array(self.fy[cj].0);
                         let mut fzj = V4::from_array(self.fz[cj].0);
@@ -7493,12 +7476,16 @@ impl ClusterSystemF64 {
                 };
             }
             if rows {
-                run_slab!(true, true);
+                match self.lj.mode(ti) {
+                    TABLE_ROWS => run_slab!(TABLE_ROWS, true),
+                    MIXED_ROWS => run_slab!(MIXED_ROWS, true),
+                    _ => run_slab!(OWN_PAIRS, true),
+                }
             } else if self.split_kinds && lj0 {
                 // Atoms with LJ and no charge.
-                run_slab!(false, false);
+                run_slab!(0, false);
             } else {
-                run_slab!(false, true);
+                run_slab!(0, true);
             }
 
             let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
@@ -9112,7 +9099,7 @@ impl ClusterSystemF64 {
                         // The lengths for the new clusters. Each thread then writes the values of its clusters.
                         let new_nc = plan.jc[plan.ncx * plan.ncy];
                         let sim = sim_lock.read();
-                        joined.resize(new_nc, if sim.lj_table { sim.lj_nt + 1 } else { 0 });
+                        joined.resize(new_nc, sim.lj.rows());
                         for d in 0..3 {
                             pos_next[d].resize_buf(new_nc, zero_f64);
                             force_buf[d].resize_buf(new_nc, zero_f64);
@@ -9388,6 +9375,7 @@ impl ClusterSystemF64 {
                                 let qi2 = if has_coul { V4::splat(sim.q[ci].0[2] * sim.coul_ke) } else { zero_v };
                                 let qi3 = if has_coul { V4::splat(sim.q[ci].0[3] * sim.coul_ke) } else { zero_v };
                                 let ti = sim.atype[ci];
+                                let mix = sim.lj.four(ti);
                                 let rows = water_lj && sim.lj_table && ti.iter().any(|&t| sim.other_lj(t));
                                 let lj0 = !water_lj || rows || ti[0] == lj_tid;
                                 let lj1 = !water_lj || rows || ti[1] == lj_tid;
@@ -9400,7 +9388,7 @@ impl ClusterSystemF64 {
 
                                 macro_rules! st4 {
                                     ($rows:expr, $q:expr, $spline:expr, $poly:expr, $cj:ident, $xj:ident, $yj:ident, $zj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $xi:expr, $yi:expr, $zi:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                        let (c6j, c12j) = if $rows { sim.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                                        let (c6j, c12j) = match $rows { TABLE_ROWS => sim.lj_table_row($cj, ti[$k]), MIXED_ROWS => mix.values($k, $c6j_in, $c12j_in), 0 => ($c6j_in, $c12j_in), _ => sim.lj_row($cj, ti[$k]) };
                                         let dx = V4::splat($xi).sub($xj);
                                         let dy = V4::splat($yi).sub($yj);
                                         let dz = V4::splat($zi).sub($zj);
@@ -9434,8 +9422,8 @@ impl ClusterSystemF64 {
                                             let yj = V4::from_array(sim.y[cj].0);
                                             let zj = V4::from_array(sim.z[cj].0);
                                             let qj = if has_coul { V4::from_array(sim.q[cj].0) } else { zero_v };
-                                            let c6j = if water_lj { V4::from_array(sim.c6_j[cj].0) } else { c6_v };
-                                            let c12j = if water_lj { V4::from_array(sim.c12_j[cj].0) } else { c12_v };
+                                            let c6j = if $rows == MIXED_ROWS { V4::from_array(sim.row_c6[cj].0) } else if water_lj { V4::from_array(sim.c6_j[cj].0) } else { c6_v };
+                                            let c12j = if $rows == MIXED_ROWS { V4::from_array(sim.row_c12[cj].0) } else if water_lj { V4::from_array(sim.c12_j[cj].0) } else { c12_v };
                                             let mut fxj = V4::from_array(w.fx[cj].0);
                                             let mut fyj = V4::from_array(w.fy[cj].0);
                                             let mut fzj = V4::from_array(w.fz[cj].0);
@@ -9450,19 +9438,24 @@ impl ClusterSystemF64 {
                                         }
                                     };
                                 }
-                                if rows && ewald.precise {
-                                    run_slab!(true, true, false, true);
-                                } else if rows {
-                                    run_slab!(true, true, false, false);
+                                if rows {
+                                    match (sim.lj.mode(ti), ewald.precise) {
+                                        (TABLE_ROWS, true) => run_slab!(TABLE_ROWS, true, false, true),
+                                        (TABLE_ROWS, false) => run_slab!(TABLE_ROWS, true, false, false),
+                                        (MIXED_ROWS, true) => run_slab!(MIXED_ROWS, true, false, true),
+                                        (MIXED_ROWS, false) => run_slab!(MIXED_ROWS, true, false, false),
+                                        (_, true) => run_slab!(OWN_PAIRS, true, false, true),
+                                        (_, false) => run_slab!(OWN_PAIRS, true, false, false),
+                                    }
                                 } else if sim.split_kinds && lj0 {
                                     // Atoms with LJ and no charge.
-                                    run_slab!(false, false, false, false);
+                                    run_slab!(0, false, false, false);
                                 } else if has_spline {
-                                    run_slab!(false, false, true, false);
+                                    run_slab!(0, false, true, false);
                                 } else if ewald.precise {
-                                    run_slab!(false, true, false, true);
+                                    run_slab!(0, true, false, true);
                                 } else {
-                                    run_slab!(false, true, false, false);
+                                    run_slab!(0, true, false, false);
                                 }
                                 let sx4 = V4::reduce4(fxi0, fxi1, fxi2, fxi3);
                                 let sy4 = V4::reduce4(fyi0, fyi1, fyi2, fyi3);
@@ -9500,6 +9493,7 @@ impl ClusterSystemF64 {
                                 let qi2 = if has_coul { V4::splat(sim.q[ci].0[2] * sim.coul_ke) } else { zero_v };
                                 let qi3 = if has_coul { V4::splat(sim.q[ci].0[3] * sim.coul_ke) } else { zero_v };
                                 let ti = sim.atype[ci];
+                                let mix = sim.lj.four(ti);
                                 let rows = water_lj && sim.lj_table && ti.iter().any(|&t| sim.other_lj(t));
                                 let lj0 = !water_lj || rows || ti[0] == lj_tid;
                                 let lj1 = !water_lj || rows || ti[1] == lj_tid;
@@ -9514,7 +9508,7 @@ impl ClusterSystemF64 {
 
                                 macro_rules! fp4 {
                                     ($rows:expr, $q:expr, $spline:expr, $poly:expr, $cj:ident, $qj:ident, $c6j_in:expr, $c12j_in:expr, $fxj:ident, $fyj:ident, $fzj:ident, $k:expr, $dx:expr, $dy:expr, $dz:expr, $r2:expr, $qi:expr, $hlj:expr, $fxi:ident, $fyi:ident, $fzi:ident) => {
-                                        let (c6j, c12j) = if $rows { sim.lj_row($cj, ti[$k]) } else { ($c6j_in, $c12j_in) };
+                                        let (c6j, c12j) = match $rows { TABLE_ROWS => sim.lj_table_row($cj, ti[$k]), MIXED_ROWS => mix.values($k, $c6j_in, $c12j_in), 0 => ($c6j_in, $c12j_in), _ => sim.lj_row($cj, ti[$k]) };
                                         let mask = $r2.lt(rc2_v);
                                         let fs = if has_coul && $q {
                                             let inv_r = $r2.rsqrt();
@@ -9560,8 +9554,8 @@ impl ClusterSystemF64 {
                                                 w.inner_j.push(cj_u);
                                                 if min_r2.lt(rc2_v).any() {
                                                     let qj = if has_coul { V4::from_array(sim.q[cj].0) } else { zero_v };
-                                                    let c6j = if water_lj { V4::from_array(sim.c6_j[cj].0) } else { c6_v };
-                                                    let c12j = if water_lj { V4::from_array(sim.c12_j[cj].0) } else { c12_v };
+                                                    let c6j = if $rows == MIXED_ROWS { V4::from_array(sim.row_c6[cj].0) } else if water_lj { V4::from_array(sim.c6_j[cj].0) } else { c6_v };
+                                                    let c12j = if $rows == MIXED_ROWS { V4::from_array(sim.row_c12[cj].0) } else if water_lj { V4::from_array(sim.c12_j[cj].0) } else { c12_v };
                                                     let mut fxj = V4::from_array(w.fx[cj].0);
                                                     let mut fyj = V4::from_array(w.fy[cj].0);
                                                     let mut fzj = V4::from_array(w.fz[cj].0);
@@ -9577,19 +9571,24 @@ impl ClusterSystemF64 {
                                         }
                                     };
                                 }
-                                if rows && ewald.precise {
-                                    run_slab!(true, true, false, true);
-                                } else if rows {
-                                    run_slab!(true, true, false, false);
+                                if rows {
+                                    match (sim.lj.mode(ti), ewald.precise) {
+                                        (TABLE_ROWS, true) => run_slab!(TABLE_ROWS, true, false, true),
+                                        (TABLE_ROWS, false) => run_slab!(TABLE_ROWS, true, false, false),
+                                        (MIXED_ROWS, true) => run_slab!(MIXED_ROWS, true, false, true),
+                                        (MIXED_ROWS, false) => run_slab!(MIXED_ROWS, true, false, false),
+                                        (_, true) => run_slab!(OWN_PAIRS, true, false, true),
+                                        (_, false) => run_slab!(OWN_PAIRS, true, false, false),
+                                    }
                                 } else if sim.split_kinds && lj0 {
                                     // Atoms with LJ and no charge.
-                                    run_slab!(false, false, false, false);
+                                    run_slab!(0, false, false, false);
                                 } else if has_spline {
-                                    run_slab!(false, false, true, false);
+                                    run_slab!(0, false, true, false);
                                 } else if ewald.precise {
-                                    run_slab!(false, true, false, true);
+                                    run_slab!(0, true, false, true);
                                 } else {
-                                    run_slab!(false, true, false, false);
+                                    run_slab!(0, true, false, false);
                                 }
                                 let in_end = w.inner_j.len() as u32;
                                 if in_end > in_start {
