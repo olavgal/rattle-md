@@ -263,6 +263,8 @@ pub struct SiteOwners {
     pub of_water: Vec<u32>,
     /// The virtual sites of all other molecules.
     pub free: Vec<usize>,
+    /// `true` if no atom has two of these sites. Then different threads can calculate them.
+    pub separate: bool,
 }
 
 /// Complete molecular topology with Lorentz-Berthelot Lennard-Jones tables, exclusions,
@@ -693,6 +695,9 @@ impl Topology {
         if !self.constraints.is_empty() {
             return no("the GPU engines support constraints only for rigid water");
         }
+        if !self.sites.free.is_empty() {
+            return no("the GPU engines support virtual sites only with rigid water");
+        }
         if rigid && !(self.bonds.is_empty() && self.angles.is_empty()) {
             return no("the GPU engines do not support rigid water together with flexible molecules");
         }
@@ -829,13 +834,16 @@ impl Topology {
         self.sites.free.clear();
         for (k, v) in vsites.iter().enumerate() {
             let m = water[v.o] as usize;
-            let same = self.settles.get(m).is_some_and(|t| (t.h1, t.h2) == (v.h1, v.h2));
+            let same = self.settles.get(m).is_some_and(|t| (t.h1, t.h2) == (v.h1, v.h2) || (t.h1, t.h2) == (v.h2, v.h1));
             if same && self.sites.of_water[m] == u32::MAX {
                 self.sites.of_water[m] = k as u32;
             } else {
                 self.sites.free.push(k);
             }
         }
+        let mut used = vec![false; self.atom_type_of.len()];
+        let atoms = self.sites.free.iter().flat_map(|&k| [vsites[k].m, vsites[k].o, vsites[k].h1, vsites[k].h2]);
+        self.sites.separate = atoms.map(|a| std::mem::replace(&mut used[a], true)).all(|before| !before);
         self.vsites = vsites;
     }
 

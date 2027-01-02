@@ -6,7 +6,9 @@
 //! molecules. This gives the exact distribution for a constant pressure. The rule uses only the energy. Thus the mean pressure from the
 //! virial is an independent test of the forces.
 
-use crate::engines::{Engine, copy_of};
+use crate::builder::whole_molecule;
+use crate::engines::{Engine, copy_of, with_pme_grid};
+use md::pme::next_smooth_even;
 use md::rng::Rng;
 use md::{System, Vec3};
 
@@ -47,7 +49,8 @@ const ADAPT_EVERY: u32 = 10;
 pub struct Barostat {
     /// The pressure in units of energy and volume.
     pressure: f64,
-    kt: f64,
+    /// `k T` of the thermostat.
+    pub kt: f64,
     pub every: usize,
     scaling: Scaling,
     rng: Rng,
@@ -57,12 +60,16 @@ pub struct Barostat {
     pub adapt: bool,
     /// The first atom and the number of atoms of each molecule.
     molecules: Vec<(usize, usize)>,
+    /// For each atom, in the sequence of the bonds of its molecule: the atom, and an atom before it with a bond.
+    joined: Vec<(usize, usize)>,
     pub tried: u64,
     pub accepted: u64,
     /// The sum of the changes of the potential energy.
     pub work: f64,
     /// The volume for the size of the moves, or zero before the first move.
     volume: f64,
+    /// The distances between the lines of the PME grid at the start, or `None` before the first move.
+    spacing: Option<[f64; 3]>,
 }
 
 impl Barostat {
@@ -71,7 +78,7 @@ impl Barostat {
         kt: f64,
         every: usize,
         scaling: Scaling,
-        molecules: Vec<(usize, usize)>,
+        [molecules, joined]: [Vec<(usize, usize)>; 2],
         seed: u64,
     ) -> Barostat {
         Barostat {
@@ -84,16 +91,19 @@ impl Barostat {
             size: vec![(0.01, 0, 0); scaling.groups().len()],
             adapt: false,
             molecules,
+            joined,
             tried: 0,
             accepted: 0,
             work: 0.0,
             volume: 0.0,
+            spacing: None,
         }
     }
 
     /// Starts to count the moves again, for example after the equilibration.
     pub fn restart(&mut self) {
         (self.adapt, self.tried, self.accepted, self.work) = (false, 0, 0, 0.0);
+        self.volume = 0.0;
     }
 
     /// The accepted part of the moves.
@@ -104,14 +114,13 @@ impl Barostat {
     /// The positions after the change of the box. Each molecule moves with its center of mass.
     fn moved(&self, system: &System, r: &[Vec3], new: Vec3) -> Vec<Vec3> {
         let old = system.params().box_len;
-        let mut out = r.to_vec();
+        let (mut out, mut whole) = (r.to_vec(), Vec::new());
         for &(base, len) in &self.molecules {
-            // Each atom is near the atom before it. The molecule can be on the two sides of the box.
-            let (mut place, mut before) = (r[base], r[base]);
+            // The molecule can be on the two sides of the box.
+            whole_molecule(&self.joined[base..base + len], r, old, &mut whole);
             let (mut mass, mut center) = (0.0, Vec3::new(0.0, 0.0, 0.0));
             for i in base..base + len {
-                place += (r[i] - before).min_image(old);
-                before = r[i];
+                let place = whole[i - base];
                 out[i] = place;
                 mass += system.mass_of(i);
                 center += place * system.mass_of(i);
@@ -167,6 +176,30 @@ impl Barostat {
         Ok(good)
     }
 
+    /// The grid of PME must stay the same, because the two energies of a move must have the same errors. But in a much larger box, its lines are
+    /// too far apart. Thus `adapt` gives a grid with more lines. Without `adapt`, a box that is too large is an error.
+    fn larger_grid(&mut self, system: &System, new: Vec3) -> Result<Option<[usize; 3]>, String> {
+        let Some(pme) = system.pme_params() else {
+            return Ok(None);
+        };
+        let (old, grid) = (system.params().box_len, pme.grid_n);
+        let apart =
+            |l: Vec3, n: [usize; 3]| [l.x / n[0] as f64, l.y / n[1] as f64, l.z / n[2] as f64];
+        let start = *self.spacing.get_or_insert(apart(old, grid));
+        let now = apart(new, grid);
+        let most = (0..3).fold(0.0, |m: f64, k| m.max(now[k] / start[k]));
+        if self.adapt && most > 1.1 {
+            let side = [new.x, new.y, new.z];
+            let lines =
+                |k: usize| next_smooth_even((side[k] / start[k]).ceil() as usize).max(grid[k]);
+            return Ok(Some([lines(0), lines(1), lines(2)]));
+        }
+        if most > 1.25 {
+            return Err("the box became too large for the PME grid (use more equil_steps, or a start density that is nearer)".to_string());
+        }
+        Ok(None)
+    }
+
     /// The volume for the size of the moves. It is constant without `adapt`.
     fn start_volume(&mut self, volume: f64) -> f64 {
         if self.adapt || self.volume <= 0.0 {
@@ -196,13 +229,25 @@ impl Barostat {
             ));
         }
         let r = self.moved(system, &engine.positions(), params.box_len);
-        let next = copy_of(system, r, engine.velocities(), params, false);
+        let mut next = copy_of(system, r, engine.velocities(), params, false);
+        if let Some(grid) = self.larger_grid(system, params.box_len)? {
+            next = with_pme_grid(&next, grid);
+        }
         let mut other = engine.with_box(&next)?;
         let after = other.metrics()?.potential_energy;
         let energy = after - before;
         let molecules = self.molecules.len() as f64;
         let weight = energy + self.pressure * change - molecules * self.kt * ratio.ln();
-        if weight > 0.0 && self.rng.next_unit_open_zero() > (-weight / self.kt).exp() {
+        if !before.is_finite() {
+            return Err(
+                "the potential energy before a move of the barostat is not a number".to_string(),
+            );
+        }
+        // `NaN` is not possible in the new box, for example if two atoms have the same position.
+        let better = weight <= 0.0;
+        if !after.is_finite()
+            || !(better || self.rng.next_unit_open_zero() <= (-weight / self.kt).exp())
+        {
             return Ok(false);
         }
         self.work += energy;

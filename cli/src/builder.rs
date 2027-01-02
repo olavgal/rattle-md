@@ -48,6 +48,8 @@ pub struct BuiltSimulation {
     pub model_summary: String,
     /// The first atom and the number of atoms of each molecule.
     pub molecules: Vec<(usize, usize)>,
+    /// For each atom, in the sequence of the bonds of its molecule: the atom, and an atom before it with a bond.
+    pub joined: Vec<(usize, usize)>,
     /// What the Monte Carlo moves did for the start positions.
     pub mc: Option<Report>,
     /// The files with the topology and the structure.
@@ -395,6 +397,7 @@ pub fn build_simulation(
     let mut vsites = Vec::new();
     let mut exclusions = Vec::new();
     let mut mol_spans: Vec<(usize, usize)> = Vec::new();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
 
     let mut resnr = 0usize;
     let mut atom_offset = 0usize;
@@ -403,6 +406,19 @@ pub fn build_simulation(
         let local_excl = compute_molecule_exclusions(mol);
         let local_pairs = pairs_of_molecule(mol, mol_name, &lib, combining)?;
 
+        for v in &mol.vsites {
+            if mol.vsites.iter().any(|w| [v.i, v.j, v.k].contains(&w.site)) {
+                return Err(vec![Diagnostic::new(
+                    "virtual_site_of_a_virtual_site",
+                    "$.forcefield.include",
+                    format!(
+                        "the virtual site '{}' in '{mol_name}' gets its position from a different virtual site",
+                        mol.atoms[v.site].atom_name
+                    ),
+                    Some("Use three atoms with a mass.".to_string()),
+                )]);
+            }
+        }
         for v in &mol.vsites {
             let a = &mol.atoms[v.site];
             if a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass) != 0.0 {
@@ -459,10 +475,17 @@ pub fn build_simulation(
             local_settle_param_ids.push(pid);
         }
 
+        let (local_bonds, local_constraints) =
+            bonds_of_molecule(mol, mol_name, spec.forcefield.constraints, |k| {
+                let a = &mol.atoms[k];
+                a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass)
+            })?;
+        let order = order_of_atoms(mol);
         for _ in 0..*count {
             resnr += 1;
             let base = atom_offset;
             mol_spans.push((base, mol.atoms.len()));
+            joined.extend(order.iter().map(|&(a, b)| (base + a, base + b)));
             for a in &mol.atoms {
                 let tid = type_to_id[&a.atom_type];
                 let m = a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass);
@@ -477,26 +500,16 @@ pub fn build_simulation(
                 });
                 type_names.push(&a.atom_type);
             }
-            for b in &mol.bonds {
-                let (i, j) = (base + b.i, base + b.j);
-                let hydrogen = |k: usize| mol.atoms[k].atom_name.starts_with('H');
-                let constant = match spec.forcefield.constraints {
-                    _ if b.kind != BondKind::Harmonic => true,
-                    ConstantBonds::None => false,
-                    ConstantBonds::Hydrogen => hydrogen(b.i) || hydrogen(b.j),
-                    ConstantBonds::All => true,
-                };
-                if constant {
-                    constraints.push(Constraint { i, j, d: b.r0 });
-                } else {
-                    bonds.push(Bond {
-                        i,
-                        j,
-                        r0: b.r0,
-                        kb: b.kb,
-                    });
-                }
-            }
+            bonds.extend(local_bonds.iter().map(|b: &Bond| Bond {
+                i: base + b.i,
+                j: base + b.j,
+                ..*b
+            }));
+            constraints.extend(local_constraints.iter().map(|c: &Constraint| Constraint {
+                i: base + c.i,
+                j: base + c.j,
+                ..*c
+            }));
             for a in &mol.angles {
                 angles.push(Angle {
                     i: base + a.i,
@@ -675,6 +688,7 @@ pub fn build_simulation(
     let mixture = Mixture {
         box_len,
         spans: &mol_spans,
+        joined: &joined,
         types: &atom_type_of,
         masses: &masses,
         charges: &charges,
@@ -731,12 +745,12 @@ pub fn build_simulation(
             )]);
         }
         let shift = (new_box - box_len) * 0.5;
+        let mut whole = Vec::new();
         for &(base, len) in &mol_spans {
-            let first = positions[base];
-            let r0 = first.wrap_box(box_len);
-            for k in 0..len {
-                let dr = (positions[base + k] - first).min_image(box_len);
-                positions[base + k] = (r0 + dr + shift).wrap_box(new_box);
+            whole_molecule(&joined[base..base + len], &positions, box_len, &mut whole);
+            let to = whole[0].wrap_box(box_len) - whole[0] + shift;
+            for (k, r) in whole.iter().enumerate() {
+                positions[base + k] = (*r + to).wrap_box(new_box);
             }
         }
         box_len = new_box;
@@ -932,7 +946,43 @@ pub fn build_simulation(
             |v, a| v[a],
             |v, a, new| v[a] = new,
         );
-        if positions.iter().any(|r| !r.norm_sq().is_finite()) {
+        let finite = |v: &[Vec3]| v.iter().all(|r| r.norm_sq().is_finite());
+        // One molecule of each kind is sufficient.
+        let mut first = 0;
+        let mut starts = Vec::new();
+        for (name, count) in &components {
+            let len = lib.molecules[name].atoms.len();
+            starts.push(first..first + len);
+            first += len * count;
+        }
+        let examined = |g: &usize| starts.iter().any(|s| s.contains(&all.atoms_of(*g)[0]));
+        let dependent = (0..groups)
+            .filter(examined)
+            .find(|&g| !all.independent(g, box_len, |a| positions[a]));
+        if let Some(g) = dependent.filter(|_| finite(&positions)) {
+            return Err(vec![Diagnostic::new(
+                "invalid_constraint",
+                "$.forcefield",
+                format!(
+                    "the molecule with atom {} has more constraints than degrees of freedom that they can remove",
+                    all.atoms_of(g)[0] + 1
+                ),
+                Some("Remove the constraints that the others make unnecessary.".to_string()),
+            )]);
+        }
+        // The atoms moved, thus their virtual sites must also move.
+        for v in &vsites {
+            positions[v.m] = md::topology::place_virtual_site(
+                v.a,
+                positions[v.m],
+                positions[v.o],
+                positions[v.h1],
+                positions[v.h2],
+                box_len,
+            )
+            .wrap_box(box_len);
+        }
+        if !(finite(&positions) && finite(&velocities)) {
             return Err(vec![Diagnostic::new(
                 "invalid_constraint",
                 "$.system",
@@ -1072,6 +1122,7 @@ pub fn build_simulation(
         has_coulomb,
         model_summary,
         molecules: mol_spans,
+        joined,
         mc,
         inputs,
     })
@@ -1096,6 +1147,114 @@ fn combining_rule(
         (Some(a), _) => Ok(a),
         (None, b) => Ok(b.unwrap_or(CombiningRule::LorentzBerthelot)),
     }
+}
+
+/// For each atom of a molecule, in a sequence from atom to atom: the atom, and an atom before it in the sequence that has a bond with it. An
+/// atom without such a bond has the atom with the number before it. The first atom has its own number.
+fn order_of_atoms(mol: &ItpMolecule) -> Vec<(usize, usize)> {
+    let n = mol.atoms.len();
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let bonds = mol.bonds.iter().map(|b| (b.i, b.j));
+    let water = mol
+        .settles
+        .iter()
+        .flat_map(|s| [(s.o, s.o + 1), (s.o, s.o + 2)]);
+    let sites = mol.vsites.iter().map(|v| (v.i, v.site));
+    for (a, b) in bonds.chain(water).chain(sites) {
+        near[a].push(b);
+        near[b].push(a);
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut found = vec![false; n];
+    for first in 0..n {
+        if found[first] {
+            continue;
+        }
+        found[first] = true;
+        let mut next = order.len();
+        order.push((first, first.saturating_sub(1)));
+        while next < order.len() {
+            let a = order[next].0;
+            next += 1;
+            for &b in &near[a] {
+                if !std::mem::replace(&mut found[b], true) {
+                    order.push((b, a));
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Puts the atoms of one molecule in `out` without the jumps at the sides of the box. `joined` is the part of `BuiltSimulation::joined` for
+/// this molecule. Only two atoms with a bond must be nearer than one half of the box. The full molecule can be longer.
+pub fn whole_molecule(joined: &[(usize, usize)], r: &[Vec3], box_len: Vec3, out: &mut Vec<Vec3>) {
+    out.clear();
+    out.resize(joined.len(), Vec3::new(0.0, 0.0, 0.0));
+    let base = joined[0].0;
+    out[0] = r[base];
+    for &(a, b) in &joined[1..] {
+        out[a - base] = out[b - base] + (r[a] - r[b]).min_image(box_len);
+    }
+}
+
+/// The harmonic bonds and the constraints of one molecule. The option `constant` of the input makes constraints from some bonds.
+///
+/// Hydrogen has a name that starts with `H` or `h`, as in GROMACS. Here, a name such as `1HB` is also correct. A heavy atom is not hydrogen, for
+/// example `HG` for mercury. A constraint removes one degree of freedom, thus each pair of atoms can have only one.
+fn bonds_of_molecule(
+    mol: &ItpMolecule,
+    name: &str,
+    constant: ConstantBonds,
+    mass: impl Fn(usize) -> f64,
+) -> Result<(Vec<Bond>, Vec<Constraint>), Vec<Diagnostic>> {
+    let hydrogen = |k: usize| {
+        let letters = mol.atoms[k]
+            .atom_name
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        letters.starts_with(['H', 'h']) && mass(k) < 10.0
+    };
+    let (mut bonds, mut constraints): (Vec<Bond>, Vec<Constraint>) = (Vec::new(), Vec::new());
+    let mut lengths: HashMap<(usize, usize), f64> = HashMap::new();
+    for b in &mol.bonds {
+        let is_constant = match constant {
+            _ if b.kind != BondKind::Harmonic => true,
+            ConstantBonds::None => false,
+            ConstantBonds::Hydrogen => hydrogen(b.i) || hydrogen(b.j),
+            ConstantBonds::All => true,
+        };
+        if !is_constant {
+            bonds.push(Bond {
+                i: b.i,
+                j: b.j,
+                r0: b.r0,
+                kb: b.kb,
+            });
+            continue;
+        }
+        match lengths.insert((b.i.min(b.j), b.i.max(b.j)), b.r0) {
+            None => constraints.push(Constraint {
+                i: b.i,
+                j: b.j,
+                d: b.r0,
+            }),
+            Some(old) if (old - b.r0).abs() < 1e-9 => {}
+            Some(old) => {
+                return Err(vec![Diagnostic::new(
+                    "invalid_constraint",
+                    "$.forcefield",
+                    format!(
+                        "the atoms {} and {} of '{name}' have two different constant lengths ({old} and {})",
+                        b.i + 1,
+                        b.j + 1,
+                        b.r0
+                    ),
+                    None,
+                )]);
+            }
+        }
+    }
+    Ok((bonds, constraints))
 }
 
 /// The pairs of `[ pairs ]` with all their parameters, for one molecule.

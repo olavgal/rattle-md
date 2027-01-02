@@ -490,6 +490,11 @@ impl Master {
     }
 }
 
+/// The part of `n` items for thread `tid` of `nt` threads. With `nt` = 1, all threads after the first one get no items.
+fn part_of(n: usize, tid: usize, nt: usize) -> std::ops::Range<usize> {
+    if tid < nt { n * tid / nt..n * (tid + 1) / nt } else { 0..0 }
+}
+
 /// For each atom: the rigid water molecule with this oxygen atom, or the group of constraints that starts with this atom. The groups come
 /// after the water molecules. All other atoms have the value `u32::MAX`.
 fn constraints_of(topo: Option<&Topology>, n_atoms: usize) -> Vec<u32> {
@@ -612,23 +617,26 @@ impl PartF32 {
         });
     }
 
-    /// Puts the virtual sites that are not in rigid water on their new positions. Only thread 0 does this.
-    fn place_free_sites(&self, sim: &ClusterSystemF32, master: &Master, pos_next: &[SharedBuf<F32x8>; 3]) {
+    /// Puts the virtual sites that are not in rigid water on their new positions. Each of the `nt` threads does its part.
+    fn place_free_sites(&self, sim: &ClusterSystemF32, [tid, nt]: [usize; 2], master: &Master, pos_next: &[SharedBuf<F32x8>; 3]) {
         let Some(topo) = sim.topology.as_ref() else { return };
         let (l, slot) = (sim.params.box_len, |a: usize| sim.atom_slot[a]);
+        let share = part_of(topo.sites.free.len(), tid, nt);
         if sim.mixed {
-            place_free_sites(topo, l, slot, &mut (), |_, s| lane_4(&master.now, s), |_, s, r| {
+            place_free_sites(topo, l, share, slot, &mut (), |_, s| lane_4(&master.now, s), |_, s, r| {
                 set_lane_4(&master.now, s, r);
                 set_lane_8(pos_next, s, r);
             });
         } else {
-            place_free_sites(topo, l, slot, &mut (), |_, s| lane_8(pos_next, s), |_, s, r| set_lane_8(pos_next, s, r));
+            place_free_sites(topo, l, share, slot, &mut (), |_, s| lane_8(pos_next, s), |_, s, r| set_lane_8(pos_next, s, r));
         }
     }
 
-    /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Only thread 0 does this.
-    fn spread_free_sites(&self, topo: &Topology, atom_slot: &[usize], force_buf: &[SharedBuf<F32x8>; 3]) {
-        for &k in &topo.sites.free {
+    /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Each of the `nt` threads does its part.
+    fn spread_free_sites(&self, topo: &Topology, [tid, nt]: [usize; 2], atom_slot: &[usize], force_buf: &[SharedBuf<F32x8>; 3]) {
+        // If an atom has two sites, only one thread can add their forces.
+        let share = if topo.sites.separate { part_of(topo.sites.free.len(), tid, nt) } else { part_of(topo.sites.free.len(), tid, 1) };
+        for &k in &topo.sites.free[share] {
             let v = topo.vsites[k];
             let site = atom_slot[v.m];
             let (f_o, f_h) = spread_virtual_site_force(v.a, lane_8(force_buf, site));
@@ -1434,16 +1442,19 @@ impl PartF64 {
         });
     }
 
-    /// Puts the virtual sites that are not in rigid water on their new positions. Only thread 0 does this.
-    fn place_free_sites(&self, sim: &ClusterSystemF64, pos_next: &[SharedBuf<F64x4>; 3]) {
+    /// Puts the virtual sites that are not in rigid water on their new positions. Each of the `nt` threads does its part.
+    fn place_free_sites(&self, sim: &ClusterSystemF64, [tid, nt]: [usize; 2], pos_next: &[SharedBuf<F64x4>; 3]) {
         let Some(topo) = sim.topology.as_ref() else { return };
         let slot = |a: usize| sim.atom_slot[a];
-        place_free_sites(topo, sim.params.box_len, slot, &mut (), |_, s| lane_4(pos_next, s), |_, s, r| set_lane_4(pos_next, s, r));
+        let share = part_of(topo.sites.free.len(), tid, nt);
+        place_free_sites(topo, sim.params.box_len, share, slot, &mut (), |_, s| lane_4(pos_next, s), |_, s, r| set_lane_4(pos_next, s, r));
     }
 
-    /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Only thread 0 does this.
-    fn spread_free_sites(&self, topo: &Topology, atom_slot: &[usize], force_buf: &[SharedBuf<F64x4>; 3]) {
-        for &k in &topo.sites.free {
+    /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Each of the `nt` threads does its part.
+    fn spread_free_sites(&self, topo: &Topology, [tid, nt]: [usize; 2], atom_slot: &[usize], force_buf: &[SharedBuf<F64x4>; 3]) {
+        // If an atom has two sites, only one thread can add their forces.
+        let share = if topo.sites.separate { part_of(topo.sites.free.len(), tid, nt) } else { part_of(topo.sites.free.len(), tid, 1) };
+        for &k in &topo.sites.free[share] {
             let v = topo.vsites[k];
             let site = atom_slot[v.m];
             let (f_o, f_h) = spread_virtual_site_force(v.a, lane_4(force_buf, site));
@@ -2521,7 +2532,7 @@ impl ClusterSystemF32 {
                 q.2[k][s >> 3].0[s & 7] += dv as f32;
             }
         });
-        place_free_sites(topo, self.params.box_len, slot, &mut state, |q, s| at([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
+        place_free_sites(topo, self.params.box_len, 0..topo.sites.free.len(), slot, &mut state, |q, s| at([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
             for (k, r) in [r.x, r.y, r.z].into_iter().enumerate() {
                 q.0[k][s] = r;
                 q.1[k][s >> 3].0[s & 7] = r as f32;
@@ -2863,7 +2874,9 @@ impl ClusterSystemF32 {
         let water_lj = self.water_lj;
 
         b.clear();
-        // The number of empty slots before these columns. Each empty slot has a different position, far from the box.
+        // Each empty slot has a different position, far from the box. Also the periodic images of two empty slots are not near each other.
+        let apart = 50.0_f64.max(self.params.box_len.x.max(self.params.box_len.y).max(self.params.box_len.z) + 4.0 * self.params.cutoff);
+        // The number of empty slots before these columns.
         let mut dummy_seq = (8 * plan.jc[cs] - plan.atoms[cs]) as u32 + 1;
         let mut order = std::mem::take(&mut b.order);
         for c in cs..ce {
@@ -2995,7 +3008,7 @@ impl ClusterSystemF32 {
                                 if z < iminz { iminz = z; }
                                 if z > imaxz { imaxz = z; }
                             } else {
-                                let dc = -1.0e4_f32 - (dummy_seq as f32) * 50.0;
+                                let dc = -1.0e4_f32 - (dummy_seq as f32) * apart as f32;
                                 dummy_seq += 1;
                                 bx[k8] = dc; by[k8] = dc; bz[k8] = dc;
                                 if self.mixed {
@@ -4202,7 +4215,7 @@ impl ClusterSystemF32 {
                 q.1[k][s >> 3].0[s & 7] += dv as f32;
             }
         });
-        place_free_sites(topo, self.params.box_len, slot, &mut state, |q, s| lanes_8([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
+        place_free_sites(topo, self.params.box_len, 0..topo.sites.free.len(), slot, &mut state, |q, s| lanes_8([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
             for (k, r) in [r.x, r.y, r.z].into_iter().enumerate() {
                 q.0[k][s >> 3].0[s & 7] = r as f32;
             }
@@ -5674,9 +5687,7 @@ impl ClusterSystemF32 {
                     parts[tid].read().settle(&sim_lock.read(), drift_f64, &master, &pos_next, &vel_buf);
                     barrier.wait(tid);
                     if free_sites {
-                        if tid == 0 {
-                            parts[tid].read().place_free_sites(&sim_lock.read(), &master, &pos_next);
-                        }
+                        parts[tid].read().place_free_sites(&sim_lock.read(), [tid, nt], &master, &pos_next);
                         barrier.wait(tid);
                     }
                     local_move = parts[tid].read().largest_move(&pos_next);
@@ -6195,10 +6206,10 @@ impl ClusterSystemF32 {
                     }
                     barrier.wait(tid);
                     if free_sites {
-                        if tid == 0 {
+                        {
                             let sim = sim_lock.read();
                             if let Some(topo) = sim.topology.as_ref() {
-                                parts[tid].read().spread_free_sites(topo, &sim.atom_slot, &force_buf);
+                                parts[tid].read().spread_free_sites(topo, [tid, nt], &sim.atom_slot, &force_buf);
                             }
                         }
                         barrier.wait(tid);
@@ -7078,7 +7089,9 @@ impl ClusterSystemF64 {
         let water_lj = self.water_lj;
 
         b.clear();
-        // The number of empty slots before these columns. Each empty slot has a different position, far from the box.
+        // Each empty slot has a different position, far from the box. Also the periodic images of two empty slots are not near each other.
+        let apart = 50.0_f64.max(self.params.box_len.x.max(self.params.box_len.y).max(self.params.box_len.z) + 4.0 * self.params.cutoff);
+        // The number of empty slots before these columns.
         let mut dummy_seq = (4 * plan.jc[cs] - plan.atoms[cs]) as u64 + 1;
         let mut order = std::mem::take(&mut b.order);
         for c in cs..ce {
@@ -7149,7 +7162,7 @@ impl ClusterSystemF64 {
                             if z < mn_z { mn_z = z; }
                             if z > mx_z { mx_z = z; }
                         } else {
-                            let dc = -1.0e5 - (dummy_seq as f64) * 50.0;
+                            let dc = -1.0e5 - (dummy_seq as f64) * apart;
                             dummy_seq += 1;
                             bx[lane] = dc; by[lane] = dc; bz[lane] = dc;
                         }
@@ -8667,7 +8680,7 @@ impl ClusterSystemF64 {
                 q.1[k][s >> 2].0[s & 3] += dv;
             }
         });
-        place_free_sites(topo, self.params.box_len, slot, &mut state, |q, s| lanes_4([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
+        place_free_sites(topo, self.params.box_len, 0..topo.sites.free.len(), slot, &mut state, |q, s| lanes_4([&q.0[0], &q.0[1], &q.0[2]], s), |q, s, r| {
             for (k, r) in [r.x, r.y, r.z].into_iter().enumerate() {
                 q.0[k][s >> 2].0[s & 3] = r;
             }
@@ -9358,9 +9371,7 @@ impl ClusterSystemF64 {
                     parts[tid].read().settle(&sim_lock.read(), plan.drift, &pos_next, &vel_buf);
                     barrier.wait(tid);
                     if free_sites {
-                        if tid == 0 {
-                            parts[tid].read().place_free_sites(&sim_lock.read(), &pos_next);
-                        }
+                        parts[tid].read().place_free_sites(&sim_lock.read(), [tid, nt], &pos_next);
                         barrier.wait(tid);
                     }
                     local_move = parts[tid].read().largest_move(&pos_next);
@@ -10065,10 +10076,10 @@ impl ClusterSystemF64 {
                     }
                     barrier.wait(tid);
                     if free_sites {
-                        if tid == 0 {
+                        {
                             let sim = sim_lock.read();
                             if let Some(topo) = sim.topology.as_ref() {
-                                parts[tid].read().spread_free_sites(topo, &sim.atom_slot, &force_buf);
+                                parts[tid].read().spread_free_sites(topo, [tid, nt], &sim.atom_slot, &force_buf);
                             }
                         }
                         barrier.wait(tid);
@@ -11677,6 +11688,37 @@ mod tests {
         let err32 = c32.forces_by_original_id().iter().zip(&ref_f).map(|(a, b)| (*a - *b).norm_sq()).sum::<f64>().sqrt() / ref_norm;
         assert!(err64 < 1.0e-10, "alpha*rc=4.5 cluster-f64 force err {err64:.2e}");
         assert!(err32 < 2.0e-5, "alpha*rc=4.5 cluster-f32 force err {err32:.2e}");
+    }
+
+    /// The kernels can calculate pairs of two empty slots. Thus two empty slots and their periodic images must not be near each other.
+    #[test]
+    #[partial]
+    fn empty_slots_are_never_near_each_other() {
+        // The distance between two empty slots was 50. In a box with this length, one of them was at the position of an image of the other.
+        for side in [6.0, 50.0, 100.0, 333.0] {
+            let params = SimParams::new(Time(0.001), Vec3::new(side, side, side), Length(2.5), Length(1.0), Energy(1.0), Mass(1.0)).ok().unwrap();
+            let part = |i: usize, p: usize| ((i * p) % 101) as f64 / 101.0 * side;
+            let r: Vec<Vec3> = (0..101).map(|i| Vec3::new(part(i, 1), part(i, 7), part(i, 31))).collect();
+            let sys = System::from_state_without_forces(r.clone(), vec![ZERO; r.len()], params);
+            macro_rules! check {
+                ($engine:ident, $lanes:expr) => {{
+                    let c = $engine::from_system(&sys, 0.3, 0.1);
+                    let empty: Vec<usize> = (0..c.orig_id.len()).filter(|&s| c.orig_id[s] == usize::MAX).collect();
+                    assert!(empty.len() > 1);
+                    let at = |s: usize| [&c.x, &c.y, &c.z].map(|q| q[s / $lanes].0[s % $lanes] as f64);
+                    for (k, &a) in empty.iter().enumerate() {
+                        for &b in &empty[..k] {
+                            let (p, q) = (at(a), at(b));
+                            // The nearest of the 27 images.
+                            let d = [0, 1, 2].map(|k| [-side, 0.0, side].iter().map(|s| (p[k] - q[k] + s).abs()).fold(f64::MAX, f64::min));
+                            assert!(d.iter().map(|d| d * d).sum::<f64>() > 9.0, "side {side}, slots {a} and {b}: {d:?}");
+                        }
+                    }
+                }};
+            }
+            check!(ClusterSystemF64, 4);
+            check!(ClusterSystemF32, 8);
+        }
     }
 
     #[test]

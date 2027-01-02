@@ -7,6 +7,7 @@
 //! The energy contains the Lennard-Jones potential of the input. For charges, it contains a reaction field (`Tironi et al. 1995`,
 //! `J. Chem. Phys.` 102, 5451) with an infinite dielectric constant and not PME. This is sufficient for a start.
 
+use crate::builder::whole_molecule;
 use md::potential::spline_tail;
 use md::rng::Rng;
 use md::topology::{Torsion, TypeId, eval_dihedral};
@@ -64,6 +65,8 @@ pub struct Mixture<'a> {
     pub box_len: Vec3,
     /// The first atom and the number of atoms of each molecule.
     pub spans: &'a [(usize, usize)],
+    /// For each atom, in the sequence of the bonds of its molecule: the atom, and an atom before it with a bond.
+    pub joined: &'a [(usize, usize)],
     pub types: &'a [TypeId],
     pub masses: &'a [f64],
     pub charges: &'a [f64],
@@ -272,6 +275,8 @@ struct Moves<'a> {
     strong: f64,
     /// New positions and velocities of one molecule.
     trial: Vec<(Vec3, Vec3)>,
+    /// The positions of one molecule without the jumps at the sides of the box.
+    whole: Vec<Vec3>,
     report: Report,
 }
 
@@ -354,14 +359,13 @@ impl Moves<'_> {
             Turn::new(axis / axis.norm().max(1e-18), angle)
         });
 
-        // The atoms of one molecule can be on opposite sides of the box. Each atom is near the atom before it.
+        // The atoms of one molecule can be on opposite sides of the box.
+        let joined = &self.mix.joined[base..base + len];
+        whole_molecule(joined, self.r, self.mix.box_len, &mut self.whole);
         self.trial.clear();
-        let (mut r, mut before) = (self.r[base], self.r[base]);
         let (mut mass, mut center, mut momentum) =
             (0.0, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0));
-        for i in base..base + len {
-            r += (self.r[i] - before).min_image(self.mix.box_len);
-            before = self.r[i];
+        for (i, &r) in (base..base + len).zip(&self.whole) {
             self.trial.push((r, self.v[i]));
             let m = self.mix.masses[i];
             mass += m;
@@ -524,6 +528,7 @@ pub fn improve(
         wall,
         strong: if strong > 0.0 { strong } else { wall },
         trial: Vec::new(),
+        whole: Vec::new(),
         report: Report::default(),
     };
     moves.remove_overlaps();

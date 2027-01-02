@@ -691,6 +691,15 @@ fn or_exit<T>(r: Result<T, String>) -> T {
     }
 }
 
+/// Adds one row of the log to the sums for the means of the summary. This function keeps the proof of the loops in `main` small.
+fn add_row(sums: &mut [f64; 5], m: StepMetrics, t_full: f64) {
+    sums[0] += m.kinetic_energy;
+    sums[1] += m.potential_energy;
+    sums[2] += m.temperature;
+    sums[3] += m.pressure;
+    sums[4] += t_full;
+}
+
 /// Does the work of the step `done`: a sample or a frame of the trajectory. `state` gives the positions and the
 /// velocities. The result is `true` if the simulation must stop.
 fn record<F: FnOnce() -> (Vec<Vec3>, Vec<Vec3>)>(rec: &mut Recorder, done: usize, state: F) -> bool {
@@ -1086,11 +1095,7 @@ fn main() {
                 if de > max_abs_de { max_abs_de = de; }
                 let t_full = m_last.temperature;
                 let m_last = half(m_last, &mut cl);
-                sums[0] += m_last.kinetic_energy;
-                sums[1] += m_last.potential_energy;
-                sums[2] += m_last.temperature;
-                sums[3] += m_last.pressure;
-                sums[4] += t_full;
+                add_row(&mut sums, m_last, t_full);
                 n_samples += 1;
                 print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_full, &extra_columns(m_last.total_energy, q, rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             }
@@ -1177,11 +1182,7 @@ fn main() {
                 if de > max_abs_de { max_abs_de = de; }
                 let t_full = m_last.temperature;
                 let m_last = half(m_last, &mut cl);
-                sums[0] += m_last.kinetic_energy;
-                sums[1] += m_last.potential_energy;
-                sums[2] += m_last.temperature;
-                sums[3] += m_last.pressure;
-                sums[4] += t_full;
+                add_row(&mut sums, m_last, t_full);
                 n_samples += 1;
                 print_row("NVE", done, (done as f64) * p.dt, m_last, cl.total_momentum().norm(), t_full, &extra_columns(m_last.total_energy, q, rec.log_tensor(&cl.positions_by_original_id(), &cl.velocities_by_original_id())));
             }

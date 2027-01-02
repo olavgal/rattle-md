@@ -281,6 +281,28 @@ def constraints(c: Cases) -> None:
     c.energy("function type 2 with [ exclusions ]", chain(bonds="", more=lines.replace(" 1 0.15", " 2 0.15") + "[ exclusions ]\n1 2 3 4\n2 3 4\n3 4\n"), wanted, 1e-12)
     c.error("a different function type in [ constraints ]", chain(bonds="", more=lines.replace(" 1 0.152", " 3 0.152")), "itp_parse_error")
     c.error("a constraint without a length", chain(bonds="", more="[ constraints ]\n1 2 1\n2 3 1\n3 4 1\n"), "itp_parse_error")
+    c.energy("the same constraint two times", chain(bonds="", more=lines + "2 1 1 0.153\n"), wanted, 1e-12)
+    c.energy("the same pair in [ bonds ] and [ constraints ]", chain(bonds="1 2 1 0.153 1000.0", more=lines, ff='constraints = "all-bonds"'), wanted, 1e-12)
+    c.error("two different lengths of one constraint", chain(bonds="", more=lines + "2 1 1 0.154\n"), "invalid_constraint")
+    # Three atoms on one line: the lengths of two bonds also give the distance between the ends.
+    places = [(0.9 * (m % 6) + 0.15 * k, 0.9 * (m // 6 % 6), 0.9 * (m // 36)) for m in range(216) for k in range(3)]
+    rows = [f"{i // 3 + 1:5d}SOL  {'ABC'[i % 3]:>5s}{i + 1:5d}" + "".join(f"{x:8.3f}" for x in r) for i, r in enumerate(places)]
+    c.file("line.gro", "\n".join(["line", "648", *rows, "5.4 5.4 5.4"]) + "\n")
+    atoms = "[ atomtypes ]\nCB 6 14.0 0.0 A 0.3 0.4\n[ moleculetype ]\nSOL 3\n[ atoms ]\n" + "".join(f"{k} CB 1 SOL {'ABC'[k - 1]} {k} 0.0 14.0\n" for k in (1, 2, 3))
+    for title, more, code in (("two constraints", "", ""), ("a constraint that the others make unnecessary", "1 3 1 0.3\n", "invalid_constraint")):
+        c.file("line.itp", f"{atoms}[ constraints ]\n1 2 1 0.15\n2 3 1 0.15\n{more}")
+        spec = c.water(itp="line.itp", start='structure = "line.gro"')
+        if code:
+            c.error(title, spec, code)
+        else:
+            c.note(title, c.run(spec)[1].get("n_dof") == 3 * 648 - 3 - 2 * 216, "atoms on one line")
+    for name, mass, constant in (("HC1", 1.008, True), ("hc", 1.008, True), ("1HB", 4.0, True), ("HG", 200.6, False), ("CH", 13.0, False)):
+        spec = chain(ff='constraints = "h-bonds"', steps=0)
+        text = (c.folder / "chain.itp").read_text(encoding="utf-8").replace("1 ta 1 SOL C1 1 0.1 15.0", f"1 ta 1 SOL {name} 1 0.1 {mass}")
+        c.file("chain.itp", text)
+        free = 3 * 864 - 3 - 216 * constant
+        out = c.run(spec)[1]
+        c.note(f"h-bonds and an atom with the name {name} and the mass {mass}", out.get("n_dof") == free, str(out.get("n_dof", out)))
     c.error("a different value of constraints", chain(ff='constraints = "h-angles"'), "invalid_enum")
     c.file("more.itp", f"{c.spce}\n[ constraints ]\n1 2 1 0.1\n")
     c.error("a constraint in rigid water", c.water(itp="more.itp"), "invalid_constraint")
@@ -293,6 +315,42 @@ def constraints(c: Cases) -> None:
     way = lambda a, b: math.sqrt(sum((x - y - 5.0 * round((x - y) / 5.0)) ** 2 for x, y in zip(r[a], r[b])))  # noqa: E731
     worst = max(abs(way(k, k + 1) - d) for m in range(0, 864, 4) for k, d in ((m, 0.153), (m + 1, 0.153), (m + 2, 0.152)))
     c.note("the start of a file with three decimals", code == 0 and worst < 1e-10, f"{worst:.1e}")
+    # The constraints move the atoms at the start. The virtual sites must follow them.
+    model = (ROOT / "models" / "tip4p2005.itp").read_text(encoding="utf-8")
+    c.file("four.itp", re.sub(r"(?s)\[ settles \].*?\n\n", "[ constraints ]\n1 2 1 0.09572\n1 3 1 0.09572\n2 3 1 0.15139\n\n", model))
+    assert c.run(c.water(itp="four.itp", output='write_final = "f.gro"'))[1].get("ok")
+    code, out = c.run(c.water(itp="four.itp", start='structure = "f.gro"', output='write_final = "f.state"'))
+    side = out.get("box", [1.0])[0]
+    r = [[float(x) for x in line.split()[:3]] for line in (c.folder / "f.state").read_text(encoding="utf-8").splitlines()[1:]]
+    near = lambda x: x - side * round(x / side)  # noqa: E731
+    worst = max(abs(near(r[m + 3][k] - r[m][k]) - 0.131937672974871 * (near(r[m + 1][k] - r[m][k]) + near(r[m + 2][k] - r[m][k]))) for m in range(0, 864, 4) for k in range(3))
+    c.note("the virtual sites after the constraints of the start", code == 0 and worst < 1e-10, f"{worst:.1e}")
+    two = model.replace("-1.1128     0.0000", "-0.8128     0.0000\n5     MW    1      SOL      MX    1    -0.3000     0.0000")
+    two = two.replace("[ exclusions ]", "5       4 2 3    1      0.1   0.1\n\n[ exclusions ]\n5 1 2 3 4")
+    assert two.count("MX") == 1 and "5       4 2 3" in two
+    c.error("a virtual site of a virtual site", c.water(itp=c.file("five.itp", two)), "virtual_site_of_a_virtual_site")
+
+
+def long_chain(order: list[int]) -> str:
+    """A chain of atoms. Atom `order[k]` of the chain has the number `k + 1`."""
+    n, number = len(order), {a: k + 1 for k, a in enumerate(order)}
+    joined = lambda m: [" ".join(str(number[a + d]) for d in range(m)) for a in range(n + 1 - m)]  # noqa: E731
+    parts = {
+        "moleculetype": ["SOL 3"],
+        "atoms": [f"{k + 1} CB 1 SOL C{k + 1} {k + 1} 0.0 14.0" for k in range(n)],
+        "bonds": [f"{line} 1 0.153 200000.0" for line in joined(2)],
+        "angles": [f"{line} 1 112.0 500.0" for line in joined(3)],
+    }
+    return "[ atomtypes ]\nCB 6 14.0 0.0 A 0.39 0.4\n" + "".join(f"[ {name} ]\n" + "\n".join(lines) + "\n" for name, lines in parts.items())
+
+
+def accurate_ewald(c: Cases) -> None:
+    """A very small `rtol`. The polynomials of the energy steps are then not sufficiently accurate, and `cpu-f64` must use the full function."""
+    for rtol in ("1e-9", "1e-11"):
+        pme = f"rtol = {rtol}\nfourier_spacing = 0.06"
+        wanted = c.run(c.water(pme=pme, backend="nlist", steps=5, every=5))[1]
+        out = c.energy(f"cpu-f64 with rtol = {rtol}", c.water(pme=pme, steps=5, every=5), wanted.get("final_pe", 0.0), 1e-10)
+        c.note("  the same virial", abs(out.get("final_virial", 0.0) / wanted.get("final_virial", 1.0) - 1.0) < 1e-9, str(out.get("final_virial")))
 
 
 def barostat(c: Cases) -> None:
@@ -312,6 +370,35 @@ def barostat(c: Cases) -> None:
     # The PME grid can be different for the new box.
     again = c.run(c.water(start='structure = "npt.state"'))[1]
     c.note("  a start from the last state has the same box and energy", again.get("box") == out.get("box") and abs(again["final_pe"] - out["final_pe"]) < 3e-4 * abs(out["final_pe"]), str(again.get("box")))
+    # The numbers of the atoms have no effect on the physics. These straight chains are longer than the box. Thus two atoms with adjacent numbers can
+    # be farther apart than one half of the box.
+    n, results = 24, []
+    other = [*range(0, n, 2), *range(1, n, 2)]
+    four = lambda spec: c.file(spec, (c.folder / spec).read_text(encoding="utf-8").replace("count = 216", "count = 4"))  # noqa: E731
+    c.file("usual.itp", long_chain(list(range(n))))
+    c.file("other.itp", long_chain(other))
+    places = [(0.123 * k, 0.031 * k, 0.6 * m + 0.086 * (k % 2)) for m in range(4) for k in range(n)]
+    rows = [f"{i // n + 1:5d}SOL  {'C':>5s}{i + 1:5d}" + "".join(f"{x % 2.4:8.3f}" for x in r) for i, r in enumerate(places)]
+    c.file("chains.gro", "\n".join(["chains", str(4 * n), *rows, "2.4 2.4 2.4"]) + "\n")
+    assert c.run(four(c.water(itp="usual.itp", start='structure = "chains.gro"', steps=10, every=10, integrator=bath, output='write_final = "usual.state"')))[1].get("ok")
+    first, *lines = (c.folder / "usual.state").read_text(encoding="utf-8").splitlines()
+    c.file("other.state", "\n".join([first, *(lines[m * n + k] for m in range(4) for k in other)]) + "\n")
+    for name in ("usual", "other"):
+        results.append(c.run(four(c.water(itp=f"{name}.itp", start=f'structure = "{name}.state"', steps=60, every=20, integrator=bath + wall(200.0, 2, ""))))[1])
+    one, two = results
+    good = one.get("volume_accepted", 0.0) > 0.2 and abs(one["final_pe"] - two.get("final_pe", 0.0)) < 1e-6 * abs(one["final_pe"]) and abs(one["box"][0] - two["box"][0]) < 1e-9
+    c.note("chains that are longer than the box, with other numbers of the atoms", good, str([(r.get("volume_accepted"), r.get("final_pe", r), r.get("box")) for r in results]))
+    # The thermostat of the simulation has no effect on the equilibration, which has the temperature of the start.
+    hot = [c.run(c.water(steps=0, integrator="equil_steps = 200\n" + bath + t + wall(500.0, 5, "")))[1] for t in ("", "temperature = 900.0\n")]
+    c.note("the barostat uses the temperature of the equilibration", hot[0].get("box") == hot[1].get("box") and hot[0]["box"][0] != side, str([h.get("box", h) for h in hot]))
+    # Hot water becomes a gas. In a box that becomes much larger, PME must have a grid with more lines. Only the equilibration can make a different grid.
+    hot = lambda spec: c.file(spec, (c.folder / spec).read_text(encoding="utf-8").replace("temperature = 300.0", "temperature = 3000.0"))  # noqa: E731
+    gas = {"dt": 0.0005, "backend": "cpu-f64", "output": 'write_final = "gas.state"'}
+    out = c.run(hot(c.water(**gas, integrator="equil_steps = 400\n" + bath + wall(1.0, 2, ""))))[1]
+    again = c.run(c.water(start='structure = "gas.state"'))[1].get("final_pe", 0.0)
+    c.note("the PME grid of a box that becomes larger", out.get("box", [0.0])[0] > 1.3 * side and abs(again - out["final_pe"]) < 1e-6 * abs(again), f"{out.get('box', out)} {out.get('final_pe')} {again}")
+    code, out = c.run(hot(c.water(**gas, steps=1500, every=1500, integrator=bath + wall(1.0, 2, ""))))
+    c.note("a box that becomes too large for the PME grid", code != 0 and "PME grid" in str(out), str(out.get("diagnostics", out.get("box"))))
     c.error("a barostat without a thermostat", c.water(integrator=wall(1.0, 25, "")), "barostat_without_thermostat")
     c.error("a barostat with a different type", c.water(integrator=bath + wall(1.0, 25, "").replace("monte-carlo", "berendsen")), "invalid_enum")
     c.error("a barostat with a different scaling", c.water(integrator=bath + wall(1.0, 25, 'scaling = "x"\n')), "invalid_enum")
@@ -568,7 +655,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, parameter_tables, constraints, structures, barostat, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
+    for part in (topologies, parameter_tables, constraints, structures, accurate_ewald, barostat, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

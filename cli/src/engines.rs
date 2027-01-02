@@ -321,6 +321,21 @@ pub fn copy_of(
     new
 }
 
+/// The same system with a different number of lines in the PME grid.
+pub fn with_pme_grid(system: &System, grid: [usize; 3]) -> System {
+    let (r, v) = (system.positions().to_vec(), system.velocities().to_vec());
+    let mut new = System::from_state_without_forces(r, v, *system.params());
+    let charges = system.charges().to_vec();
+    if let Some(p) = system.pme_params() {
+        let pme = PmeParams::new(p.alpha, grid, p.coulomb_const);
+        match system.topology() {
+            Some(t) => new.install_topology_and_pme(t.clone(), charges, pme),
+            None => new.install_charges_and_pme(charges, pme),
+        }
+    }
+    new
+}
+
 /// The usual size of a force. In a lattice, the forces of the pairs cancel, and the sum is only rounding. Thus this also uses the energy
 /// for each atom.
 pub fn force_size(system: &System, forces: &[Vec3], energies: f64) -> f64 {
@@ -450,16 +465,21 @@ pub fn compare(
         6.0e-8 * l.x.max(l.y).max(l.z)
     };
     let (mut stiff_force, mut stiff_virial) = (0.0_f64, 0.0_f64);
+    let mut stiffness = vec![0.0_f64; system.len()];
     for b in system.topology().map_or(&[][..], |t| &t.bonds) {
         stiff_force += 2.0 * b.kb * b.kb;
         stiff_virial += 2.0 * (b.kb * b.r0).powi(2);
+        stiffness[b.i] += b.kb * b.kb;
+        stiffness[b.j] += b.kb * b.kb;
     }
     let stiff_force = 3.0 * rounding * (stiff_force / atoms.len().max(1) as f64).sqrt();
     let stiff_virial = 3.0 * rounding * stiff_virial.sqrt();
-    let size = force_size(system, &g, energies) + stiff_force / limits.force;
+    let size = force_size(system, &g, energies);
     let relative = |i: usize| {
         let d = (f[i] - g[i]).norm_sq().sqrt();
-        d / (size + g[i].norm_sq().sqrt())
+        // The rounding errors of the bonds of this atom, in three directions.
+        let own = 6.0 * rounding * stiffness[i].sqrt() / limits.atom_force;
+        d / (size + g[i].norm_sq().sqrt() + own)
     };
     // `f64::max` ignores a value that is not a number, thus the comparison must find it.
     let (atom, atom_force) = atoms
@@ -472,7 +492,7 @@ pub fn compare(
     let d = Difference {
         energy: (m.potential_energy - want.potential_energy).abs() / energies,
         virial: (m.virial - want.virial).abs() / (energies + stiff_virial / limits.virial),
-        force: change / size,
+        force: change / (size + stiff_force / limits.force),
         atom,
         atom_force,
     };

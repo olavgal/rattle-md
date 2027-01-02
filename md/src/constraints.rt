@@ -8,6 +8,7 @@
 
 use crate::topology::{Topology, place_virtual_site};
 use crate::vec3::{Vec3, ZERO};
+use std::ops::Range;
 
 /// The largest relative error of a squared bond length after the correction.
 const TOLERANCE: f64 = 1.0e-13;
@@ -108,6 +109,7 @@ impl Constraints {
     /// Uses new masses for the same constraints.
     pub fn set_masses(&mut self, masses: &[f64]) {
         for (w, &a) in self.inv_mass.iter_mut().zip(&self.atoms) {
+            assert!(masses[a] > 0.0, "an atom with a constraint needs a mass");
             *w = 1.0 / masses[a];
         }
     }
@@ -124,6 +126,45 @@ impl Constraints {
     /// The atoms of group `g`.
     pub fn atoms_of(&self, g: usize) -> &[usize] {
         &self.atoms[self.first[g][1]..self.first[g + 1][1]]
+    }
+
+    /// `true` if `n_dof` becomes smaller by one for each constraint of group `g`, for the positions `at(atom)`. Three atoms on one line with
+    /// three constraints, or five rigid atoms with ten constraints, have too many constraints. The method examines only groups with a ring
+    /// and 100 constraints or less.
+    pub fn independent(&self, g: usize, box_len: Vec3, at: impl Fn(usize) -> Vec3) -> bool {
+        let (list, ends, w) = self.parts(g);
+        let n = list.len();
+        if n < w.len() || n > 100 {
+            return true;
+        }
+        let mut work = Work::default();
+        self.bonds(g, box_len, &mut work, at);
+        // The matrix of the linear equations for the constraint forces. If it has no inverse, one constraint is a result of the other constraints.
+        let element = |a: usize, b: usize| {
+            let mut sum = 0.0;
+            for (x, p) in [(ends[a][0], 1.0), (ends[a][1], -1.0)] {
+                for (y, q) in [(ends[b][0], 1.0), (ends[b][1], -1.0)] {
+                    if x == y {
+                        sum += p * q * w[x];
+                    }
+                }
+            }
+            sum * work.bond[a].dot(work.bond[b])
+        };
+        let mut m: Vec<Vec<f64>> = (0..n).map(|a| (0..n).map(|b| element(a, b) / (element(a, a) * element(b, b)).sqrt()).collect()).collect();
+        for k in 0..n {
+            if !(m[k][k] > 1.0e-6) {
+                return false;
+            }
+            for a in k + 1..n {
+                let f = m[a][k] / m[k][k];
+                for b in k..n {
+                    let change = f * m[k][b];
+                    m[a][b] -= change;
+                }
+            }
+        }
+        true
     }
 
     /// The constraints of group `g`, the numbers of their atoms in the group, and the inverse masses of these atoms.
@@ -189,6 +230,9 @@ impl Constraints {
                 return;
             }
         }
+        // The result is not correct. `NaN` stops the simulation with an error.
+        work.a.iter_mut().for_each(|a| *a = ZERO * f64::NAN);
+        work.sum.iter_mut().for_each(|q| *q = f64::NAN);
     }
 
     /// The bond vectors of group `g` from the positions `at(atom)`.
@@ -335,18 +379,62 @@ where
     }
 }
 
-/// Puts the virtual sites `topo.sites.free` on their positions. Those of rigid water move in `settle_positions`. `slot(atom)` is the index of an
-/// atom in the arrays of the engine, `pos(state, slot)` gives a position, and `put(state, slot, r)` must write the position `r`.
+/// Puts the virtual sites `topo.sites.free` on their positions. Those of rigid water move in `settle_positions`. `share` selects
+/// a part of these sites, and `slot(atom)` is the index of an atom in the arrays of the engine. `pos(state, slot)` gives a position, and
+/// `put(state, slot, r)` must write the position `r`.
 #[inline(always)]
-pub fn place_free_sites<S, A, O, P>(topo: &Topology, box_len: Vec3, slot: A, state: &mut S, pos: O, put: P)
+pub fn place_free_sites<S, A, O, P>(topo: &Topology, box_len: Vec3, share: Range<usize>, slot: A, state: &mut S, pos: O, put: P)
 where
     A: Fn(usize) -> usize,
     O: Fn(&S, usize) -> Vec3,
     P: Fn(&mut S, usize, Vec3),
 {
-    for &k in &topo.sites.free {
+    for &k in &topo.sites.free[share] {
         let v = topo.vsites[k];
         let [site, o, h1, h2] = [v.m, v.o, v.h1, v.h2].map(|a| pos(state, slot(a)));
         put(state, slot(v.m), place_virtual_site(v.a, site, o, h1, h2, box_len));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All bonds between the atoms at `r`, with their lengths.
+    fn all_bonds(r: &[Vec3]) -> (Constraints, Vec<f64>) {
+        let pairs = (0..r.len()).flat_map(|i| (i + 1..r.len()).map(move |j| (i, j)));
+        let list: Vec<Constraint> = pairs.map(|(i, j)| Constraint { i, j, d: (r[i] - r[j]).norm() }).collect();
+        let masses: Vec<f64> = (0..r.len()).map(|i| 1.0 + i as f64).collect();
+        (Constraints::new(&list, &masses), masses)
+    }
+
+    #[test]
+    #[partial]
+    fn the_constraints_of_a_rigid_body_are_independent_or_not() {
+        let box_len = Vec3::new(5.0, 5.0, 5.0);
+        let (o, x, y, z) = (ZERO, Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.03, 0.12, 0.0), Vec3::new(0.02, 0.04, 0.11));
+        let line = [o, x, x * 2.0];
+        let flat = [o, x, y, x + y * 0.5];
+        let five = [o, x, y, z, x + y + z];
+        for (r, wanted) in [(&[o, x][..], true), (&[o, x, y], true), (&[o, x, y, z], true), (&line, false), (&flat, false), (&five, false)] {
+            let (c, _) = all_bonds(r);
+            assert!(c.independent(0, box_len, |a| r[a]) == wanted, "{} atoms", r.len());
+        }
+    }
+
+    #[test]
+    #[partial]
+    fn constraint_forces_without_a_solution_are_not_a_number() {
+        // Three atoms on one line, and the middle atom moves at a right angle to the line. Then the lengths of the two short bonds and that of the
+        // long bond cannot stay constant at the same time. Thus the equations for the forces have no solution.
+        let box_len = Vec3::new(5.0, 5.0, 5.0);
+        let x = Vec3::new(0.1, 0.0, 0.0);
+        let r = [ZERO, x, x * 2.0];
+        let (c, _) = all_bonds(&r);
+        let still = c.virial(box_len, |a| [r[a], ZERO, ZERO]);
+        assert!(still.iter().all(|w| w.abs() < 1e-12), "{still:?}");
+        let v = [ZERO, Vec3::new(0.0, 1.0, 0.0), ZERO];
+        let moving = c.virial(box_len, |a| [r[a], v[a], ZERO]);
+        assert!(moving.iter().any(|w| w.is_nan()), "{moving:?}");
     }
 }

@@ -188,7 +188,7 @@ impl EwaldFit {
             let c = std::array::from_fn(|k| V4::splat(p.get(k).copied().unwrap_or(0.0)));
             let fit = EwaldFit { c, half, scale: V4::splat(2.0 / (cutoff * cutoff)) };
             let precise = (0..=400).all(|i| {
-                let r2 = (0.05 + 0.95 * i as f64 / 400.0).powi(2);
+                let r2 = (i as f64 / 400.0).powi(2);
                 let value = fit.f(V4::splat(r2 * cutoff * cutoff)).to_array()[0];
                 (value - function(r2 * z_max)).abs() < max_error
             });

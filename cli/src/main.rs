@@ -1253,7 +1253,7 @@ fn make_barostat(spec: &SimulationSpec, built: &BuiltSimulation) -> Option<Baros
         built.system.kb() * t.unwrap_or(spec.system.temperature),
         b.every,
         b.scaling,
-        built.molecules.clone(),
+        [built.molecules.clone(), built.joined.clone()],
         spec.system.seed,
     ))
 }
@@ -1305,8 +1305,11 @@ fn equilibrate(
         threads,
         name: "cpu-f64",
     });
+    // The equilibration has the temperature of the start, and the thermostat of the simulation can have a different one.
+    let usual_kt = barostat.as_ref().map(|b| b.kt);
     if let Some(b) = barostat {
         b.adapt = true;
+        b.kt = built.system.kb() * spec.system.temperature;
     }
     let mut done = 0;
     let steps = parts * spec.integrator.equil_steps;
@@ -1335,8 +1338,9 @@ fn equilibrate(
             b.attempt(&mut built.system, &mut engine, m.potential_energy)?;
         }
     }
-    if let Some(b) = barostat {
+    if let (Some(b), Some(kt)) = (barostat.as_mut(), usual_kt) {
         b.restart();
+        b.kt = kt;
     }
     built
         .system

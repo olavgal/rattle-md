@@ -445,8 +445,9 @@ pub fn examine(
     let rigid: std::collections::HashSet<usize> = system
         .topology()
         .map(|t| {
-            let first = (0..t.constraints.groups()).map(|g| t.constraints.atoms_of(g)[0]);
-            t.settles.iter().map(|s| s.o).chain(first).collect()
+            let constant = (0..t.constraints.groups()).flat_map(|g| t.constraints.atoms_of(g));
+            let water = t.settles.iter().map(|s| s.o);
+            water.chain(constant.copied()).collect()
         })
         .unwrap_or_default();
     let bodies = molecules
@@ -560,11 +561,11 @@ pub fn examine(
             .map(|t| t.settles.iter().map(|s| s.o).collect())
             .unwrap_or_default();
         for body in &laws.bodies {
-            if system.mass_of(body.start) == 0.0 {
+            let (c, mass) = laws.center(body, &r, l);
+            if mass == 0.0 {
                 continue;
             }
-            let (c, _) = laws.center(body, &r, l);
-            let water = oxygen.contains(&body.start);
+            let water = body.clone().any(|i| oxygen.contains(&i));
             for i in body.clone() {
                 let from_center = (r[i] - c).min_image(l);
                 new[i] = c * g + from_center * if single && !water { g } else { 1.0 };
