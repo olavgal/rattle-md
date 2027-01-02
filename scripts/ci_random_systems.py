@@ -299,7 +299,9 @@ def different_water(r: random.Random, folder: Path, spec: dict) -> str:
     rigid = re.search(SETTLES, text)
     kind = r.choice(["two models", "constraints", "flexible"])
     if kind == "two models" or rigid is None:
-        other = (ROOT / "models" / f"{r.choice(['spce', 'tip4p2005', 'tip3p'])}.itp").read_text(encoding="utf-8")
+        # One model has three sites for each molecule, and the other one has four. Each of them can come first.
+        name = r.choice(["spce", "tip3p"]) if re.search(r"\bMW\b", text) else r.choice(["tip4p2005", "opc"])
+        other = (ROOT / "models" / f"{name}.itp").read_text(encoding="utf-8")
         for name, new in (("SOL", "WAT"), ("OW", "OX"), ("HW", "HX"), ("MW", "MX"), ("HW1", "HX1"), ("HW2", "HX2")):
             other = re.sub(rf"\b{name}\b", new, other)
         (folder / "other.itp").write_text(other, encoding="utf-8")
