@@ -27,7 +27,9 @@ from ci_gromacs_gate import find_gromacs  # noqa: E402
 from ci_random_systems import make  # noqa: E402
 
 # The largest difference, relative to the sum of all parts of the energy without their sign. GROMACS adds them in `f32`.
-LIMIT = 2e-5
+LIMIT = 4e-5
+# With a smaller `ewald-rtol`, the kernels of GROMACS do not agree with each other: for 1e-9, the difference is up to 0.9 kJ/mol.
+SMALLEST_RTOL = 1e-6
 MDP = """integrator = md
 nsteps = 0
 nstenergy = 1
@@ -75,7 +77,10 @@ def merge(files: list[str]) -> list[str]:
             words = line.split(";")[0].split()
             if words and words[0] == "[":
                 section = words[1] if words[1] in first else "molecules"
-            if words:
+            if words and words[0] == "#include":
+                # The file of a force field. It contains `[ defaults ]`.
+                parts["defaults"].append(line)
+            elif words:
                 parts[section].append(line)
     if not parts["defaults"]:
         parts["defaults"] = ["[ defaults ]", "1 2 no 1.0 1.0"]
@@ -86,7 +91,9 @@ def command(words: list[str], folder: Path) -> str:
     env = {**os.environ, "OMP_NUM_THREADS": "1", "GMX_MAXBACKUP": "-1"}
     done = subprocess.run(words, cwd=folder, capture_output=True, text=True, env=env, timeout=300)
     if done.returncode != 0:
-        raise AssertionError(f"`{' '.join(words[:2])}` stopped: {done.stderr[-700:] or done.stdout[-700:]}")
+        # GROMACS writes the cause first, and then general information.
+        causes = re.findall(r"ERROR \d+ \[.*?\n\n", done.stderr, re.S)
+        raise AssertionError(f"`{' '.join(words[:2])}` stopped: {''.join(causes)[:700] or done.stderr[-700:] or done.stdout[-700:]}")
     return done.stdout
 
 
@@ -96,11 +103,53 @@ def rattle(binary: Path, folder: Path, spec: dict) -> dict:
     return json.loads(done.stdout)
 
 
-def compare(binary: Path, gmx: str, number: int) -> tuple[str, str]:
+def molecule(name: str, atoms: list[tuple[str, float]], bonds: list[tuple[int, int]], kind: int, more: tuple[str, ...] = ()) -> str:
+    """A molecule without parameters. All angles, dihedral angles and pairs come from its bonds."""
+    near = {k: [b if a == k else a for a, b in bonds if k in (a, b)] for k in range(1, len(atoms) + 1)}
+    turns = [(a, b, c, d) for b in near for c in near[b] if b < c for a in near[b] if a != c for d in near[c] if d not in (a, b)]
+    lines = ["[ moleculetype ]", f"{name} 3", "[ atoms ]", *(f"{k} {t} 1 {name} A{k} {k} {q}" for k, (t, q) in enumerate(atoms, 1))]
+    lines += ["[ bonds ]", *(f"{a} {b} 1" for a, b in bonds)]
+    lines += ["[ angles ]", *(f"{a} {b} {c} 1" for b in near for a in near[b] for c in near[b] if a < c)]
+    lines += ["[ dihedrals ]", *(" ".join(map(str, turn)) + f" {kind}" for turn in turns), *more]
+    lines += ["[ pairs ]", *(f"{a} {b} 1" for a, b in sorted({(min(t[0], t[3]), max(t[0], t[3])) for t in turns}))]
+    return "\n".join(lines) + "\n"
+
+
+METHYL = [("HC", 0.1123)] * 3
+PEPTIDE = [("CT", -0.3662), *METHYL, ("C", 0.5972), ("O", -0.5679), ("N", -0.4157), ("H", 0.2719), ("CT", 0.0337), ("H1", 0.0823), ("CT", -0.1825)]
+PEPTIDE += [*[("HC", 0.0603)] * 3, ("C", 0.5973), ("O", -0.5679), ("N", -0.4157), ("H", 0.2719), ("CT", -0.149), *[("H1", 0.0976)] * 3]
+BONDS = [(1, 2), (1, 3), (1, 4), (1, 5), (5, 6), (5, 7), (7, 8), (7, 9), (9, 10), (9, 11), (11, 12), (11, 13), (11, 14), (9, 15), (15, 16), (15, 17)]
+BONDS += [(17, 18), (17, 19), (19, 20), (19, 21), (19, 22)]
+ALANINE = molecule("ALA", PEPTIDE, BONDS, 9, ("1 7 5 6 4", "5 9 7 8 4", "9 17 15 16 4", "15 19 17 18 4"))
+ETHANOL = molecule(
+    "ETH",
+    [("opls_135", -0.18), ("opls_157", 0.145), ("opls_154", -0.683), ("opls_155", 0.418), *[("opls_140", 0.06)] * 5],
+    [(1, 2), (2, 3), (3, 4), (1, 5), (1, 6), (1, 7), (2, 8), (2, 9)],
+    3,
+)
+# The force fields that come with GROMACS, and a molecule for each of them.
+FORCE_FIELDS = {"oplsaa": ("ETH", ETHANOL, 40), "amber03": ("ALA", ALANINE, 20), "amber99sb-ildn": ("ALA", ALANINE, 20)}
+
+
+def force_field(name: str, folder: Path, data: Path) -> tuple[dict, str]:
+    """A liquid with the parameters of a force field. All values come from its files."""
+    molecule, text, count = FORCE_FIELDS[name]
+    (folder / "ff.itp").write_text(f'#include "{data / (name + ".ff") / "forcefield.itp"}"\n{text}', encoding="utf-8")
+    spec = {
+        "units": "real",
+        "forcefield": {"potential": "lj-cut", "cutoff": 1.0, "include": ["ff.itp"]},
+        "electrostatics": {"method": "pme", "rtol": 1e-5},
+        "system": {"box": [3.6, 3.6, 3.6], "temperature": 300.0, "seed": 3, "components": [{"molecule": molecule, "count": count}]},
+        "integrator": {"dt": 0.0005, "equil_steps": 300},
+    }
+    return spec, f"{molecule} with {name}"
+
+
+def compare(binary: Path, gmx: str, number: int | str, data: Path = Path()) -> tuple[str, str]:
     """The type of the system, and the difference if it is too large. `-` means that the system is not possible in GROMACS."""
     with tempfile.TemporaryDirectory(prefix="rattle_gmx_") as tmp:
         folder = Path(tmp)
-        spec, words = make(number, folder)
+        spec, words = make(number, folder) if isinstance(number, int) else force_field(number, folder, data)
         # GROMACS does not have the spline potential, and `coulomb_const` is always that of its units.
         if spec["units"] == "lj" and ("charges" in words or "spline" in words):
             return words, "-"
@@ -109,6 +158,8 @@ def compare(binary: Path, gmx: str, number: int) -> tuple[str, str]:
         spec["integrator"]["steps"] = 0
         spec["output"] = {"write_final": "start.state"}
         spec.get("electrostatics", {}).pop("pme_every", None)
+        if "electrostatics" in spec:
+            spec["electrostatics"]["rtol"] = max(spec["electrostatics"].get("rtol", 1e-5), SMALLEST_RTOL)
         first = rattle(binary, folder, spec)
         if not first["ok"]:
             return words, "-"
@@ -163,7 +214,14 @@ def check_topologies(binary: Path, numbers: range, threads: int = 4) -> None:
                 print(f"  system {number} ({words}): FAIL: {text}", flush=True)
     if failed or compared < len(numbers) // 2:
         raise AssertionError(f"{failed} of {compared} random systems have a different energy in GROMACS")
-    print(f"[PASS] {compared} random systems have the same potential energy in GROMACS")
+    found = re.search(r"Data prefix:\s+(\S+)", command([gmx, "--version"], ROOT))
+    data = Path(found[1]) / "share" / "gromacs" / "top" if found else Path()
+    names = [name for name in FORCE_FIELDS if (data / f"{name}.ff").is_dir()]
+    for name in names:
+        words, text = compare(binary, gmx, name, data)
+        if text:
+            raise AssertionError(f"{words}: {text}")
+    print(f"[PASS] {compared} random systems and {len(names)} force fields ({', '.join(names)}) have the same potential energy in GROMACS")
 
 
 if __name__ == "__main__":

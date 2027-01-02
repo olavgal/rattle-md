@@ -9,7 +9,7 @@
 
 use md::potential::spline_tail;
 use md::rng::Rng;
-use md::topology::TypeId;
+use md::topology::{Torsion, TypeId, eval_dihedral};
 use md::{LjSpline, Vec3};
 use std::collections::HashMap;
 
@@ -33,7 +33,7 @@ pub struct PairLj {
 
 impl PairLj {
     /// `sigma` and `epsilon` of a pair. They are zero for a pair without LJ.
-    fn of(&self, i: usize, j: usize) -> (f64, f64) {
+    pub fn of(&self, i: usize, j: usize) -> (f64, f64) {
         if !self.own.is_empty()
             && let Some(&(s, e)) = self.own.get(&(i.min(j), i.max(j)))
         {
@@ -351,7 +351,7 @@ impl Moves<'_> {
                 self.rng.next_normal(),
             );
             let angle = size * std::f64::consts::PI * (2.0 * self.rng.next_unit_open_zero() - 1.0);
-            (axis / axis.norm_sq().sqrt().max(1e-18), angle.sin_cos())
+            Turn::new(axis / axis.norm().max(1e-18), angle)
         });
 
         // The atoms of one molecule can be on opposite sides of the box. Each atom is near the atom before it.
@@ -375,13 +375,11 @@ impl Moves<'_> {
             center = self.trial[0].0;
         }
         for (k, (r, v)) in self.trial.iter_mut().enumerate() {
-            if let Some((axis, (sin, cos))) = turn {
-                let rotate =
-                    |a: Vec3| a * cos + axis.cross(a) * sin + axis * (axis.dot(a) * (1.0 - cos));
-                *r = center + rotate(*r - center);
+            if let Some(turn) = &turn {
+                *r = center + turn.apply(*r - center);
                 // The velocity of the center stays the same. The velocities in the molecule turn with it, as rigid molecules need.
                 if self.mix.masses[base + k] > 0.0 {
-                    *v = momentum + rotate(*v - momentum);
+                    *v = momentum + turn.apply(*v - momentum);
                 }
             }
             *r = (*r + shift).wrap_box(self.mix.box_len);
@@ -538,4 +536,147 @@ pub fn improve(
         moves.report.molecules = mix.spans.len();
     }
     moves.report
+}
+
+/// The number of turns for each bond of a molecule, and the largest number of energy terms for all turns.
+const TURNS: f64 = 300.0;
+const MOST_TERMS: f64 = 1e9;
+
+/// The values of one molecule that depend on its shape. The atom numbers start at zero.
+pub struct Shape {
+    pub bonds: Vec<(usize, usize)>,
+    /// The pairs of atoms with LJ forces: their `sigma` and `epsilon`.
+    pub pairs: Vec<(usize, usize, f64, f64)>,
+    pub dihedrals: Vec<([usize; 4], Torsion)>,
+    /// `sigma` of the first type with LJ.
+    pub sigma: f64,
+}
+
+impl Shape {
+    /// The atoms on one side of each bond that can turn. A bond in a ring cannot turn.
+    fn sides(&self, n: usize) -> Vec<(usize, usize, Vec<usize>)> {
+        let mut near = vec![Vec::new(); n];
+        for &(i, j) in &self.bonds {
+            near[i].push(j);
+            near[j].push(i);
+        }
+        let mut out = Vec::new();
+        for &(a, b) in &self.bonds {
+            if near[a].len() < 2 || near[b].len() < 2 {
+                continue;
+            }
+            let (mut seen, mut side) = (vec![false; n], vec![b]);
+            seen[b] = true;
+            let (mut k, mut ring) = (0, false);
+            while k < side.len() {
+                let from = side[k];
+                for &c in &near[from] {
+                    ring |= c == a && from != b;
+                    if c != a && !seen[c] {
+                        seen[c] = true;
+                        side.push(c);
+                    }
+                }
+                k += 1;
+            }
+            if !ring {
+                out.push((a, b, side));
+            }
+        }
+        out
+    }
+
+    fn energy(&self, r: &[Vec3], wall: f64) -> f64 {
+        let mut u = 0.0;
+        for &(i, j, sigma, epsilon) in &self.pairs {
+            let r2 = (r[i] - r[j]).norm_sq();
+            if epsilon > 0.0 {
+                let s2 = sigma * sigma / r2.max(0.09 * sigma * sigma);
+                let s6 = s2 * s2 * s2;
+                u += 4.0 * epsilon * (s6 * s6 - s6);
+            } else {
+                // Atoms without LJ must also have some distance, because their charges can attract.
+                let limit = 0.4 * self.sigma;
+                if r2 < limit * limit {
+                    u += wall * (1.0 - r2.sqrt() / limit);
+                }
+            }
+        }
+        // The molecule is not in the periodic box here.
+        let open = Vec3::new(1e9, 1e9, 1e9);
+        for (atoms, torsion) in &self.dihedrals {
+            u += eval_dihedral(atoms.map(|a| r[a]), torsion, open).1;
+        }
+        u
+    }
+
+    /// Turns parts of the molecule around its bonds, with the Metropolis rule and a temperature that decreases to `kt`. The result is the
+    /// shape with the lowest energy. All bonds and angles stay the same.
+    pub fn improve(&self, kt: f64, seed: u64, r: &mut [Vec3]) {
+        let sides = self.sides(r.len());
+        if sides.is_empty() {
+            return;
+        }
+        let epsilon = self.pairs.iter().map(|p| p.3).fold(0.0, f64::max);
+        let wall = 1e3 * (epsilon + kt);
+        let terms = (self.pairs.len() + 10 * self.dihedrals.len()).max(1) as f64;
+        let all = sides.len() as f64;
+        let rounds = (MOST_TERMS / (terms * all)).clamp(3.0, TURNS) as usize;
+        let mut rng = Rng::new(seed ^ 0x7368_6170_6573);
+        let mut u = self.energy(r, wall);
+        let (mut best, mut lowest) = (r.to_vec(), u);
+        let mut trial = r.to_vec();
+        for round in 0..rounds {
+            let hot = 1.0 - (round as f64 + 1.0) / rounds as f64;
+            let t = kt + 10.0 * (epsilon + kt) * hot * hot;
+            for (a, b, side) in &sides {
+                let largest = if rng.next_u64() % 2 == 0 {
+                    std::f64::consts::PI
+                } else {
+                    0.3
+                };
+                let angle = largest * (2.0 * rng.next_unit_open_zero() - 1.0);
+                let axis = r[*b] - r[*a];
+                let turn = Turn::new(axis / axis.norm().max(1e-18), angle);
+                trial.copy_from_slice(r);
+                for &k in side {
+                    trial[k] = r[*b] + turn.apply(r[k] - r[*b]);
+                }
+                let new = self.energy(&trial, wall);
+                let good =
+                    new <= u || (t > 0.0 && rng.next_unit_open_zero() <= ((u - new) / t).exp());
+                if good {
+                    r.copy_from_slice(&trial);
+                    u = new;
+                    if u < lowest {
+                        lowest = u;
+                        best.copy_from_slice(r);
+                    }
+                }
+            }
+        }
+        r.copy_from_slice(&best);
+    }
+}
+
+/// A turn around an axis.
+#[derive(Clone, Copy)]
+struct Turn {
+    axis: Vec3,
+    sin: f64,
+    cos: f64,
+}
+
+impl Turn {
+    /// `axis` has the length 1.
+    fn new(axis: Vec3, angle: f64) -> Turn {
+        let (sin, cos) = angle.sin_cos();
+        Turn { axis, sin, cos }
+    }
+
+    fn apply(&self, a: Vec3) -> Vec3 {
+        a * self.cos
+            + self.axis.cross(a) * self.sin
+            + self.axis * (self.axis.dot(a) * (1.0 - self.cos))
+    }
 }

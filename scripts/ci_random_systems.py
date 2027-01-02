@@ -186,10 +186,29 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     fudge = r.choice([(0.5, 0.5), (0.5, 0.8333), (1.0, 1.0)])
     source = r.choice(["gen-pairs", "pairtypes", "explicit"])
     lines = ["[ defaults ]", f"1 {rule} {'yes' if source == 'gen-pairs' else 'no'} {fudge[0]} {fudge[1]}", "[ atomtypes ]"]
-    lines += ["CA 14.0 0.0 A 0.39 0.45", "CB 15.0 0.0 A 0.375 0.8", "OC 16.0 0.0 A 0.3 0.7"]
+    # With tables, the lines of a molecule have no parameters. Then an atom type can also have a different name for its bonds.
+    tables = r.random() < 0.5
+    title = "op_" if tables and r.random() < 0.5 else ""
+    lines += [f"{title}{k} {k + ' 6 ' if title else ''}{v}" for k, v in (("CA", "14.0 0.0 A 0.39 0.45"), ("CB", "15.0 0.0 A 0.375 0.8"), ("OC", "16.0 0.0 A 0.3 0.7"))]
+    entries: dict[str, dict[tuple, list[str]]] = {"bondtypes": {}, "angletypes": {}, "dihedraltypes": {}}
+
+    def value(section: str, names: list[str], kind: int, values: list[str]) -> list[str]:
+        """The parameters for each line of the molecule. With tables, the lines have no parameters."""
+        if not tables:
+            return values
+        names = names[:: r.choice([1, -1])]
+        # GROMACS does not use `X` for function type 5.
+        if section == "dihedraltypes" and kind != 5:
+            names = [r.choice(["X", names[0]]), *names[1:3], r.choice(["X", names[3]])]
+        # Two entries with the same names are not permitted.
+        key = (kind, *min(names, names[::-1]))
+        if key not in entries[section]:
+            entries[section][key] = [f"{' '.join(names)} {kind} {v}" for v in values]
+        return [""]
+
     if source == "pairtypes":
-        lines += ["[ pairtypes ]", *(f"{a} {b} 1 {round(r.uniform(0.28, 0.33), 4)} {round(r.uniform(0.1, 0.5), 4)}" for k, a in enumerate(kinds) for b in kinds[k:])]
-    parts, words = [], []
+        lines += ["[ pairtypes ]", *(f"{title}{a} {title}{b} 1 {round(r.uniform(0.28, 0.33), 4)} {round(r.uniform(0.1, 0.5), 4)}" for k, a in enumerate(kinds) for b in kinds[k:])]
+    parts, words, head, lines = [], [], lines, []
     for name in ("CHN", "TWO")[: r.choice([1, 2])]:
         n = r.randint(4, 8)
         charge = [round(r.uniform(-0.4, 0.4), 3) for _ in range(n - 1)]
@@ -198,34 +217,44 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
         above = [0, *(k - 1 if k < 4 or r.random() < 0.75 else r.randint(1, k - 2) for k in range(1, n))]
         near = [[j for j in range(n) if j != k and (above[k] == j and k > 0 or above[j] == k and j > 0)] for k in range(n)]
         lines += ["[ moleculetype ]", f"{name} {r.choice([2, 3, 3, 3])}", "[ atoms ]"]
-        lines += [f"{k + 1} {r.choice(kinds)} 1 {name} C{k + 1} {k + 1} {charge[k]}" for k in range(n)]
-        lines += ["[ bonds ]", *(f"{above[k] + 1} {k + 1} 1 {round(r.uniform(0.14, 0.155), 4)} {r.choice([150000.0, 250000.0])}" for k in range(1, n))]
-        angles = [(a, b, c) for b in range(n) for a in near[b] for c in near[b] if a < c]
-        lines += ["[ angles ]", *(f"{a + 1} {b + 1} {c + 1} 1 {round(r.uniform(107.0, 115.0), 1)} {r.choice([400.0, 520.0])}" for a, b, c in angles)]
+        types = [r.choice(kinds) for _ in range(n)]
+        lines += [f"{k + 1} {title}{types[k]} 1 {name} C{k + 1} {k + 1} {charge[k]}" for k in range(n)]
+        lines.append("[ bonds ]")
+        for k in range(1, n):
+            text = f"{round(r.uniform(0.14, 0.155), 4)} {r.choice([150000.0, 250000.0])}"
+            lines.append(f"{above[k] + 1} {k + 1} 1 {value('bondtypes', [types[above[k]], types[k]], 1, [text])[0]}")
+        lines.append("[ angles ]")
+        for a, b, c in [(a, b, c) for b in range(n) for a in near[b] for c in near[b] if a < c]:
+            text = f"{round(r.uniform(107.0, 115.0), 1)} {r.choice([400.0, 520.0])}"
+            lines.append(f"{a + 1} {b + 1} {c + 1} 1 {value('angletypes', [types[a], types[b], types[c]], 1, [text])[0]}")
         turns = [(a, b, c, d) for b in range(n) for c in near[b] if b < c for a in near[b] if a != c for d in near[c] if d != b]
         lines.append("[ dihedrals ]")
         used = set()
         for turn in turns:
-            kind = r.choice([1, 2, 3, 4, 5, 9])
+            # In a table, the function types 1 and 9 have the same entries. Only function type 9 can have two lines.
+            kind = r.choice([2, 3, 4, 5, 9] if tables else [1, 2, 3, 4, 5, 9])
             used.add(kind)
-            first = " ".join(str(x + 1) for x in turn)
             if kind == 2:
                 # The phase is near 180, as in the start structure.
-                lines.append(f"{first} 2 {round(r.uniform(150.0, 210.0), 1)} {round(r.uniform(5.0, 20.0), 2)}")
+                values = [f"{round(r.uniform(150.0, 210.0), 1)} {round(r.uniform(5.0, 20.0), 2)}"]
             elif kind == 3:
-                lines.append(f"{first} 3 " + " ".join(str(round(r.uniform(-8.0, 8.0), 3)) for _ in range(6)))
+                values = [" ".join(str(round(r.uniform(-8.0, 8.0), 3)) for _ in range(6))]
             elif kind == 5:
-                lines.append(f"{first} 5 " + " ".join(str(round(r.uniform(-4.0, 6.0), 3)) for _ in range(4)))
+                values = [" ".join(str(round(r.uniform(-4.0, 6.0), 3)) for _ in range(4))]
             else:
-                for m in r.sample([1, 2, 3, 4, 6], 2 if kind == 9 else 1):
-                    lines.append(f"{first} {kind} {r.choice([0.0, 180.0, 35.0])} {round(r.uniform(-2.0, 6.0), 3)} {m}")
+                values = [f"{r.choice([0.0, 180.0, 35.0])} {round(r.uniform(-2.0, 6.0), 3)} {m}" for m in r.sample([1, 2, 3, 4, 6], 2 if kind == 9 else 1)]
+            first = " ".join(str(x + 1) for x in turn)
+            lines += [f"{first} {kind} {v}" for v in value("dihedraltypes", [types[x] for x in turn], kind, values)]
         ends = sorted({(min(t[0], t[3]), max(t[0], t[3])) for t in turns})
-        value = lambda: f" {round(r.uniform(0.28, 0.33), 4)} {round(r.uniform(0.1, 0.5), 4)}" if source == "explicit" else ""  # noqa: E731
-        lines += ["[ pairs ]", *(f"{a + 1} {b + 1} 1{value()}" for a, b in ends)]
+        pair = lambda: f" {round(r.uniform(0.28, 0.33), 4)} {round(r.uniform(0.1, 0.5), 4)}" if source == "explicit" else ""  # noqa: E731
+        lines += ["[ pairs ]", *(f"{a + 1} {b + 1} 1{pair()}" for a, b in ends)]
         parts.append((name, r.randint(20, 40)))
         words.append(f"chain of {n}, dihedrals {'/'.join(map(str, sorted(used)))}")
-    words.append(source)
+    words += [source, *(["tables"] if tables else [])]
     include = ["chains.itp"]
+    for section, found in entries.items():
+        head += [f"[ {section} ]", *(line for values in found.values() for line in values)] if found else []
+    lines = head + lines
     (folder / "chains.itp").write_text("\n".join(lines) + "\n", encoding="utf-8")
     if r.random() < 0.5:
         include.append("water.itp")
@@ -376,6 +405,11 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
         dt = spec["integrator"]["dt"] * spec["integrator"]["steps"]
         speed = math.sqrt(sum(v * v for s in want["state"] for v in s[3:]) / len(want["state"]))
         energy = abs(want["final_pe"]) + want["mean_ke"]
+        # The bonds of chains have large forces with opposite signs. Thus the virial is small, but the rounding errors of `f32` are not.
+        sizes = [int(k) - 1 for k in re.findall(r"chain of (\d+)", words)]
+        counts = [c["count"] for c in spec["system"]["components"] if c["molecule"] != "SOL"]
+        bonds = sum(a * b for a, b in zip(sizes, counts)) if sizes else 0
+        virial = energy + 0.15 * math.sqrt(2e5 * 0.0083145 * spec["system"]["temperature"]) * bonds
         refused = False
         for engine in [e for e in engines if not (slow and e == "cpu-f64")]:
             out = run(binary, folder, spec, engine)
@@ -389,7 +423,7 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
             low, move = LIMITS.get(engine, LIMITS["other"])
             values = {
                 "energy": (abs(out["final_pe"] - want["final_pe"]) / energy, low),
-                "virial": (abs(out["final_virial"] - want["final_virial"]) / energy, 10 * low),
+                "virial": (abs(out["final_virial"] - want["final_virial"]) / virial, 10 * low),
                 "temperature": (abs(out["final_temperature"] / want["final_temperature"] - 1.0), 10 * low),
                 "pressure": (abs(out["final_pressure"] - want["final_pressure"]) / (abs(want["final_pressure"]) + 1e3 * (spec["units"] == "real") + 1.0), 30 * low),
                 "positions": (difference(out, want, 0, want["box"], speed * dt), move),

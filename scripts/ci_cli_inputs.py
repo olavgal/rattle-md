@@ -182,6 +182,76 @@ def structures(c: Cases) -> None:
     c.note("atoms in a long box", isinstance(slab.get("final_pe"), float) and slab["final_pe"] < 0.0, str(slab.get("final_pe")))
 
 
+# A chain of four atoms. In most tests, its lines have no parameters.
+BUTANE = """[ defaults ]
+1 2 yes 0.5 0.8333
+[ atomtypes ]
+ta CA 6 15.0 0.0 A 0.375 0.8
+tb CB 6 14.0 0.0 A 0.39 0.4
+tc CC 6 14.0 0.0 A 0.35 0.3
+[ bondtypes ]
+CB CA 1 0.153 200000.0
+CB CB 1 0.153 220000.0
+CC CB 1 0.152 210000.0
+{types}[ angletypes ]
+CB CB CA 1 112.0 500.0
+CB CB CC 1 113.0 480.0
+[ moleculetype ]
+SOL 3
+[ atoms ]
+1 ta 1 SOL C1 1 0.1 15.0
+2 tb 1 SOL C2 2 -0.1 14.0
+3 tb 1 SOL C3 3 0.1 14.0
+4 tc 1 SOL C4 4 -0.1 15.0
+[ bonds ]
+1 2 1{bond}
+2 3 1
+3 4 1
+[ angles ]
+1 2 3 1
+2 3 4 1
+[ dihedrals ]
+{dihedrals}"""
+
+
+def parameter_tables(c: Cases) -> None:
+    """Parameters from `[ bondtypes ]`, `[ angletypes ]` and `[ dihedraltypes ]`. GROMACS gives the same results for all these inputs."""
+
+    def chain(dihedrals: str, table: str = "", types: str = "", bond: str = "") -> str:
+        c.file("chain.itp", BUTANE.format(types=types + ("[ dihedraltypes ]\n" + table if table else ""), dihedrals=dihedrals, bond=bond))
+        return c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]", integrator="equil_steps = 20", dt=0.0005)
+
+    for title, kind, table, values in (
+        ("type 1", 1, "CA CB CB CC 1 0.0 5.0 3", ["0.0 5.0 3"]),
+        ("the opposite sequence", 1, "CC CB CB CA 1 0.0 5.0 3", ["0.0 5.0 3"]),
+        ("type 9 with two lines", 9, "CA CB CB CC 9 0.0 5.0 3\nCA CB CB CC 9 180.0 3.0 2", ["0.0 5.0 3", "180.0 3.0 2"]),
+        ("the entry with the smallest number of X", 9, "X CB CB X 9 0.0 7.0 3\nCA CB CB X 9 0.0 5.0 1\nX CB CB CC 9 0.0 2.0 2", ["0.0 5.0 1"]),
+        ("two names with type 1", 1, "CB CB 1 0.0 5.0 3", ["0.0 5.0 3"]),
+        ("two names with type 2", 2, "CA CC 2 170.0 20.0", ["170.0 20.0"]),
+        ("type 3", 3, "X CB CB X 3 1.0 2.0 3.0 1.0 0.5 0.2", ["1.0 2.0 3.0 1.0 0.5 0.2"]),
+        ("type 4 and not type 9", 4, "CA CB CB CC 9 0.0 5.0 3\nX CB CB X 4 180.0 5.0 2", ["180.0 5.0 2"]),
+        ("type 5", 5, "CA CB CB CC 5 1.0 2.0 3.0 1.0", ["1.0 2.0 3.0 1.0"]),
+    ):
+        wanted = c.run(chain("".join(f"1 2 3 4 {kind} {v}\n" for v in values)))[1].get("final_pe", 0.0)
+        c.energy(f"[ dihedraltypes ]: {title}", chain(f"1 2 3 4 {kind}\n", table + "\n"), wanted, 1e-12)
+    for title, kind, table in (
+        ("no entry", 9, "CA CB CB CA 9 0.0 5.0 3"),
+        ("X with type 5", 5, "X CB CB X 5 1.0 2.0 3.0 1.0"),
+        ("two lines with type 1", 1, "CA CB CB CC 1 0.0 5.0 3\nCA CB CB CC 1 180.0 3.0 2"),
+        ("lines that do not follow each other", 9, "CA CB CB CC 9 0.0 5.0 3\nX CB CB X 9 0.0 1.0 1\nCC CB CB CA 9 180.0 3.0 2"),
+    ):
+        c.error(f"[ dihedraltypes ]: {title}", chain(f"1 2 3 4 {kind}\n", table + "\n"), "itp_parse_error")
+    one = "1 2 3 4 1 0.0 5.0 3\n"
+    wanted = c.run(chain(one))[1].get("final_pe", 0.0)
+    c.energy("a bond with its parameters on the line", chain(one, bond=" 0.153 200000.0"), wanted, 1e-12)
+    c.energy("[ bondtypes ] with the same entry two times", chain(one, types="CA CB 1 0.153 200000.0\n"), wanted, 1e-12)
+    c.error("[ bondtypes ] with two different entries", chain(one, types="CA CB 1 0.154 200000.0\n"), "itp_parse_error")
+    c.file("chain.itp", BUTANE.format(types="", dihedrals=one, bond="").replace("CB CB CC 1 113.0 480.0\n", ""))
+    c.error("an angle without an entry in [ angletypes ]", c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]"), "itp_parse_error")
+    c.file("chain.itp", BUTANE.format(types="CA CC 1 0.153 200000.0\n", dihedrals=one, bond="\n1 4 1"))
+    c.error("a ring without a structure file", c.water(itp="chain.itp", start="box = [5.0, 5.0, 5.0]"), "no_start_shape")
+
+
 def monte_carlo(c: Cases) -> None:
     """The Monte Carlo moves of `mc_sweeps` give good start positions, and keep the molecules and the kinetic energy."""
     pe = c.run(c.water())[1]["final_pe"]
@@ -430,7 +500,7 @@ def gpu_engines(c: Cases, backend: str) -> None:
 
 def check_inputs(binary: Path, folder: Path, gpus: list[str]) -> None:
     c = Cases(Path(binary).resolve(), folder)
-    for part in (topologies, structures, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
+    for part in (topologies, parameter_tables, structures, monte_carlo, engines, files, limits, atom_types, damaged, outputs):
         part(c)
     for backend in gpus:
         gpu_engines(c, backend)

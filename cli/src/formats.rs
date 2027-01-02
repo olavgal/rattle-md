@@ -640,6 +640,8 @@ pub struct ItpAtomType {
     pub mass: f64,
     pub sigma: f64,
     pub epsilon: f64,
+    /// The name for `[ bondtypes ]`, `[ angletypes ]` and `[ dihedraltypes ]`.
+    pub bonded: String,
 }
 
 #[derive(Clone, Debug)]
@@ -767,14 +769,99 @@ pub struct ForceFieldLib {
     pub files: Vec<PathBuf>,
     /// The names from `#define`, with the text that replaces them.
     defines: HashMap<String, String>,
+    /// `[ bondtypes ]` and `[ angletypes ]`: all different values for the names of the atoms, and the function type.
+    bonded_types: HashMap<Vec<String>, Vec<(String, [f64; 2])>>,
+    /// `[ dihedraltypes ]` in the sequence of the file. Lines with the same names that follow each other are one entry.
+    dihedral_types: Vec<DihedralType>,
+}
+
+/// An entry of `[ dihedraltypes ]`. The name `X` agrees with all atoms, but not for function type 5 (as in GROMACS).
+#[derive(Clone, Debug)]
+struct DihedralType {
+    /// Function types with the same number use the same entries.
+    table: u8,
+    names: [String; 4],
+    torsions: Vec<Torsion>,
+}
+
+/// The table for a function type of `[ dihedrals ]`. As in GROMACS, only the types 1 and 9 have the same table.
+fn dihedral_table(kind: &str) -> Option<u8> {
+    match kind {
+        "1" | "9" => Some(0),
+        "2" => Some(1),
+        "3" => Some(2),
+        "4" => Some(3),
+        "5" => Some(4),
+        _ => None,
+    }
+}
+
+/// The energy function of a dihedral angle from the function type and the parameters of a line.
+fn torsion_of(kind: &str, words: &[&str], at: &str, section: &str) -> Result<Torsion, String> {
+    let form = match kind {
+        "1" | "4" | "9" => "phi0 k n",
+        "2" => "xi0 k",
+        "3" => "C0 C1 C2 C3 C4 C5",
+        "5" => "F1 F2 F3 F4",
+        other => {
+            return Err(format!(
+                "{at}: function type {other} in [ {section} ] is not supported (only 1, 2, 3, 4, 5 and 9)"
+            ));
+        }
+    };
+    if words.len() != form.split(' ').count() {
+        return Err(format!(
+            "{at}: function type {kind} in [ {section} ] needs the parameters `{form}` (the line has {})",
+            words.len()
+        ));
+    }
+    let values = words
+        .iter()
+        .map(|w| parse_f64(w, at))
+        .collect::<Result<Vec<f64>, String>>()?;
+    match (kind, values.as_slice()) {
+        ("2", &[xi0, k]) => Ok(Torsion::Harmonic {
+            k,
+            phi0: xi0.to_radians(),
+        }),
+        ("3", c) => Ok(Torsion::Powers {
+            c: std::array::from_fn(|n| c[n]),
+        }),
+        // The sum of Fourier is the same function with other numbers.
+        ("5", &[f1, f2, f3, f4]) => Ok(Torsion::Powers {
+            c: [
+                f2 + 0.5 * (f1 + f3),
+                0.5 * (3.0 * f3 - f1),
+                4.0 * f4 - f2,
+                -2.0 * f3,
+                -4.0 * f4,
+                0.0,
+            ],
+        }),
+        (_, &[phi0, k, n]) if n.fract() == 0.0 && n >= 0.0 => Ok(Torsion::Periodic {
+            k,
+            phi0: phi0.to_radians(),
+            n,
+        }),
+        (_, v) => Err(format!(
+            "{at}: the multiplicity {} of a dihedral angle is not correct (0, 1, 2, ...)",
+            v[v.len() - 1]
+        )),
+    }
+}
+
+/// The names of atoms in the sequence or in the opposite sequence. Both have the same parameters.
+fn bonded_key(names: &[&str]) -> Vec<String> {
+    let mut key: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    if key.last() < key.first() {
+        key.reverse();
+    }
+    key
 }
 
 /// Sections with definitions that have an effect only if another section uses them. `rattle` does not permit these uses.
 const DEFINITION_SECTIONS: &[&str] = &[
     "system",
-    "bondtypes",
-    "angletypes",
-    "dihedraltypes",
     "constrainttypes",
     "cmaptypes",
     "implicit_genborn_params",
@@ -1072,10 +1159,14 @@ impl ForceFieldLib {
                     return Err(format!("{at}: the mass is negative"));
                 }
                 let (sigma, epsilon) = self.sigma_epsilon(num(ptype + 1)?, num(ptype + 2)?, at)?;
+                // With 7 columns, the second one is the name for bonds if it starts with a letter. If not, it is the atomic number.
+                let letter = cols[1].starts_with(|c: char| c.is_ascii_alphabetic());
+                let own_name = ptype == 5 || (ptype == 4 && letter);
                 let new = ItpAtomType {
                     mass,
                     sigma,
                     epsilon,
+                    bonded: cols[usize::from(own_name)].to_string(),
                 };
                 if let Some(old) = self.atom_types.insert(cols[0].to_string(), new.clone())
                     && old != new
@@ -1111,6 +1202,54 @@ impl ForceFieldLib {
                     ));
                 }
             }
+            "bondtypes" | "angletypes" => {
+                // The error for a different function type comes only if a molecule uses the line.
+                let n = if state.section == "bondtypes" { 2 } else { 3 };
+                if cols.len() < n + 3 {
+                    return Err(format!(
+                        "{at}: [ {} ] needs {n} names, the function type and the parameters",
+                        state.section
+                    ));
+                }
+                let new = (cols[n].to_string(), [num(n + 1)?, num(n + 2)?]);
+                let all = self.bonded_types.entry(bonded_key(&cols[..n])).or_default();
+                if !all.contains(&new) {
+                    all.push(new);
+                }
+            }
+            "dihedraltypes" => {
+                // With two names, they are the atoms 1 and 4 of function type 2, or the atoms 2 and 3 of the other types.
+                let number = |k: usize| {
+                    cols.get(k)
+                        .is_some_and(|c| c.len() == 1 && c.as_bytes()[0].is_ascii_digit())
+                };
+                let (names, n) = if number(4) {
+                    ([cols[0], cols[1], cols[2], cols[3]], 4)
+                } else if number(2) && cols[2] == "2" {
+                    ([cols[0], "X", "X", cols[1]], 2)
+                } else if number(2) {
+                    (["X", cols[0], cols[1], "X"], 2)
+                } else {
+                    return Err(format!(
+                        "{at}: [ dihedraltypes ] needs 4 (or 2) names, the function type and the parameters"
+                    ));
+                };
+                // Entries with a function type that the engines do not have give an error only if a molecule uses them.
+                if let Some(table) = dihedral_table(cols[n]) {
+                    let torsion = torsion_of(cols[n], &cols[n + 1..], at, "dihedraltypes")?;
+                    let names = names.map(str::to_string);
+                    match self.dihedral_types.last_mut() {
+                        Some(last) if last.table == table && last.names == names => {
+                            last.torsions.push(torsion)
+                        }
+                        _ => self.dihedral_types.push(DihedralType {
+                            table,
+                            names,
+                            torsions: vec![torsion],
+                        }),
+                    }
+                }
+            }
             "moleculetype" => {
                 if cols.len() != 2 {
                     return Err(format!("{at}: expected `name nrexcl` in [ moleculetype ]"));
@@ -1139,6 +1278,8 @@ impl ForceFieldLib {
                     self.molecule_counts.push((cols[0].to_string(), count));
                 }
             }
+            // The Amber files of GROMACS start with a title between asterisks.
+            "" if cols[0].starts_with('*') => {}
             "" => return Err(format!("{at}: text before the first section")),
             s if DEFINITION_SECTIONS.contains(&s) => {}
             section => {
@@ -1176,37 +1317,43 @@ impl ForceFieldLib {
                         });
                     }
                     "bonds" => {
-                        simple(2, 5, "ai aj 1 r0 kb")?;
-                        let bond = ItpBond {
-                            i: index(0)?,
-                            j: index(1)?,
-                            r0: num(3)?,
-                            kb: num(4)?,
+                        let (i, j) = (index(0)?, index(1)?);
+                        let [r0, kb] = if cols.len() == 3 {
+                            let names = bonded_names(&self.atom_types, mol, &[i, j], at)?;
+                            bonded_values(&self.bonded_types, &names, cols[2], at, "bondtypes")?
+                        } else {
+                            simple(2, 5, "ai aj 1 r0 kb")?;
+                            [num(3)?, num(4)?]
                         };
-                        if bond.i == bond.j || bond.r0 < 0.0 || bond.kb < 0.0 {
+                        if i == j || r0 < 0.0 || kb < 0.0 {
                             return Err(format!(
                                 "{at}: a bond needs two atoms, r0 >= 0 and kb >= 0"
                             ));
                         }
-                        mol.bonds.push(bond);
+                        mol.bonds.push(ItpBond { i, j, r0, kb });
                     }
                     "angles" => {
-                        simple(3, 6, "ai aj ak 1 th0 ktheta")?;
-                        let angle = ItpAngle {
-                            i: index(0)?,
-                            j: index(1)?,
-                            k: index(2)?,
-                            theta_deg: num(4)?,
-                            ktheta: num(5)?,
+                        let (i, j, k) = (index(0)?, index(1)?, index(2)?);
+                        let [theta_deg, ktheta] = if cols.len() == 4 {
+                            let names = bonded_names(&self.atom_types, mol, &[i, j, k], at)?;
+                            bonded_values(&self.bonded_types, &names, cols[3], at, "angletypes")?
+                        } else {
+                            simple(3, 6, "ai aj ak 1 th0 ktheta")?;
+                            [num(4)?, num(5)?]
                         };
-                        let (i, j, k) = (angle.i, angle.j, angle.k);
-                        let in_range = (0.0..=180.0).contains(&angle.theta_deg);
-                        if i == j || j == k || i == k || !in_range || angle.ktheta < 0.0 {
+                        let in_range = (0.0..=180.0).contains(&theta_deg);
+                        if i == j || j == k || i == k || !in_range || ktheta < 0.0 {
                             return Err(format!(
                                 "{at}: an angle needs three atoms, 0 to 180 degrees and ktheta >= 0"
                             ));
                         }
-                        mol.angles.push(angle);
+                        mol.angles.push(ItpAngle {
+                            i,
+                            j,
+                            k,
+                            theta_deg,
+                            ktheta,
+                        });
                     }
                     "dihedrals" => {
                         if cols.len() < 5 {
@@ -1220,66 +1367,15 @@ impl ForceFieldLib {
                                 "{at}: a dihedral angle needs four different atoms"
                             ));
                         }
-                        let form = match cols[4] {
-                            "1" | "4" | "9" => "phi0 k n",
-                            "2" => "xi0 k",
-                            "3" => "C0 C1 C2 C3 C4 C5",
-                            "5" => "F1 F2 F3 F4",
-                            other => {
-                                return Err(format!(
-                                    "{at}: function type {other} in [ dihedrals ] is not supported (only 1, 2, 3, 4, 5 and 9)"
-                                ));
-                            }
-                        };
-                        let wanted = form.split(' ').count();
-                        if cols.len() != 5 + wanted {
-                            return Err(format!(
-                                "{at}: function type {} in [ dihedrals ] needs the parameters `{form}` on the line (it has {})",
-                                cols[4],
-                                cols.len() - 5
-                            ));
+                        if cols.len() == 5 && dihedral_table(cols[4]).is_some() {
+                            let names = bonded_names(&self.atom_types, mol, &atoms, at)?;
+                            let found = dihedral_values(&self.dihedral_types, &names, cols[4], at)?;
+                            let new = found.iter().map(|&torsion| ItpDihedral { atoms, torsion });
+                            mol.dihedrals.extend(new);
+                        } else {
+                            let torsion = torsion_of(cols[4], &cols[5..], at, "dihedrals")?;
+                            mol.dihedrals.push(ItpDihedral { atoms, torsion });
                         }
-                        let values = (5..cols.len())
-                            .map(num)
-                            .collect::<Result<Vec<f64>, String>>()?;
-                        let torsion = match (cols[4], values.as_slice()) {
-                            ("2", &[xi0, k]) => Torsion::Harmonic {
-                                k,
-                                phi0: xi0.to_radians(),
-                            },
-                            ("3", c) => Torsion::Powers {
-                                c: std::array::from_fn(|n| c[n]),
-                            },
-                            // The sum of Fourier is the same function with other numbers.
-                            ("5", &[f1, f2, f3, f4]) => Torsion::Powers {
-                                c: [
-                                    f2 + 0.5 * (f1 + f3),
-                                    0.5 * (3.0 * f3 - f1),
-                                    4.0 * f4 - f2,
-                                    -2.0 * f3,
-                                    -4.0 * f4,
-                                    0.0,
-                                ],
-                            },
-                            (_, &[phi0, k, n]) => {
-                                if n.fract() != 0.0 || n < 0.0 {
-                                    return Err(format!(
-                                        "{at}: the multiplicity {n} of a dihedral angle is not correct (0, 1, 2, ...)"
-                                    ));
-                                }
-                                Torsion::Periodic {
-                                    k,
-                                    phi0: phi0.to_radians(),
-                                    n,
-                                }
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "{at}: [ dihedrals ] has an incorrect number of parameters"
-                                ));
-                            }
-                        };
-                        mol.dihedrals.push(ItpDihedral { atoms, torsion });
                     }
                     "pairs" => {
                         if !matches!(cols.len(), 3 | 5) {
@@ -1356,6 +1452,110 @@ impl ForceFieldLib {
         }
         Ok(())
     }
+}
+
+/// The names of the atoms for `[ bondtypes ]`, `[ angletypes ]` and `[ dihedraltypes ]`.
+fn bonded_names<'a>(
+    types: &'a HashMap<String, ItpAtomType>,
+    mol: &ItpMolecule,
+    atoms: &[usize],
+    at: &str,
+) -> Result<Vec<&'a str>, String> {
+    let name = |&k: &usize| {
+        let atom = mol
+            .atoms
+            .get(k)
+            .ok_or_else(|| format!("{at}: atom {} is not in [ atoms ]", k + 1))?;
+        let found = types.get(&atom.atom_type);
+        found.map(|t| t.bonded.as_str()).ok_or_else(|| {
+            format!(
+                "{at}: atom type '{}' is not in [ atomtypes ]",
+                atom.atom_type
+            )
+        })
+    };
+    atoms.iter().map(name).collect()
+}
+
+/// The two parameters of a bond or an angle from `[ bondtypes ]` or `[ angletypes ]`.
+fn bonded_values(
+    types: &HashMap<Vec<String>, Vec<(String, [f64; 2])>>,
+    names: &[&str],
+    kind: &str,
+    at: &str,
+    section: &str,
+) -> Result<[f64; 2], String> {
+    let text = names.join(" ");
+    if kind != "1" {
+        return Err(format!(
+            "{at}: function type {kind} is not supported (only type 1)"
+        ));
+    }
+    let all = types.get(&bonded_key(names)).map_or(&[][..], Vec::as_slice);
+    let mut good = all.iter().filter(|v| v.0 == kind);
+    match (good.next(), good.next()) {
+        (Some(v), None) => Ok(v.1),
+        (Some(_), Some(_)) => Err(format!(
+            "{at}: '{text}' has two different definitions in [ {section} ]"
+        )),
+        (None, _) => Err(format!(
+            "{at}: no parameters on the line, and '{text}' with function type {kind} is not in [ {section} ]"
+        )),
+    }
+}
+
+/// The energy functions of a dihedral angle from `[ dihedraltypes ]`. As in GROMACS, this is the first entry with the largest number of
+/// equal names.
+fn dihedral_values<'a>(
+    types: &'a [DihedralType],
+    names: &[&str],
+    kind: &str,
+    at: &str,
+) -> Result<&'a [Torsion], String> {
+    let table = dihedral_table(kind);
+    let equal = |t: &DihedralType, opposite: bool| {
+        let mut n = 0;
+        for (k, name) in names.iter().enumerate() {
+            let other = &t.names[if opposite { 3 - k } else { k }];
+            if other == name {
+                n += 1;
+            } else if other != "X" || kind == "5" {
+                return None;
+            }
+        }
+        Some(n)
+    };
+    let mut best: Option<(usize, &DihedralType)> = None;
+    for t in types.iter().filter(|t| Some(t.table) == table) {
+        let n = equal(t, false).max(equal(t, true));
+        if let Some(n) = n
+            && best.is_none_or(|b| n > b.0)
+        {
+            best = Some((n, t));
+        }
+    }
+    let text = names.join(" ");
+    let Some((_, found)) = best else {
+        return Err(format!(
+            "{at}: no parameters on the line, and '{text}' with function type {kind} is not in [ dihedraltypes ]"
+        ));
+    };
+    let same = |t: &&DihedralType| {
+        let opposite = || t.names.iter().rev().eq(found.names.iter());
+        t.table == found.table && (t.names == found.names || opposite())
+    };
+    if types.iter().filter(same).count() > 1 {
+        return Err(format!(
+            "{at}: '{text}' has two definitions in [ dihedraltypes ] that do not follow each other"
+        ));
+    }
+    if kind != "9" && found.torsions.len() > 1 {
+        return Err(format!(
+            "{at}: '{text}' has {} lines in [ dihedraltypes ], which is possible only for function type 9",
+            found.torsions.len()
+        ));
+    }
+    Ok(&found.torsions)
 }
 
 /// The key of two atom types in `ForceFieldLib::pair_types`.

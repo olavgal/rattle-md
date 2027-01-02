@@ -8,7 +8,7 @@ use crate::formats::{
     AtomRecord, ForceFieldLib, ItpAngle, ItpAtom, ItpAtomType, ItpMolecule, ItpPair, MAX_ATOMS,
     Structure, infer_element, pair_key, read_structure,
 };
-use crate::monte_carlo::{Mixture, PairLj, Report, Rule, improve};
+use crate::monte_carlo::{Mixture, PairLj, Report, Rule, Shape, improve};
 use crate::spec::{
     CombiningRule, ComponentSpec, Diagnostic, ElectrostaticsMethod, Potential, SimulationSpec,
     Units,
@@ -139,6 +139,7 @@ pub fn load_forcefield(
                 mass: sp.mass,
                 sigma: sp.sigma,
                 epsilon: sp.epsilon,
+                bonded: sp.name.clone(),
             },
         );
         let mut mol = ItpMolecule::new(&sp.name, 1);
@@ -532,6 +533,25 @@ pub fn build_simulation(
     let kb = if real_units { KB_KJ_MOL_K } else { 1.0 };
     let pressure_scale = if real_units { BAR_PER_KJ_MOL_NM3 } else { 1.0 };
     let unit_coulomb = if real_units { KE_KJ_NM_MOL_E2 } else { 1.0 };
+    // The engines use these values for a system without a topology. With a topology, they use its tables.
+    let lj_type = atom_types.iter().find(|t| t.sigma > 0.0 && t.epsilon > 0.0);
+    let (rep_sigma, rep_eps) = lj_type.map_or((1.0, 1.0), |t| (t.sigma, t.epsilon));
+
+    let mut pairs = PairLj {
+        types: atom_types
+            .iter()
+            .map(|t| (t.sigma, t.epsilon.max(0.0).sqrt()))
+            .collect(),
+        geometric: combining == CombiningRule::Geometric,
+        own: HashMap::new(),
+    };
+    for ov in &lib.pair_overrides {
+        if let (Some(&i), Some(&j)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
+            pairs
+                .own
+                .insert((i.min(j), i.max(j)), (ov.sigma, ov.epsilon));
+        }
+    }
     let (mut positions, mut velocities, had_velocities) = match &structure {
         Some(st) => {
             check_sequence(st, &meta, &type_names)?;
@@ -556,8 +576,61 @@ pub fn build_simulation(
             (pos, vel, all_vel)
         }
         None => {
+            let mut shapes = Vec::new();
+            let mut base = 0;
+            for (name, count) in &components {
+                let mol = &lib.molecules[name];
+                let atoms = base..base + mol.atoms.len();
+                let mut r = molecule_template_coords(mol);
+                if spec.system.mc_sweeps != Some(0) && mol.atoms.len() > 3 {
+                    let inside = |a: usize| atoms.contains(&a);
+                    let excluded: HashSet<(usize, usize)> = exclusions
+                        .iter()
+                        .filter(|e| inside(e.0))
+                        .map(|e| (e.0 - base, e.1 - base))
+                        .collect();
+                    let types = &atom_type_of[atoms.clone()];
+                    let mut terms = Vec::new();
+                    for i in 0..r.len() {
+                        for j in i + 1..r.len() {
+                            if !excluded.contains(&(i, j)) && !excluded.contains(&(j, i)) {
+                                let (s, e) = pairs.of(types[i] as usize, types[j] as usize);
+                                terms.push((i, j, s, e));
+                            }
+                        }
+                    }
+                    let near = pairs14.iter().filter(|p| inside(p.i));
+                    terms.extend(near.map(|p| (p.i - base, p.j - base, p.sigma, p.epsilon)));
+                    let shape = Shape {
+                        bonds: mol.bonds.iter().map(|b| (b.i, b.j)).collect(),
+                        pairs: terms,
+                        dihedrals: mol.dihedrals.iter().map(|d| (d.atoms, d.torsion)).collect(),
+                        sigma: rep_sigma,
+                    };
+                    shape.improve(kb * spec.system.temperature, spec.system.seed, &mut r);
+                }
+                let wrong = mol
+                    .bonds
+                    .iter()
+                    .find(|b| ((r[b.i] - r[b.j]).norm() - b.r0).abs() > 0.2 * b.r0);
+                if let Some(b) = wrong {
+                    return Err(vec![Diagnostic::new(
+                        "no_start_shape",
+                        "$.system",
+                        format!(
+                            "`rattle` cannot make a start shape for molecule '{name}' (a ring with the bond {} {})",
+                            b.i + 1,
+                            b.j + 1
+                        ),
+                        Some("Use a structure file (system.structure).".to_string()),
+                    )]);
+                }
+                shapes.push(r);
+                base += mol.atoms.len() * count;
+            }
             let (p, v) = generate_lattice_box(
                 &components,
+                &shapes,
                 &lib,
                 box_len,
                 spec.system.temperature,
@@ -582,26 +655,7 @@ pub fn build_simulation(
         velocities[v.m] = Vec3::new(0.0, 0.0, 0.0);
     }
 
-    // The engines use these values for a system without a topology. With a topology, they use its tables.
-    let lj_type = atom_types.iter().find(|t| t.sigma > 0.0 && t.epsilon > 0.0);
-    let (rep_sigma, rep_eps) = lj_type.map_or((1.0, 1.0), |t| (t.sigma, t.epsilon));
-
     // Monte Carlo moves give better positions. Without the option, they only remove the overlaps of a lattice that `rattle` made.
-    let mut pairs = PairLj {
-        types: atom_types
-            .iter()
-            .map(|t| (t.sigma, t.epsilon.max(0.0).sqrt()))
-            .collect(),
-        geometric: combining == CombiningRule::Geometric,
-        own: HashMap::new(),
-    };
-    for ov in &lib.pair_overrides {
-        if let (Some(&i), Some(&j)) = (type_to_id.get(&ov.a), type_to_id.get(&ov.b)) {
-            pairs
-                .own
-                .insert((i.min(j), i.max(j)), (ov.sigma, ov.epsilon));
-        }
-    }
     let mixture = Mixture {
         box_len,
         spans: &mol_spans,
@@ -1294,6 +1348,7 @@ fn chain_geometry(mol: &ItpMolecule) -> Vec<Vec3> {
         let same = |t: &&ItpAngle| t.j == b && ((t.i, t.k) == (a, c) || (t.i, t.k) == (c, a));
         mol.angles.iter().find(same).map_or(109.5, |t| t.theta_deg)
     };
+    let unit = |v: Vec3| v * (1.0 / v.norm().max(1e-12));
     let mut r: Vec<Option<Vec3>> = vec![None; n];
     let mut end = Vec3::new(0.0, 0.0, 0.0);
     for first in 0..n {
@@ -1302,16 +1357,17 @@ fn chain_geometry(mol: &ItpMolecule) -> Vec<Vec3> {
         }
         // An atom without a bond to the atoms before it starts a new part, next to them.
         r[first] = Some(end);
-        let mut queue = VecDeque::from([first]);
-        while let Some(a) = queue.pop_front() {
+        let mut queue = VecDeque::from([(first, None)]);
+        while let Some((a, above)) = queue.pop_front() {
             let center = r[a].unwrap_or(end);
+            // The neighbors with a position, in their sequence. The first one gives the axis, and the second one the plane.
+            let mut placed: Vec<usize> = Vec::from_iter(above);
             for &(b, length) in &near[a] {
                 if r[b].is_some() {
                     continue;
                 }
-                let placed = || near[a].iter().filter_map(|&(c, _)| r[c].map(|p| (c, p)));
-                let unit = |v: Vec3| v * (1.0 / v.norm().max(1e-12));
-                let way = if let Some((c, at)) = placed().next() {
+                let way = if let Some(&c) = placed.first() {
+                    let at = r[c].unwrap_or(center);
                     let axis = unit(at - center);
                     // The direction to the atom behind `c` gives the plane. The new bond is on the other side of it.
                     let behind = near[c].iter().find(|&&(d, _)| d != a && r[d].is_some());
@@ -1320,16 +1376,24 @@ fn chain_geometry(mol: &ItpMolecule) -> Vec<Vec3> {
                         .map_or(Vec3::new(0.3, 1.0, 0.2), |p| at - p);
                     let side = unit(plane - axis * plane.dot(axis));
                     let third = axis.cross(side);
-                    let turn = (placed().count() - 1) as f64 * 2.0 * PI / 3.0;
                     let theta = angle(c, a, b).to_radians();
+                    // The turn around the axis that gives the correct angle with the second neighbor. The next atom is on the other side.
+                    let turn = placed.get(1).map_or(0.0, |&d| {
+                        let (one, two) = (angle(c, a, d).to_radians(), angle(d, a, b).to_radians());
+                        let part = (two.cos() - one.cos() * theta.cos())
+                            / (one.sin() * theta.sin()).max(1e-9);
+                        let sign = if placed.len() % 2 == 0 { 1.0 } else { -1.0 };
+                        sign * part.clamp(-1.0, 1.0).acos()
+                    });
                     let flat = side * turn.cos() + third * turn.sin();
                     axis * theta.cos() + flat * theta.sin()
                 } else {
                     Vec3::new(1.0, 0.0, 0.0)
                 };
                 r[b] = Some(center + way * length);
+                placed.push(b);
                 end = center + way * length + Vec3::new(0.0, 0.0, 0.15);
-                queue.push_back(b);
+                queue.push_back((b, Some(a)));
             }
         }
         end = end + Vec3::new(0.0, 0.0, 0.15);
@@ -1371,6 +1435,7 @@ fn lattice_cells(box_len: Vec3, n: usize) -> [usize; 3] {
 
 fn generate_lattice_box(
     components: &[(String, usize)],
+    shapes: &[Vec<Vec3>],
     lib: &ForceFieldLib,
     box_len: Vec3,
     temperature: f64,
@@ -1446,9 +1511,8 @@ fn generate_lattice_box(
     let mut velocities = Vec::with_capacity(total_atoms);
     let mut site_idx = 0usize;
 
-    for (mol_name, count) in components {
+    for ((mol_name, count), tmpl) in components.iter().zip(shapes) {
         let mol = &lib.molecules[mol_name];
-        let tmpl = molecule_template_coords(mol);
         let mol_masses: Vec<f64> = mol
             .atoms
             .iter()
