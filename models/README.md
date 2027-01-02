@@ -16,6 +16,7 @@ Each file is self-contained and can be loaded directly in `forcefield.include` i
 | [tip4p2005.itp](tip4p2005.itp) | `SOL` | 4 | Rigid `SETTLE` + virtual site `M` | Abascal and Vega (2005) |
 | [tip4pice.itp](tip4pice.itp) | `SOL` | 4 | Rigid `SETTLE` + virtual site `M` | Abascal et al. (2005) |
 | [opc.itp](opc.itp) | `SOL` | 4 | Rigid `SETTLE` + virtual site `M` | Izadi, Anandakrishnan, and Onufriev (2014) |
+| [tip5p.itp](tip5p.itp) | `SOL` | 5 | Rigid `SETTLE` + 2 virtual sites out of the plane (CPU engines) | Mahoney and Jorgensen (2000) |
 
 ## Ions and mixtures
 

@@ -7,7 +7,7 @@
 #![dialect(Rust)]
 
 use crate::simd_ops::V4;
-use crate::topology::{SettleParams, Topology, place_virtual_site, settle_positions_one, settle_velocities_one};
+use crate::topology::{SettleParams, Topology, settle_positions_one, settle_velocities_one};
 use crate::vec3::Vec3;
 
 /// One rigid molecule: the slots of its atoms in the clusters.
@@ -354,7 +354,7 @@ where
                 let site = mols[m].site as usize;
                 let atom = |a: usize| Vec3::new(r[a][0][m], r[a][1][m], r[a][2][m]);
                 let before = Vec3::new(new(state, 0, site), new(state, 1, site), new(state, 2, site));
-                let q = place_virtual_site(topo.vsites[mols[m].id as usize].a, before, atom(0), atom(1), atom(2), box_len);
+                let q = topo.vsites[mols[m].id as usize].place(before, [atom(0), atom(1), atom(2)], box_len);
                 for (k, q) in [q.x, q.y, q.z].into_iter().enumerate() {
                     put(state, k, site, q, 0.0);
                 }

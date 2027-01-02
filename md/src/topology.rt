@@ -206,8 +206,10 @@ pub struct SettleTriplet {
     pub param_idx: usize,
 }
 
-/// Virtual site `M` of a rigid 4-site water molecule. The site has a charge and no mass:
-/// `r_M = r_O + a * (r_H1 - r_O) + a * (r_H2 - r_O)`.
+/// A virtual site `m`: a site without a mass, with a position that comes from three atoms. With `d1 = r_h1 - r_o` and `d2 = r_h2 - r_o`:
+/// `r_m = r_o + a d1 + b d2 + c (d1 x d2)`.
+///
+/// Site `M` of 4-site water has `a = b` and `c = 0`. A site on the line through two atoms has `h2 = o` and `b = 0`.
 #[derive(Clone, Copy)]
 pub struct VirtualSite {
     pub m: usize,
@@ -215,25 +217,49 @@ pub struct VirtualSite {
     pub h1: usize,
     pub h2: usize,
     pub a: f64,
+    pub b: f64,
+    pub c: f64,
 }
 
-/// Gives the position of a virtual site from the positions of its molecule. The result is the
-/// periodic image that is nearest to `r_m_old`. Thus the coordinates of the site stay smooth.
-#[inline]
-#[total]
-pub fn place_virtual_site(a: f64, r_m_old: Vec3, r_o: Vec3, r_h1: Vec3, r_h2: Vec3, box_len: Vec3) -> Vec3 {
-    let d1 = (r_h1 - r_o).min_image(box_len);
-    let d2 = (r_h2 - r_o).min_image(box_len);
-    let r_m = r_o + (d1 + d2) * a;
-    r_m_old + (r_m - r_m_old).min_image(box_len)
-}
+impl VirtualSite {
+    /// `true` for the site of 4-site water, for which SETTLE and the GPU engines have fast code.
+    #[total]
+    pub fn is_symmetric(&self) -> bool {
+        self.a == self.b && self.c == 0.0
+    }
 
-/// Divides the force `f_m` on a virtual site into the forces `(f_O, f_H)` on atom `O` and on each atom `H`.
-/// The site position is linear in the atom positions. Thus the total force, the torque and the virial stay the same.
-#[inline]
-#[total]
-pub fn spread_virtual_site_force(a: f64, f_m: Vec3) -> (Vec3, Vec3) {
-    (f_m * (1.0 - 2.0 * a), f_m * a)
+    /// The position of the site from the positions `r` of `o`, `h1` and `h2`. The result is the periodic image that is nearest to `before`.
+    #[inline]
+    #[total]
+    pub fn place(&self, before: Vec3, r: [Vec3; 3], box_len: Vec3) -> Vec3 {
+        let d1 = (r[1] - r[0]).min_image(box_len);
+        let d2 = (r[2] - r[0]).min_image(box_len);
+        let site = r[0] + (d1 + d2) * self.a + d2 * (self.b - self.a) + d1.cross(d2) * self.c;
+        before + (site - before).min_image(box_len)
+    }
+
+    /// Divides the force `f` on the site into the forces on `o`, `h1` and `h2`. The total force and the torque stay the same.
+    ///
+    /// The result also has the change of the virial along each axis. It is zero for `c = 0`. But with `c`, the distance from the plane changes as
+    /// the square of the lengths in the molecule. Then the virial of the three forces is larger by `c f . (d1 x d2)`.
+    #[inline]
+    #[total]
+    pub fn spread(&self, f: Vec3, r: [Vec3; 3], box_len: Vec3) -> ([Vec3; 3], [f64; 3]) {
+        if self.c == 0.0 {
+            return ([f * (1.0 - (self.a + self.b)), f * self.a, f * self.b], [0.0; 3]);
+        }
+        let d1 = (r[1] - r[0]).min_image(box_len);
+        let d2 = (r[2] - r[0]).min_image(box_len);
+        let f1 = f * self.a + d2.cross(f) * self.c;
+        let f2 = f * self.b + f.cross(d1) * self.c;
+        let from_o = d1 * self.a + d2 * self.b + d1.cross(d2) * self.c;
+        let change = [
+            d1.x * f1.x + d2.x * f2.x - from_o.x * f.x,
+            d1.y * f1.y + d2.y * f2.y - from_o.y * f.y,
+            d1.z * f1.z + d2.z * f2.z - from_o.z * f.z,
+        ];
+        ([f - f1 - f2, f1, f2], change)
+    }
 }
 
 #[total]
@@ -835,14 +861,16 @@ impl Topology {
         for (k, v) in vsites.iter().enumerate() {
             let m = water[v.o] as usize;
             let same = self.settles.get(m).is_some_and(|t| (t.h1, t.h2) == (v.h1, v.h2) || (t.h1, t.h2) == (v.h2, v.h1));
-            if same && self.sites.of_water[m] == u32::MAX {
+            if same && v.is_symmetric() && self.sites.of_water[m] == u32::MAX {
                 self.sites.of_water[m] = k as u32;
             } else {
                 self.sites.free.push(k);
             }
         }
         let mut used = vec![false; self.atom_type_of.len()];
-        let atoms = self.sites.free.iter().flat_map(|&k| [vsites[k].m, vsites[k].o, vsites[k].h1, vsites[k].h2]);
+        // A site on the line through two atoms has `h2 = o`.
+        let of = |v: &VirtualSite| [Some(v.m), Some(v.o), Some(v.h1), (v.h2 != v.o).then_some(v.h2)];
+        let atoms = self.sites.free.iter().flat_map(|&k| of(&vsites[k])).flatten();
         self.sites.separate = atoms.map(|a| std::mem::replace(&mut used[a], true)).all(|before| !before);
         self.vsites = vsites;
     }
@@ -1617,7 +1645,7 @@ impl WaterModel {
                 exclusions.push((o, site));
                 exclusions.push((h1, site));
                 exclusions.push((h2, site));
-                vsites.push(VirtualSite { m: site, o, h1, h2, a: vsite_a });
+                vsites.push(VirtualSite { m: site, o, h1, h2, a: vsite_a, b: vsite_a, c: 0.0 });
             }
 
             if s.rigid {

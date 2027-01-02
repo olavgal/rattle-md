@@ -420,6 +420,19 @@ pub fn build_simulation(
             }
         }
         for v in &mol.vsites {
+            let pair = |p: usize| (v.site.min(p), v.site.max(p));
+            let near = [v.i, v.j, v.k];
+            if let Some(&p) = near.iter().find(|&&p| !local_excl.contains(&pair(p))) {
+                return Err(vec![Diagnostic::new(
+                    "virtual_site_without_exclusion",
+                    "$.forcefield.include",
+                    format!(
+                        "the virtual site '{}' in '{mol_name}' has forces with '{}', which gives its position",
+                        mol.atoms[v.site].atom_name, mol.atoms[p].atom_name
+                    ),
+                    Some(format!("Add `{} {}` to [ exclusions ].", v.site + 1, p + 1)),
+                )]);
+            }
             let a = &mol.atoms[v.site];
             if a.mass.unwrap_or(lib.atom_types[&a.atom_type].mass) != 0.0 {
                 return Err(vec![Diagnostic::new(
@@ -549,6 +562,8 @@ pub fn build_simulation(
                     h1: base + v.j,
                     h2: base + v.k,
                     a: v.a,
+                    b: v.b,
+                    c: v.c,
                 });
             }
             for &(i, j) in &local_excl {
@@ -671,15 +686,8 @@ pub fn build_simulation(
 
     // Place virtual sites consistently from parent atoms.
     for v in &vsites {
-        positions[v.m] = md::topology::place_virtual_site(
-            v.a,
-            positions[v.m],
-            positions[v.o],
-            positions[v.h1],
-            positions[v.h2],
-            box_len,
-        )
-        .wrap_box(box_len);
+        let atoms = [v.o, v.h1, v.h2].map(|a| positions[a]);
+        positions[v.m] = v.place(positions[v.m], atoms, box_len).wrap_box(box_len);
         velocities[v.m] = Vec3::new(0.0, 0.0, 0.0);
     }
 
@@ -971,15 +979,8 @@ pub fn build_simulation(
         }
         // The atoms moved, thus their virtual sites must also move.
         for v in &vsites {
-            positions[v.m] = md::topology::place_virtual_site(
-                v.a,
-                positions[v.m],
-                positions[v.o],
-                positions[v.h1],
-                positions[v.h2],
-                box_len,
-            )
-            .wrap_box(box_len);
+            let atoms = [v.o, v.h1, v.h2].map(|a| positions[a]);
+            positions[v.m] = v.place(positions[v.m], atoms, box_len).wrap_box(box_len);
         }
         if !(finite(&positions) && finite(&velocities)) {
             return Err(vec![Diagnostic::new(
@@ -1495,15 +1496,7 @@ fn compute_molecule_exclusions(mol: &ItpMolecule) -> Vec<(usize, usize)> {
             }
         }
     }
-    for v in &mol.vsites {
-        for &p in &[v.i, v.j, v.k] {
-            if v.site < n && p < n && v.site != p {
-                adj[v.site].push(p);
-                adj[p].push(v.site);
-                pairs.push((v.site.min(p), v.site.max(p)));
-            }
-        }
-    }
+    // A virtual site makes no exclusions, as in GROMACS. `[ exclusions ]` must contain them.
     if mol.nrexcl > 0 {
         for src in 0..n {
             let mut dist = vec![usize::MAX; n];
@@ -1543,7 +1536,8 @@ fn molecule_template_coords(mol: &ItpMolecule) -> Vec<Vec3> {
         r[s.o + 1] = Vec3::new(half_hh, y, 0.0);
         r[s.o + 2] = Vec3::new(-half_hh, y, 0.0);
         for v in &mol.vsites {
-            r[v.site] = r[v.i] + (r[v.j] - r[v.i]) * v.a + (r[v.k] - r[v.i]) * v.b;
+            let (d1, d2) = (r[v.j] - r[v.i], r[v.k] - r[v.i]);
+            r[v.site] = r[v.i] + d1 * v.a + d2 * v.b + d1.cross(d2) * v.c;
         }
         return r;
     }

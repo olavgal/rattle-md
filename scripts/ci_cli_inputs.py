@@ -85,7 +85,7 @@ def topologies(c: Cases) -> None:
     line = next(x for x in c.spce.splitlines() if x.startswith("OW"))
     for name, text in {
         "[ cmap ]": "1 2 3 1 1 1",
-        "[ virtual_sites2 ]": "3 1 2 1 0.5",
+        "[ virtual_sites4 ]": "4 1 2 3 1 2 0.5 0.5 0.1",
     }.items():
         c.file("more.itp", f"{c.spce}\n{name}\n{text}\n")
         c.error(f"a molecule with {name}", c.water(itp="more.itp"), "unsupported_interaction")
@@ -338,6 +338,15 @@ def constraints(c: Cases) -> None:
     two = model.replace("-1.1128     0.0000", "-0.8128     0.0000\n5     MW    1      SOL      MX    1    -0.3000     0.0000")
     two = two.replace("[ exclusions ]", "5       4 2 3    1      0.1   0.1\n\n[ exclusions ]\n5 1 2 3 4")
     assert two.count("MX") == 1 and "5       4 2 3" in two
+    plane = "4       1 2 3    1      0.131937672974871   0.131937672974871"
+    assert plane in model
+    for title, line, more in (("without c", "4 1 2 3 4 0.13 0.13", ""), ("with a constant distance", "4 1 2 3 2 0.13 0.13", ""), ("with two atoms and a constant distance", "", "[ virtual_sites2 ]\n4 1 2 2 0.03\n")):
+        text = model.replace(plane, line) if line else model.replace("[ virtual_sites3 ]", "").replace(plane, more)
+        c.error(f"a virtual site {title}", c.water(itp=c.file("site.itp", text)), "itp_parse_error")
+    # GROMACS makes no exclusions for a virtual site. Without them, its charge has very large forces with the atoms of the molecule.
+    c.error("a virtual site without exclusions", c.water(itp=c.file("site.itp", re.sub(r"(?s)\[ exclusions \].*", "", model))), "virtual_site_without_exclusion")
+    wanted = c.run(c.water(itp=c.file("site.itp", model)))[1].get("final_pe", 0.0)
+    c.energy("the same site out of the plane with c = 0", c.water(itp=c.file("site.itp", model.replace(plane, plane.replace("    1      ", "    4      ") + " 0.0"))), wanted, 1e-12)
     c.error("a virtual site of a virtual site", c.water(itp=c.file("five.itp", two)), "virtual_site_of_a_virtual_site")
 
 

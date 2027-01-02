@@ -46,3 +46,5 @@ pub record topology-VirtualSite : Type 0 where
   pub h1 : ℕ
   pub h2 : ℕ
   pub a : Float
+  pub b : Float
+  pub c : Float

@@ -287,6 +287,41 @@ def chains(r: random.Random, folder: Path) -> tuple[dict, list[str]]:
     return spec, words
 
 
+def with_sites(r: random.Random, path: Path) -> str:
+    """Adds one or two virtual sites to each chain molecule: on a bond, in the plane of three atoms, or out of it."""
+    out, used = [], set()
+    head, *molecules = path.read_text(encoding="utf-8").split("[ moleculetype ]\n")
+    names = " XS 0" if re.search(r"(?m)^op_", head) else ""
+    head = head.replace("[ atomtypes ]\n", f"[ atomtypes ]\nXS{names} 0.0 0.0 D 0.0 0.0\nXL{names} 0.0 0.0 D 0.25 0.15\n", 1)
+    for text in molecules:
+        part = lambda name, text=text: re.search(rf"\[ {name} \]\n((?:\d.*\n)+)", text)  # noqa: E731
+        atoms, angles = part("atoms")[1].splitlines(), [line.split()[:3] for line in part("angles")[1].splitlines()]
+        n, sites, exclusions = len(atoms), {2: [], 3: []}, []
+        for k in range(n + 1, n + 1 + r.choice([1, 2])):
+            # Two sites with charges must not be at the same position. Thus each one has its type and its atoms.
+            a, b, c = angles[(k * 7) % len(angles)]
+            kind = r.choice(["line", "plane", "out"])
+            used.add(kind)
+            weights = [round(r.uniform(0.15, 0.45) * sign, 3) for sign in (1, r.choice([1, -1]))]
+            if kind == "line":
+                sites[2].append(f"{k} {b} {a} 1 {weights[0]}")
+            else:
+                more = f" {round(r.choice([1, -1]) * r.uniform(2.0, 6.0), 3)}" if kind == "out" else ""
+                sites[3].append(f"{k} {b} {a} {c} {4 if kind == 'out' else 1} {weights[0]} {weights[1]}{more}")
+            # The charge of the site comes from atom `b`.
+            q, row = round(r.uniform(-0.3, 0.3), 3), atoms[int(b) - 1].split()
+            row[6] = str(round(float(row[6]) - q, 3))
+            atoms[int(b) - 1] = " ".join(row)
+            atoms.append(f"{k} {r.choice(['XS', 'XL'])} 1 {row[3]} X{k} {k} {q} 0.0")
+            # GROMACS makes no exclusions for a site. All atoms of the molecule, or only those near the site, have no forces with it.
+            exclusions.append(f"{k} " + " ".join(str(j) for j in range(1, k) if j > n or r.random() < 0.5 or str(j) in (a, b, c)))
+        text = text.replace(part("atoms")[1], "\n".join(atoms) + "\n", 1)
+        more = [f"[ virtual_sites{m} ]\n" + "\n".join(lines) + "\n" for m, lines in sites.items() if lines]
+        out.append(text.rstrip("\n") + "\n" + "".join(more) + "[ exclusions ]\n" + "\n".join(exclusions) + "\n")
+    path.write_text("[ moleculetype ]\n".join([head, *out]), encoding="utf-8")
+    return f"sites {'/'.join(sorted(used))}"
+
+
 SETTLES = r"(?s)\[ settles \].*?\n\s*1\s+1\s+(\S+)\s+(\S+).*?\n(?=\n|\[|$)"
 
 
@@ -397,6 +432,8 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
         scaling = last.choice(["isotropic", "semi-isotropic", "anisotropic", "z"])
         integrator["barostat"] = {"type": "monte-carlo", "pressure": pressure, "every": last.choice([4, 8]), "scaling": scaling}
         words.append(f"barostat {scaling}")
+    if number not in KNOWN and number % 10 == 4 and last.random() < 0.5:
+        words.append(with_sites(last, folder / "chains.itp"))
     spec["system"]["seed"] = number
     # A short equilibration. In a lattice, many errors of the forces cancel.
     integrator["equil_steps"] = 200

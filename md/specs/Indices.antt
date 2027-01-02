@@ -56,7 +56,7 @@ abbrev pub SettlesIn : (list : List SettleTriplet) (n params : ℕ) → Type 0
 SettlesIn list n params = SettlesUpTo list n params (length list)
 
 abbrev pub no_vsite : VirtualSite
-no_vsite = record { m = 0; o = 0; h1 = 0; h2 = 0; a = zero }
+no_vsite = record { m = 0; o = 0; h1 = 0; h2 = 0; a = zero; b = zero; c = zero }
 
 -- Each atom index in the first `count` items is below `n`.
 abbrev pub VsitesUpTo : (list : List VirtualSite) (n count : ℕ) → Type 0

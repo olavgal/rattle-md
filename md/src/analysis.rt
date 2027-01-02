@@ -14,7 +14,7 @@ use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::system::System;
 use crate::topology::{
-    eval_angle, eval_bond, eval_dihedral, eval_pair14, eval_pme_exclusion, lj_pair_typed, place_virtual_site, rigid_water_constraint_tensor, spread_virtual_site_force,
+    eval_angle, eval_bond, eval_dihedral, eval_pair14, eval_pme_exclusion, lj_pair_typed, rigid_water_constraint_tensor,
     Topology,
 };
 use crate::units::{Area, Density, Energy, Length, Pressure, Tension, Volume};
@@ -1130,7 +1130,7 @@ impl Molecules {
         let l = params.box_len;
         let mut pos = pos.to_vec();
         for v in &self.topo.vsites {
-            pos[v.m] = place_virtual_site(v.a, pos[v.m], pos[v.o], pos[v.h1], pos[v.h2], l);
+            pos[v.m] = v.place(pos[v.m], [pos[v.o], pos[v.h1], pos[v.h2]], l);
         }
         let cells = Cells::new(&pos, l, params.cutoff);
         let nt = n_threads.max(1).min(cells.len());
@@ -1212,10 +1212,13 @@ impl Molecules {
             }
         }
         for v in &self.topo.vsites {
-            let (f_o, f_h) = spread_virtual_site_force(v.a, f[v.m]);
-            f[v.o] += f_o;
-            f[v.h1] += f_h;
-            f[v.h2] += f_h;
+            let (to, change) = v.spread(f[v.m], [pos[v.o], pos[v.h1], pos[v.h2]], l);
+            f[v.o] += to[0];
+            f[v.h1] += to[1];
+            f[v.h2] += to[2];
+            for d in 0..3 {
+                w[d] += change[d];
+            }
         }
         for t in &self.topo.settles {
             let of = |x: &[Vec3]| [x[t.o], x[t.h1], x[t.h2]];

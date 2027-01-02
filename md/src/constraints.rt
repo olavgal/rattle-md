@@ -6,7 +6,7 @@
 
 #![dialect(Rust)]
 
-use crate::topology::{Topology, place_virtual_site};
+use crate::topology::Topology;
 use crate::vec3::{Vec3, ZERO};
 use std::ops::Range;
 
@@ -392,7 +392,7 @@ where
     for &k in &topo.sites.free[share] {
         let v = topo.vsites[k];
         let [site, o, h1, h2] = [v.m, v.o, v.h1, v.h2].map(|a| pos(state, slot(a)));
-        put(state, slot(v.m), place_virtual_site(v.a, site, o, h1, h2, box_len));
+        put(state, slot(v.m), v.place(site, [o, h1, h2], box_len));
     }
 }
 

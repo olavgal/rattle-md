@@ -31,7 +31,7 @@ use crate::system::{StepMetrics, System};
 use crate::topology::{
     eval_angle, eval_bond, eval_pme_exclusion, lj_pair_typed, rigid_water_constraint_virial, rigid_water_ma2,
     eval_torsions_and_pairs14,
-    spread_virtual_site_force, Topology, TypeId,
+    Topology, TypeId,
 };
 use crate::neighbor::images_near;
 use crate::vec3::{Vec3, ZERO, into_box, into_box_f32, wrap_near, wrap_near_f32};
@@ -633,15 +633,18 @@ impl PartF32 {
     }
 
     /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Each of the `nt` threads does its part.
-    fn spread_free_sites(&self, topo: &Topology, [tid, nt]: [usize; 2], atom_slot: &[usize], force_buf: &[SharedBuf<F32x8>; 3]) {
+    fn spread_free_sites(&self, sim: &ClusterSystemF32, topo: &Topology, [tid, nt]: [usize; 2], force_buf: &[SharedBuf<F32x8>; 3]) {
+        let atom_slot = &sim.atom_slot;
         // If an atom has two sites, only one thread can add their forces.
         let share = if topo.sites.separate { part_of(topo.sites.free.len(), tid, nt) } else { part_of(topo.sites.free.len(), tid, 1) };
         for &k in &topo.sites.free[share] {
             let v = topo.vsites[k];
             let site = atom_slot[v.m];
-            let (f_o, f_h) = spread_virtual_site_force(v.a, lane_8(force_buf, site));
+            let atoms = [v.o, v.h1, v.h2];
+            let ([x, y, z], box_len) = ([&sim.x, &sim.y, &sim.z], sim.params.box_len);
+            let (f, _) = v.spread(lane_8(force_buf, site), atoms.map(|a| lanes_8([x, y, z], atom_slot[a])), box_len);
             set_lane_8(force_buf, site, ZERO);
-            for (a, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+            for (a, f) in atoms.into_iter().zip(f) {
                 add_lane_8(force_buf, atom_slot[a], f);
             }
         }
@@ -651,9 +654,10 @@ impl PartF32 {
     fn spread_sites(&self, topo: &Topology, force_buf: &[SharedBuf<F32x8>; 3]) {
         for m in self.mols.iter().filter(|m| m.site != NO_SITE) {
             let site = m.site as usize;
-            let (f_o, f_h) = spread_virtual_site_force(topo.vsites[m.id as usize].a, lane_8(force_buf, site));
+            // The site of rigid water is in the plane of the atoms. Thus the positions have no effect.
+            let (to, _) = topo.vsites[m.id as usize].spread(lane_8(force_buf, site), [ZERO; 3], ZERO);
             set_lane_8(force_buf, site, ZERO);
-            for (s, f) in m.atoms.into_iter().zip([f_o, f_h, f_h]) {
+            for (s, f) in m.atoms.into_iter().zip(to) {
                 add_lane_8(force_buf, s as usize, f);
             }
         }
@@ -1451,15 +1455,18 @@ impl PartF64 {
     }
 
     /// Moves the forces on the virtual sites that are not in rigid water to the atoms. Each of the `nt` threads does its part.
-    fn spread_free_sites(&self, topo: &Topology, [tid, nt]: [usize; 2], atom_slot: &[usize], force_buf: &[SharedBuf<F64x4>; 3]) {
+    fn spread_free_sites(&self, sim: &ClusterSystemF64, topo: &Topology, [tid, nt]: [usize; 2], force_buf: &[SharedBuf<F64x4>; 3]) {
+        let atom_slot = &sim.atom_slot;
         // If an atom has two sites, only one thread can add their forces.
         let share = if topo.sites.separate { part_of(topo.sites.free.len(), tid, nt) } else { part_of(topo.sites.free.len(), tid, 1) };
         for &k in &topo.sites.free[share] {
             let v = topo.vsites[k];
             let site = atom_slot[v.m];
-            let (f_o, f_h) = spread_virtual_site_force(v.a, lane_4(force_buf, site));
+            let atoms = [v.o, v.h1, v.h2];
+            let ([x, y, z], box_len) = ([&sim.x, &sim.y, &sim.z], sim.params.box_len);
+            let (f, _) = v.spread(lane_4(force_buf, site), atoms.map(|a| lanes_4([x, y, z], atom_slot[a])), box_len);
             set_lane_4(force_buf, site, ZERO);
-            for (a, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+            for (a, f) in atoms.into_iter().zip(f) {
                 add_lane_4(force_buf, atom_slot[a], f);
             }
         }
@@ -1469,9 +1476,10 @@ impl PartF64 {
     fn spread_sites(&self, topo: &Topology, force_buf: &[SharedBuf<F64x4>; 3]) {
         for m in self.mols.iter().filter(|m| m.site != NO_SITE) {
             let site = m.site as usize;
-            let (f_o, f_h) = spread_virtual_site_force(topo.vsites[m.id as usize].a, lane_4(force_buf, site));
+            // The site of rigid water is in the plane of the atoms. Thus the positions have no effect.
+            let (to, _) = topo.vsites[m.id as usize].spread(lane_4(force_buf, site), [ZERO; 3], ZERO);
             set_lane_4(force_buf, site, ZERO);
-            for (s, f) in m.atoms.into_iter().zip([f_o, f_h, f_h]) {
+            for (s, f) in m.atoms.into_iter().zip(to) {
                 add_lane_4(force_buf, s as usize, f);
             }
         }
@@ -2415,8 +2423,8 @@ impl ClusterSystemF32 {
                 &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz, false,
             );
         }
-        Self::spread_virtual_sites_into(
-            self.topology.as_ref(), &self.atom_slot,
+        let _ = Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot, [&self.x, &self.y, &self.z], self.params.box_len,
             &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
         );
     }
@@ -3791,9 +3799,9 @@ impl ClusterSystemF32 {
                         &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz, false,
                     );
                 }
-                self.spread_virtual_sites();
+                let _ = self.spread_virtual_sites();
             } else {
-                self.spread_virtual_sites();
+                let _ = self.spread_virtual_sites();
                 self.cache_pme_forces();
                 add_scaled_f32(pme_scale, &self.pme_fx, &mut self.fx);
                 add_scaled_f32(pme_scale, &self.pme_fy, &mut self.fy);
@@ -3801,7 +3809,7 @@ impl ClusterSystemF32 {
             }
             self.force_pme_scale = pme_scale;
         } else {
-            self.spread_virtual_sites();
+            let _ = self.spread_virtual_sites();
             self.force_pme_scale = 0.0;
         }
     }
@@ -4148,7 +4156,7 @@ impl ClusterSystemF32 {
             pe += e_rec;
             vir += w_rec;
         }
-        self.spread_virtual_sites();
+        vir += self.spread_virtual_sites();
         self.force_pme_scale = if self.has_coulomb { 1.0 } else { 0.0 };
         (pe, vir)
     }
@@ -4165,7 +4173,7 @@ impl ClusterSystemF32 {
         let (e_b, w_b) = self.eval_bonded_and_exclusions();
         pe += e_b;
         vir += w_b;
-        self.spread_virtual_sites();
+        vir += self.spread_virtual_sites();
         let nc = self.n_jclusters;
         self.pme_fx.clear();
         self.pme_fy.clear();
@@ -4181,8 +4189,8 @@ impl ClusterSystemF32 {
             pe += e_rec;
             vir += w_rec;
         }
-        Self::spread_virtual_sites_into(
-            self.topology.as_ref(), &self.atom_slot,
+        vir += Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot, [&self.x, &self.y, &self.z], self.params.box_len,
             &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
         );
         if respa_scale != 0.0 {
@@ -4227,11 +4235,14 @@ impl ClusterSystemF32 {
     fn spread_virtual_sites_into(
         topology: Option<&Topology>,
         atom_slot: &[usize],
+        r: [&[F32x8]; 3],
+        box_len: Vec3,
         fx: &mut [F32x8],
         fy: &mut [F32x8],
         fz: &mut [F32x8],
-    ) {
-        let Some(topo) = topology else { return };
+    ) -> f64 {
+        let mut virial = 0.0;
+        let Some(topo) = topology else { return virial };
         for v in &topo.vsites {
             let sm = atom_slot[v.m];
             let (c, l) = (sm >> 3, sm & 7);
@@ -4239,8 +4250,10 @@ impl ClusterSystemF32 {
             fx[c].0[l] = 0.0;
             fy[c].0[l] = 0.0;
             fz[c].0[l] = 0.0;
-            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
-            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+            let atoms = [v.o, v.h1, v.h2];
+            let (f, change) = v.spread(f_m, atoms.map(|a| lanes_8(r, atom_slot[a])), box_len);
+            virial += change[0] + change[1] + change[2];
+            for (atom, f) in atoms.into_iter().zip(f) {
                 let slot = atom_slot[atom];
                 let (c, l) = (slot >> 3, slot & 7);
                 fx[c].0[l] += f.x as f32;
@@ -4248,19 +4261,21 @@ impl ClusterSystemF32 {
                 fz[c].0[l] += f.z as f32;
             }
         }
+        virial
     }
 
-    /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
-    fn spread_virtual_sites(&mut self)
+    /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces. The result is the
+    /// change of the virial.
+    fn spread_virtual_sites(&mut self) -> f64
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
         Self::spread_virtual_sites_into(
-            self.topology.as_ref(), &self.atom_slot,
+            self.topology.as_ref(), &self.atom_slot, [&self.x, &self.y, &self.z], self.params.box_len,
             &mut self.fx, &mut self.fy, &mut self.fz,
-        );
+        )
     }
 
     fn build_metrics(&self, ke: f64, pe: f64, vir: f64) -> StepMetrics {
@@ -6399,7 +6414,7 @@ impl ClusterSystemF32 {
                         {
                             let sim = sim_lock.read();
                             if let Some(topo) = sim.topology.as_ref() {
-                                parts[tid].read().spread_free_sites(topo, [tid, nt], &sim.atom_slot, &force_buf);
+                                parts[tid].read().spread_free_sites(&sim, topo, [tid, nt], &force_buf);
                             }
                         }
                         barrier.wait(tid);
@@ -6717,8 +6732,8 @@ impl ClusterSystemF64 {
                 &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
             );
         }
-        Self::spread_virtual_sites_into(
-            self.topology.as_ref(), &self.atom_slot,
+        let _ = Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot, [&self.x, &self.y, &self.z], self.params.box_len,
             &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
         );
     }
@@ -8376,9 +8391,9 @@ impl ClusterSystemF64 {
                         &self.x, &self.y, &self.z, &self.q, &mut self.fx, &mut self.fy, &mut self.fz,
                     );
                 }
-                self.spread_virtual_sites();
+                let _ = self.spread_virtual_sites();
             } else {
-                self.spread_virtual_sites();
+                let _ = self.spread_virtual_sites();
                 self.cache_pme_forces();
                 add_scaled_f64(pme_scale, &self.pme_fx, &mut self.fx);
                 add_scaled_f64(pme_scale, &self.pme_fy, &mut self.fy);
@@ -8386,7 +8401,7 @@ impl ClusterSystemF64 {
             }
             self.force_pme_scale = pme_scale;
         } else {
-            self.spread_virtual_sites();
+            let _ = self.spread_virtual_sites();
             self.force_pme_scale = 0.0;
         }
     }
@@ -8687,7 +8702,7 @@ impl ClusterSystemF64 {
             pe += e_rec;
             vir += w_rec;
         }
-        self.spread_virtual_sites();
+        vir += self.spread_virtual_sites();
         self.force_pme_scale = if self.has_coulomb { 1.0 } else { 0.0 };
         (pe, vir)
     }
@@ -8704,7 +8719,7 @@ impl ClusterSystemF64 {
         let (e_b, w_b) = self.eval_bonded_and_exclusions();
         pe += e_b;
         vir += w_b;
-        self.spread_virtual_sites();
+        vir += self.spread_virtual_sites();
         let nc = self.n_clusters;
         self.pme_fx.clear();
         self.pme_fy.clear();
@@ -8720,8 +8735,8 @@ impl ClusterSystemF64 {
             pe += e_rec;
             vir += w_rec;
         }
-        Self::spread_virtual_sites_into(
-            self.topology.as_ref(), &self.atom_slot,
+        vir += Self::spread_virtual_sites_into(
+            self.topology.as_ref(), &self.atom_slot, [&self.x, &self.y, &self.z], self.params.box_len,
             &mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz,
         );
         if respa_scale != 0.0 {
@@ -8761,36 +8776,43 @@ impl ClusterSystemF64 {
     fn spread_virtual_sites_into(
         topology: Option<&Topology>,
         atom_slot: &[usize],
+        r: [&[F64x4]; 3],
+        box_len: Vec3,
         fx: &mut [F64x4],
         fy: &mut [F64x4],
         fz: &mut [F64x4],
-    ) {
-        let Some(topo) = topology else { return };
+    ) -> f64 {
+        let mut virial = 0.0;
+        let Some(topo) = topology else { return virial };
         for v in &topo.vsites {
             let sm = atom_slot[v.m];
             let (c, l) = (sm >> 2, sm & 3);
             let f_m = Vec3::new(fx[c].0[l], fy[c].0[l], fz[c].0[l]);
             fx[c].0[l] = 0.0; fy[c].0[l] = 0.0; fz[c].0[l] = 0.0;
-            let (f_o, f_h) = spread_virtual_site_force(v.a, f_m);
-            for (atom, f) in [(v.o, f_o), (v.h1, f_h), (v.h2, f_h)] {
+            let atoms = [v.o, v.h1, v.h2];
+            let (f, change) = v.spread(f_m, atoms.map(|a| lanes_4(r, atom_slot[a])), box_len);
+            virial += change[0] + change[1] + change[2];
+            for (atom, f) in atoms.into_iter().zip(f) {
                 let slot = atom_slot[atom];
                 let (c, l) = (slot >> 2, slot & 3);
                 fx[c].0[l] += f.x; fy[c].0[l] += f.y; fz[c].0[l] += f.z;
             }
         }
+        virial
     }
 
-    /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces.
-    fn spread_virtual_sites(&mut self)
+    /// Moves the forces on all virtual sites to the atoms of their molecules. Use it after all other methods that calculate forces. The result is the
+    /// change of the virial.
+    fn spread_virtual_sites(&mut self) -> f64
         ensures keep_n { self.new.n ≡ self.old.n }
         ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
         Self::spread_virtual_sites_into(
-            self.topology.as_ref(), &self.atom_slot,
+            self.topology.as_ref(), &self.atom_slot, [&self.x, &self.y, &self.z], self.params.box_len,
             &mut self.fx, &mut self.fy, &mut self.fz,
-        );
+        )
     }
 
     pub fn kinetic_energy(&self) -> f64 {
@@ -10377,7 +10399,7 @@ impl ClusterSystemF64 {
                         {
                             let sim = sim_lock.read();
                             if let Some(topo) = sim.topology.as_ref() {
-                                parts[tid].read().spread_free_sites(topo, [tid, nt], &sim.atom_slot, &force_buf);
+                                parts[tid].read().spread_free_sites(&sim, topo, [tid, nt], &force_buf);
                             }
                         }
                         barrier.wait(tid);
@@ -12097,6 +12119,55 @@ mod tests {
             }
             check!(ClusterSystemF64, 1.0e-10);
             check!(ClusterSystemF32, 1.0e-5);
+        }
+    }
+
+    /// Molecules with constraints and with virtual sites that are not in rigid water, on one and on four threads. In the first system, no atom has
+    /// two sites, and all threads calculate them. In the other one, each molecule has two sites with the same atoms. `ci_threads.py` also uses this test.
+    #[test]
+    #[partial]
+    fn sites_and_constraints_with_threads_are_those_of_one_thread() {
+        use crate::constraints::Constraint;
+        use crate::topology::{SettleTriplet, WaterModel};
+        let water = System::water_box(WaterModel::Tip4p2005, 5, 0.997, 300.0, 0.002, 0.7, 9).ok().unwrap();
+        for out_of_plane in [false, true] {
+            let mut t = water.topology().unwrap().clone();
+            let (molecules, size) = (t.settles.clone(), t.settle_params[0]);
+            t.settles.clear();
+            let of = |m: &SettleTriplet| [(m.o, m.h1, size.d_oh), (m.o, m.h2, size.d_oh), (m.h1, m.h2, size.d_hh)];
+            let list: Vec<Constraint> = molecules.iter().flat_map(of).map(|(i, j, d)| Constraint { i, j, d }).collect();
+            t.set_constraints(&list);
+            let mut sites = t.vsites.clone();
+            if out_of_plane {
+                // Of two molecules, only one has sites: its site and that of the other molecule, one on each side of the plane.
+                for pair in sites.chunks_mut(2).filter(|p| p.len() == 2) {
+                    (pair[1].o, pair[1].h1, pair[1].h2) = (pair[0].o, pair[0].h1, pair[0].h2);
+                    (pair[0].c, pair[1].c) = (4.0, -4.0);
+                }
+            }
+            t.set_vsites(sites);
+            assert!(!t.sites.free.is_empty() && t.sites.separate != out_of_plane);
+            let (v, charges) = (water.velocities().to_vec(), water.charges().to_vec());
+            let mut r = water.positions().to_vec();
+            for v in &t.vsites {
+                r[v.m] = v.place(r[v.o], [r[v.o], r[v.h1], r[v.h2]], water.params().box_len).wrap_box(water.params().box_len);
+            }
+            assert!(v.len() == r.len() && charges.len() == r.len());
+            let mut sys = System::from_state_without_forces(r, v, *water.params());
+            sys.install_topology_and_pme(t, charges, *water.pme_params().unwrap());
+            macro_rules! check {
+                ($engine:ident, $tol:expr) => {{
+                    let (mut one, mut four) = ($engine::from_system(&sys, 0.12, 0.05), $engine::from_system(&sys, 0.12, 0.05));
+                    let (a, b) = (one.run_nve_parallel(12, 1), four.run_nve_parallel(12, 4));
+                    assert!((a.total_energy - b.total_energy).abs() < $tol * a.potential_energy.abs(), "{} {}", a.total_energy, b.total_energy);
+                    assert!((a.virial - b.virial).abs() < 10.0 * $tol * a.potential_energy.abs(), "{} {}", a.virial, b.virial);
+                    for (p, q) in one.positions_by_original_id().iter().zip(&four.positions_by_original_id()) {
+                        assert!((*p - *q).min_image(sys.params().box_len).norm() < $tol, "{} {}", p.x, q.x);
+                    }
+                }};
+            }
+            check!(ClusterSystemF64, 1.0e-9);
+            check!(ClusterSystemF32, 1.0e-4);
         }
     }
 

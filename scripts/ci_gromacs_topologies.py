@@ -136,13 +136,17 @@ BUTANE = molecule(
     angle=5,
 )
 # The force fields that come with GROMACS, and a molecule for each of them.
-FORCE_FIELDS = {"charmm27": ("BUT", BUTANE, 30), "oplsaa": ("ETH", ETHANOL, 40), "amber03": ("ALA", ALANINE, 20), "amber99sb-ildn": ("ALA", ALANINE, 20)}
+# `FF/FILE`: the molecule comes from `FILE.itp` of the force field.
+FORCE_FIELDS = {"oplsaa/tip5p": ("SOL", "", 216), "charmm27": ("BUT", BUTANE, 30), "oplsaa": ("ETH", ETHANOL, 40), "amber03": ("ALA", ALANINE, 20), "amber99sb-ildn": ("ALA", ALANINE, 20)}
 
 
 def force_field(name: str, folder: Path, data: Path) -> tuple[dict, str]:
     """A liquid with the parameters of a force field. All values come from its files."""
     molecule, text, count = FORCE_FIELDS[name]
-    (folder / "ff.itp").write_text(f'#include "{data / (name + ".ff") / "forcefield.itp"}"\n{text}', encoding="utf-8")
+    name, _, file = name.partition("/")
+    place = data / f"{name}.ff"
+    text = f'#include "{place / (file + ".itp")}"\n' if file else text
+    (folder / "ff.itp").write_text(f'#include "{place / "forcefield.itp"}"\n{text}', encoding="utf-8")
     spec = {
         "units": "real",
         "forcefield": {"potential": "lj-cut", "cutoff": 1.0, "include": ["ff.itp"]},
@@ -162,7 +166,8 @@ def compare(binary: Path, gmx: str, number: int | str, data: Path = Path()) -> t
         if spec["units"] == "lj" and ("charges" in words or "spline" in words):
             return words, "-"
         spec["engine"] = {"backend": "nlist", "threads": 1}
-        spec["integrator"].pop("thermostat", None)
+        for key in ("thermostat", "barostat"):
+            spec["integrator"].pop(key, None)
         spec["integrator"]["steps"] = 0
         spec["output"] = {"write_final": "start.state"}
         spec.get("electrostatics", {}).pop("pme_every", None)
@@ -228,7 +233,7 @@ def check_topologies(binary: Path, numbers: range, threads: int = 4) -> None:
         raise AssertionError(f"{failed} of {compared} random systems have a different energy in GROMACS")
     found = re.search(r"Data prefix:\s+(\S+)", command([gmx, "--version"], ROOT))
     data = Path(found[1]) / "share" / "gromacs" / "top" if found else Path()
-    names = [name for name in FORCE_FIELDS if (data / f"{name}.ff").is_dir()]
+    names = [name for name in FORCE_FIELDS if (data / f"{name.partition('/')[0]}.ff").is_dir()]
     for name in names:
         words, text = compare(binary, gmx, name, data)
         if text:

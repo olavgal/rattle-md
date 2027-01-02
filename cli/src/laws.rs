@@ -6,7 +6,7 @@
 use crate::builder::BuiltSimulation;
 use crate::engines::{Engine, copy_of, force_at_cutoff, force_size};
 use md::constraints::{Constraint, constrain_positions};
-use md::topology::{Dihedral, Pair14, Torsion, place_virtual_site};
+use md::topology::{Dihedral, Pair14, Torsion};
 use md::{
     Angle, Bond, LjSpline, PmeParams, SettleParams, SettleTriplet, SimParams, System, Topology,
     Vec3, VirtualSite,
@@ -117,7 +117,7 @@ impl Laws<'_> {
     fn place_sites(&self, r: &mut [Vec3], box_len: Vec3) {
         if let Some(t) = self.system.topology() {
             for v in &t.vsites {
-                r[v.m] = place_virtual_site(v.a, r[v.o], r[v.o], r[v.h1], r[v.h2], box_len);
+                r[v.m] = v.place(r[v.o], [r[v.o], r[v.h1], r[v.h2]], box_len);
             }
         }
     }
@@ -223,6 +223,10 @@ fn mirror_image(system: &System, r: Vec<Vec3>) -> System {
                 Torsion::Powers { c } => Torsion::Powers { c },
             };
         }
+        // A site that is not in the plane of its atoms goes to the other side.
+        for v in &mut new.vsites {
+            v.c = -v.c;
+        }
         new
     });
     let zero = vec![Vec3::new(0.0, 0.0, 0.0); r.len()];
@@ -282,7 +286,7 @@ fn twice(system: &System, molecules: &[std::ops::Range<usize>]) -> (System, Vec<
                 o: at(v.o),
                 h1: at(v.h1),
                 h2: at(v.h2),
-                a: v.a,
+                ..*v
             }));
         }
         bonds.sort_by_key(|b| b.i.min(b.j));
@@ -411,6 +415,10 @@ fn other_units(system: &System, v: &[Vec3]) -> System {
         for b in &mut new.bonds {
             b.r0 *= 2.0;
             b.kb *= 0.5;
+        }
+        // This value has the unit of 1 / length.
+        for v in &mut new.vsites {
+            v.c *= 0.5;
         }
         for a in &mut new.angles {
             a.ktheta *= 2.0;
@@ -764,8 +772,10 @@ pub fn examine(
             limit(1e-10, 2e-5),
         );
         // The theorem of Euler: the electrostatic energy is a function of degree -1 of all lengths. Thus its virial is equal to it. The
-        // forces of the constraints in a rigid molecule add to the virial.
-        if !system.topology().is_some_and(|t| t.has_constraints()) {
+        // forces of the constraints in a rigid molecule add to the virial. The distance of a virtual site from the plane of its atoms is not a
+        // function of degree 1.
+        let different = |t: &Topology| t.has_constraints() || t.vsites.iter().any(|v| v.c != 0.0);
+        if !system.topology().is_some_and(different) {
             let virial = base.virial - none.virial;
             add(
                 "degree of the charges",

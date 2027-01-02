@@ -10,8 +10,8 @@ use crate::pme::{next_smooth_even, ewald_real_pair, PmeGridF64, PmeParams, DEFAU
 use crate::potential::lj_pair;
 use crate::rng::Rng;
 use crate::topology::{
-    build_water_lattice, eval_bonded_and_exclusions_vec3, lj_pair_typed, place_virtual_site, settle_positions_one,
-    rigid_water_constraint_virial, rigid_water_ma2, settle_velocities_one, spread_virtual_site_force, Topology, WaterModel, KE_KJ_NM_MOL_E2,
+    build_water_lattice, eval_bonded_and_exclusions_vec3, lj_pair_typed, settle_positions_one,
+    rigid_water_constraint_virial, rigid_water_ma2, settle_velocities_one, Topology, WaterModel, KE_KJ_NM_MOL_E2,
 };
 use crate::vec3::{Vec3, ZERO};
 use crate::units::{Energy, Length, Mass, Time};
@@ -177,34 +177,33 @@ impl System {
         let box_len = self.params.box_len;
         if let Some(topo) = self.topology.as_ref() {
             'place: for v in &topo.vsites {
-                let r = place_virtual_site(
-                    v.a,
-                    self.positions[v.m],
-                    self.positions[v.o],
-                    self.positions[v.h1],
-                    self.positions[v.h2],
-                    box_len,
-                );
+                let atoms = [self.positions[v.o], self.positions[v.h1], self.positions[v.h2]];
+                let r = v.place(self.positions[v.m], atoms, box_len);
                 self.positions[v.m] = r.wrap_box(box_len);
                 self.velocities[v.m] = ZERO;
             }
         }
     }
 
-    /// `spread_virtual_sites` moves the forces on all virtual sites to the atoms of their molecules.
-    fn spread_virtual_sites(&mut self)
+    /// `spread_virtual_sites` moves the forces on all virtual sites to the atoms of their molecules. The result is the change of the virial.
+    fn spread_virtual_sites(&mut self) -> f64
         ensures keep_pos { self.new.positions ≡ self.old.positions }
         ensures keep_vel { self.new.velocities ≡ self.old.velocities }
     {
+        let box_len = self.params.box_len;
+        let mut virial = 0.0;
         if let Some(topo) = self.topology.as_ref() {
             'spread: for v in &topo.vsites {
-                let (f_o, f_h) = spread_virtual_site_force(v.a, self.forces[v.m]);
-                self.forces[v.o] += f_o;
-                self.forces[v.h1] += f_h;
-                self.forces[v.h2] += f_h;
+                let atoms = [self.positions[v.o], self.positions[v.h1], self.positions[v.h2]];
+                let (f, change) = v.spread(self.forces[v.m], atoms, box_len);
+                self.forces[v.o] += f[0];
+                self.forces[v.h1] += f[1];
+                self.forces[v.h2] += f[2];
                 self.forces[v.m] = ZERO;
+                virial += change[0] + change[1] + change[2];
             }
         }
+        virial
     }
 
     #[inline]
@@ -854,7 +853,7 @@ impl System {
             total_potential += e_rec;
             total_virial += w_rec;
         }
-        self.spread_virtual_sites();
+        total_virial += self.spread_virtual_sites();
         (total_potential, total_virial)
     }
 
@@ -947,7 +946,7 @@ impl System {
             total_potential += e_rec;
             total_virial += w_rec;
         }
-        self.spread_virtual_sites();
+        total_virial += self.spread_virtual_sites();
 
         (total_potential, total_virial)
     }
@@ -1009,7 +1008,7 @@ impl System {
         if let Some(grid) = self.pme_grid.as_mut() {
             let _ = grid.compute_vec3(&self.positions, &self.charges, &mut self.forces);
         }
-        self.spread_virtual_sites();
+        let _ = self.spread_virtual_sites();
         let forces: Vec<Vec3> = usual.iter().zip(&self.forces).map(|(f, slow)| *f + *slow * (scale - 1.0)).collect();
         assert!(forces.len() == n, "the number of forces is not the number of atoms");
         self.forces = forces;

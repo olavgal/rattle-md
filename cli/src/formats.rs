@@ -720,14 +720,16 @@ pub struct ItpSettle {
     pub d_hh: f64,
 }
 
+/// A virtual site (see `md::VirtualSite`). A site on the line through two atoms has `k = i`.
 #[derive(Clone, Debug)]
-pub struct ItpVirtualSite3 {
+pub struct ItpVirtualSite {
     pub site: usize,
     pub i: usize,
     pub j: usize,
     pub k: usize,
     pub a: f64,
     pub b: f64,
+    pub c: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -740,7 +742,7 @@ pub struct ItpMolecule {
     pub dihedrals: Vec<ItpDihedral>,
     pub pairs: Vec<ItpPair>,
     pub settles: Vec<ItpSettle>,
-    pub vsites: Vec<ItpVirtualSite3>,
+    pub vsites: Vec<ItpVirtualSite>,
     pub exclusions: Vec<(usize, usize)>,
     /// The first section of this molecule that the engines do not support.
     pub unsupported: Option<String>,
@@ -904,11 +906,8 @@ const UNSUPPORTED_SECTIONS: &[&str] = &[
     "water_polarization",
     "thole_polarization",
     "virtual_sites1",
-    "virtual_sites2",
     "virtual_sites4",
     "virtual_sitesn",
-    "dummies2",
-    "dummies3",
     "dummies4",
     "dummiesn",
 ];
@@ -1527,21 +1526,38 @@ impl ForceFieldLib {
                             d_hh,
                         });
                     }
-                    "virtual_sites3" => {
-                        simple(4, 7, "site i j k 1 a b")?;
-                        let (a, b) = (num(5)?, num(6)?);
-                        if (a - b).abs() > 1e-12 {
+                    // In all these types, the position is a sum of vectors between the atoms. Types with a constant distance are different.
+                    "virtual_sites2" | "dummies2" => {
+                        simple(3, 5, "site i j 1 a")?;
+                        mol.vsites.push(ItpVirtualSite {
+                            site: index(0)?,
+                            i: index(1)?,
+                            j: index(2)?,
+                            k: index(1)?,
+                            a: num(4)?,
+                            b: 0.0,
+                            c: 0.0,
+                        });
+                    }
+                    "virtual_sites3" | "dummies3" => {
+                        let out_of_plane = cols.len() > 4 && cols[4] == "4";
+                        if out_of_plane && cols.len() != 8 {
                             return Err(format!(
-                                "{at}: asymmetric virtual_sites3 weights ({a}, {b}) are not yet supported"
+                                "{at}: [ {section} ] needs 8 columns: `site i j k 4 a b c` (the line has {})",
+                                cols.len()
                             ));
                         }
-                        mol.vsites.push(ItpVirtualSite3 {
+                        if !out_of_plane {
+                            simple(4, 7, "site i j k 1 a b")?;
+                        }
+                        mol.vsites.push(ItpVirtualSite {
                             site: index(0)?,
                             i: index(1)?,
                             j: index(2)?,
                             k: index(3)?,
-                            a,
-                            b,
+                            a: num(5)?,
+                            b: num(6)?,
+                            c: if out_of_plane { num(7)? } else { 0.0 },
                         });
                     }
                     "exclusions" => {
@@ -1685,7 +1701,10 @@ const MOLECULE_SECTIONS: &[&str] = &[
     "dihedrals",
     "pairs",
     "settles",
+    "virtual_sites2",
     "virtual_sites3",
+    "dummies2",
+    "dummies3",
     "exclusions",
 ];
 
