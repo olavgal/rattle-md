@@ -54,6 +54,17 @@ For the 10 states, $`\chi^2`$ is 4 for the pressure and 5 for the energy.
 (\*) The NIST page gives −16.74 kcal/mol for this state, and −11.17 for 1005 kg/m³. The NIST runs have 1500 molecules, and −16.74 is equal to the total energy divided by 1000. The table contains the energy divided by 1500.
 
 - **Pressure**: all values agree ($`\chi^2`$ is 6 for 15 states).
-- **Energy**: the energies of rattle are lower for all states, by 0.0037 kcal/mol in the mean (0.04 %). **We do not know the full cause.** One part is possibly the temperature: rattle uses the mean kinetic energy of the two adjacent half steps, and LAMMPS uses the velocities at the full step. With `--kinetic full`, which is the method of LAMMPS, the energies of rattle are 0.0028 kcal/mol higher than those of NIST. But then the pressures are also higher, by 13 atm in the mean ($`\chi^2`$ is 54).
+- **Energy**: the energies of rattle are lower for all states, by 0.0037 kcal/mol in the mean (0.04 %). **We do not know the full cause.** The temperature is one part: rattle uses the mean kinetic energy of the two adjacent half steps, and LAMMPS uses the velocities at the full step. With `--kinetic full`, which is the method of LAMMPS, the energies of rattle are 0.0028 kcal/mol higher than those of NIST. But then the pressures are also higher, by 13 atm in the mean ($`\chi^2`$ is 54).
+
+We measured other possible causes for 1728 molecules at approximately 300 and 500 K, with the settings of the [NIST input file](https://github.com/dwsideriusNIST/LAMMPS_Examples). None of them is sufficient:
+
+| Possible cause | Effect on the energy (kcal/mol) |
+|---|---:|
+| The PME grid of rattle (the default and an almost exact sum) | −0.0002 and −0.0003 |
+| PPPM of LAMMPS with `1.0e-4`: the error for the same configurations | 0.0000 ± 0.0001 |
+| The same error changes the probability of the configurations | −0.0002 ± 0.0004 |
+| SHAKE of LAMMPS with `0.0001`: the mean bond is 2 × 10<sup>−7</sup> too long | less than 0.0001 |
+
+Near 300 K, the two programs have the same difference between the temperatures at half steps and at the full step: 0.56 K in LAMMPS, and 0.55 K in rattle.
 
 Data: [`results/5070.json`](results/5070.json).
