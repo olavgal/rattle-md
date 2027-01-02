@@ -82,8 +82,29 @@ struct Laws<'a> {
 impl Laws<'_> {
     fn at_rest(&self, r: Vec<Vec3>, params: SimParams, axes: bool) -> Result<State, String> {
         let zero = vec![Vec3::new(0.0, 0.0, 0.0); r.len()];
-        let system = copy_of(self.system, r, zero, params, axes);
-        let mut engine = (self.make)(&system)?;
+        self.state_of(&copy_of(self.system, r, zero, params, axes))
+    }
+
+    /// The same with other values of PME.
+    fn at_rest_with(
+        &self,
+        r: Vec<Vec3>,
+        params: SimParams,
+        pme: Option<PmeParams>,
+    ) -> Result<State, String> {
+        let zero = vec![Vec3::new(0.0, 0.0, 0.0); r.len()];
+        let (topology, charges) = (self.system.topology().cloned(), self.system.charges());
+        self.state_of(&assemble(
+            (r, zero),
+            params,
+            topology,
+            charges.to_vec(),
+            pme,
+        ))
+    }
+
+    fn state_of(&self, system: &System) -> Result<State, String> {
+        let mut engine = (self.make)(system)?;
         let m = engine.metrics()?;
         Ok(State {
             energy: m.potential_energy,
@@ -548,7 +569,7 @@ pub fn examine(
 
     // The work of the pressure: all bodies move with the walls of the box.
     let strain = 5.0e-4;
-    let scaled = |sign: f64| {
+    let scaled = |sign: f64, pme: Option<PmeParams>| {
         let g = (sign * strain / 3.0_f64).exp();
         let mut params = p;
         params.box_len = l * g;
@@ -588,10 +609,12 @@ pub fn examine(
             );
         }
         laws.place_sites(&mut new, params.box_len);
-        laws.at_rest(new, params, false)
+        laws.at_rest_with(new, params, pme)
     };
-    let (large, small) = (scaled(1.0)?, scaled(-1.0)?);
-    let slope = (large.energy - small.energy) / (2.0 * strain);
+    let slope_with = |pme: Option<PmeParams>| -> Result<f64, String> {
+        Ok((scaled(1.0, pme)?.energy - scaled(-1.0, pme)?.energy) / (2.0 * strain))
+    };
+    let slope = slope_with(system.pme_params().copied())?;
     add(
         "pressure",
         "the virial is the work of a change of the volume (W = -3 dU/d ln V)",
@@ -600,32 +623,40 @@ pub fn examine(
     );
 
     // The forces of the constraints alone. The same change of the volume without them gives a different work, and the difference is their
-    // virial. The errors of PME and of the cutoff are almost equal in the two works.
+    // virial. With a large `rtol`, the energy of two charges changes suddenly at the cutoff. In the difference of the two works, one pair of
+    // charges is then a large error. Thus this law uses an accurate value for both.
     if let Some(t) = system.topology().filter(|t| t.has_constraints()) {
         let mut loose = t.clone();
         loose.settles.clear();
         loose.set_constraints(&[]);
         loose.set_vsites(t.vsites.clone());
         let zero = vec![Vec3::new(0.0, 0.0, 0.0); n];
-        let (charges, pme) = (system.charges().to_vec(), system.pme_params().copied());
+        let pme = without_jumps(system).pme_params().copied();
+        let charges = system.charges().to_vec();
         let free = assemble((r.clone(), zero), p, Some(loose), charges, pme);
         // A GPU engine does not accept the atoms of water without constraints.
         if let Ok(mut engine) = make(&free) {
-            let forces = base.virial - engine.metrics()?.virial;
+            let with = laws.at_rest_with(r.clone(), p, pme)?;
+            let forces = with.virial - engine.metrics()?.virial;
             let scaled = |sign: f64| {
                 let g = (sign * strain / 3.0_f64).exp();
                 let mut params = p;
                 params.box_len = l * g;
                 let mut new: Vec<Vec3> = r.iter().map(|a| *a * g).collect();
                 laws.place_sites(&mut new, params.box_len);
-                laws.at_rest(new, params, false)
+                laws.at_rest_with(new, params, pme)
             };
             let without = (scaled(1.0)?.energy - scaled(-1.0)?.energy) / (2.0 * strain);
+            let slope = if pme.is_some() {
+                slope_with(pme)?
+            } else {
+                slope
+            };
             add(
                 "constraint forces",
                 "the virial of the constraint forces is the difference of the work with and without them",
                 (slope - without + forces / 3.0).abs() / (forces.abs() + 1e-2 * parts),
-                limit(3e-3, 1.5e-2),
+                limit(5e-4, 1.5e-2),
             );
         }
     }

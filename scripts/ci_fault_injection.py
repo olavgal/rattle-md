@@ -83,7 +83,7 @@ FAULTS = [
     Fault("monte-carlo-velocities", "inputs", [(MOVES, "*v = momentum + turn.apply(*v - momentum);", "", 1)]),
     Fault("first-entry-of-the-dihedral-types", "inputs", [(FORMATS, "&& best.is_none_or(|b| n > b.0)", "&& best.is_none()", 1)]),
     Fault("name-of-the-type-for-bonds", "topologies", [(FORMATS, "bonded: cols[usize::from(own_name)].to_string(),", "bonded: cols[0].to_string(),", 1)]),
-    Fault("virial-of-the-constraints", "laws", [(CONSTRAINTS, "add_squares(&mut w, *bond, -q);", "add_squares(&mut w, *bond, -0.99 * q);", 1)], engines="cpu-f64"),
+    Fault("virial-of-the-constraints", "laws", [(CONSTRAINTS, "add_squares(&mut w, *bond, -q);", "add_squares(&mut w, *bond, -0.997 * q);", 1)], engines="cpu-f64"),
     Fault("half-steps-of-the-constraints", "thermodynamics", [(CONSTRAINTS, "add_squares(&mut out.virial, *bond, -q * scale);", "add_squares(&mut out.virial, *bond, *q);", 1)], engines="cpu-f32"),
     Fault("constraints-of-other-threads", "random", [(CLUSTER, "self.groups.push((m - n_water) as u32);", "if self.lo == 0 { self.groups.push((m - n_water) as u32); }", 2)], engines="cpu-f64"),
     Fault("site-of-a-different-molecule", "random", [(CLUSTER, "topo.sites.of_water.get(m).and_then(|&k| topo.vsites.get(k as usize))", "topo.vsites.get(m)", 1)], engines="cpu-f64"),
