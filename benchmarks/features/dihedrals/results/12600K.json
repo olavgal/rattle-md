@@ -1,0 +1,29 @@
+{
+ "hardware": "Core i5-12600K",
+ "commit": "92787b1",
+ "cases": [
+  {
+   "name": "Ethanol (OPLS-AA), 9000 atoms, 12 dihedral angles and 12 pairs in each molecule",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 4824.8,
+     "feature_us": 6186.7,
+     "median_ratio": 1.2785
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 1343.7,
+     "feature_us": 1768.83,
+     "median_ratio": 1.3102
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 2855.43,
+     "feature_us": 3311.01,
+     "median_ratio": 1.1562
+    }
+   ]
+  }
+ ]
+}

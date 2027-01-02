@@ -1,0 +1,75 @@
+{
+ "hardware": "Core i5-12600K",
+ "commit": "92787b1",
+ "cases": [
+  {
+   "name": "SPC/E, 3000 atoms, each 25 steps",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1045.92,
+     "feature_us": 1318.07,
+     "median_ratio": 1.2607
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 308.01,
+     "feature_us": 442.55,
+     "median_ratio": 1.4368
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 753.54,
+     "feature_us": 892.32,
+     "median_ratio": 1.1842
+    }
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms, each 100 steps",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1042.62,
+     "feature_us": 1105.97,
+     "median_ratio": 1.0661
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 307.38,
+     "feature_us": 340.59,
+     "median_ratio": 1.108
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 740.84,
+     "feature_us": 781.65,
+     "median_ratio": 1.0616
+    }
+   ]
+  },
+  {
+   "name": "SPC/E, 24 000 atoms, each 25 steps",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 8571.62,
+     "feature_us": 10684.85,
+     "median_ratio": 1.2474
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 2470.49,
+     "feature_us": 3399.68,
+     "median_ratio": 1.3642
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 5892.98,
+     "feature_us": 7552.66,
+     "median_ratio": 1.2639
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,36 @@
+{
+ "title": "Many atom types",
+ "text": "The time of LJ atoms with many types against one type. Each type has different LJ values, and the density stays the same.",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms, 2 types",
+   "input": "atoms",
+   "feature_types": 2,
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "LJ, 4000 atoms, 16 types",
+   "input": "atoms",
+   "feature_types": 16,
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "LJ, 4000 atoms, 400 types",
+   "input": "atoms",
+   "feature_types": 400,
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  }
+ ]
+}

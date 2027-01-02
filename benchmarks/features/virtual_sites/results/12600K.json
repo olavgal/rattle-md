@@ -1,0 +1,52 @@
+{
+ "hardware": "Core i5-12600K",
+ "commit": "92787b1",
+ "cases": [
+  {
+   "name": "TIP5P, 5 sites",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1051.18,
+     "feature_us": 1891.67,
+     "median_ratio": 1.8022
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 310.33,
+     "feature_us": 631.24,
+     "median_ratio": 2.0301
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 744.48,
+     "feature_us": 1387.75,
+     "median_ratio": 1.9021
+    }
+   ]
+  },
+  {
+   "name": "TIP4P/2005, 4 sites",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1047.18,
+     "feature_us": 1195.47,
+     "median_ratio": 1.1472
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 308.64,
+     "feature_us": 350.96,
+     "median_ratio": 1.1362
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 745.45,
+     "feature_us": 805.12,
+     "median_ratio": 1.0801
+    }
+   ]
+  }
+ ]
+}

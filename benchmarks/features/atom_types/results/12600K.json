@@ -1,0 +1,75 @@
+{
+ "hardware": "Core i5-12600K",
+ "commit": "92787b1",
+ "cases": [
+  {
+   "name": "LJ, 4000 atoms, 2 types",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 225.93,
+     "feature_us": 268.0,
+     "median_ratio": 1.1857
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 74.52,
+     "feature_us": 86.26,
+     "median_ratio": 1.0954
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 150.6,
+     "feature_us": 161.05,
+     "median_ratio": 1.0651
+    }
+   ]
+  },
+  {
+   "name": "LJ, 4000 atoms, 16 types",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 225.75,
+     "feature_us": 317.38,
+     "median_ratio": 1.4118
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 74.18,
+     "feature_us": 99.89,
+     "median_ratio": 1.3467
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 151.59,
+     "feature_us": 163.52,
+     "median_ratio": 1.0787
+    }
+   ]
+  },
+  {
+   "name": "LJ, 4000 atoms, 400 types",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 225.65,
+     "feature_us": 317.81,
+     "median_ratio": 1.4085
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 73.23,
+     "feature_us": 99.09,
+     "median_ratio": 1.3559
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 151.45,
+     "feature_us": 162.96,
+     "median_ratio": 1.0711
+    }
+   ]
+  }
+ ]
+}

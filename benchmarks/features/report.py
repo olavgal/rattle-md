@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Write the README of each feature, and the README of this folder, from `<feature>/results/NAME.json`. Usage: `report.py NAME`."""
+"""Write the README of each feature, and the README of this folder, from `<feature>/results/NAME.json`. Usage: `report.py NAME...`.
+
+Each name is a computer. If a feature has results from two of them, the last name is the correct one."""
 
 import json
 import os
@@ -48,8 +50,9 @@ def table(case):
 
 def main():
     """Write all files."""
-    name, index = sys.argv[1], []
+    index = {}
     for folder in sorted(d for d in os.listdir(HERE) if os.path.exists(os.path.join(HERE, d, "feature.json"))):
+        name = [n for n in sys.argv[1:] if os.path.exists(os.path.join(HERE, folder, "results", n + ".json"))][-1]
         feature, result = read(folder, "feature.json"), read(folder, "results", name + ".json")
         text = f"# {feature['title']}\n\n{feature['text']}\n\nTime for each step on {result['hardware']}, best of 5 runs (commit `{result['commit']}`).\n"
         for case in result["cases"]:
@@ -66,18 +69,21 @@ def main():
         def span(key):
             v = cells.get(key)
             return "–" if not v else change(v[0]) if len(v) == 1 else f"{change(min(v))} to {change(max(v))}"
-        index.append(f"| [{feature['title']}]({folder}/) | {span('cluster-f32@4')} | {span('cluster-f64@4')} | {span('gpu@4' if 'gpu@4' in cells else 'gpu')} |")
-    text = f"""# Cost of each feature
+        where = f"{result['hardware']} (commit `{result['commit']}`)"
+        index.setdefault(where, []).append(f"| [{feature['title']}]({folder}/) | {span('cluster-f32@4')} | {span('cluster-f64@4')} | {span('gpu@4' if 'gpu@4' in cells else 'gpu')} |")
+    text = """# Cost of each feature
 
-Each folder has one feature, its cases, its results and a table. The table below gives the change of the time for each step, on {result['hardware']} (commit `{result['commit']}`). Two values are the smallest and the largest change of the cases.
-
-| Feature | `cluster-f32`, 4 threads | `cluster-f64`, 4 threads | `md_gpu` |
-|---|---:|---:|---:|
-""" + "\n".join(index) + """
+Each folder has one feature, its cases, its results and a table. The tables below give the change of the time for each step. Two values are the smallest and the largest change of the cases.
+"""
+    for where, lines in index.items():
+        text += f"\n## {where}\n\n| Feature | `cluster-f32`, 4 threads | `cluster-f64`, 4 threads | `md_gpu` |\n|---|---:|---:|---:|\n" + "\n".join(lines) + "\n"
+    text += """
+## Method
 
 - **Method**: the runs with and without the feature alternate, and each time is the best of 5 runs. All other options have their default values.
 - **Analysis**: the features with samples use one sample every 100 steps. `md_gpu` calculates the samples on the CPU, here with 4 threads, while the GPU continues with the subsequent steps. Thus the time for each step increases only by a part of the time of one sample.\n- **Stops**: `md_gpu` stops for each sample and each frame, to copy the state. This takes approximately 0.3 ms, or 3 µs for each step here.
-- **Reproduction**: `run.py CONFIG.json NAME` measures, and `report.py NAME` writes all README files here.
+- **Inputs of `rattle`**: some features are only in the program `rattle`. Their cases use `inputs.json`, and the engines `cpu-f32` and `cpu-f64` are `cluster-f32` and `cluster-f64`.
+- **Reproduction**: `run.py CONFIG.json NAME` measures, and `report.py NAME...` writes all README files here.
 """
     with open(os.path.join(HERE, "README.md"), "w", encoding="utf-8") as fh:
         fh.write(text)

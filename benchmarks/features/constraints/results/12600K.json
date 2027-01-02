@@ -1,0 +1,75 @@
+{
+ "hardware": "Core i5-12600K",
+ "commit": "92787b1",
+ "cases": [
+  {
+   "name": "Ethanol (OPLS-AA), 9000 atoms, `h-bonds`",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 6232.48,
+     "feature_us": 6749.95,
+     "median_ratio": 1.0864
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 1765.94,
+     "feature_us": 2099.37,
+     "median_ratio": 1.1925
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 3313.36,
+     "feature_us": 3731.12,
+     "median_ratio": 1.1312
+    }
+   ]
+  },
+  {
+   "name": "Ethanol (OPLS-AA), 9000 atoms, `all-bonds`",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 6202.63,
+     "feature_us": 7308.12,
+     "median_ratio": 1.1877
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 1765.8,
+     "feature_us": 2554.79,
+     "median_ratio": 1.4506
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 3306.38,
+     "feature_us": 4145.24,
+     "median_ratio": 1.2481
+    }
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms, three constraints and not SETTLE",
+   "rows": [
+    {
+     "engine": "cluster-f32@1",
+     "base_us": 1045.46,
+     "feature_us": 4323.03,
+     "median_ratio": 4.1591
+    },
+    {
+     "engine": "cluster-f32@4",
+     "base_us": 309.25,
+     "feature_us": 1993.14,
+     "median_ratio": 6.4206
+    },
+    {
+     "engine": "cluster-f64@4",
+     "base_us": 748.93,
+     "feature_us": 2372.37,
+     "median_ratio": 3.1785
+    }
+   ]
+  }
+ ]
+}

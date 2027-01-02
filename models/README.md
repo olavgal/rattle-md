@@ -18,6 +18,12 @@ Each file is self-contained and can be loaded directly in `forcefield.include` i
 | [opc.itp](opc.itp) | `SOL` | 4 | Rigid `SETTLE` + virtual site `M` | Izadi, Anandakrishnan, and Onufriev (2014) |
 | [tip5p.itp](tip5p.itp) | `SOL` | 5 | Rigid `SETTLE` + 2 virtual sites out of the plane (CPU engines) | Mahoney and Jorgensen (2000) |
 
+## Molecules
+
+| File | Molecule | Atoms | Constraints / Bonded | Notes |
+| --- | --- | --- | --- | --- |
+| [ethanol_opls.itp](ethanol_opls.itp) | `ETH` | 9 | Harmonic bonds and angles, dihedral angles, 1-4 pairs | OPLS-AA, Jorgensen, Maxwell, and Tirado-Rives (1996); `constraints = "h-bonds"` for a time step of 2 fs (CPU engines) |
+
 ## Ions and mixtures
 
 | File | Molecules | Units | Notes |

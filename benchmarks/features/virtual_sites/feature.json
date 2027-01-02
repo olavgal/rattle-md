@@ -1,0 +1,41 @@
+{
+ "title": "Virtual sites",
+ "text": "Sites without mass, for example the two sites of TIP5P out of the plane of the atoms. The other side is SPC/E, for 1000 molecules.",
+ "cases": [
+  {
+   "name": "TIP5P, 5 sites",
+   "input": "water",
+   "feature_spec": {
+    "forcefield": {
+     "include": [
+      "tip5p.itp"
+     ]
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "TIP4P/2005, 4 sites",
+   "input": "water",
+   "feature_spec": {
+    "forcefield": {
+     "include": [
+      "tip4p2005.itp"
+     ]
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  }
+ ],
+ "notes": [
+  "Site `M` of TIP4P/2005 is in the plane. SETTLE calculates its position together with the atoms."
+ ]
+}

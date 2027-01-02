@@ -1,0 +1,54 @@
+{
+ "title": "Bonds with a constant length",
+ "text": "`forcefield.constraints` or `[ constraints ]` hold the lengths of bonds with SHAKE and RATTLE.",
+ "cases": [
+  {
+   "name": "Ethanol (OPLS-AA), 9000 atoms, `h-bonds`",
+   "input": "ethanol",
+   "feature_spec": {
+    "forcefield": {
+     "constraints": "h-bonds"
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "Ethanol (OPLS-AA), 9000 atoms, `all-bonds`",
+   "input": "ethanol",
+   "feature_spec": {
+    "forcefield": {
+     "constraints": "all-bonds"
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms, three constraints and not SETTLE",
+   "input": "water",
+   "feature_spec": {
+    "forcefield": {
+     "include": [
+      "spce_constraints.itp"
+     ]
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  }
+ ],
+ "notes": [
+  "The two sides have the same time step. But with `h-bonds`, a time step of 2 fs is possible, and flexible bonds of hydrogen need 0.5 fs. Thus a simulation of the same time has one quarter of the steps.",
+  "`rattle` uses SETTLE for a molecule with `[ settles ]`. It is faster than three constraints."
+ ]
+}

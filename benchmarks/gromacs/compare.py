@@ -14,6 +14,11 @@ for the inputs of GROMACS). For each system in `systems`, it gives these values:
 - `rlist`: the radius of the pair list with a fixed buffer.
 - `gmx_update`: `cpu` for molecules with virtual sites, because GROMACS cannot move them on the GPU (default: `gpu`).
 - `gpu_steps` and `cpu_steps`: the number of steps on the GPU, and with 8 threads.
+- `spec`: an input of the program `rattle`, with its start state, for a system that `md_sim` does not have. CONFIG then has the path `rattle`, and
+  `state` and `options` are not necessary. `molecules.py` makes the inputs of the two programs.
+
+CONFIG can also have `cpus`, the CPUs for each number of threads, and `pin`, the options of GROMACS for the same CPUs. Without them, the
+threads are on the first CPUs. Use them if two CPUs are one core.
 
 GROMACS has many options with an effect on its speed. The script first tries them with one run each, and then measures the fastest ones
 again. The value is the shortest time of `REPS` runs (default: 3). With `TRIALS=RESULTS`, the script uses the first runs in the file RESULTS
@@ -30,7 +35,7 @@ import json, os, re, subprocess, sys
 
 NAMES = {"lj4k": "LJ, 4,000 atoms", "lj32k": "LJ, 32,000 atoms", "lj108k": "LJ, 108,000 atoms", "hot4k": "Hot LJ, 4,000 atoms",
          "hot32k": "Hot LJ, 32,000 atoms", "b3k": "Water, 3,000 atoms", "b24k": "Water, 24,000 atoms", "b81k": "Water, 81,000 atoms",
-         "cold": "Cold water, 3,000 atoms", "salt": "Salt water, 5,054 sites", "s3k": "Water slab, 3,000 atoms", "s24k": "Water slab, 24,000 atoms"}
+         "ethanol": "Ethanol, 9,000 atoms", "cold": "Cold water, 3,000 atoms", "salt": "Salt water, 5,054 sites", "s3k": "Water slab, 3,000 atoms", "s24k": "Water slab, 24,000 atoms"}
 
 
 def table(files):
@@ -74,6 +79,27 @@ def rattle(cmd, steps):
     return 1e6 * float(re.search(r"wall_s=([0-9.]+)", r.stdout)[1]) / steps
 
 
+def cpus(t):
+    """The CPUs for `t` threads."""
+    return CFG.get("cpus", {}).get(str(t), f"0-{t - 1}")
+
+
+def rattle_input(s, t, steps, list_move=1.0):
+    """The time of `rattle` for one step, with the engine `cpu-f32`."""
+    spec = json.load(open(s["spec"]))
+    spec["engine"] = {"backend": "cpu-f32", "threads": t, "self_check": False, "list_move": list_move}
+    spec["integrator"].update(steps=steps, equil_steps=0)
+    spec["output"] = {"print_every": steps}
+    path = os.path.join(os.path.dirname(s["spec"]), "compare.json")
+    with open(path, "w") as fh:
+        json.dump(spec, fh)
+    r = subprocess.run(["taskset", "-c", cpus(t), CFG["rattle"], "run", path, "--json"], capture_output=True, text=True, cwd=os.path.dirname(path))
+    out = json.loads(r.stdout or "{}")
+    if not out.get("ok"):
+        raise SystemExit(f"{path}: {out.get('diagnostics', r.stderr[-500:])}")
+    return 1e6 * out["wall_s"] / steps
+
+
 def inputs(name, s, integrator, nstlist, fixed):
     """The folder with `run.tpr` for these options. With `fixed`, the list has the radius `rlist`. If not, GROMACS calculates it."""
     folder = os.path.join(CFG["work"], name, f"{integrator}_{nstlist}{'_fixed' if fixed else ''}")
@@ -94,7 +120,7 @@ def inputs(name, s, integrator, nstlist, fixed):
 
 def gromacs(gmx, folder, threads, args, steps, graph=False):
     env = {k: v for k, v in os.environ.items() if k != "GMX_CUDA_GRAPH"} | {"GMX_MAXBACKUP": "-1"} | ({"GMX_CUDA_GRAPH": "1"} if graph else {})
-    cmd = ["taskset", "-c", f"0-{threads - 1}", gmx, "mdrun", "-s", "run.tpr", "-deffnm", "fair", "-noconfout", "-resethway", "-notunepme", "-pin", "on", "-nsteps", str(steps), *args]
+    cmd = ["taskset", "-c", cpus(threads), gmx, "mdrun", "-s", "run.tpr", "-deffnm", "fair", "-noconfout", "-resethway", "-notunepme", "-pin", "on", *CFG.get("pin", []), "-nsteps", str(steps), *args]
     r = subprocess.run(cmd, cwd=folder, capture_output=True, text=True, env=env)
     if r.returncode:
         return None
@@ -141,8 +167,11 @@ def gpu(name, s):
 
 def cpu(name, s, t):
     n = max(200, int(s["cpu_steps"] * t / 8))
-    base = ["taskset", "-c", f"0-{t - 1}", CFG["md_sim"], "--engine", "cluster-f32", "--threads", str(t), "--load-state", s["state"], "--equil", "0", *s["options"]]
-    out = {"rattle": best(lambda: rattle(base, n)), "rattle_list_move": best(lambda: rattle([*base, "--list-move", str(s["list_move"])], n))}
+    if "spec" in s:
+        out = {"rattle": best(lambda: rattle_input(s, t, n)), "rattle_list_move": best(lambda: rattle_input(s, t, n, s["list_move"]))}
+    else:
+        base = ["taskset", "-c", cpus(t), CFG["md_sim"], "--engine", "cluster-f32", "--threads", str(t), "--load-state", s["state"], "--equil", "0", *s["options"]]
+        out = {"rattle": best(lambda: rattle(base, n)), "rattle_list_move": best(lambda: rattle([*base, "--list-move", str(s["list_move"])], n))}
 
     def run(o, reps, integrator="md"):
         (nstlist, fixed), (mpi, npme) = o

@@ -1,0 +1,19 @@
+{
+ "title": "Dihedral angles and 1-4 pairs",
+ "text": "The time of `[ dihedrals ]` and `[ pairs ]` in a liquid of ethanol. Without them, the other forces are the same.",
+ "cases": [
+  {
+   "name": "Ethanol (OPLS-AA), 9000 atoms, 12 dihedral angles and 12 pairs in each molecule",
+   "input": "ethanol",
+   "base_without": [
+    "dihedrals",
+    "pairs"
+   ],
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  }
+ ]
+}

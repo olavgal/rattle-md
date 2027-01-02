@@ -1,0 +1,73 @@
+{
+ "title": "Constant pressure",
+ "text": "`integrator.barostat` tries a different volume after each 25 or 100 steps. The two sides have the thermostat `csvr`.",
+ "cases": [
+  {
+   "name": "SPC/E, 3000 atoms, each 25 steps",
+   "input": "water",
+   "feature_spec": {
+    "integrator": {
+     "barostat": {
+      "type": "monte-carlo",
+      "pressure": 1.0,
+      "every": 25
+     }
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "SPC/E, 3000 atoms, each 100 steps",
+   "input": "water",
+   "feature_spec": {
+    "integrator": {
+     "barostat": {
+      "type": "monte-carlo",
+      "pressure": 1.0,
+      "every": 100
+     }
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  },
+  {
+   "name": "SPC/E, 24 000 atoms, each 25 steps",
+   "input": "water",
+   "spec": {
+    "system": {
+     "components": [
+      {
+       "molecule": "SOL",
+       "count": 8000
+      }
+     ]
+    }
+   },
+   "feature_spec": {
+    "integrator": {
+     "barostat": {
+      "type": "monte-carlo",
+      "pressure": 1.0,
+      "every": 25
+     }
+    }
+   },
+   "engines": [
+    "cluster-f32@1",
+    "cluster-f32@4",
+    "cluster-f64@4"
+   ]
+  }
+ ],
+ "notes": [
+  "Each move calculates the energy before and after the change of the volume. The pair lists usually stay the same."
+ ]
+}

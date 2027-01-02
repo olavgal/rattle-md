@@ -96,6 +96,19 @@ GROMACS has many options with an effect on its speed. [`compare.py`](compare.py)
 
 Water is SPC/E with a cutoff of 0.9 nm. The slabs are in boxes of 1 × 1 × 3 with vapor on the two sides. Cold water has a temperature of 238 K. Hot LJ has $`T^{\ast} = 4`$ and $`\rho^{\ast} = 0.85`$, and the salt water has 2 mol/kg NaCl in TIP4P/2005 (Madrid-2019).
 
+## CPU, molecules: Core i5-12600K (µs for each step)
+
+| System | Threads | Rattle | Rattle, `--list-move` | GROMACS `md` | GROMACS `md-vv` | GROMACS / Rattle | Options of GROMACS |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Ethanol, 9,000 atoms | 1 | 6,850 | 6,722 | 4,198 | 4,270 | 0.61 | `nstlist` 20, 1 rank |
+| Ethanol, 9,000 atoms | 2 | 3,689 | 3,629 | 2,186 | 2,244 | 0.59 | `nstlist` 20, 2 ranks without PME ranks |
+| Ethanol, 9,000 atoms | 4 | 1,913 | 1,876 | 1,187 | 1,209 | 0.62 | `nstlist` 20, 4 ranks |
+
+- **System**: 1,000 molecules of ethanol ([`models/ethanol_opls.itp`](../../models/ethanol_opls.itp)) at 300 K, with a cutoff of 1.0 nm and a PME grid of 40 × 40 × 40. The bonds of hydrogen have a constant length (`h-bonds`, LINCS in GROMACS), and the time step is 2 fs. The program is `rattle` with the engine `cpu-f32`.
+- **Start state**: [`molecules.py`](molecules.py) makes the inputs of the two programs. The potential energies are equal (−15 311 kJ/mol).
+- **Computer**: each thread has one P-core. A second job used up to 4 other CPUs.
+- **Result**: GROMACS is faster by a multiplier of 1.6. One cause is the forces in the molecules: GROMACS calculates 8 angles or dihedral angles together, and Rattle calculates one after the other.
+
 ## Energy drift with `--list-move`
 
 NVE runs with `md_gpu` for 15 000 time units (LJ) and 3 ns (salt water). The values are the change of the total energy for each atom and unit of time, with the error from 10 parts of the run.
@@ -119,4 +132,5 @@ NVE runs with `md_gpu` for 15 000 time units (LJ) and 3 ns (salt water). The val
 
 - [`compare.py`](compare.py): the tests, and the tables on this page (`python3 compare.py table results/285_5070.txt`).
 - [`results/285_5070.txt`](results/285_5070.txt): all values, also the first run with each option.
+- [`molecules.py`](molecules.py) and [`results/12600K.txt`](results/12600K.txt): the inputs and all values for ethanol.
 - [`results/5070_drift.txt`](results/5070_drift.txt): the energy drift with `--list-move`.
