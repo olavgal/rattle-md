@@ -14,10 +14,11 @@ import json
 import os
 import subprocess
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ci_random_systems import CPU, KNOWN, REFUSED, ROOT, make, start_forces
+from ci_random_systems import CPU, KNOWN, REFUSED, ROOT, make, rounds, start_forces
 
 
 def verify(binary: Path, number: int, engines: list[str]) -> tuple[list[str], str, dict[tuple[str, str], float]]:
@@ -56,24 +57,29 @@ def verify(binary: Path, number: int, engines: list[str]) -> tuple[list[str], st
 
 def check_laws(binary: Path, numbers: list[int], engines: list[str], threads: int = 4, show: bool = False) -> None:
     """Examine all systems, and stop with an error if an engine does not obey a law."""
-    failed, count, empty, worst = 0, 0, 0, {}
+    failed, count, worst, done = 0, 0, {}, Counter()
     with ThreadPoolExecutor(threads) as pool:
-        for number, (errors, words, values) in zip(numbers, pool.map(lambda k: verify(binary, k, engines), numbers)):
-            failed += bool(errors)
-            count += len(values)
-            empty += not values
-            for key, value in values.items():
-                worst[key] = max(worst.get(key, 0.0), value)
-            if errors:
-                print(f"  system {number} ({words}): FAIL", flush=True)
-            for text in errors:
-                print(f"    {text}", flush=True)
+        for work in rounds(numbers, engines, done):
+            for (number, _), (errors, words, values) in zip(work, pool.map(lambda w: verify(binary, *w), work)):
+                failed += bool(errors)
+                count += len(values)
+                done.update({engine for engine, _ in values})
+                for key, value in values.items():
+                    worst[key] = max(worst.get(key, 0.0), value)
+                if errors:
+                    print(f"  system {number} ({words}): FAIL", flush=True)
+                for text in errors:
+                    print(f"    {text}", flush=True)
     if show:
         for (engine, law), value in sorted(worst.items()):
             print(f"  {engine:<8} {law:<20} largest value: {100 * value:.2g} % of the limit")
     if failed or count == 0:
-        raise AssertionError(f"{failed} of {len(numbers)} random systems do not obey the laws of mechanics")
-    print(f"[PASS] {len(numbers)} random systems ({empty} without values) obey the laws of mechanics: {count} values on {', '.join(engines)}")
+        raise AssertionError(f"{failed} random systems do not obey the laws of mechanics")
+    few = [e for e in engines if done[e] < 0.9 * len(numbers) and len(numbers) > 9]
+    if few:
+        raise AssertionError(f"{', '.join(few)} did not accept sufficient systems: {dict(done)}")
+    counts = ", ".join(f"{done[e]} with {e}" for e in engines)
+    print(f"[PASS] The random systems obey the laws of mechanics: {counts}, {count} values")
 
 
 if __name__ == "__main__":

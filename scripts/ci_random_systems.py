@@ -21,6 +21,8 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -228,9 +230,19 @@ def start_forces(binary: Path, folder: Path, spec: dict, engines: list[str]) -> 
     return failures
 
 
-def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], str, int]:
-    """The errors of one system, its type, and the number of engines."""
-    failures, compared = [], 0
+def rounds(numbers: list[int], engines: list[str], done: Counter) -> Iterator[list[tuple[int, list[str]]]]:
+    """The systems and their engines. An engine does not accept all systems. Then it gets more systems, and `done` has the results of each."""
+    yield [(k, engines) for k in numbers]
+    first = numbers[-1] + 1
+    last = first + 3 * len(numbers)
+    while first < last and (missing := max(len(numbers) - done[e] for e in engines)) > 0:
+        yield [(first + i, [e for e in engines if len(numbers) - done[e] > i]) for i in range(missing)]
+        first += missing
+
+
+def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], str, list[str] | None]:
+    """The errors of one system, its type, and the engines that accept it. `None` if the start structure is not possible."""
+    failures, compared = [], []
     with tempfile.TemporaryDirectory(prefix="rattle_random_") as tmp:
         folder = Path(tmp)
         spec, words = make(number, folder)
@@ -241,10 +253,10 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
             # The random start structure is not always possible. But the systems in `KNOWN` are.
             if number not in KNOWN:
                 if {d["code"] for d in want["diagnostics"]} <= {"overlapping_atoms"}:
-                    return [], words, -1
+                    return [], words, None
                 if "equilibration became unstable" in str(want):
-                    return start_forces(binary, folder, spec, engines), words, -1
-            return [f"the reference gives {want['diagnostics']}"], words, 0
+                    return start_forces(binary, folder, spec, engines), words, None
+            return [f"the reference gives {want['diagnostics']}"], words, []
         dt = spec["integrator"]["dt"] * spec["integrator"]["steps"]
         speed = math.sqrt(sum(v * v for s in want["state"] for v in s[3:]) / len(want["state"]))
         energy = abs(want["final_pe"]) + want["mean_ke"]
@@ -257,7 +269,7 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
                 if engine in CPU or not codes <= REFUSED:
                     failures.append(f"{engine}: {out['diagnostics'][0]['code']}: {out['diagnostics'][0].get('message', '')[:300]}")
                 continue
-            compared += 1
+            compared.append(engine)
             low, move = LIMITS.get(engine, LIMITS["other"])
             values = {
                 "energy": (abs(out["final_pe"] - want["final_pe"]) / energy, low),
@@ -279,21 +291,28 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
 
 def check_systems(binary: Path, numbers: list[int], engines: list[str], threads: int = 4) -> None:
     """Examine all systems and stop with an error if one of them is incorrect."""
-    failed = compared = skipped = 0
+    failed = skipped = total = 0
+    done = Counter()
     with ThreadPoolExecutor(threads) as pool:
-        for number, (failures, words, n) in zip(numbers, pool.map(lambda k: examine(binary, k, engines), numbers)):
-            skipped += n < 0
-            compared += max(n, 0)
-            failed += bool(failures)
-            if failures or "-v" in sys.argv:
-                print(f"  system {number} ({words}): {'FAIL' if failures else 'PASS'}", flush=True)
-            for text in failures:
-                print(f"    {text}", flush=True)
+        for work in rounds(numbers, engines, done):
+            for (number, _), (failures, words, names) in zip(work, pool.map(lambda w: examine(binary, *w), work)):
+                total += 1
+                skipped += names is None
+                done.update(names or [])
+                failed += bool(failures)
+                if failures or "-v" in sys.argv:
+                    print(f"  system {number} ({words}): {'FAIL' if failures else 'PASS'}", flush=True)
+                for text in failures:
+                    print(f"    {text}", flush=True)
     if failed:
-        raise AssertionError(f"{failed} of {len(numbers)} random systems failed")
-    if skipped > 0.25 * len(numbers):
-        raise AssertionError(f"{skipped} of {len(numbers)} random systems have a start structure that is not possible")
-    print(f"[PASS] {len(numbers)} random systems ({skipped} not possible): {compared} comparisons of {', '.join(engines)}")
+        raise AssertionError(f"{failed} of {total} random systems failed")
+    if skipped > 0.25 * total:
+        raise AssertionError(f"{skipped} of {total} random systems have a start structure that is not possible")
+    few = [e for e in engines if done[e] < 0.9 * len(numbers) and len(numbers) > 9]
+    if few:
+        raise AssertionError(f"{', '.join(few)} did not accept sufficient systems: {dict(done)}")
+    counts = ", ".join(f"{done[e]} with {e}" for e in engines)
+    print(f"[PASS] {total} random systems ({skipped} not possible): {counts}")
 
 
 def main() -> None:
