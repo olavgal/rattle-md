@@ -4,8 +4,8 @@
 //! uses different code. An error in one engine then stops the simulation, and does not give incorrect results without a message.
 
 use md::{
-    ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, PmeParams, SimParams, StepMetrics,
-    System, Vec3,
+    BoxChange, ClusterSystemF32, ClusterSystemF64, Csvr, Integrator, OldBoxF32, OldBoxF64,
+    PmeParams, SimParams, StepMetrics, System, Vec3,
 };
 #[cfg(cuda)]
 use md_cuda::CudaMdSystem;
@@ -32,6 +32,12 @@ pub trait Engine {
         let _ = system;
         Err(format!("{} cannot change the box", self.name()))
     }
+    /// Changes the box without new lists (see `ClusterSystemF32::change_box`). If the result is `false`, the engine stays the same.
+    fn change_box(&mut self, _change: &BoxChange) -> bool {
+        false
+    }
+    /// The end of a change of the box. With `back`, the engine gets the state from before `change_box`.
+    fn end_change(&mut self, _back: bool) {}
     /// `true`: the engine always calculates the energies, thus the means use each step.
     fn energy_each_step(&self) -> bool {
         false
@@ -39,11 +45,12 @@ pub trait Engine {
 }
 
 macro_rules! cluster_engine {
-    ($name:ident, $system:ty) => {
+    ($name:ident, $system:ty, $old:ty) => {
         pub struct $name {
             pub system: $system,
             pub threads: usize,
             pub name: &'static str,
+            pub old: Option<$old>,
         }
 
         impl Engine for $name {
@@ -87,14 +94,24 @@ macro_rules! cluster_engine {
                     system: self.system.with_box(system)?,
                     threads: self.threads,
                     name: self.name,
+                    old: None,
                 }))
+            }
+            fn change_box(&mut self, change: &BoxChange) -> bool {
+                self.old = self.system.change_box(change);
+                self.old.is_some()
+            }
+            fn end_change(&mut self, back: bool) {
+                if let (Some(old), true) = (self.old.take(), back) {
+                    self.system.restore_box(old);
+                }
             }
         }
     };
 }
 
-cluster_engine!(ClusterF32, ClusterSystemF32);
-cluster_engine!(ClusterF64, ClusterSystemF64);
+cluster_engine!(ClusterF32, ClusterSystemF32, OldBoxF32);
+cluster_engine!(ClusterF64, ClusterSystemF64, OldBoxF64);
 
 #[cfg(any(gpu, cuda))]
 macro_rules! gpu_engine {
@@ -440,6 +457,7 @@ pub fn compare(
             system: ClusterSystemF64::from_system(&state, 0.15 * rc, 0.08 * rc),
             threads: 1,
             name: "cpu-f64",
+            old: None,
         })
     };
     let want = other.metrics()?;

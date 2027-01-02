@@ -10,7 +10,7 @@ use crate::builder::whole_molecule;
 use crate::engines::{Engine, copy_of, with_pme_grid};
 use md::pme::next_smooth_even;
 use md::rng::Rng;
-use md::{System, Vec3};
+use md::{BoxChange, System, Vec3};
 
 /// The sides of the box that change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,17 +111,17 @@ impl Barostat {
         self.accepted as f64 / (self.tried as f64).max(1.0)
     }
 
-    /// The positions after the change of the box. Each molecule moves with its center of mass.
-    fn moved(&self, system: &System, r: &[Vec3], new: Vec3) -> Vec<Vec3> {
+    /// The positions after the change of the box, and the largest distance between an atom and the center of its molecule. Each molecule moves
+    /// with its center of mass. An atom that was `n` box lengths from its molecule is then `n` new box lengths from it.
+    fn moved(&self, system: &System, r: &[Vec3], new: Vec3) -> (Vec<Vec3>, f64) {
         let old = system.params().box_len;
-        let (mut out, mut whole) = (r.to_vec(), Vec::new());
+        let (mut out, mut whole, mut radius) = (r.to_vec(), Vec::new(), 0.0_f64);
         for &(base, len) in &self.molecules {
             // The molecule can be on the two sides of the box.
             whole_molecule(&self.joined[base..base + len], r, old, &mut whole);
             let (mut mass, mut center) = (0.0, Vec3::new(0.0, 0.0, 0.0));
             for i in base..base + len {
                 let place = whole[i - base];
-                out[i] = place;
                 mass += system.mass_of(i);
                 center += place * system.mass_of(i);
             }
@@ -131,11 +131,18 @@ impl Barostat {
                 center.y * new.y / old.y,
                 center.z * new.z / old.z,
             );
-            for a in &mut out[base..base + len] {
-                *a = (*a + (to - center)).wrap_box(new);
+            for (a, place) in out[base..base + len].iter_mut().zip(&whole) {
+                radius = radius.max((*place - center).norm_sq());
+                let images = |place: f64, r: f64, l: f64| ((place - r) / l).round();
+                let n = Vec3::new(
+                    images(place.x, a.x, old.x) * new.x,
+                    images(place.y, a.y, old.y) * new.y,
+                    images(place.z, a.z, old.z) * new.z,
+                );
+                *a = *place + (to - center) - n;
             }
         }
-        out
+        (out, radius.sqrt())
     }
 
     /// Tries one change of the volume. If the barostat accepts it, `system` and `engine` have the new box. `before` is the potential energy of
@@ -160,8 +167,7 @@ impl Barostat {
             size * (2.0 * self.rng.next_unit_open_zero() - 1.0) * self.start_volume(volume);
         let ratio = (volume + change) / volume;
         self.tried += 1;
-        let good =
-            ratio > 0.0 && self.accept(system, engine, before, groups[k], [ratio, change])?;
+        let good = ratio > 0.0 && self.accept(system, engine, before, groups[k], ratio)?;
         self.accepted += u64::from(good);
         if self.adapt {
             let (size, tried, accepted) = &mut self.size[k];
@@ -214,12 +220,19 @@ impl Barostat {
         engine: &mut Box<dyn Engine>,
         before: f64,
         sides: [bool; 3],
-        [ratio, change]: [f64; 2],
+        ratio: f64,
     ) -> Result<bool, String> {
         let n = sides.iter().filter(|s| **s).count() as f64;
         let g = ratio.powf(1.0 / n);
         let old = system.params().box_len;
-        let side = |k: usize, l: f64| if sides[k] { l * g } else { l };
+        // `cpu-f32` has an `f32` box. With such a box for all engines, all of them have the same energy.
+        let side = |k: usize, l: f64| {
+            if sides[k] {
+                f64::from((l * g) as f32)
+            } else {
+                l
+            }
+        };
         let mut params = *system.params();
         params.box_len = Vec3::new(side(0, old.x), side(1, old.y), side(2, old.z));
         if params.cutoff > 0.5 * params.box_len.smallest() {
@@ -228,13 +241,35 @@ impl Barostat {
                 params.cutoff
             ));
         }
-        let r = self.moved(system, &engine.positions(), params.box_len);
-        let mut next = copy_of(system, r, engine.velocities(), params, false);
-        if let Some(grid) = self.larger_grid(system, params.box_len)? {
-            next = with_pme_grid(&next, grid);
-        }
-        let mut other = engine.with_box(&next)?;
-        let after = other.metrics()?.potential_energy;
+        let new = params.box_len;
+        let volumes = [old, new].map(|l| l.x * l.y * l.z);
+        let (ratio, change) = (volumes[1] / volumes[0], volumes[1] - volumes[0]);
+        let (at, radius) = self.moved(system, &engine.positions(), new);
+        let grid = self.larger_grid(system, new)?;
+        let charges = system.charges();
+        let small = BoxChange {
+            box_len: new,
+            at: &at,
+            radius,
+            charges,
+        };
+        // Usually the lists of the engine are also correct for the new box. If not, a new engine calculates the energy.
+        let same_engine = grid.is_none() && engine.change_box(&small);
+        let next = |engine: &dyn Engine| {
+            let r = at.iter().map(|r| r.wrap_box(new)).collect();
+            let next = copy_of(system, r, engine.velocities(), params, false);
+            match grid {
+                Some(grid) => with_pme_grid(&next, grid),
+                None => next,
+            }
+        };
+        let (after, other) = if same_engine {
+            (engine.metrics()?.potential_energy, None)
+        } else {
+            let next = next(engine.as_ref());
+            let mut other = engine.with_box(&next)?;
+            (other.metrics()?.potential_energy, Some((next, other)))
+        };
         let energy = after - before;
         let molecules = self.molecules.len() as f64;
         let weight = energy + self.pressure * change - molecules * self.kt * ratio.ln();
@@ -248,11 +283,23 @@ impl Barostat {
         if !after.is_finite()
             || !(better || self.rng.next_unit_open_zero() <= (-weight / self.kt).exp())
         {
+            if same_engine {
+                engine.end_change(true);
+            }
             return Ok(false);
         }
         self.work += energy;
+        let next = match other {
+            Some((next, other)) => {
+                *engine = other;
+                next
+            }
+            None => {
+                engine.end_change(false);
+                next(engine.as_ref())
+            }
+        };
         *system = next;
-        *engine = other;
         Ok(true)
     }
 }

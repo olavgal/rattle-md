@@ -62,14 +62,14 @@ fn make(name: &str, s: &System, every: usize, bath: bool) -> Box<dyn Engine> {
             c.set_pme_every(every).unwrap();
             c.set_comm_every(0);
             bath.into_iter().for_each(|b| c.set_thermostat(b));
-            Box::new(ClusterF64 { system: c, threads: 2, name: "cpu-f64" })
+            Box::new(ClusterF64 { system: c, threads: 2, name: "cpu-f64", old: None })
         }
         "cpu-f32" => {
             let mut c = ClusterSystemF32::from_system(s, 0.16, 0.06);
             c.set_pme_every(every).unwrap();
             c.set_comm_every(0);
             bath.into_iter().for_each(|b| c.set_thermostat(b));
-            Box::new(ClusterF32 { system: c, threads: 2, name: "cpu-f32" })
+            Box::new(ClusterF32 { system: c, threads: 2, name: "cpu-f32", old: None })
         }
         #[cfg(gpu)]
         "vulkan" => {

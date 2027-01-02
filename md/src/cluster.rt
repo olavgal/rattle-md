@@ -1792,6 +1792,79 @@ fn add_scaled_f64(scale: f64, src: &[F64x4], dst: &mut [F64x4]) {
     }
 }
 
+/// A small change of the box for `change_box`.
+pub struct BoxChange<'a> {
+    pub box_len: Vec3,
+    /// The new position of each atom. Each molecule moves with its center. An atom that is `n` box lengths from the image of its molecule in the
+    /// box must stay `n` new box lengths from it.
+    pub at: &'a [Vec3],
+    /// The largest distance between an atom and the center of its molecule.
+    pub radius: f64,
+    pub charges: &'a [f64],
+}
+
+/// The state of `ClusterSystemF32` that `change_box` changes.
+pub struct OldBoxF32 {
+    box_len: Vec3,
+    lost: ListLoss,
+    shift: [[f32; 27]; 3],
+    pme_grid: Option<PmeGridF32>,
+    r: [Vec<F32x8>; 3],
+    outer: [Vec<F32x8>; 3],
+    inner: [Vec<F32x8>; 3],
+    mixed: [Vec<f64>; 3],
+    f: [Vec<F32x8>; 3],
+    pme_f: [Vec<F32x8>; 3],
+    force_pme_scale: f32,
+}
+
+/// The state of `ClusterSystemF64` that `change_box` changes.
+pub struct OldBoxF64 {
+    box_len: Vec3,
+    lost: ListLoss,
+    shift: [[f64; 27]; 3],
+    pme_grid: Option<PmeGridF64>,
+    r: [Vec<F64x4>; 3],
+    outer: [Vec<F64x4>; 3],
+    inner: [Vec<F64x4>; 3],
+    f: [Vec<F64x4>; 3],
+    pme_f: [Vec<F64x4>; 3],
+    force_pme_scale: f64,
+}
+
+/// The parts of the two skins that changes of the box used.
+///
+/// Before a change of the box, all pairs that are not in a list have a distance of `R` or more. If `g` is the new length of a side divided by that
+/// before the change, the distance vector `r` becomes `g r + (g - 1) d`. Here `d` is the vector between the centers of the two molecules, minus `r`. Its length is two times
+/// the radius of a molecule or less, and the movement of the atoms adds a skin to it. Thus the new distance is not smaller than
+/// `min(g) R - max(|g - 1|) |d|`.
+#[derive(Clone, Copy, Default)]
+struct ListLoss {
+    inner: f64,
+    outer: f64,
+}
+
+impl ListLoss {
+    /// The sum with a change of the box from `old` to `new`. `skins` are those of the inner and the outer list.
+    fn with(self, old: Vec3, change: &BoxChange, cutoff: f64, skins: [f64; 2]) -> ListLoss {
+        let new = change.box_len;
+        let g = [new.x / old.x, new.y / old.y, new.z / old.z];
+        let largest = g.iter().fold(0.0_f64, |m, g| m.max((g - 1.0).abs()));
+        let smaller = g.iter().fold(0.0_f64, |m, g| m.max(1.0 - g));
+        let molecules = largest * (2.0 * change.radius + skins[1]) + 1.0e-9 * cutoff;
+        ListLoss {
+            inner: self.inner + molecules + smaller * (cutoff + skins[0]),
+            outer: self.outer + molecules + smaller * (cutoff + skins[1]),
+        }
+    }
+}
+
+/// The 27 distances from the box to its periodic images along one axis: number `k` of `-1, 0, 1` for the side `l`. `digit` is 0 for `X`, which
+/// changes slowly, 1 for `Y` and 2 for `Z`.
+fn image_shifts(l: f64, digit: u32) -> [f64; 27] {
+    core::array::from_fn(|k| ((k / 3_usize.pow(2 - digit) % 3) as f64 - 1.0) * l)
+}
+
 // =========================================================================
 // Engine 1: NBN 4x8 (`f32` 8-wide SIMD with two-stage fused prune and force)
 // =========================================================================
@@ -1809,6 +1882,7 @@ pub struct ClusterSystemF32 {
     skin_inner: f64,
     /// See `set_list_move`.
     list_move: f64,
+    lost: ListLoss,
     /// The number of threads for the PME part of a step. 0: the engine selects it.
     pme_threads: usize,
     /// Interval of symplectic r-RESPA PME in force stages (1 = each stage).
@@ -2133,6 +2207,7 @@ impl ClusterSystemF32 {
             skin_outer,
             skin_inner,
             list_move: 1.0,
+            lost: ListLoss::default(),
             pme_threads: 0,
             pme_every: 1,
             pme_sub_counter: 0,
@@ -2392,6 +2467,115 @@ impl ClusterSystemF32 {
         }
         let [kx, ky, kz] = self.pme_grid.as_ref().map_or([0; 3], |g| g.counts());
         pme_group(nt, 1.0 * self.n as f64, 1.0 * (kx * ky * kz) as f64, self.inner_j.len() as f64)
+    }
+
+    /// The part of the skin of the inner list that the atoms can use before the list becomes new.
+    fn inner_margin(&self) -> f64 {
+        (self.skin_inner * self.list_move - self.lost.inner).max(0.0)
+    }
+
+    /// The same for the outer list. The inner list must stay a part of it.
+    fn outer_margin(&self) -> f64 {
+        ((self.skin_outer - self.skin_inner) * self.list_move - self.lost.outer).max(0.0)
+    }
+
+    /// Changes the box without new lists. The result is the state before the change, for `restore_box`, or `None` if the lists are possibly not
+    /// complete in the new box. Then the engine stays the same, and `with_box` is necessary. The forces are not correct after the change.
+    pub fn change_box(&mut self, change: &BoxChange) -> Option<OldBoxF32>
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        assert!(change.at.len() == self.n && change.charges.len() == self.n && self.atom_slot.len() == self.n);
+        let skins = [self.skin_inner, self.skin_outer];
+        let lost = self.lost.with(self.params.box_len, change, self.params.cutoff, skins);
+        if lost.inner > 0.5 * self.skin_inner || lost.outer > 0.5 * (self.skin_outer - self.skin_inner) {
+            return None;
+        }
+        let l = change.box_len;
+        let l = Vec3::new((l.x as f32) as f64, (l.y as f32) as f64, (l.z as f32) as f64);
+        if l.smallest() < 2.0 * self.params.cutoff {
+            return None;
+        }
+        let mut new = OldBoxF32 {
+            box_len: l,
+            lost,
+            shift: [image_shifts(l.x, 0).map(|s| s as f32), image_shifts(l.y, 1).map(|s| s as f32), image_shifts(l.z, 2).map(|s| s as f32)],
+            pme_grid: self.pme_params.map(|pme| PmeGridF32::new(l, pme, change.charges)),
+            r: [self.x.clone(), self.y.clone(), self.z.clone()],
+            outer: [self.ref_outer_x.clone(), self.ref_outer_y.clone(), self.ref_outer_z.clone()],
+            inner: [self.ref_inner_x.clone(), self.ref_inner_y.clone(), self.ref_inner_z.clone()],
+            mixed: [self.mx.clone(), self.my.clone(), self.mz.clone()],
+            // The energies give the new forces.
+            f: [self.fx.clone(), self.fy.clone(), self.fz.clone()],
+            pme_f: [Vec::new(), Vec::new(), Vec::new()],
+            force_pme_scale: self.force_pme_scale,
+        };
+        for (a, r) in change.at.iter().enumerate() {
+            let s = self.atom_slot[a];
+            let (c, k) = (s >> 3, s & 7);
+            for (d, r) in [r.x, r.y, r.z].into_iter().enumerate() {
+                let to = r as f32;
+                // The atom does not move relative to the lists.
+                let move_by = to - new.r[d][c].0[k];
+                new.r[d][c].0[k] = to;
+                new.outer[d][c].0[k] += move_by;
+                new.inner[d][c].0[k] += move_by;
+                if self.mixed {
+                    new.mixed[d][s] = r;
+                }
+            }
+        }
+        self.swap_box(&mut new);
+        if self.check_displacement() != 0 {
+            self.swap_box(&mut new);
+            return None;
+        }
+        Some(new)
+    }
+
+    /// Gives the engine the state from before `change_box`.
+    pub fn restore_box(&mut self, mut old: OldBoxF32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.swap_box(&mut old);
+    }
+
+    fn swap_box(&mut self, other: &mut OldBoxF32)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        use core::mem::swap;
+        swap(&mut self.params.box_len, &mut other.box_len);
+        swap(&mut self.lost, &mut other.lost);
+        swap(&mut self.pme_grid, &mut other.pme_grid);
+        swap(&mut self.force_pme_scale, &mut other.force_pme_scale);
+        let [sx, sy, sz] = &mut other.shift;
+        swap(&mut self.shift_x, sx);
+        swap(&mut self.shift_y, sy);
+        swap(&mut self.shift_z, sz);
+        let all = [
+            (&mut self.x, &mut self.y, &mut self.z, &mut other.r),
+            (&mut self.ref_outer_x, &mut self.ref_outer_y, &mut self.ref_outer_z, &mut other.outer),
+            (&mut self.ref_inner_x, &mut self.ref_inner_y, &mut self.ref_inner_z, &mut other.inner),
+            (&mut self.fx, &mut self.fy, &mut self.fz, &mut other.f),
+            (&mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz, &mut other.pme_f),
+        ];
+        for (x, y, z, [ox, oy, oz]) in all {
+            swap(x, ox);
+            swap(y, oy);
+            swap(z, oz);
+        }
+        let [mx, my, mz] = &mut other.mixed;
+        swap(&mut self.mx, mx);
+        swap(&mut self.my, my);
+        swap(&mut self.mz, mz);
     }
 
     /// Sets how far the atoms can move before a list becomes new, relative to the correct limit. With 1, the lists always contain all
@@ -2680,6 +2864,9 @@ impl ClusterSystemF32 {
             }
         }
         self.inner_prunes += prunes as u64;
+        if prunes > 0 {
+            self.lost.inner = 0.0;
+        }
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
@@ -2875,7 +3062,7 @@ impl ClusterSystemF32 {
 
         b.clear();
         // Each empty slot has a different position, far from the box. Also the periodic images of two empty slots are not near each other.
-        let apart = 50.0_f64.max(self.params.box_len.x.max(self.params.box_len.y).max(self.params.box_len.z) + 4.0 * self.params.cutoff);
+        let apart = 50.0_f64.max(2.0 * self.params.box_len.x.max(self.params.box_len.y).max(self.params.box_len.z) + 4.0 * self.params.cutoff);
         // The number of empty slots before these columns.
         let mut dummy_seq = (8 * plan.jc[cs] - plan.atoms[cs]) as u32 + 1;
         let mut order = std::mem::take(&mut b.order);
@@ -3152,6 +3339,7 @@ impl ClusterSystemF32 {
         self.outer_j = w.outer_j_tmp;
         self.excl_tiles = w.reb_excl_tiles;
         self.outer_rebuilds += 1;
+        self.lost = ListLoss::default();
         self.outer_tiles = self.outer_j.len() as u64;
     }
 
@@ -3206,6 +3394,7 @@ impl ClusterSystemF32 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
+        self.lost.inner = 0.0;
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
@@ -4143,7 +4332,7 @@ impl ClusterSystemF32 {
     }
 
     fn check_displacement(&self) -> u8 {
-        let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
+        let inner_half = (0.5 * self.inner_margin()) as f32;
         let inner_half_sq_v = V8::splat(inner_half * inner_half);
         let mut max_in_v = V8::zero();
         for jc in 0..self.n_jclusters {
@@ -4182,10 +4371,10 @@ impl ClusterSystemF32 {
         // The error of an `f32` position is less than `1.2e-7` of the box length. `margin` is much larger than this error.
         let l = self.params.box_len;
         let margin = 2.0e-6 * l.x.max(l.y).max(l.z);
-        if ((top[0].sqrt() + top[1].sqrt()) as f64) <= self.skin_inner * self.list_move - margin {
+        if ((top[0].sqrt() + top[1].sqrt()) as f64) <= self.inner_margin() - margin {
             return 0;
         }
-        if ((top[2].sqrt() + top[3].sqrt()) as f64) > (self.skin_outer - self.skin_inner) * self.list_move - margin {
+        if ((top[2].sqrt() + top[3].sqrt()) as f64) > self.outer_margin() - margin {
             2
         } else {
             1
@@ -4256,7 +4445,7 @@ impl ClusterSystemF32 {
             self.kick(kick_dt);
             let d = self.drift_f64();
             let max_d2 = self.drift_master(d);
-            let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
+            let inner_half = (0.5 * self.inner_margin()) as f32;
             if max_d2 <= inner_half * inner_half {
                 return 0;
             }
@@ -4264,7 +4453,7 @@ impl ClusterSystemF32 {
         }
         let kdt_v = V8::splat(kick_dt);
         let ddt_v = V8::splat(drift_dt);
-        let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
+        let inner_half = (0.5 * self.inner_margin()) as f32;
         let inner_half_sq_v = V8::splat(inner_half * inner_half);
         let mut max_in_v = V8::zero();
 
@@ -5500,7 +5689,7 @@ impl ClusterSystemF32 {
         let free_sites = self.topology.as_ref().is_some_and(|t| !t.sites.free.is_empty());
         let mol_of = constraints_of(self.topology.as_ref(), n_atoms);
         let mixed = self.mixed;
-        let inner_half = (0.5 * self.skin_inner * self.list_move) as f32;
+        let inner_half = (0.5 * self.inner_margin()) as f32;
         let init_nc = self.n_jclusters;
 
         let mut pme_kx = 0usize;
@@ -5862,6 +6051,7 @@ impl ClusterSystemF32 {
                         }
                         outer_divided.store(true, Ordering::Relaxed);
                         sim.outer_rebuilds += 1;
+                        sim.lost = ListLoss::default();
                     }
                     barrier.wait(tid);
                 }
@@ -6321,6 +6511,7 @@ pub struct ClusterSystemF64 {
     skin_inner: f64,
     /// See `set_list_move`.
     list_move: f64,
+    lost: ListLoss,
     /// The number of threads for the PME part of a step. 0: the engine selects it.
     pme_threads: usize,
     /// Interval of symplectic r-RESPA PME in force stages (1 = each stage).
@@ -6592,6 +6783,106 @@ impl ClusterSystemF64 {
         pme_group(nt, 2.0 * self.n as f64, 2.0 * (kx * ky * kz) as f64, self.inner_j.len() as f64)
     }
 
+    /// The part of the skin of the inner list that the atoms can use before the list becomes new.
+    fn inner_margin(&self) -> f64 {
+        (self.skin_inner * self.list_move - self.lost.inner).max(0.0)
+    }
+
+    /// The same for the outer list. The inner list must stay a part of it.
+    fn outer_margin(&self) -> f64 {
+        ((self.skin_outer - self.skin_inner) * self.list_move - self.lost.outer).max(0.0)
+    }
+
+    /// Changes the box without new lists. The result is the state before the change, for `restore_box`, or `None` if the lists are possibly not
+    /// complete in the new box. Then the engine stays the same, and `with_box` is necessary. The forces are not correct after the change.
+    pub fn change_box(&mut self, change: &BoxChange) -> Option<OldBoxF64>
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        assert!(change.at.len() == self.n && change.charges.len() == self.n && self.atom_slot.len() == self.n);
+        let skins = [self.skin_inner, self.skin_outer];
+        let lost = self.lost.with(self.params.box_len, change, self.params.cutoff, skins);
+        if lost.inner > 0.5 * self.skin_inner || lost.outer > 0.5 * (self.skin_outer - self.skin_inner) {
+            return None;
+        }
+        let l = change.box_len;
+        if l.smallest() < 2.0 * self.params.cutoff {
+            return None;
+        }
+        let mut new = OldBoxF64 {
+            box_len: l,
+            lost,
+            shift: [image_shifts(l.x, 0), image_shifts(l.y, 1), image_shifts(l.z, 2)],
+            pme_grid: self.pme_params.map(|pme| PmeGridF64::new(l, pme, change.charges)),
+            r: [self.x.clone(), self.y.clone(), self.z.clone()],
+            outer: [self.ref_outer_x.clone(), self.ref_outer_y.clone(), self.ref_outer_z.clone()],
+            inner: [self.ref_inner_x.clone(), self.ref_inner_y.clone(), self.ref_inner_z.clone()],
+            // The energies give the new forces.
+            f: [self.fx.clone(), self.fy.clone(), self.fz.clone()],
+            pme_f: [Vec::new(), Vec::new(), Vec::new()],
+            force_pme_scale: self.force_pme_scale,
+        };
+        for (a, r) in change.at.iter().enumerate() {
+            let s = self.atom_slot[a];
+            let (c, k) = (s >> 2, s & 3);
+            for (d, r) in [r.x, r.y, r.z].into_iter().enumerate() {
+                let to = r;
+                // The atom does not move relative to the lists.
+                let move_by = to - new.r[d][c].0[k];
+                new.r[d][c].0[k] = to;
+                new.outer[d][c].0[k] += move_by;
+                new.inner[d][c].0[k] += move_by;
+            }
+        }
+        self.swap_box(&mut new);
+        if self.check_displacement() != 0 {
+            self.swap_box(&mut new);
+            return None;
+        }
+        Some(new)
+    }
+
+    /// Gives the engine the state from before `change_box`.
+    pub fn restore_box(&mut self, mut old: OldBoxF64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        self.swap_box(&mut old);
+    }
+
+    fn swap_box(&mut self, other: &mut OldBoxF64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        use core::mem::swap;
+        swap(&mut self.params.box_len, &mut other.box_len);
+        swap(&mut self.lost, &mut other.lost);
+        swap(&mut self.pme_grid, &mut other.pme_grid);
+        swap(&mut self.force_pme_scale, &mut other.force_pme_scale);
+        let [sx, sy, sz] = &mut other.shift;
+        swap(&mut self.shift_x, sx);
+        swap(&mut self.shift_y, sy);
+        swap(&mut self.shift_z, sz);
+        let all = [
+            (&mut self.x, &mut self.y, &mut self.z, &mut other.r),
+            (&mut self.ref_outer_x, &mut self.ref_outer_y, &mut self.ref_outer_z, &mut other.outer),
+            (&mut self.ref_inner_x, &mut self.ref_inner_y, &mut self.ref_inner_z, &mut other.inner),
+            (&mut self.fx, &mut self.fy, &mut self.fz, &mut other.f),
+            (&mut self.pme_fx, &mut self.pme_fy, &mut self.pme_fz, &mut other.pme_f),
+        ];
+        for (x, y, z, [ox, oy, oz]) in all {
+            swap(x, ox);
+            swap(y, oy);
+            swap(z, oz);
+        }
+    }
+
     /// Sets how far the atoms can move before a list becomes new, relative to the correct limit. With 1, the lists always contain all
     /// pairs. With a larger value, the engine is faster, but a list possibly does not contain some pairs near the cutoff.
     pub fn set_list_move(&mut self, factor: f64)
@@ -6725,6 +7016,7 @@ impl ClusterSystemF64 {
             skin_outer,
             skin_inner,
             list_move: 1.0,
+            lost: ListLoss::default(),
             pme_threads: 0,
             integrator: Integrator::VelocityVerlet,
             pme_every: 1,
@@ -7062,6 +7354,7 @@ impl ClusterSystemF64 {
         self.outer_j = outer_j;
         self.excl_tiles = excl_tiles;
         self.outer_rebuilds += 1;
+        self.lost = ListLoss::default();
         self.outer_tiles = self.outer_j.len() as u64;
     }
 
@@ -7090,7 +7383,7 @@ impl ClusterSystemF64 {
 
         b.clear();
         // Each empty slot has a different position, far from the box. Also the periodic images of two empty slots are not near each other.
-        let apart = 50.0_f64.max(self.params.box_len.x.max(self.params.box_len.y).max(self.params.box_len.z) + 4.0 * self.params.cutoff);
+        let apart = 50.0_f64.max(2.0 * self.params.box_len.x.max(self.params.box_len.y).max(self.params.box_len.z) + 4.0 * self.params.cutoff);
         // The number of empty slots before these columns.
         let mut dummy_seq = (4 * plan.jc[cs] - plan.atoms[cs]) as u64 + 1;
         let mut order = std::mem::take(&mut b.order);
@@ -7571,6 +7864,7 @@ impl ClusterSystemF64 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
+        self.lost.inner = 0.0;
         self.ref_inner_x.clear(); self.ref_inner_x.extend_from_slice(&self.x);
         self.ref_inner_y.clear(); self.ref_inner_y.extend_from_slice(&self.y);
         self.ref_inner_z.clear(); self.ref_inner_z.extend_from_slice(&self.z);
@@ -8571,7 +8865,7 @@ impl ClusterSystemF64 {
     }
 
     fn check_displacement(&self) -> u8 {
-        let inner_half = 0.5 * self.skin_inner * self.list_move;
+        let inner_half = 0.5 * self.inner_margin();
         let inner_half_sq_v = V4::splat(inner_half * inner_half);
         let mut max_in_v = V4::zero();
         for c in 0..self.n_clusters {
@@ -8606,10 +8900,10 @@ impl ClusterSystemF64 {
 
     /// The change of the lists (see `ClusterSystemF32::action_for`).
     fn action_for(&self, top: [f64; 4]) -> u8 {
-        if top[0].sqrt() + top[1].sqrt() <= self.skin_inner * self.list_move - 1.0e-12 {
+        if top[0].sqrt() + top[1].sqrt() <= self.inner_margin() - 1.0e-12 {
             return 0;
         }
-        if top[2].sqrt() + top[3].sqrt() > (self.skin_outer - self.skin_inner) * self.list_move - 1.0e-12 {
+        if top[2].sqrt() + top[3].sqrt() > self.outer_margin() - 1.0e-12 {
             2
         } else {
             1
@@ -8640,6 +8934,9 @@ impl ClusterSystemF64 {
             }
         }
         self.inner_prunes += prunes as u64;
+        if prunes > 0 {
+            self.lost.inner = 0.0;
+        }
         self.inner_tiles = self.inner_j.len() as u64;
     }
 
@@ -8719,7 +9016,7 @@ impl ClusterSystemF64 {
     {
         let kdt_v = V4::splat(kick_dt);
         let ddt_v = V4::splat(drift_dt);
-        let inner_half = 0.5 * self.skin_inner * self.list_move;
+        let inner_half = 0.5 * self.inner_margin();
         let inner_half_sq_v = V4::splat(inner_half * inner_half);
         let mut max_in_v = V4::zero();
 
@@ -9243,7 +9540,7 @@ impl ClusterSystemF64 {
         let mol_of = constraints_of(self.topology.as_ref(), n_atoms);
         let has_vsites = self.topology.as_ref().is_some_and(|t| !t.vsites.is_empty());
         let free_sites = self.topology.as_ref().is_some_and(|t| !t.sites.free.is_empty());
-        let inner_half = 0.5 * self.skin_inner * self.list_move;
+        let inner_half = 0.5 * self.inner_margin();
         let zero_f64 = F64x4([0.0; 4]);
         let pos_next: [SharedBuf<F64x4>; 3] = [
             SharedBuf::from_vec(vec![zero_f64; init_nc]),
@@ -9536,6 +9833,7 @@ impl ClusterSystemF64 {
                             sim.excl_tiles.extend_from_slice(&w.reb_excl_tiles);
                         }
                         sim.outer_rebuilds += 1;
+                        sim.lost = ListLoss::default();
                         sim.outer_tiles = sim.outer_j.len() as u64;
                     }
                     barrier.wait(tid);
@@ -11688,6 +11986,118 @@ mod tests {
         let err32 = c32.forces_by_original_id().iter().zip(&ref_f).map(|(a, b)| (*a - *b).norm_sq()).sum::<f64>().sqrt() / ref_norm;
         assert!(err64 < 1.0e-10, "alpha*rc=4.5 cluster-f64 force err {err64:.2e}");
         assert!(err32 < 2.0e-5, "alpha*rc=4.5 cluster-f32 force err {err32:.2e}");
+    }
+
+    /// After changes of the box without new lists, the energy must be that of a new engine, which makes its lists for the new box. After
+    /// `restore_box`, the engine must be the same as before.
+    #[test]
+    #[partial]
+    fn a_change_of_the_box_keeps_the_lists_correct() {
+        use crate::topology::WaterModel;
+        let salt = System::solution_box(WaterModel::Tip4p2005, 7, 12, 0.997, 300.0, 0.002, 0.8, 3).ok().unwrap();
+        let gas = System::water_box(WaterModel::Spce, 3, 0.05, 300.0, 0.002, 1.0, 7).ok().unwrap();
+        let atoms = System::fcc_lattice(6, 0.7, 1.2, 0.002, 11).ok().unwrap();
+        for (sys, name, size) in [(&salt, "salt", 4), (&gas, "gas", 3), (&atoms, "atoms", 1)] {
+            let rc = sys.params().cutoff;
+            let first = |i: usize| if sys.topology().is_some_and(|t| t.settles.iter().any(|s| i >= s.o && i < s.o + size)) { i - i % size } else { i };
+            macro_rules! check {
+                ($engine:ident, $tol:expr) => {{
+                    let mut c = $engine::from_system(sys, 0.2 * rc, 0.08 * rc);
+                    let (mut quick, mut all) = (0, 0);
+                    for k in 0..60_usize {
+                        c.advance(3, 1);
+                        // Each side has a different change, and the box becomes smaller and larger.
+                        let g = [7, 11, 13].map(|p| 1.0 + 0.003 * (((k * p) % 17) as f64 / 8.0 - 1.1));
+                        let old = c.params.box_len;
+                        let f32_side = |l: f64| (l as f32) as f64;
+                        let new = Vec3::new(f32_side(old.x * g[0]), f32_side(old.y * g[1]), f32_side(old.z * g[2]));
+                        let r = c.positions_by_original_id();
+                        let at: Vec<Vec3> = (0..r.len())
+                            .map(|i| {
+                                let o = r[first(i)];
+                                let from = (r[i] - o).min_image(old);
+                                let jump = r[i] - o - from;
+                                Vec3::new(o.x * new.x / old.x, o.y * new.y / old.y, o.z * new.z / old.z)
+                                    + from
+                                    + Vec3::new(jump.x * new.x / old.x, jump.y * new.y / old.y, jump.z * new.z / old.z)
+                            })
+                            .collect();
+                        all += 1;
+                        let before = (c.metrics(), c.forces_by_original_id());
+                        let Some(undo) = c.change_box(&BoxChange { box_len: new, at: &at, radius: 0.16, charges: sys.charges() }) else {
+                            let after = c.metrics();
+                            assert!(after.potential_energy == before.0.potential_energy, "{name} {k}");
+                            continue;
+                        };
+                        quick += 1;
+                        let found = c.metrics();
+                        let mut params = *sys.params();
+                        params.box_len = new;
+                        let places: Vec<Vec3> = at.iter().map(|r| r.wrap_box(new)).collect();
+                        let (v, charges) = (c.velocities_by_original_id(), sys.charges().to_vec());
+                        assert!(v.len() == places.len() && charges.len() == places.len());
+                        let mut fresh = System::from_state_without_forces(places, v, params);
+                        if let Some(t) = sys.topology() {
+                            fresh.install_topology_and_pme(t.clone(), charges, *sys.pme_params().unwrap());
+                        }
+                        let wanted = $engine::from_system(&fresh, 0.2 * rc, 0.08 * rc).metrics();
+                        let size = wanted.potential_energy.abs() + wanted.virial.abs();
+                        assert!((found.potential_energy - wanted.potential_energy).abs() < $tol * size, "{name} {k} {} {}", found.potential_energy, wanted.potential_energy);
+                        assert!((found.virial - wanted.virial).abs() < $tol * size, "{name} {k} {} {}", found.virial, wanted.virial);
+                        if k % 3 == 0 {
+                            c.restore_box(undo);
+                            let f = c.forces_by_original_id();
+                            assert!(f.iter().zip(&before.1).all(|(a, b)| (*a - *b).norm_sq() == 0.0), "{name} {k}");
+                            assert!(c.metrics().potential_energy == before.0.potential_energy, "{name} {k}");
+                        }
+                    }
+                    assert!(2 * quick > all, "{name}: {quick} of {all} changes without new lists");
+                }};
+            }
+            check!(ClusterSystemF64, 1.0e-10);
+            check!(ClusterSystemF32, 1.0e-5);
+        }
+    }
+
+    /// Many small changes that make the box smaller, without a step between them. The atoms do not move relative to the lists, but pairs that were too
+    /// far apart for a list come nearer. The result of `change_box` must be `None` before a list does not contain such a pair.
+    #[test]
+    #[partial]
+    fn a_smaller_box_uses_the_margins_of_the_lists() {
+        let sys = System::fcc_lattice(7, 0.8, 1.0, 0.002, 5).ok().unwrap();
+        let rc = sys.params().cutoff;
+        for sides in [[1.0, 1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, -1.0]] {
+            macro_rules! check {
+                ($engine:ident, $tol:expr) => {{
+                    let mut c = $engine::from_system(&sys, 0.2 * rc, 0.08 * rc);
+                    c.advance(100, 1);
+                    let (v, charges) = (c.velocities_by_original_id(), vec![0.0; sys.len()]);
+                    let mut changes = 0;
+                    loop {
+                        let old = c.params.box_len;
+                        let g = sides.map(|s| 1.0 - 0.002 * s);
+                        let new = Vec3::new((old.x * g[0]) as f32 as f64, (old.y * g[1]) as f32 as f64, (old.z * g[2]) as f32 as f64);
+                        let at: Vec<Vec3> = c.positions_by_original_id().iter().map(|r| Vec3::new(r.x * new.x / old.x, r.y * new.y / old.y, r.z * new.z / old.z)).collect();
+                        if c.change_box(&BoxChange { box_len: new, at: &at, radius: 0.0, charges: &charges }).is_none() {
+                            break;
+                        }
+                        changes += 1;
+                        let mut params = *sys.params();
+                        params.box_len = new;
+                        let places: Vec<Vec3> = at.iter().map(|r| r.wrap_box(new)).collect();
+                        let velocities = v.clone();
+                        assert!(velocities.len() == places.len());
+                        let fresh = System::from_state_without_forces(places, velocities, params);
+                        let wanted = $engine::from_system(&fresh, 0.2 * rc, 0.08 * rc).metrics();
+                        let found = c.metrics();
+                        assert!((found.potential_energy - wanted.potential_energy).abs() < $tol * wanted.potential_energy.abs(), "{sides:?} {changes} {} {}", found.potential_energy, wanted.potential_energy);
+                    }
+                    assert!(changes > 2, "{sides:?} {changes}");
+                }};
+            }
+            check!(ClusterSystemF64, 1.0e-10);
+            check!(ClusterSystemF32, 1.0e-5);
+        }
     }
 
     /// The kernels can calculate pairs of two empty slots. Thus two empty slots and their periodic images must not be near each other.

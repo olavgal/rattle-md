@@ -1304,6 +1304,7 @@ fn equilibrate(
         system: cl,
         threads,
         name: "cpu-f64",
+        old: None,
     });
     // The equilibration has the temperature of the start, and the thermostat of the simulation can have a different one.
     let usual_kt = barostat.as_ref().map(|b| b.kt);
@@ -1670,6 +1671,7 @@ fn make_engine(
                 system: cl,
                 threads,
                 name: if mixed { "cpu-f32-mixed" } else { "cpu-f32" },
+                old: None,
             }))
         }
         Backend::CpuF64 => {
@@ -1688,6 +1690,7 @@ fn make_engine(
                 system: cl,
                 threads,
                 name: "cpu-f64",
+                old: None,
             }))
         }
         Backend::Nlist | Backend::AllPairs => {

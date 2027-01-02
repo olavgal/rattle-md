@@ -390,6 +390,13 @@ def make(number: int, folder: Path) -> tuple[dict, str]:
     if number not in KNOWN and last.random() < 0.2:
         spec["system"]["mc_sweeps"] = last.choice([1, 4])
         words.append("Monte Carlo moves")
+    if number not in KNOWN and "csvr" in words and last.random() < 0.4:
+        # The barostat uses the energy. Thus a difference between two engines gives a different box.
+        real, gas = spec["units"] == "real", "gas" in words
+        pressure = last.choice([1.0, 300.0] if real else [0.05, 0.3]) if gas else last.choice([-200.0, 1.0, 1500.0] if real else [-0.1, 0.5, 3.0])
+        scaling = last.choice(["isotropic", "semi-isotropic", "anisotropic", "z"])
+        integrator["barostat"] = {"type": "monte-carlo", "pressure": pressure, "every": last.choice([4, 8]), "scaling": scaling}
+        words.append(f"barostat {scaling}")
     spec["system"]["seed"] = number
     # A short equilibration. In a lattice, many errors of the forces cancel.
     integrator["equil_steps"] = 200
@@ -487,6 +494,8 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
             if number not in KNOWN:
                 if {d["code"] for d in want["diagnostics"]} <= {"overlapping_atoms"}:
                     return [], words, None
+                if "too small for the cutoff" in str(want) or "too large for the PME grid" in str(want):
+                    return [], words, None
                 if "equilibration became unstable" in str(want):
                     return start_forces(binary, folder, spec, engines), words, None
             return [f"the reference gives {want['diagnostics']}"], words, []
@@ -518,6 +527,7 @@ def examine(binary: Path, number: int, engines: list[str]) -> tuple[list[str], s
                 "pressure": (abs(out["final_pressure"] - want["final_pressure"]) / (abs(want["final_pressure"]) + 1e3 * (spec["units"] == "real") + 1.0), 30 * low),
                 "positions": (difference(out, want, 0, want["box"], speed * dt), move),
                 "velocities": (difference(out, want, 3, want["box"], speed), move),
+                "box": (max(abs(a / b - 1.0) for a, b in zip(out["box"], want["box"])), 1e-7),
             }
             bad = [f"{k} {v:.1e} (limit {limit:.0e})" for k, (v, limit) in values.items() if not v <= limit]
             if bad:
