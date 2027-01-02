@@ -1,0 +1,242 @@
+//! The energy, the virial and the forces of all pairs for the steps with energies, for `cluster-f32` and `cluster-f64`.
+//!
+//! One SIMD kernel in `f64` calculates four pairs at the same time. The kernels for the steps without energies have different code. Thus their
+//! forces are a test of this kernel.
+
+#![dialect(Rust)]
+
+use crate::ewald::{EwaldFit, exact, exact_energy};
+use crate::params::SimParams;
+use crate::pme::{F64x4, PmeParams};
+use crate::simd_ops::{M4, V4};
+use crate::topology::{MIN_R2, TypeId};
+use std::ops::Range;
+
+/// The state of an engine for this kernel, in clusters of 4 atoms. `cluster-f32` has lists with clusters of 8 atoms, and each of them is two
+/// clusters here (`halves` = 2).
+pub struct PairView<'a> {
+    pub r: [&'a [F64x4]; 3],
+    pub q: &'a [F64x4],
+    pub types: &'a [[TypeId; 4]],
+    /// The atom in each slot, or `usize::MAX` for an empty slot.
+    pub atoms: &'a [usize],
+    pub halves: usize,
+    /// The vectors of the periodic images.
+    pub shift: &'a [[f64; 3]],
+    /// The first cluster, its image, and the range of `near` with the clusters next to it.
+    pub slabs: &'a [(u32, u8, u32, u32)],
+    pub near: &'a [u32],
+}
+
+/// The constant values for the pair energies.
+#[derive(Clone, Copy)]
+pub struct PairKernel {
+    rc2: V4,
+    inv_rc6: V4,
+    coulomb: f64,
+    alpha: V4,
+    alpha3: V4,
+    ewald: Option<(EwaldFit, EwaldFit)>,
+}
+
+/// The sums of one range of pairs.
+#[derive(Clone, Copy)]
+struct Sums {
+    energy: V4,
+    virial: V4,
+}
+
+impl PairKernel {
+    /// Without `ewald`, the atoms have no charges. `coulomb` is the value of Coulomb in the units of the system, and `alpha` is that of PME.
+    pub fn new(cutoff_sq: f64, coulomb: f64, alpha: f64, ewald: Option<(EwaldFit, EwaldFit)>) -> PairKernel {
+        PairKernel {
+            rc2: V4::splat(cutoff_sq),
+            inv_rc6: V4::splat(1.0 / (cutoff_sq * cutoff_sq * cutoff_sq)),
+            coulomb,
+            alpha: V4::splat(alpha),
+            alpha3: V4::splat(alpha * alpha * alpha),
+            ewald,
+        }
+    }
+
+    /// The kernel for the values of a system. `max_error` is the largest error of the Ewald functions. The result is `None` for the spline
+    /// potential, and if the polynomials are not sufficiently accurate.
+    pub fn for_system(params: &SimParams, pme: Option<&PmeParams>, max_error: f64) -> Option<PairKernel> {
+        if params.spline.is_some() {
+            return None;
+        }
+        let Some(pme) = pme else { return Some(PairKernel::new(params.cutoff_sq, 0.0, 0.0, None)) };
+        let fit = |function| EwaldFit::new(function, pme.alpha, params.cutoff, max_error);
+        Some(PairKernel::new(params.cutoff_sq, pme.coulomb_const, pme.alpha, Some((fit(exact)?, fit(exact_energy)?))))
+    }
+
+    /// Four pairs with the squared distances `r2`. The result is the force divided by the distance. `mask` selects the
+    /// pairs, `lj` contains `c6` and `c12` of the force, and `qq` contains the products of the charges, multiplied by `coulomb`.
+    #[inline(always)]
+    fn pairs(&self, r2: V4, mask: M4, lj: Option<(V4, V4)>, qq: Option<V4>, sums: &mut Sums) -> V4 {
+        let r2 = r2.max(V4::splat(MIN_R2));
+        let inv_r2 = mask.mask_zero(V4::splat(1.0).div(r2));
+        let mut virial = V4::zero();
+        if let Some((c6, c12)) = lj {
+            let (sixth, twelfth) = (V4::splat(1.0 / 6.0), V4::splat(1.0 / 12.0));
+            let inv_r6 = inv_r2.mul(inv_r2).mul(inv_r2);
+            let (e6, e12) = (c6.mul(sixth), c12.mul(twelfth));
+            let at_cutoff = self.inv_rc6.mul(e12.fmsub(self.inv_rc6, e6));
+            virial = inv_r6.mul(c12.fmsub(inv_r6, c6));
+            sums.energy = sums.energy.add(inv_r6.mul(e12.fmsub(inv_r6, e6))).sub(mask.mask_zero(at_cutoff));
+        }
+        if let (Some(qq), Some((force, energy))) = (qq, &self.ewald) {
+            let inv_r = inv_r2.sqrt();
+            let e = mask.mask_zero(qq.mul(self.alpha.fnmadd(energy.f(r2), inv_r)));
+            let f = self.alpha3.fnmadd(force.f(r2), inv_r.mul(inv_r2));
+            sums.energy = sums.energy.add(e);
+            virial = virial.add(mask.mask_zero(qq.mul(f).mul(r2)));
+        }
+        sums.virial = sums.virial.add(virial);
+        virial.mul(inv_r2)
+    }
+
+    /// Adds the forces of the pairs in the clusters `own`, the slabs `slabs` and the tiles `tiles` to `f`. The result is their energy and
+    /// virial.
+    ///
+    /// - `lj(t, c)` gives `c6` and `c12` between the atom type `t` and the atoms of cluster `c`, or `None` if the type has no LJ.
+    /// - `tile(k)` gives two clusters with exclusions between them: a cluster of 4 atoms, its image, a cluster of the list, and the pairs.
+    /// - `excluded(i, j)` is `true` if two atoms have no pair forces.
+    pub fn sum<L, T, E>(&self, v: &PairView, own: Range<usize>, slabs: Range<usize>, tiles: Range<usize>, lj: L, tile: T, excluded: E, f: &mut [Vec<F64x4>; 3]) -> (f64, f64)
+    where
+        L: Fn(TypeId, usize) -> Option<(V4, V4)>,
+        T: Fn(usize) -> (usize, usize, usize, u32),
+        E: Fn(usize, usize) -> bool,
+    {
+        let mut sums = Sums { energy: V4::zero(), virial: V4::zero() };
+        let lanes = 4 * v.halves;
+        let at = |k: usize, c: usize| V4::from_array(v.r[k][c].0);
+        // The pairs of one atom with the four atoms of cluster `cj`. The result is the force on the atom.
+        let row = |ci: usize, a: usize, shift: [f64; 3], cj: usize, bits: M4, sums: &mut Sums, f: &mut [Vec<F64x4>; 3]| -> [f64; 3] {
+            let d = [0, 1, 2].map(|k| V4::splat(v.r[k][ci].0[a] + shift[k]).sub(at(k, cj)));
+            let r2 = d[2].fmadd(d[2], d[1].fmadd(d[1], d[0].mul(d[0])));
+            let mask = r2.lt(self.rc2).and(bits);
+            if !mask.any() {
+                return [0.0; 3];
+            }
+            let q = if self.ewald.is_some() { v.q[ci].0[a] * self.coulomb } else { 0.0 };
+            let qq = if q != 0.0 { Some(V4::splat(q).mul(V4::from_array(v.q[cj].0))) } else { None };
+            let fs = self.pairs(r2, mask, lj(v.types[ci][a], cj), qq, sums);
+            let mut total = [0.0; 3];
+            for k in 0..3 {
+                f[k][cj] = F64x4(d[k].fnmadd(fs, V4::from_array(f[k][cj].0)).to_array());
+                total[k] = d[k].mul(fs).reduce_sum();
+            }
+            total
+        };
+        let add = |ci: usize, a: usize, total: [f64; 3], f: &mut [Vec<F64x4>; 3]| {
+            for k in 0..3 {
+                f[k][ci].0[a] += total[k];
+            }
+        };
+
+        // The pairs in one cluster of the list.
+        for c in own {
+            for a in 0..lanes {
+                let (ci, i) = (c * v.halves + a / 4, v.atoms[c * lanes + a]);
+                if i == usize::MAX {
+                    continue;
+                }
+                for h in a / 4..v.halves {
+                    let mut bits = 0_u8;
+                    for b in (4 * h).max(a + 1)..4 * h + 4 {
+                        let j = v.atoms[c * lanes + b];
+                        if j != usize::MAX && !excluded(i, j) {
+                            bits |= 1 << (b - 4 * h);
+                        }
+                    }
+                    if bits != 0 {
+                        let total = row(ci, a % 4, [0.0; 3], c * v.halves + h, M4::from_u8(bits), &mut sums, f);
+                        add(ci, a % 4, total, f);
+                    }
+                }
+            }
+        }
+        for &(ci, image, first, last) in &v.slabs[slabs] {
+            let (ci, shift) = (ci as usize, v.shift[image as usize]);
+            // A cluster can be near a periodic image of the same cluster. Thus the sums of its atoms are added at the end.
+            let ri = [0, 1, 2, 3].map(|a| [0, 1, 2].map(|k| V4::splat(v.r[k][ci].0[a] + shift[k])));
+            let charge = |a: usize| if self.ewald.is_some() { v.q[ci].0[a] * self.coulomb } else { 0.0 };
+            let qi = [charge(0), charge(1), charge(2), charge(3)];
+            let mut fi = [[V4::zero(); 3]; 4];
+            for &cj in &v.near[first as usize..last as usize] {
+                for cj in cj as usize * v.halves..(cj as usize + 1) * v.halves {
+                    let rj = [at(0, cj), at(1, cj), at(2, cj)];
+                    let d = [0, 1, 2, 3].map(|a| [ri[a][0].sub(rj[0]), ri[a][1].sub(rj[1]), ri[a][2].sub(rj[2])]);
+                    let r2 = d.map(|d| d[2].fmadd(d[2], d[1].fmadd(d[1], d[0].mul(d[0]))));
+                    if !r2[0].min(r2[1]).min(r2[2].min(r2[3])).lt(self.rc2).any() {
+                        continue;
+                    }
+                    let qj = V4::from_array(v.q[cj].0);
+                    let mut fj = [0, 1, 2].map(|k| V4::from_array(f[k][cj].0));
+                    for a in 0..4 {
+                        let mask = r2[a].lt(self.rc2);
+                        if !mask.any() {
+                            continue;
+                        }
+                        let qq = if qi[a] != 0.0 { Some(V4::splat(qi[a]).mul(qj)) } else { None };
+                        let fs = self.pairs(r2[a], mask, lj(v.types[ci][a], cj), qq, &mut sums);
+                        for k in 0..3 {
+                            fj[k] = d[a][k].fnmadd(fs, fj[k]);
+                            fi[a][k] = d[a][k].fmadd(fs, fi[a][k]);
+                        }
+                    }
+                    for k in 0..3 {
+                        f[k][cj] = F64x4(fj[k].to_array());
+                    }
+                }
+            }
+            let total = fi.map(|f| f.map(|f| f.reduce_sum()));
+            total.iter().enumerate().for_each(|(a, t)| add(ci, a, *t, f));
+        }
+        for k in tiles {
+            let (ci, image, cj, pairs) = tile(k);
+            for a in 0..4 {
+                let bits = pairs >> (a * lanes);
+                for h in 0..v.halves {
+                    let bits = (bits >> (4 * h)) as u8 & 0xF;
+                    if bits != 0 {
+                        let total = row(ci, a, v.shift[image], cj * v.halves + h, M4::from_u8(bits), &mut sums, f);
+                        add(ci, a, total, f);
+                    }
+                }
+            }
+        }
+        (sums.energy.reduce_sum(), sums.virial.reduce_sum())
+    }
+}
+
+/// Calculates `part(k)` for each `k` below `nt`, on `nt` threads, and gives the sum of the forces, the energies and the virials. Each thread
+/// always gets the same part. Thus the result is the same in each simulation with this number of threads.
+pub fn on_threads<P>(nt: usize, part: P) -> ([Vec<F64x4>; 3], f64, f64)
+where
+    P: Fn(usize) -> ([Vec<F64x4>; 3], (f64, f64)) + Sync,
+{
+    let all: Vec<([Vec<F64x4>; 3], (f64, f64))> = std::thread::scope(|scope| {
+        let part = &part;
+        let others: Vec<_> = (1..nt).map(|k| scope.spawn(move || part(k))).collect();
+        let mut all = vec![part(0)];
+        all.extend(others.into_iter().map(|h| h.join().unwrap()));
+        all
+    });
+    let mut out = ([Vec::new(), Vec::new(), Vec::new()], 0.0, 0.0);
+    for (k, (f, (energy, virial))) in all.into_iter().enumerate() {
+        out.1 += energy;
+        out.2 += virial;
+        if k == 0 {
+            out.0 = f;
+            continue;
+        }
+        for (sum, add) in out.0.iter_mut().zip(&f) {
+            for (s, a) in sum.iter_mut().zip(add) {
+                (0..4).for_each(|l| s.0[l] += a.0[l]);
+            }
+        }
+    }
+    out
+}

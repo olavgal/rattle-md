@@ -17,6 +17,7 @@
 use crate::constraints::{constrain_positions, constrain_velocities, place_free_sites};
 use crate::csvr::Csvr;
 use crate::params::SimParams;
+use crate::energy::{PairKernel, PairView, on_threads};
 use crate::ewald::{DEGREE_F64, EwaldParts, EwaldV4, fit_f64};
 use crate::lj_pairs::{LjPairsF32, LjPairsF64, MIXED_ROWS, NO_TYPE, OWN_PAIRS, TABLE_ROWS};
 use crate::potential::{SplineV4, SplineV8, spline_tail};
@@ -1919,6 +1920,8 @@ pub struct ClusterSystemF32 {
     comm_steps: usize,
     /// The number of threads for the pairs in `compute_forces_with_energy`.
     energy_threads: usize,
+    /// The fast kernel for the energies. Without it, `energy_pairs` calculates them.
+    pair_kernel: Option<PairKernel>,
     /// `false` in `advance`: the last step then gives no energy.
     energy: bool,
 }
@@ -2209,6 +2212,7 @@ impl ClusterSystemF32 {
             comm_every: 0,
             comm_steps: 0,
             energy_threads: 1,
+            pair_kernel: PairKernel::for_system(sys.params(), sys.pme_params(), 1e-8),
             energy: true,
         };
         sim.rebuild_outer_from(&mut atoms);
@@ -3807,6 +3811,64 @@ impl ClusterSystemF32 {
         (pe, vir)
     }
 
+    /// `energy_of_pairs` with the SIMD kernel of `energy.rt`.
+    fn fast_energy_of_pairs(&mut self, kernel: PairKernel) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_jclusters ≡ self.old.n_jclusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        // For a small number of pairs, the start of the threads is slower than the loop through the pairs.
+        let nt = if self.inner_j.len() < 4096 { 1 } else { self.energy_threads.max(1) };
+        let this: &Self = &*self;
+        // The positions, charges and types as clusters of 4 atoms with `f64` values.
+        let four = |v: &[F32x8]| -> Vec<F64x4> {
+            v.iter().flat_map(|c| [0, 4].map(|h| F64x4(core::array::from_fn(|l| c.0[h + l] as f64)))).collect()
+        };
+        let (x, y, z, q) = (four(&this.x), four(&this.y), four(&this.z), four(&this.q));
+        let types: Vec<[TypeId; 4]> = this.atype.iter().flat_map(|t| [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]]]).collect();
+        let wide = |v: V8, h: usize| {
+            let a = v.to_array();
+            V4::from_array(core::array::from_fn(|l| a[h + l] as f64))
+        };
+        let shift: Vec<[f64; 3]> = (0..27).map(|k| [this.shift_x[k] as f64, this.shift_y[k] as f64, this.shift_z[k] as f64]).collect();
+        let view = PairView { r: [&x, &y, &z], q: &q, types: &types, atoms: &this.orig_id, halves: 2, shift: &shift, slabs: &this.inner_slabs, near: &this.inner_j };
+        let has_lj = this.topology.as_ref().map(|t| t.lj_mask());
+        let lj = |t: TypeId, c: usize| match &has_lj {
+            None => Some((V4::splat(this.c6 as f64), V4::splat(this.c12 as f64))),
+            Some(mask) if mask.get(t as usize).copied().unwrap_or(false) => {
+                let (c6, c12) = this.lj.lanes(t, &this.atype[c >> 1]);
+                Some((wide(c6, 4 * (c & 1)), wide(c12, 4 * (c & 1))))
+            }
+            Some(_) => None,
+        };
+        let tile = |k: usize| {
+            let (ci, image, c, pairs) = this.excl_tiles[k];
+            (ci as usize, image as usize, c as usize, pairs as u32)
+        };
+        let excluded = |i: usize, j: usize| this.topology.as_ref().is_some_and(|t| t.is_excluded(i, j));
+        let part = |k: usize| {
+            let _pin = Pinned::new(k);
+            let share = |n: usize| (n * k / nt)..(n * (k + 1) / nt);
+            // The slabs have different lengths. Each part gets the same number of clusters.
+            let slab = |k: usize| {
+                let start = this.inner_j.len() * k / nt;
+                this.inner_slabs.partition_point(|s| (s.2 as usize) < start)
+            };
+            let last = if k + 1 == nt { this.inner_slabs.len() } else { slab(k + 1) };
+            let mut f = [0; 3].map(|_| vec![F64x4([0.0; 4]); 2 * this.n_jclusters]);
+            let e = kernel.sum(&view, share(this.n_jclusters), slab(k)..last, share(this.excl_tiles.len()), lj, tile, excluded, &mut f);
+            (f, e)
+        };
+        let (f, energy, virial) = on_threads(nt, part);
+        for (to, from) in [&mut self.fx, &mut self.fy, &mut self.fz].into_iter().zip(&f) {
+            for (to, from) in to.iter_mut().zip(from.chunks_exact(2)) {
+                (0..8).for_each(|l| to.0[l] = from[l / 4].0[l % 4] as f32);
+            }
+        }
+        (energy, virial)
+    }
+
     /// Calculates the forces, the energy and the virial of all pairs on `energy_threads` threads. Each thread always gets the same
     /// part of the pairs. Thus the result is the same in each simulation with this number of threads.
     fn energy_of_pairs(&mut self) -> (f64, f64)
@@ -3815,6 +3877,9 @@ impl ClusterSystemF32 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
+        if let Some(kernel) = self.pair_kernel {
+            return self.fast_energy_of_pairs(kernel);
+        }
         // For a small number of pairs, the start of the threads is slower than the loop through the pairs.
         let nt = if self.inner_j.len() < 4096 { 1 } else { self.energy_threads.max(1) };
         let this: &Self = &*self;
@@ -6345,6 +6410,8 @@ pub struct ClusterSystemF64 {
     comm_steps: usize,
     /// The number of threads for the pairs in `compute_forces_with_energy`.
     energy_threads: usize,
+    /// The fast kernel for the energies. Without it, `energy_pairs` calculates them.
+    pair_kernel: Option<PairKernel>,
     /// `false` in `advance`: the last step then gives no energy.
     energy: bool,
 }
@@ -6689,6 +6756,7 @@ impl ClusterSystemF64 {
             comm_every: 0,
             comm_steps: 0,
             energy_threads: 1,
+            pair_kernel: PairKernel::for_system(sys.params(), sys.pme_params(), 2e-14).or_else(|| PairKernel::for_system(sys.params(), sys.pme_params(), 1e-12)),
             energy: true,
         };
         sim.rebuild_outer_from(&mut atoms);
@@ -8192,6 +8260,49 @@ impl ClusterSystemF64 {
         (pe, vir)
     }
 
+    /// `energy_of_pairs` with the SIMD kernel of `energy.rt`.
+    fn fast_energy_of_pairs(&mut self, kernel: PairKernel) -> (f64, f64)
+        ensures keep_n { self.new.n ≡ self.old.n }
+        ensures keep_clusters { self.new.n_clusters ≡ self.old.n_clusters }
+        ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
+        ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
+    {
+        // For a small number of pairs, the start of the threads is slower than the loop through the pairs.
+        let nt = if self.inner_j.len() < 4096 { 1 } else { self.energy_threads.max(1) };
+        let this: &Self = &*self;
+        let shift: Vec<[f64; 3]> = (0..27).map(|k| [this.shift_x[k], this.shift_y[k], this.shift_z[k]]).collect();
+        let view = PairView { r: [&this.x, &this.y, &this.z], q: &this.q, types: &this.atype, atoms: &this.orig_id, halves: 1, shift: &shift, slabs: &this.inner_slabs, near: &this.inner_j };
+        let has_lj = this.topology.as_ref().map(|t| t.lj_mask());
+        let lj = |t: TypeId, c: usize| match &has_lj {
+            None => Some((V4::splat(this.c6), V4::splat(this.c12))),
+            Some(mask) if mask.get(t as usize).copied().unwrap_or(false) => {
+                Some(this.lj.lanes(t, &this.atype[c]))
+            }
+            Some(_) => None,
+        };
+        let tile = |k: usize| {
+            let (ci, image, c, pairs) = this.excl_tiles[k];
+            (ci as usize, image as usize, c as usize, pairs as u32)
+        };
+        let excluded = |i: usize, j: usize| this.topology.as_ref().is_some_and(|t| t.is_excluded(i, j));
+        let part = |k: usize| {
+            let _pin = Pinned::new(k);
+            let share = |n: usize| (n * k / nt)..(n * (k + 1) / nt);
+            // The slabs have different lengths. Each part gets the same number of clusters.
+            let slab = |k: usize| {
+                let start = this.inner_j.len() * k / nt;
+                this.inner_slabs.partition_point(|s| (s.2 as usize) < start)
+            };
+            let last = if k + 1 == nt { this.inner_slabs.len() } else { slab(k + 1) };
+            let mut f = [0; 3].map(|_| vec![F64x4([0.0; 4]); this.n_clusters]);
+            let e = kernel.sum(&view, share(this.n_clusters), slab(k)..last, share(this.excl_tiles.len()), lj, tile, excluded, &mut f);
+            (f, e)
+        };
+        let (f, energy, virial) = on_threads(nt, part);
+        [self.fx, self.fy, self.fz] = f;
+        (energy, virial)
+    }
+
     /// Calculates the forces, the energy and the virial of all pairs on `energy_threads` threads. Each thread always gets the same
     /// part of the pairs. Thus the result is the same in each simulation with this number of threads.
     fn energy_of_pairs(&mut self) -> (f64, f64)
@@ -8200,6 +8311,9 @@ impl ClusterSystemF64 {
         ensures keep_ids { self.new.orig_id ≡ self.old.orig_id }
         ensures keep_slots { self.new.atom_slot ≡ self.old.atom_slot }
     {
+        if let Some(kernel) = self.pair_kernel {
+            return self.fast_energy_of_pairs(kernel);
+        }
         // For a small number of pairs, the start of the threads is slower than the loop through the pairs.
         let nt = if self.inner_j.len() < 4096 { 1 } else { self.energy_threads.max(1) };
         let this: &Self = &*self;
@@ -11563,5 +11677,44 @@ mod tests {
         let err32 = c32.forces_by_original_id().iter().zip(&ref_f).map(|(a, b)| (*a - *b).norm_sq()).sum::<f64>().sqrt() / ref_norm;
         assert!(err64 < 1.0e-10, "alpha*rc=4.5 cluster-f64 force err {err64:.2e}");
         assert!(err32 < 2.0e-5, "alpha*rc=4.5 cluster-f32 force err {err32:.2e}");
+    }
+
+    #[test]
+    #[partial]
+    fn the_energy_kernel_agrees_with_the_loop_through_the_pairs() {
+        use crate::topology::WaterModel;
+        let salt = System::solution_box(WaterModel::Tip4p2005, 7, 12, 0.997, 300.0, 0.002, 0.8, 3).ok().unwrap();
+        let water = System::water_box(WaterModel::Spcfw, 6, 0.997, 300.0, 0.0005, 0.75, 5).ok().unwrap();
+        // A gas in a small box has clusters near periodic images of the same cluster.
+        let gas = System::water_box(WaterModel::Spce, 3, 0.05, 300.0, 0.002, 1.0, 7).ok().unwrap();
+        let atoms = System::fcc_lattice(4, 0.7, 1.2, 0.002, 11).ok().unwrap();
+        for (sys, name) in [(&salt, "salt"), (&water, "water"), (&gas, "gas"), (&atoms, "atoms")] {
+            let rc = sys.params().cutoff;
+            macro_rules! check {
+                ($engine:ident, $threads:expr, $tol:expr) => {{
+                    let mut c = $engine::from_system(sys, 0.15 * rc, 0.06 * rc);
+                    c.advance(30, 1);
+                    c.energy_threads = $threads;
+                    assert!(c.pair_kernel.is_some());
+                    let fast = c.metrics();
+                    let f = c.forces_by_original_id();
+                    c.pair_kernel = None;
+                    let slow = c.metrics();
+                    let size = slow.potential_energy.abs() + slow.virial.abs();
+                    assert!((fast.potential_energy - slow.potential_energy).abs() < $tol * size, "{name} {} {}", fast.potential_energy, slow.potential_energy);
+                    assert!((fast.virial - slow.virial).abs() < $tol * size, "{name} {} {}", fast.virial, slow.virial);
+                    let (mut error, mut all) = (0.0, 0.0);
+                    for (a, b) in f.iter().zip(&c.forces_by_original_id()) {
+                        error += (*a - *b).norm_sq();
+                        all += b.norm_sq();
+                    }
+                    assert!(error.sqrt() < 10.0 * $tol * all.sqrt(), "{name} {error} {all}");
+                }};
+            }
+            check!(ClusterSystemF64, 1, 1.0e-11);
+            check!(ClusterSystemF64, 3, 1.0e-11);
+            check!(ClusterSystemF32, 1, 3.0e-6);
+            check!(ClusterSystemF32, 3, 3.0e-6);
+        }
     }
 }

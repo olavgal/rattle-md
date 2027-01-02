@@ -25,7 +25,7 @@ pub const BAR_PER_KJ_MOL_NM3: f64 = 16.605390671738466;
 const AVOGADRO: f64 = 6.02214076e23;
 
 const TWO_OVER_SQRT_PI: f64 = 1.12837916709551257390;
-const MIN_R2: f64 = 1.0e-12;
+pub const MIN_R2: f64 = 1.0e-12;
 
 /// The number of an atom type.
 pub type TypeId = u32;

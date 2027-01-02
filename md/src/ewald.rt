@@ -34,6 +34,20 @@ pub fn exact(z: f64) -> f64 {
     std::f64::consts::FRAC_2_SQRT_PI * (-z).exp() * sum
 }
 
+/// The function `h(z) = erf(s) / s` with `s = sqrt(z)`, for the energy `q q (1 / r - alpha h(z))`. It is the sum of
+/// `z^k / (1.5 * 2.5 * ... (k + 0.5))` for all `k`, multiplied by `2 exp(-z) / sqrt(pi)`.
+pub fn exact_energy(z: f64) -> f64 {
+    let mut term: f64 = 1.0;
+    let mut sum = term;
+    let mut k = 0.5;
+    while term.abs() > 1e-17 * sum {
+        k += 1.0;
+        term *= z / k;
+        sum += term;
+    }
+    std::f64::consts::FRAC_2_SQRT_PI * (-z).exp() * sum
+}
+
 /// Calculates the polynomial with `f32` values, as the shaders do.
 fn value(c: &[f32], x: f32) -> f32 {
     c.iter().rev().fold(0.0, |y, &a| y.mul_add(x, a))
@@ -41,12 +55,17 @@ fn value(c: &[f32], x: f32) -> f32 {
 
 /// The values `cheb[k]` in `f(z) = sum of cheb[k] * T_k(x)`, with `z = centre + half_width * x`. `T_k` are the `Chebyshev` polynomials.
 fn chebyshev(centre: f64, half_width: f64, max_degree: usize) -> Vec<f64> {
+    chebyshev_of(exact, centre, half_width, max_degree)
+}
+
+/// The same for the function `f`.
+fn chebyshev_of(f: fn(f64) -> f64, centre: f64, half_width: f64, max_degree: usize) -> Vec<f64> {
     const NODES: usize = 64;
     let angle = |j: usize| std::f64::consts::PI * (j as f64 + 0.5) / NODES as f64;
     (0..=max_degree)
         .map(|k| {
             let sum: f64 = (0..NODES)
-                .map(|j| exact(centre + half_width * angle(j).cos()) * (k as f64 * angle(j)).cos())
+                .map(|j| f(centre + half_width * angle(j).cos()) * (k as f64 * angle(j)).cos())
                 .sum();
             sum * if k == 0 { 1.0 } else { 2.0 } / NODES as f64
         })
@@ -144,6 +163,51 @@ impl EwaldV4 {
     #[inline(always)]
     pub fn f(&self, r2: V4) -> V4 {
         if self.precise { self.polynomial(r2) } else { self.rational(r2) }
+    }
+}
+
+/// The largest number of coefficients of `EwaldFit`.
+const MOST_COEFFICIENTS: usize = 26;
+
+/// A polynomial for `exact` or `exact_energy`, with the smallest number of coefficients for a given error.
+#[derive(Clone, Copy)]
+pub struct EwaldFit {
+    c: [V4; MOST_COEFFICIENTS],
+    /// One half of the number of coefficients.
+    half: usize,
+    scale: V4,
+}
+
+impl EwaldFit {
+    /// `function` is `exact` or `exact_energy`. The result is `None` if the error is larger than `max_error` for all numbers of coefficients.
+    pub fn new(function: fn(f64) -> f64, alpha: f64, cutoff: f64, max_error: f64) -> Option<EwaldFit> {
+        let z_max = (alpha * cutoff).powi(2);
+        let cheb = chebyshev_of(function, 0.5 * z_max, 0.5 * z_max, MOST_COEFFICIENTS - 1);
+        (4..=MOST_COEFFICIENTS / 2).find_map(|half| {
+            let p = powers(&cheb[..2 * half], 0.0, 1.0);
+            let c = std::array::from_fn(|k| V4::splat(p.get(k).copied().unwrap_or(0.0)));
+            let fit = EwaldFit { c, half, scale: V4::splat(2.0 / (cutoff * cutoff)) };
+            let precise = (0..=400).all(|i| {
+                let r2 = (0.05 + 0.95 * i as f64 / 400.0).powi(2);
+                let value = fit.f(V4::splat(r2 * cutoff * cutoff)).to_array()[0];
+                (value - function(r2 * z_max)).abs() < max_error
+            });
+            precise.then_some(fit)
+        })
+    }
+
+    /// Gives the function of `(alpha r)^2` from `r^2`. For distances larger than the cutoff, the result is not correct.
+    #[inline(always)]
+    pub fn f(&self, r2: V4) -> V4 {
+        let x = r2.fmadd(self.scale, V4::splat(-1.0));
+        let x2 = x.mul(x);
+        let n = self.half;
+        let (mut odd, mut even) = (self.c[2 * n - 1], self.c[2 * n - 2]);
+        for c in self.c[..2 * n - 2].as_chunks::<2>().0.iter().rev() {
+            odd = odd.fmadd(x2, c[1]);
+            even = even.fmadd(x2, c[0]);
+        }
+        odd.fmadd(x, even)
     }
 }
 
